@@ -2416,7 +2416,7 @@ function scanPlainKvQuotedValue(
 }
 
 /**
- * 비인용 민감 값 내부 쉼표(`,`) 직후 위치 `afterComma`가 값 종료 경계(공백·구분자·외곽 JSON 닫는 따옴표/개행)인지 O(1)로 판정한다(#417).
+ * 비인용 민감 값 내부 쉼표(`,`) 직후 위치 `afterComma`가 값 종료 경계(공백·구분자·따옴표·이스케이프 JSON 키/닫는 따옴표·개행)인지 O(1)로 판정한다(#417 · R1-m1).
  */
 function isPlainUnquotedBoundaryAfterComma(
   text: string,
@@ -2451,9 +2451,13 @@ function isPlainUnquotedBoundaryAfterComma(
     if (after === 34 /* '"' */) {
       const r = quoteDepthFromBackslashes(bs);
       const outerQuoteBs = exactQuoteBackslashes(r);
-      if (r < jsonDepth && bs === outerQuoteBs) return true;
-      if (bs === outerQuoteBs && isJsonClosingBoundaryAfterQuote(text, bsEnd + 1)) return true;
-      return false;
+      // 홀수 이스케이프 따옴표(`\"`, `\\\"`, `\\\\\\\"`: bs === 2^r - 1)는 외곽 닫는 따옴표이거나
+      // d1/d2/d3 이스케이프 JSON 후속 키(`\"next\":1`)의 여는 따옴표이므로 쉼표 직전에서 정지하고,
+      // 짝수 백슬래시(`\\"`: 값 말미 리터럴 `\` + 외곽 `"`)만 값의 일부로 계속 소비한다.
+      return bs === outerQuoteBs;
+    }
+    if (after === 39 /* '\'' */) {
+      return bs % 2 === 1;
     }
     if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
       const tz = countFactorsOfTwo(bs);
@@ -2467,11 +2471,12 @@ function isPlainUnquotedBoundaryAfterComma(
 }
 
 /**
- * `k=v` / `k:v` 비인용 민감 값을 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404 · R2-n1 · #417).
+ * `k=v` / `k:v` 비인용 민감 값을 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404 · R2-n1 · #417 · R1-m1).
  * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`)와 검증된 외곽 직렬화 계층의 JSON 이스케이프 개행·탭(`tz < jsonDepth`: d1의 `\n`·`\t`, d2의 `\n`·`\\n`·`\\t`) 직전에서 정지한다.
  * - 평문(`d0`, `jsonDepth === 0`)의 리터럴 `\n`·`\r`·`\t` 및 다중 직렬화(d1/d2/d3) 내부의 리터럴 백슬래시+`n`/`r`/`t`(`tz >= jsonDepth`)에서는
  *   조기 정지하지 않고 끝까지 소비해 리터럴 `\n`/`\t` 뒤 시크릿 꼬리 잔류를 Fail-Closed로 원천 차단한다.
- * - 비인용 값 내부의 쉼표(`password: Abc=12,3xyz`)는 후속이 공백·구분자·독립 민감 키·검증된 안전 로그 메타데이터가 아닐 때 단방향 점프로 함께 소비한다.
+ * - 비인용 값 내부의 쉼표(`password: Abc=12,3xyz`)는 계속 소비하되, 쉼표 직후 새 `key=val`/`key:val`(`password=abc,user=bob`) 또는
+ *   이스케이프 JSON 키(`{"msg":"password=abc,\"next\":1"}`)가 시작되면 소비를 중단해 후속 구조를 보존한다(재스캔 없는 엄격한 O(N)).
  * - 값 내부의 리터럴 이스케이프 따옴표(`foo\"bar_secret`) 및 말미 리터럴 백슬래시(`SECRET\\"` -> `\\`)는 빠짐없이 소비한다.
  */
 function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: JsonDepth): number {
@@ -2498,21 +2503,37 @@ function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: Jso
       PARAM_KEY_STEP_REGEX.lastIndex = afterComma;
       if (PARAM_KEY_STEP_REGEX.exec(text)) {
         const rhsKeyEnd = PARAM_KEY_STEP_REGEX.lastIndex;
-        const rhsKey = text.slice(afterComma, rhsKeyEnd);
-        if (rhsKeyEnd < len) {
-          const rhsSep = text.charCodeAt(rhsKeyEnd);
-          if (rhsSep === 61 /* '=' */ || rhsSep === 58 /* ':' */) {
-            if (isSensitiveFieldName(rhsKey)) {
+        const rhsSepPos = skipSensitiveKvHws(text, rhsKeyEnd, jsonDepth);
+        if (rhsSepPos < len) {
+          const rhsSep = text.charCodeAt(rhsSepPos);
+          if (rhsSep === 58 /* ':' */) {
+            // `,https://...` / `,https:\/\/...` 같은 URL 스킴 접두는 key:val이 아니므로 값의 일부로 계속 소비한다.
+            const isUrlScheme =
+              (rhsSepPos + 2 < len &&
+                text.charCodeAt(rhsSepPos + 1) === 47 /* '/' */ &&
+                text.charCodeAt(rhsSepPos + 2) === 47 /* '/' */) ||
+              (rhsSepPos + 2 < len &&
+                text.charCodeAt(rhsSepPos + 1) === 92 /* '\\' */ &&
+                text.charCodeAt(rhsSepPos + 2) === 47 /* '/' */);
+            if (!isUrlScheme) {
               return i;
             }
-            if (
-              rhsSep === 61 /* '=' */ &&
-              isSafeFollowingLogMetadataValue(text, rhsKey.toLowerCase(), rhsKeyEnd + 1)
-            ) {
+          } else if (rhsSep === 61 /* '=' */) {
+            const immediateAfterEq = rhsSepPos + 1;
+            // `,YWJjZA==` 또는 말미 단일 패딩 `,YWJjZGU=` 같은 Base64 패딩 조각만 시크릿 일부로 계속 소비하고,
+            // 새 `key=val`(`password=abc,user=bob`, `appkey=k1,token=t2`)은 쉼표 직전에서 정지해 구조를 보존한다.
+            const isTrailingBase64Padding =
+              rhsSepPos === rhsKeyEnd &&
+              ((immediateAfterEq < len &&
+                text.charCodeAt(immediateAfterEq) === 61 /* '=' */ &&
+                (immediateAfterEq + 1 >= len ||
+                  isPlainUnquotedBoundaryAfterComma(text, immediateAfterEq + 1, jsonDepth))) ||
+                ((immediateAfterEq >= len ||
+                  isPlainUnquotedBoundaryAfterComma(text, immediateAfterEq, jsonDepth)) &&
+                  isLikelyBase64PaddedSingleToken(text.slice(afterComma, rhsKeyEnd))));
+            if (!isTrailingBase64Padding) {
               return i;
             }
-            i = rhsKeyEnd + 1;
-            continue;
           }
         }
         i = rhsKeyEnd;
@@ -2862,11 +2883,24 @@ function replacePlainSensitiveKvLinear(text: string): string {
         }
 
         if (text.charCodeAt(unquotedEnd - 1) === 61 /* '=' */) {
-          if (isSeparateFollowingKvAt(text, 61 /* '=' */, afterTokHws, jsonDepth)) {
+          if (
+            text.charCodeAt(afterTokHws) === 124 /* '|' */ ||
+            isSeparateFollowingKvAt(text, 61 /* '=' */, afterTokHws, jsonDepth)
+          ) {
             break;
           }
           const lhsSlice = text.slice(segStart, unquotedEnd);
-          const [lhsNoPad, eqPad] = splitTrailingChars(lhsSlice, '=');
+          const lastCommaIdx = lhsSlice.lastIndexOf(',');
+          const tailToken = lastCommaIdx >= 0 ? lhsSlice.slice(lastCommaIdx + 1) : lhsSlice;
+          const [lhsNoPad, eqPad] = splitTrailingChars(tailToken, '=');
+          if (
+            eqPad.length === 2 &&
+            lhsNoPad.length >= 2 &&
+            (lhsNoPad.length + 2) % 4 === 0 &&
+            /^[A-Za-z0-9+/_-]+$/.test(lhsNoPad)
+          ) {
+            break;
+          }
           const rhsQuoted = scanPlainKvQuotedValue(text, afterTokHws, jsonDepth);
           if (rhsQuoted !== undefined) {
             if (rhsQuoted !== null && rhsQuoted > afterTokHws) {
@@ -2882,14 +2916,12 @@ function replacePlainSensitiveKvLinear(text: string): string {
           }
           const rhsRaw = text.slice(afterTokHws, rhsUnquoted);
           const isVerifiedBase64LogTail =
-            ((eqPad.length === 1 && isLikelyBase64PaddedSingleToken(lhsNoPad)) ||
-              (eqPad.length === 2 &&
-                lhsNoPad.length >= 2 &&
-                (lhsNoPad.length + 2) % 4 === 0 &&
-                /^[A-Za-z0-9+/_-]+$/.test(lhsNoPad))) &&
-            rhsRaw === rhsRaw.toLowerCase() &&
-            MULTI_TOKEN_LOG_TERMINATORS.has(rhsRaw) &&
-            hasVerifiedLogTailAfterWord(text, rhsUnquoted, jsonDepth);
+            eqPad.length === 1 &&
+            isLikelyBase64PaddedSingleToken(lhsNoPad) &&
+            (/^[A-Za-z][A-Za-z0-9_.-]*=.+/.test(rhsRaw) ||
+              (rhsRaw === rhsRaw.toLowerCase() &&
+                MULTI_TOKEN_LOG_TERMINATORS.has(rhsRaw) &&
+                hasVerifiedLogTailAfterWord(text, rhsUnquoted, jsonDepth)));
           if (isVerifiedBase64LogTail) {
             break;
           }

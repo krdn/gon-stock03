@@ -2802,6 +2802,7 @@ export async function runProdCtl(
 
         writeLastDeployMetadata(paths.lastDeployPath, deployMeta);
       } catch (swapOrMetaErr) {
+        let prevRestoreWarning: string | undefined;
         if (promotedToActive) {
           try {
             if (existsSync(paths.activeDir) && !existsSync(stagingPathToPromote)) {
@@ -2822,14 +2823,23 @@ export async function runProdCtl(
             }
           }
           if (hadPreviousBeforeStop && promoteResult.trashPrevPath) {
+            const residualTrashPrevPath = promoteResult.trashPrevPath;
             try {
-              if (!existsSync(paths.previousDir) && existsSync(promoteResult.trashPrevPath)) {
-                renameSync(promoteResult.trashPrevPath, paths.previousDir);
+              if (!existsSync(paths.previousDir) && existsSync(residualTrashPrevPath)) {
+                (deps.renameFn ?? renameSync)(residualTrashPrevPath, paths.previousDir);
                 chmodSync(paths.previousDir, 0o700);
                 promoteResult = { ...promoteResult, trashPrevPath: undefined };
               }
-            } catch {
-              /* best-effort previous 원상 복구 */
+            } catch (prevRestoreErr) {
+              const prevRestoreDetail = redactSensitive(
+                prevRestoreErr instanceof Error ? prevRestoreErr.message : String(prevRestoreErr),
+              );
+              prevRestoreWarning = `[prod-ctl] 직전 previous 원상 복구(rename)에 실패해 기존 previous 사본이 임시 경로(${residualTrashPrevPath})에 보존되어 있습니다(${prevRestoreDetail}). 수동 복구 단서: '${paths.previousDir}' 경로 상태를 점검한 뒤 '${residualTrashPrevPath}' 디렉터리를 previous로 수동 복원하세요.`;
+              try {
+                (deps.onWarn ?? ((msg: string) => console.warn(msg)))(prevRestoreWarning);
+              } catch {
+                /* 경고 출력기 오류 격리 */
+              }
             }
           }
         }
@@ -2841,7 +2851,9 @@ export async function runProdCtl(
         const restoreSummary = activeRestored
           ? hadActiveBeforeStop
             ? hadPreviousBeforeStop && !existsSync(paths.previousDir)
-              ? 'active 원상 복구 완료(구 previous 복구 미확인)'
+              ? promoteResult.trashPrevPath
+                ? `active 원상 복구 완료(구 previous 복구 미확인 — 임시 보존 경로: ${promoteResult.trashPrevPath})`
+                : 'active 원상 복구 완료(구 previous 복구 미확인)'
               : 'active 원상 복구 완료'
             : '초기 미배치 상태 복구 완료'
           : 'active 원상 복구 미확인';
@@ -2871,7 +2883,7 @@ export async function runProdCtl(
         throw createProdCtlErrorWithWarnings(
           errCode,
           `서비스 정지 후 릴리스 디렉터리 승격·last-deploy.json 기록 중 오류가 발생했습니다(${rawErrMsg}; 보상 복구=${restoreSummary}; 재기동=${restartSummary}). 수동 복구 점검: 'systemctl --user status ${PROD_SERVICE_UNIT}', 'journalctl --user -u ${PROD_SERVICE_UNIT} -n 100 --no-pager', 'npm run prod:ctl -- status'로 서비스·디렉터리 상태를 확인하고, 필요 시 'npm run prod:ctl -- deploy${options.offlineService ? ' --offline-service' : ''}' 또는 'npm run prod:ctl -- rollback --offline-service'로 복구하세요.`,
-          promoteResult.trashCleanupWarning,
+          [promoteResult.trashCleanupWarning, prevRestoreWarning],
           swapOrMetaErr,
         );
       }
@@ -3034,7 +3046,7 @@ export async function runProdCtl(
             const metaErrDetail = redactSensitive(
               autoMetaErr instanceof Error ? autoMetaErr.message : String(autoMetaErr),
             );
-            autoRollbackMetaWarning = `[prod-ctl] 자동 코드 롤백 디렉터리 교체는 완료되었으나 last-deploy.json 롤백 메타데이터 기록에 실패했습니다: ${metaErrDetail}`;
+            autoRollbackMetaWarning = `[prod-ctl] 자동 코드 롤백 디렉터리 교체(active 복구)는 완료되었으나 last-deploy.json 롤백 메타데이터 기록에 실패해 실제 디렉터리와 last-deploy.json 불일치 가능성이 있습니다(${metaErrDetail}). 주의: 이미 active/previous가 자동 롤백으로 교체된 상태이므로 수동 rollback 금지(실패한 신규 릴리스로 역교체 위험) — 디스크 여유 공간 확보 후 'npm run prod:ctl -- status' 및 active 디렉터리(.release-meta.json)를 먼저 확인하세요.`;
             try {
               (deps.onWarn ?? ((msg: string) => console.warn(msg)))(autoRollbackMetaWarning);
             } catch {

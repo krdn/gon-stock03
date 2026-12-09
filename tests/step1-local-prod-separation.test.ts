@@ -5075,11 +5075,59 @@ test('22. [#417-A 항목 2] 기본 rmSync 하 writeLastDeployMetadata ENOSPC 시
         e.code === 'HEALTHCHECK_FAILED_AUTO_ROLLED_BACK' &&
         e.warnings?.length === 1 &&
         e.warnings[0]!.includes('ENOSPC: auto-rollback metadata full') &&
-        e.message.includes('ENOSPC: auto-rollback metadata full'),
+        e.warnings[0]!.includes('last-deploy.json 불일치') &&
+        e.warnings[0]!.includes('수동 rollback 금지') &&
+        e.warnings[0]!.includes('npm run prod:ctl -- status') &&
+        e.message.includes('ENOSPC: auto-rollback metadata full') &&
+        e.message.includes('수동 rollback 금지'),
     );
     assert.equal(autoRbMetaStartCalls, 2, '롤백 메타 기록 실패 시에도 스왑된 정상 직전 릴리스는 재기동되어야 한다');
     assert.equal(svcState, 'active');
     assert.equal(readFileSync(join(layout.activeDir, 'dist', 'index.html'), 'utf8'), `rel:${shaV2}`);
+
+    // 3-b) [R1-m2] deploy 메타 기록(ENOSPC) 실패 후 보상 복구 중 trashPrev -> previous rename마저 실패할 때:
+    // 실제 .trash-prev-* 보존 경로가 오류 메시지 및 warnings에 수동 복구 단서로 포함되어야 한다.
+    const prevRestoreWarnings: string[] = [];
+    await assert.rejects(
+      () =>
+        runProdCtl({
+          subcommand: 'deploy',
+          sourceRepoDir: fakeRepo,
+          targetRef: shaV4,
+          deps: {
+            ...makeDeps(5_500),
+            onWarn: (w) => prevRestoreWarnings.push(w),
+            renameFn: (oldPath, newPath) => {
+              if (oldPath.includes('.trash-prev-') && newPath === layout.previousDir) {
+                const err = new Error('EACCES: cannot restore trashPrev to previous') as NodeJS.ErrnoException;
+                err.code = 'EACCES';
+                throw err;
+              }
+              renameSync(oldPath, newPath);
+            },
+            writeLastDeployMetadata: () => {
+              const err = new Error('ENOSPC: metadata write failed before trashPrev restore') as NodeJS.ErrnoException;
+              err.code = 'ENOSPC';
+              throw err;
+            },
+          },
+        }),
+      (e: unknown) => {
+        if (!(e instanceof ProdCtlError) || e.code !== 'RELEASE_SWAP_FAILED') return false;
+        const residualTrashName = readdirSync(layout.srvRoot).find((n) => n.startsWith('.trash-prev-'));
+        if (!residualTrashName) return false;
+        const expectedTrashPath = join(layout.srvRoot, residualTrashName);
+        return (
+          e.message.includes(expectedTrashPath) &&
+          e.warnings?.some((w) => w.includes(expectedTrashPath) && w.includes('EACCES: cannot restore trashPrev to previous')) === true
+        );
+      },
+    );
+    assert.equal(prevRestoreWarnings.length, 1);
+    const leftTrash = readdirSync(layout.srvRoot).find((n) => n.startsWith('.trash-prev-'));
+    assert.ok(leftTrash, '복구 rename 실패 시 기존 previous 사본(.trash-prev-*)이 유실 없이 디스크에 남아 있어야 한다');
+    renameSync(join(layout.srvRoot, leftTrash!), layout.previousDir);
+    assert.equal(svcState, 'active');
 
     // 4) AUTO_ROLLBACK 진입 직전 DB 스키마 호환성 판독(readSchemaSignature) 예외 발생 시 Fail-Closed 정지 유지 검증
     let schemaReadCalls = 0;

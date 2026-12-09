@@ -154,9 +154,25 @@ jobs:
       - name: Install Playwright system dependencies
         run: |
           set -euo pipefail
-          if ! timeout --foreground -k 10s 180s npx playwright install-deps chromium; then
-            echo "::warning::Ubuntu APT 미러 지연(180초 초과 또는 일시 오류) 감지 — 클라우드 미러 우선순위를 강등하고 공식 아카이브 미러로 재시도합니다."
-            sudo dpkg --configure -a
+          if ! timeout -k 10s 180s npx playwright install-deps chromium; then
+            echo "::warning::Ubuntu APT 미러 지연(180초 초과 또는 일시 오류) 감지 — 잔존 APT 프로세스를 정리하고 공식 아카이브 미러로 재시도합니다."
+            sudo pkill -TERM -x apt-get 2>/dev/null || true
+            sudo pkill -TERM -x apt 2>/dev/null || true
+            for _ in 1 2 3 4 5; do
+              if ! pgrep -x apt-get >/dev/null 2>&1 && ! pgrep -x apt >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+            sudo pkill -KILL -x apt-get 2>/dev/null || true
+            sudo pkill -KILL -x apt 2>/dev/null || true
+            for _ in 1 2 3 4 5; do
+              if ! pgrep -x dpkg >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+            sudo dpkg --configure -a || true
             if [ -f /etc/apt/apt-mirrors.txt ] && grep -Eq '(ec2|azure)\.archive\.ubuntu\.com' /etc/apt/apt-mirrors.txt; then
               awk '/(ec2|azure)\.archive\.ubuntu\.com/ { gsub(/priority:[0-9]+/, "priority:99"); print; next } /^https?:\/\// && !/priority:/ { print $0 "\tpriority:1"; next } { print }' /etc/apt/apt-mirrors.txt > /tmp/apt-mirrors.reordered.txt
               if [ -s /tmp/apt-mirrors.reordered.txt ]; then
@@ -164,7 +180,7 @@ jobs:
               fi
               rm -f /tmp/apt-mirrors.reordered.txt
             fi
-            timeout --foreground -k 10s 240s npx playwright install-deps chromium
+            timeout -k 10s 240s npx playwright install-deps chromium
           fi
       - name: Run Playwright shard
         run: npx playwright test --shard=${{ matrix.shard }}

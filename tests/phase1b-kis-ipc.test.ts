@@ -29,6 +29,7 @@ import {
 import {
   computeKisIpcNamespace,
   computeKisTokenHash,
+  DEFAULT_KIS_IPC_BUSY_RETRY_MS,
   DEFAULT_KIS_IPC_MAX_PACING_HORIZON_MS,
   KIS_IPC_PUBLISH_ID_PATTERN,
   KIS_IPC_TOKEN_COOLDOWN_MS,
@@ -193,7 +194,7 @@ async function run() {
   const baseOrigin = process.env.MOCK_KIS_ORIGIN!;
   // 2-vCPU 공유 CI 러너에서 양쪽 child의 tsx 트랜스파일·초기 SQLite WAL/DDL 경합에 따른
   // 비결정적 부트스트랩 지연을 배제하기 위해, 클라이언트 생성 완료(READY) 배리어 동기화 및
-  // 테스트 하네스 한정 busyRetryBudgetMs 여유(2,500ms)를 부여한다(프로덕션 기본값 600ms 불변).
+  // 테스트 하네스 한정 busyRetryBudgetMs(1,200ms)를 부여한다(프로덕션 기본값 600ms 불변).
   const client = new KisClient(
     {
       key: process.env.KIS_APP_KEY!,
@@ -205,7 +206,7 @@ async function run() {
     40,
     baseOrigin,
     undefined,
-    { ipc: { busyRetryBudgetMs: 2_500 } },
+    { ipc: { busyRetryBudgetMs: 1_200 } },
   );
   try {
     process.stdout.write('READY\\n');
@@ -4440,6 +4441,11 @@ test('30. R5-m1: tokenLockLeaseMs=180,000 설정 시에도 신규 임대와 +1�
 });
 
 test('31. R6: published_token_id 없는 구 R4 스키마 DB를 실제 OS 자식 프로세스 3개가 동시 오픈할 때 10회 반복 P0 취소(tokenP=1, POST=3, 폴백=0) 및 5회 반복 P1 입장이 sqlite_open_failed 0건으로 완주한다', async () => {
+  assert.equal(
+    DEFAULT_KIS_IPC_BUSY_RETRY_MS,
+    600,
+    '프로덕션 KIS IPC 기본 busyRetryBudgetMs(600ms) 불변식이 유지되어야 합니다.',
+  );
   const { rootDir, cleanup: cleanupRoot } = createIsolatedIpcDir('kis-ipc-r6-ddl-race-root-');
 
   let tokenPCount = 0;
@@ -4479,14 +4485,16 @@ const ipcDir = process.env.R6_IPC_DIR!;
 const mockOrigin = process.env.R6_MOCK_ORIGIN!;
 const mode = process.env.R6_MODE!;
 const workerIdx = Number(process.env.R6_IDX ?? '0');
-const startAtMs = Number(process.env.R6_START_AT_MS ?? '0');
+
+async function waitForReleaseSignal(): Promise<void> {
+  await new Promise<void>((resolveGo) => {
+    process.stdin.resume();
+    process.stdin.once('data', () => resolveGo());
+    process.stdin.once('end', () => resolveGo());
+  });
+}
 
 async function main() {
-  const waitMs = Math.max(0, startAtMs - Date.now());
-  if (waitMs > 0) {
-    await new Promise<void>((r) => setTimeout(r, waitMs));
-  }
-
   const logs: string[] = [];
   const origWarn = console.warn;
   const origErr = console.error;
@@ -4499,6 +4507,8 @@ async function main() {
     origErr(...args);
   };
 
+  // 프로덕션 기본 busyRetryBudgetMs(600ms)를 오버라이드 없이 그대로 검증하되,
+  // READY 동기화 배리어로 3개 자식의 tsx 초기 트랜스파일 지연을 배제한 뒤 동시 발사한다(R1-m4).
   const client = new KisClient(
     {
       key: '${CANARY_CREDS.key}',
@@ -4514,12 +4524,13 @@ async function main() {
       ipc: {
         enabled: true,
         ipcDir,
-        busyRetryBudgetMs: 2_500,
       },
     },
   );
 
   try {
+    process.stdout.write('READY\\n');
+    await waitForReleaseSignal();
     if (mode === 'P0') {
       await client.cancelAll(String(1000 + workerIdx), '00950', () => {}, { priority: 'P0' });
     } else {
@@ -4640,40 +4651,96 @@ void main();
     ipcDir: string,
     mode: 'P0' | 'P1',
   ): Promise<Array<{ code: number | null; stdout: string; stderr: string }>> => {
-    const startAtMs = Date.now() + 260;
     const baseEnv: NodeJS.ProcessEnv = {
       ...process.env,
       R6_IPC_DIR: ipcDir,
       R6_MOCK_ORIGIN: mockServer.origin,
       R6_MODE: mode,
-      R6_START_AT_MS: String(startAtMs),
     };
     delete baseEnv.NODE_TEST_CONTEXT;
     delete baseEnv.PLAYWRIGHT_TEST;
 
-    const exitPromises = [0, 1, 2].map((idx) => {
+    const workers = [0, 1, 2].map((idx) => {
       const child = spawn(process.execPath, ['--import', 'tsx', childWorkerPath], {
         cwd: REPO_ROOT,
         env: { ...baseEnv, R6_IDX: String(idx) },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
       let stdout = '';
       let stderr = '';
-      child.stdout.on('data', (chunk: Buffer) => {
-        stdout += chunk.toString('utf8');
+      let readySettled = false;
+      let resolveReady!: () => void;
+      let rejectReady!: (err: Error) => void;
+      const ready = new Promise<void>((res, rej) => {
+        resolveReady = res;
+        rejectReady = rej;
       });
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-      return new Promise<{ code: number | null; stdout: string; stderr: string }>(
+      const readyTimer = setTimeout(() => {
+        if (!readySettled) {
+          readySettled = true;
+          rejectReady(
+            new Error(`[R6 child ${idx}] READY 대기 타임아웃(stdout=${stdout}, stderr=${stderr})`),
+          );
+        }
+      }, 10_000);
+
+      const done = new Promise<{ code: number | null; stdout: string; stderr: string }>(
         (resolveExit, rejectExit) => {
-          child.once('error', rejectExit);
-          child.once('close', (code) => resolveExit({ code, stdout, stderr }));
+          child.stdout.on('data', (chunk: Buffer) => {
+            stdout += chunk.toString('utf8');
+            if (!readySettled && stdout.split(/\r?\n/).includes('READY')) {
+              readySettled = true;
+              clearTimeout(readyTimer);
+              resolveReady();
+            }
+          });
+          child.stderr.on('data', (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+          });
+          child.once('error', (err) => {
+            clearTimeout(readyTimer);
+            if (!readySettled) {
+              readySettled = true;
+              rejectReady(err);
+            }
+            rejectExit(err);
+          });
+          child.once('close', (code) => {
+            clearTimeout(readyTimer);
+            if (!readySettled) {
+              readySettled = true;
+              rejectReady(
+                new Error(`[R6 child ${idx}] READY 전 조기 종료(code=${String(code)}, stderr=${stderr})`),
+              );
+            }
+            resolveExit({ code, stdout, stderr });
+          });
         },
       );
+
+      return {
+        child,
+        ready,
+        release: () => {
+          child.stdin.end('GO\n');
+        },
+        done,
+      };
     });
 
-    return Promise.all(exitPromises);
+    try {
+      await Promise.all(workers.map((w) => w.ready));
+      for (const w of workers) {
+        w.release();
+      }
+      return await Promise.all(workers.map((w) => w.done));
+    } finally {
+      for (const w of workers) {
+        if (w.child.exitCode === null && !w.child.killed) {
+          w.child.kill('SIGKILL');
+        }
+      }
+    }
   };
 
   try {

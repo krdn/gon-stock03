@@ -4695,21 +4695,23 @@ test('#417-1: 평문(d0) 리터럴 \\n 뒤 값, 비인용 쉼표 구분(password
     },
     {
       name: '비인용 다중 쉼표·등호 혼합 시크릿 및 후속 필드 보존',
-      raw: 'login failed password: p4ss,w0rd,Abc=12,xyz9 user=alice',
-      forbidden: ['p4ss', 'w0rd', 'Abc', 'xyz9'],
+      raw: 'login failed password: Abc=12,p4ss,w0rd,xyz9 user=alice',
+      forbidden: ['Abc', 'p4ss', 'w0rd', 'xyz9'],
       expected: 'login failed password=[REDACTED] user=alice',
     },
     {
-      name: '쉼표 직후 공백 목록(, )·연속 민감 키(,acct_password=)·안전 메타데이터(,status=401) 분리 보존',
-      raw: 'appkey=SYNTH_K1, acct_password=SYNTH_PW2,token=SYNTH_T3,status=401',
+      name: '쉼표 직후 공백 목록(, )·연속 민감 키(,acct_password=)·비민감 key=val/key:val(,user=bob,role:admin)·안전 메타데이터(,status=401) 분리 보존',
+      raw: 'appkey=SYNTH_K1, acct_password=SYNTH_PW2,token=SYNTH_T3,user=bob,role:admin,status=401',
       forbidden: ['SYNTH_K1', 'SYNTH_PW2', 'SYNTH_T3'],
-      expected: 'appkey=[REDACTED], acct_password=[REDACTED],token=[REDACTED],status=401',
+      expected:
+        'appkey=[REDACTED], acct_password=[REDACTED],token=[REDACTED],user=bob,role:admin,status=401',
     },
     {
-      name: '쉼표 직후 메타데이터 키 모양 시크릿(,status=hunter2 / ,def="SYNTH_Q") Fail-Closed 마스킹',
-      raw: 'password: Abc,status=hunter2 | secret=X1,def="SYNTH_Q" ok=1',
-      forbidden: ['Abc', 'hunter2', 'X1', 'SYNTH_Q'],
-      expected: 'password=[REDACTED] | secret=[REDACTED] ok=1',
+      name: '쉼표 직후 새 비민감 key=val(password=abc,user=bob) 및 값 내부 Base64 패딩 조각(,YWJjZA== / ,YWJjZGU=) 정밀 구분',
+      raw: 'password=SYNTH_PW_A,user=bob | password: Abc=12,3xyz,user=charlie,next:1 | secret=part1,YWJjZA== | token=part1,YWJjZGU= ok=1',
+      forbidden: ['SYNTH_PW_A', 'Abc', '3xyz', 'part1', 'YWJjZA==', 'YWJjZGU='],
+      expected:
+        'password=[REDACTED],user=bob | password=[REDACTED],user=charlie,next:1 | secret=[REDACTED] | token=[REDACTED] ok=1',
     },
     {
       name: '공백 분절 등호 꼬리 (password: abc= defpw)',
@@ -4828,7 +4830,37 @@ test('#417-1: 평문(d0) 리터럴 \\n 뒤 값, 비인용 쉼표 구분(password
   assert.equal(singleQuoteSuffix.includes('SYNTH_SQ_ACCT_PW'), false);
   assert.ok(singleQuoteSuffix.includes("'requires_authorization': 'yes'"));
 
-  // 비민감 평문 텍스트 무손상(오탐 0건) 확인
+  // 비민감 평문 텍스트 무손상(오탐 0건) 및 R1-m1 d1/d2/d3 이스케이프 JSON 후속 키(\"next\":1) 구조 보존 확인
+  const d1EscapedNextKey = '{"msg":"password=SYNTH_INLINE_PW,\\"next\\":1"}';
+  const d1EscapedNextOut = redactSensitive(d1EscapedNextKey, [], {});
+  assert.equal(d1EscapedNextOut, '{"msg":"password=[REDACTED],\\"next\\":1"}');
+  assert.equal(
+    (JSON.parse(d1EscapedNextOut) as { msg: string }).msg,
+    'password=[REDACTED],"next":1',
+  );
+
+  const d2EscapedNextKey = JSON.stringify({
+    outer: '{"msg":"password=SYNTH_D2_PW,\\"next\\":1,\\"acct_password\\":\\"SYNTH_D2_APW\\""}',
+  });
+  const d2EscapedNextOut = redactSensitive(d2EscapedNextKey, [], {});
+  assert.equal(d2EscapedNextOut.includes('SYNTH_D2_PW'), false);
+  assert.equal(d2EscapedNextOut.includes('SYNTH_D2_APW'), false);
+  const d2ParsedInner = JSON.parse(
+    (JSON.parse(d2EscapedNextOut) as { outer: string }).outer,
+  ) as { msg: string };
+  assert.equal(
+    d2ParsedInner.msg,
+    'password=[REDACTED],"next":1,"acct_password":"[REDACTED]"',
+  );
+
+  const d1TrailingLiteralBackslashAfterComma = JSON.stringify({
+    msg: 'password=SYNTH_BS_PW,\\',
+    next: 1,
+  });
+  const d1TrailingBsOut = redactSensitive(d1TrailingLiteralBackslashAfterComma, [], {});
+  assert.equal(d1TrailingBsOut.includes('SYNTH_BS_PW'), false);
+  assert.deepEqual(JSON.parse(d1TrailingBsOut), { msg: 'password=[REDACTED]', next: 1 });
+
   for (const safePlain of [
     'requiresAuthorization=true requires_authorization=false max_token=512 primary_key=ord_1 sort_key=date',
     'acct_type=01, acct_status=OK, crtfc_yn=Y, token_count=3, password_reset_required=false',
@@ -4868,10 +4900,21 @@ test('#417-1: 평문(d0) 리터럴 \\n 뒤 값, 비인용 쉼표 구분(password
     {
       name: '비인용 값 내 대량 쉼표 연쇄 + 공백 분절 등호',
       build: (n) =>
-        `password: ${'Abc=12,3xyz,'.repeat(Math.floor(n / 24))}${'lhs= '.repeat(Math.floor(n / 20))}SYNTH_BENCH_COMMA_TAIL ok=1`,
+        `password: ${'lhs= '.repeat(Math.floor(n / 20))}Abc=12,${'3xyz,p4ss,'.repeat(Math.floor(n / 20))}9SYNTH_BENCH_COMMA_TAIL ok=1`,
       verify: (out) => {
         assert.equal(out.includes('SYNTH_BENCH_COMMA_TAIL'), false);
         assert.equal(out, 'password=[REDACTED] ok=1');
+      },
+    },
+    {
+      name: '쉼표 직후 대량 비민감 key=val 목록 보존 + 말미 접미 민감 키 마스킹',
+      build: (n) =>
+        `password=SYNTH_BENCH_HEAD,${'user=bob,'.repeat(Math.floor(n / 10))}acct_password=SYNTH_BENCH_TAIL`,
+      verify: (out) => {
+        assert.equal(out.includes('SYNTH_BENCH_HEAD'), false);
+        assert.equal(out.includes('SYNTH_BENCH_TAIL'), false);
+        assert.ok(out.startsWith('password=[REDACTED],user=bob,'));
+        assert.ok(out.endsWith(',acct_password=[REDACTED]'));
       },
     },
   ];
