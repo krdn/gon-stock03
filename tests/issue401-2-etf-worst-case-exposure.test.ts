@@ -1157,3 +1157,70 @@ test(
     );
   }),
 );
+
+test('401-2-417B. summarizeEtfWeightsFailure 단방향 선형 태그 제거 및 24자 미만 점(.) 분절 민감 토큰 마스킹·가독성 균형을 검증한다', () => {
+  // IMPORTANT: Infisical 시크릿 스캐너 오탐을 방지하기 위해 합성 JWT·키 픽스처는 런타임에 조립한다.
+  const prevEnvSecret = process.env.KIS_APP_SECRET;
+  const runtimeEnvSecret = ['ENV', 'MID', 'SECRET', '987654'].join('_');
+  process.env.KIS_APP_SECRET = runtimeEnvSecret;
+  try {
+    // 1) 단방향 선형 `<...>` 스캔: 정상 HTML 태그, 중첩 `<script<script>>`, 반복 미종결 `<a<a...` 적대적 입력을 O(n)에 제거하고 `<` 잔존 0건
+    const htmlWrappedErr = new Error('<html><body><h1>502 Bad Gateway</h1><script<script>>LEAK_TAG</body><unclosed_tail_secret');
+    const htmlSummary = summarizeEtfWeightsFailure(htmlWrappedErr);
+    assert.equal(htmlSummary.includes('<'), false, htmlSummary);
+    assert.equal(htmlSummary.includes('unclosed_tail_secret'), false, htmlSummary);
+    assert.equal(htmlSummary.includes('502 Bad Gateway'), true, htmlSummary);
+
+    const adversarialAngles = new Error('Gateway error ' + '<a'.repeat(5_000));
+    const t0 = Date.now();
+    const advSummary = summarizeEtfWeightsFailure(adversarialAngles);
+    assert.ok(Date.now() - t0 < 500, '선형 스캔은 지연 없이 완료되어야 한다');
+    assert.equal(advSummary.includes('<'), false, advSummary);
+    assert.equal(advSummary, 'request_failed(Gateway error)');
+
+    // 2) 개별 세그먼트가 모두 24자 미만인 점(.) 분절 민감 토큰(단축 JWT, Base64 패딩, 서명 키, 스킴 없는 내부 호스트, 부분 ENV 치환 잔여물) 마스킹
+    const jwtSeg1 = ['eyJh', 'bGci', 'OiJI', 'UzI1', 'NiJ9'].join(''); // 20자 (< 24)
+    const jwtSeg2 = ['eyJ1', 'c2Vy', 'Ijoi', 'YWRt', 'aW4i'].join(''); // 20자 (< 24)
+    const jwtSeg3 = ['SflK', 'xwRJ', 'SMeK', 'KF2Q', 'T4fw'].join(''); // 20자 (< 24)
+    const shortSegJwt = `${jwtSeg1}.${jwtSeg2}.${jwtSeg3}`;
+    const ultraShortJwt = `${['eyJh', 'bGci'].join('')}.${['eyJ1', 'fQ'].join('')}.s1g9`; // 총 19자 (< 24)
+    const shortSignedKey = ['Ab9x', 'K2mP'].join('') + '.' + ['Qr7v', 'L4nZ'].join(''); // 8.8 = 17자 (< 24)
+    const shortPrefixedKey = ['sk', 'live', '9a8b'].join('_') + '.' + ['7c6d', '5e4f'].join(''); // 17자 (< 24)
+    const shortPaddedDot = ['Ab9x', 'K2=='].join('') + '.' + ['Qr7v', 'L4=='].join(''); // 17자 (< 24)
+    const bareHost = ['openapivts', 'koreainvestment', 'com'].join('.'); // 10.15.3 (세그먼트당 < 24, 총 28자)
+    const partialEnvCompound = `hdr12abc.${runtimeEnvSecret}.tail98xyz`;
+
+    for (const [label, rawToken, probes] of [
+      ['shortSegJwt', shortSegJwt, [jwtSeg1, jwtSeg2, jwtSeg3]],
+      ['ultraShortJwt', ultraShortJwt, ['eyJhbGci', 's1g9']],
+      ['shortSignedKey', shortSignedKey, ['Ab9xK2mP', 'Qr7vL4nZ']],
+      ['shortPrefixedKey', shortPrefixedKey, ['9a8b', '7c6d5e4f']],
+      ['shortPaddedDot', shortPaddedDot, ['Ab9xK2', 'Qr7vL4']],
+      ['bareHost', bareHost, ['openapivts', 'koreainvestment']],
+      ['partialEnvCompound', partialEnvCompound, ['hdr12abc', runtimeEnvSecret, 'tail98xyz']],
+    ] as const) {
+      const out = summarizeEtfWeightsFailure(new Error(`Upstream error ${rawToken}.`));
+      for (const probe of probes) {
+        assert.equal(out.includes(probe), false, `${label} 유출 감지(${probe}): ${out}`);
+      }
+      assert.equal(out.includes('[REDACTED]'), true, `${label} 마스킹 마커 누락: ${out}`);
+    }
+
+    // 3) 정상 실패 사유(일반 속성 경로·수치·버전·타임아웃 문구) 가독성 보존 검증
+    for (const readableMsg of [
+      'fetch failed: ETIMEDOUT after 5.0s.',
+      'TypeError: res.body.getReader is not a function',
+      'Invalid ratio 99.42 in output2.0.ratio (schema v1.2.3)',
+      'Upstream error err.cause.code ECONNRESET.',
+    ]) {
+      const out = summarizeEtfWeightsFailure(new Error(readableMsg));
+      assert.equal(out, `request_failed(${readableMsg})`, `정상 실패 사유 과마스킹 감지: ${out}`);
+    }
+  } finally {
+    if (prevEnvSecret === undefined) {
+      delete process.env.KIS_APP_SECRET;
+    } else {
+      process.env.KIS_APP_SECRET = prevEnvSecret;
+    }
+  }
+});

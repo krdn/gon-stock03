@@ -1409,9 +1409,20 @@ test('장후 마감 경고는 승인과 마감 시각·세션·결과에 따라 
       reasons: ['장후 마감 기록이 없습니다.', '해당 거래일의 수동 마감 기한이 지났습니다.'],
     });
     const next = buildMorning(store, disconnectedConnection(false), now, [], []);
+    next.cash = next.equity = 100;
     store.saveMorning(account, next);
     store.approveMorning(account, next.day, next.id, next.createdAt);
     assert.deepEqual(await get(next.day), {
+      missing: true, reason: 'missing', canClose: true, reasonCode: 'MISSING_CLOSE',
+      reasons: ['장후 마감 기록이 없습니다.'],
+    });
+    const unconfirmedDay = '2027-01-04';
+    now = Date.parse(`${unconfirmedDay}T16:00:00+09:00`);
+    const unconfirmedReport = buildMorning(store, disconnectedConnection(false), Date.parse(`${unconfirmedDay}T08:00:00+09:00`), [], []);
+    unconfirmedReport.cash = unconfirmedReport.equity = 100;
+    store.saveMorning(account, unconfirmedReport);
+    store.approveMorning(account, unconfirmedReport.day, unconfirmedReport.id, unconfirmedReport.createdAt);
+    assert.deepEqual(await get(unconfirmedReport.day), {
       missing: true, reason: 'missing', canClose: false, reasonCode: 'MISSING_VERIFIED_SESSION',
       reasons: ['장후 마감 기록이 없습니다.', '당일 검증된 거래 세션이 없어 마감할 수 없습니다.'],
     });

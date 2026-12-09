@@ -718,6 +718,11 @@ export class Store {
       summary: JSON.parse(String(r.summary_json)),
     };
   }
+  /**
+   * `market_sync_runs` 진행·확정 상태 및 연동된 `autopilot_daily_close` 마감 동기화 메타데이터를 원자적으로 저장한다.
+   * - 최외곽 호출(`!this.db.isTransaction`)에서 일시적인 쓰기 잠금 경합(`SQLITE_BUSY`)이 발생하면
+   *   짧은 유한 지터 백오프(`15ms → 35ms → 70ms`)로 최대 3회 재시도해 장후 확정 상태 유실을 방지한다(`#417 n9`).
+   */
   saveSync(r: SyncRun) {
     const apply = () => {
       this.db.prepare(`INSERT INTO market_sync_runs
@@ -740,10 +745,23 @@ export class Store {
         }
       }
     };
-    if (r.status !== 'running') {
+    if (this.db.isTransaction) {
       this.runInImmediateTx(apply);
-    } else {
-      apply();
+      return;
+    }
+    const retryDelaysMs = [15, 35, 70] as const;
+    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+    for (let attempt = 0; ; attempt++) {
+      try {
+        this.runInImmediateTx(apply);
+        return;
+      } catch (err) {
+        if (this.closed || !isSqliteBusyError(err) || attempt >= retryDelaysMs.length) {
+          throw err;
+        }
+        const jitterMs = Math.floor(Math.random() * 6);
+        Atomics.wait(waitBuf, 0, 0, retryDelaysMs[attempt]! + jitterMs);
+      }
     }
   }
   syncRunById(runId: string): SyncRun | null {
@@ -759,11 +777,55 @@ export class Store {
     return row ? this.mapSyncRunRow(row) : null;
   }
   /**
-   * `syncRunId`가 없는 레거시 `autopilot_daily_close`(`syncStatus === 'running'`) 대조용:
+   * `syncRunId`가 없는 레거시 `autopilot_daily_close`(`syncStatus === 'running'`) 대조용(`#417 n8`):
    * - `KIS_UNCONFIGURED`·`BEFORE_CLOSE_BUFFER` 등 처음부터 `running`에 진입하지 않은 `skipped` 실행은 제외한다.
-   * - `trigger = 'post_close'` 장후 동기화 실행을 최우선 매칭하고, 없을 때만 마감 시각(`closeCompletedAt`)에 실제 진행 중이던 중복 결합 실행을 매칭한다.
+   * - `closeCompletedAt`이 유효할 때는 ① 마감 시각 구간에 실행·기동된 `trigger = 'post_close'` 실행 →
+   *   ② 마감 시각에 실제 진행 중이던 중복 결합(`manual`) 실행 → ③ 동일 `targetDate`의 최근접 `trigger = 'post_close'` 실행
+   *   순으로 결정론적 우선순위 정렬하여, 후행 무관 실행에 의한 오매칭을 차단하고 `post_close` 우선권을 보장한다.
    */
   findLegacyPostCloseSyncRun(targetDate: string, closeCompletedAt?: string | null): SyncRun | null {
+    const parsedCloseMs =
+      typeof closeCompletedAt === 'string' && closeCompletedAt.length > 0
+        ? Date.parse(closeCompletedAt)
+        : Number.NaN;
+    if (Number.isFinite(parsedCloseMs)) {
+      const closeIso = new Date(parsedCloseMs).toISOString();
+      const closeLaunchCeilingIso = new Date(parsedCloseMs + 5_000).toISOString();
+      const row = this.db
+        .prepare(
+          `SELECT * FROM market_sync_runs
+           WHERE target_date = ? AND status != 'skipped'
+             AND (
+               trigger = 'post_close'
+               OR (started_at <= ? AND (finished_at IS NULL OR finished_at >= ?))
+             )
+           ORDER BY
+             CASE
+               WHEN trigger = 'post_close'
+                 AND started_at <= ?
+                 AND (finished_at IS NULL OR finished_at >= ?) THEN 0
+               WHEN started_at <= ?
+                 AND (finished_at IS NULL OR finished_at >= ?) THEN 1
+               ELSE 2
+             END ASC,
+             CASE WHEN trigger = 'post_close' THEN 0 ELSE 1 END ASC,
+             ABS(COALESCE(julianday(started_at) - julianday(?), 0)) ASC,
+             started_at DESC,
+             rowid DESC
+           LIMIT 1`,
+        )
+        .get(
+          targetDate,
+          closeIso,
+          closeIso,
+          closeLaunchCeilingIso,
+          closeIso,
+          closeIso,
+          closeIso,
+          closeIso,
+        ) as Record<string, unknown> | undefined;
+      return row ? this.mapSyncRunRow(row) : null;
+    }
     const postCloseRow = this.db
       .prepare(
         `SELECT * FROM market_sync_runs
@@ -771,23 +833,7 @@ export class Store {
          ORDER BY started_at DESC, rowid DESC LIMIT 1`,
       )
       .get(targetDate) as Record<string, unknown> | undefined;
-    if (postCloseRow) {
-      return this.mapSyncRunRow(postCloseRow);
-    }
-    if (typeof closeCompletedAt === 'string' && closeCompletedAt.length > 0) {
-      const overlappingRow = this.db
-        .prepare(
-          `SELECT * FROM market_sync_runs
-           WHERE target_date = ? AND status != 'skipped'
-             AND started_at <= ? AND (finished_at IS NULL OR finished_at >= ?)
-           ORDER BY started_at DESC, rowid DESC LIMIT 1`,
-        )
-        .get(targetDate, closeCompletedAt, closeCompletedAt) as Record<string, unknown> | undefined;
-      if (overlappingRow) {
-        return this.mapSyncRunRow(overlappingRow);
-      }
-    }
-    return null;
+    return postCloseRow ? this.mapSyncRunRow(postCloseRow) : null;
   }
   syncRuns(limit:number, finishedOnly=false): SyncRun[] {
     return (
@@ -1934,8 +1980,8 @@ export class Store {
       }
     }
     this.pendingTxWorkspaceWrite = false;
-    this.inManagedImmediateTx = true;
     this.db.exec('BEGIN IMMEDIATE');
+    this.inManagedImmediateTx = true;
     try {
       const out = fn();
       this.db.exec('COMMIT');
@@ -5456,11 +5502,51 @@ export class Store {
       .all(account, capped)
       .map((row) => paperAutopilotEventSchema.parse(JSON.parse(String(row.body))));
   }
+  /**
+   * SQLite `autopilot_daily_close.body` JSON을 역직렬화하고 `paperAutopilotDailyCloseSchema`(`z.strictObject`)로 검증한다.
+   *
+   * [롤백 시 `strictObject` 호환 메모 (`#417 n3`)]
+   * - 쓰기·외부 계약 경계(`saveAutopilotDailyClose*`, `updateAutopilotDailyCloseSync`, `paperAutopilotSnapshotSchema`)는
+   *   `z.strictObject`를 그대로 유지하여 미선언 키 유입을 Fail-Closed로 거부한다.
+   * - 반면 저장소 읽기 경계에서는 차기 릴리스가 선택 필드를 추가 기록한 뒤 본 버전으로 코드 롤백(`prod:ctl rollback`)되더라도
+   *   `unrecognized_keys` 예외로 기동 복구·마감 조회가 중단되지 않도록 현행 스키마 선언 키만 투영한 뒤 엄격 타입 검증을 수행한다.
+   * - 단, PR #411(`37ad38db`) 이전 구 바이너리는 읽기 투영 없이 구 `z.strictObject`를 직접 호출하므로,
+   *   `syncRunId`·`syncCompletedAt`·`syncReasonCode`가 영속화된 뒤 `#411` 이전 릴리스로 되돌릴 때는 사전 백업 스냅샷 복원(`prod:ctl restore`)을 병행한다.
+   */
+  private parseStoredAutopilotDailyClose(rawBody: string): PaperAutopilotDailyClose {
+    const parsed: unknown = JSON.parse(rawBody);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return paperAutopilotDailyCloseSchema.parse(parsed);
+    }
+    const direct = paperAutopilotDailyCloseSchema.safeParse(parsed);
+    if (direct.success) {
+      return direct.data;
+    }
+    const allowedTopKeys = new Set(Object.keys(paperAutopilotDailyCloseSchema.shape));
+    const allowedCarriedKeys = new Set(['code', 'qty', 'highestPrice', 'effectiveStopPrice']);
+    const projected: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!allowedTopKeys.has(key)) continue;
+      if (key === 'carriedPositions' && Array.isArray(value)) {
+        projected[key] = value.map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+          const cleanItem: Record<string, unknown> = {};
+          for (const [itemKey, itemVal] of Object.entries(item as Record<string, unknown>)) {
+            if (allowedCarriedKeys.has(itemKey)) cleanItem[itemKey] = itemVal;
+          }
+          return cleanItem;
+        });
+      } else {
+        projected[key] = value;
+      }
+    }
+    return paperAutopilotDailyCloseSchema.parse(projected);
+  }
   autopilotDailyClose(account: string, day: string): PaperAutopilotDailyClose | null {
     const row = this.db
       .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day=?')
       .get(account, day);
-    return row ? paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body))) : null;
+    return row ? this.parseStoredAutopilotDailyClose(String(row.body)) : null;
   }
   latestPriorAutopilotDailyClose(account: string, currentDay: string): PaperAutopilotDailyClose | null {
     const prevTradingDay = previousKrxTradingDay(currentDay);
@@ -5469,7 +5555,7 @@ export class Store {
       .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day=?')
       .get(account, prevTradingDay);
     if (!row) return null;
-    const parsed = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+    const parsed = this.parseStoredAutopilotDailyClose(String(row.body));
     return parsed.completeness === 'complete' ? parsed : null;
   }
   saveAutopilotDailyClose(account: string, day: string, close: PaperAutopilotDailyClose, createdAt: string): boolean {
@@ -5574,7 +5660,7 @@ export class Store {
       const rowSp = `sp_reconcile_close_row_${randomUUID().replaceAll('-', '')}`;
       this.db.exec(`SAVEPOINT ${rowSp}`);
       try {
-        const existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+        const existing = this.parseStoredAutopilotDailyClose(String(row.body));
         const exactRunMatch = existing.syncRunId === r.runId;
         const legacyEligibleRun =
           r.status !== 'skipped' &&
@@ -5632,7 +5718,7 @@ export class Store {
           const rowSp = `sp_recover_close_row_${randomUUID().replaceAll('-', '')}`;
           this.db.exec(`SAVEPOINT ${rowSp}`);
           try {
-            const existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+            const existing = this.parseStoredAutopilotDailyClose(String(row.body));
             if (existing.syncStatus !== 'running') {
               this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
               continue;
