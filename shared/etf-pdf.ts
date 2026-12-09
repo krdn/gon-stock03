@@ -554,7 +554,8 @@ export type EtfPdfRejectReasonCode =
   | 'NON_POSITIVE_TOTAL_EVAL_AMOUNT'
   | 'REPORTED_RATIO_SUM_OUT_OF_RANGE'
   | 'RATIO_EVAL_DIVERGENCE'
-  | 'ZERO_WEIGHT_POSITIVE_SHARES';
+  | 'ZERO_WEIGHT_POSITIVE_SHARES'
+  | 'ZERO_WEIGHT_UNKNOWN_SHARES';
 
 export interface ValidateEtfPdfRowsInput {
   readonly asOfDate: string;
@@ -802,7 +803,14 @@ export function validateAndNormalizeEtfPdfRows(
 
     if (classified.kind === 'equity') {
       if (weight === 0) {
-        if (raw.shares !== null && raw.shares > 0) {
+        if (raw.shares === null) {
+          return reject(
+            'ZERO_WEIGHT_UNKNOWN_SHARES',
+            `비중 0인 주식 행(${classified.code})의 수량(shares)이 미제공(null)되어 무음 제외 없이 거부합니다.`,
+            { excludedZeroRowCount, totalEvalAmount, reportedRatioSum },
+          );
+        }
+        if (raw.shares > 0) {
           return reject(
             'ZERO_WEIGHT_POSITIVE_SHARES',
             `비중 0이나 양수 수량(shares=${String(raw.shares)})을 가진 주식 행(${classified.code})이 감지되었습니다.`,
@@ -831,6 +839,13 @@ export function validateAndNormalizeEtfPdfRows(
     } else if (classified.kind === 'cash') {
       cashWeight += weight;
     } else {
+      if (weight === 0 && raw.shares === null) {
+        return reject(
+          'ZERO_WEIGHT_UNKNOWN_SHARES',
+          `비중 0인 비주식 행(${classified.code || classified.name})의 수량(shares)이 미제공(null)되어 무음 제외 없이 거부합니다.`,
+          { excludedZeroRowCount, totalEvalAmount, reportedRatioSum },
+        );
+      }
       nonEquityWeight += weight;
     }
   }

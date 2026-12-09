@@ -42,7 +42,7 @@ import type { PaperKrxSession } from './paper.ts';
 import type { PlanKind, PlanRecord } from '../shared/trading-plan.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { displayOrders } from './order-history.ts';
-import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { initialState } from '../shared/fixtures.ts';
 import type {
@@ -7731,13 +7731,14 @@ export class Store {
             canonicalFetchedAt,
           );
         const insertedId = Number(res.lastInsertRowid);
-        this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
         const row = this.db
           .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
           .get(insertedId) as Record<string, unknown>;
+        const snapshotMeta = this.mapEtfSnapshotMetaRow(row);
+        this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
         return {
           action: 'recorded_rejected',
-          snapshot: this.mapEtfSnapshotMetaRow(row),
+          snapshot: snapshotMeta,
         };
       }
 
@@ -7760,13 +7761,14 @@ export class Store {
              WHERE id = ?`,
           )
           .run(canonicalFetchedAt, input.syncRunId ?? null, existingId);
-        this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
         const updatedRow = this.db
           .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
           .get(existingId) as Record<string, unknown>;
+        const snapshotMeta = this.mapEtfSnapshotMetaRow(updatedRow);
+        this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
         return {
           action: 'refreshed_unchanged',
-          snapshot: this.mapEtfSnapshotMetaRow(updatedRow),
+          snapshot: snapshotMeta,
         };
       }
 
@@ -7819,13 +7821,14 @@ export class Store {
         );
       }
 
-      this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
       const row = this.db
         .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
         .get(snapshotId) as Record<string, unknown>;
+      const snapshotMeta = this.mapEtfSnapshotMetaRow(row);
+      this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
       return {
         action,
-        snapshot: this.mapEtfSnapshotMetaRow(row),
+        snapshot: snapshotMeta,
       };
     };
 
@@ -8059,6 +8062,66 @@ export class Store {
       return Number(res.changes ?? 0) > 0;
     };
     return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
+  /**
+   * `--dry-run` 전용 비변이 메모리 스냅샷 로더:
+   * - 대상 DB 파일이 존재하지 않으면 디스크에 빈 파일·디렉터리·WAL/SHM을 일절 생성하지 않고 순수 `:memory:` `Store`를 반환한다.
+   * - 대상 DB 파일이 존재하면 `SQLITE_OPEN_READONLY`로만 열어 DDL·재시작 상태 변이 없이 자동 수집 대상 선정에 필요한 읽기 전용 테이블만 `:memory:`로 복제한다.
+   */
+  static openInMemoryDryRunSnapshot(sourceDbPath: string): Store {
+    const memStore = new Store(':memory:');
+    if (sourceDbPath === ':memory:' || !existsSync(sourceDbPath)) {
+      return memStore;
+    }
+    const roDb = new DatabaseSync(sourceDbPath, { open: true, readOnly: true });
+    try {
+      const tablesToMirror = [
+        'workspace',
+        'market_master',
+        'market_instruments',
+        'market_removed',
+        'morning_reports',
+        'morning_carry',
+      ] as const;
+      for (const tbl of tablesToMirror) {
+        const hasTable = roDb
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get(tbl);
+        if (!hasTable) continue;
+        const srcCols = new Set(
+          (roDb.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name?: unknown }>).map((c) =>
+            String(c.name),
+          ),
+        );
+        const dstCols = (
+          memStore.db.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name?: unknown }>
+        )
+          .map((c) => String(c.name))
+          .filter((name) => srcCols.has(name));
+        if (dstCols.length === 0) continue;
+        const colCsv = dstCols.join(', ');
+        const placeholders = dstCols.map(() => '?').join(', ');
+        const rows = roDb.prepare(`SELECT ${colCsv} FROM ${tbl}`).all() as Array<
+          Record<string, unknown>
+        >;
+        memStore.db.exec(`DELETE FROM ${tbl}`);
+        const ins = memStore.db.prepare(
+          `INSERT INTO ${tbl} (${colCsv}) VALUES (${placeholders})`,
+        );
+        for (const r of rows) {
+          const vals = dstCols.map((col) => {
+            const v = r[col];
+            return v === undefined ? null : (v as string | number | bigint | Uint8Array | null);
+          });
+          ins.run(...vals);
+        }
+      }
+      memStore.workspaceCache = null;
+      return memStore;
+    } finally {
+      roDb.close();
+    }
   }
 
   private readDataVersion(): number {

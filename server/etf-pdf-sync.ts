@@ -2079,37 +2079,85 @@ export class EtfPdfSyncService {
   }
 }
 
-const TRANSIENT_TRANSPORT_EXACT_REJECT_REASONS: ReadonlySet<string> = new Set([
-  'TIMEOUT',
-  'SERVICE_CLOSED',
-  'CONTENT_TYPE_MISMATCH',
-  'INVALID_JSON_PAYLOAD',
-  'DISALLOWED_UPSTREAM_URL',
-  'MASTER_INSTRUMENTS_UNAVAILABLE',
-  'UPSTREAM_EMPTY_UNPUBLISHED',
+/**
+ * 과거 `verified` 스냅샷을 즉시 무효화(`superseded_by_content_rejection`)해야 하는
+ * **실제 ETF PDF 바스켓 구성 내용 위반 사유** 명시적 화이트리스트.
+ * - 요청·네트워크·HTTP·일시 스냅샷 드리프트·매핑 조회 단계 오류(`KODEX_FID_NOT_FOUND`, `SCHEMA_MISMATCH`,
+ *   `SOURCE_BINDING_MISMATCH`, `TIGER_SNAPSHOT_DRIFT`, `UPSTREAM_*`, `HTTP_*` 등)는 구성 내용 위반이 아니므로 제외하여
+ *   TTL 내 직전 `verified` 스냅샷(예: 직전 거래일 폴백 수집본)을 오무효화하지 않는다.
+ */
+export const CONTENT_REJECTION_REASONS: ReadonlySet<string> = new Set([
+  'EMPTY_CONSTITUENTS',
+  'DUPLICATE_CONSTITUENT_CODE',
+  'DUPLICATE_COMPONENT_CODE',
+  'INVALID_CONSTITUENT_CODE',
+  'INVALID_CONSTITUENT_WEIGHT',
+  'NON_POSITIVE_EQUITY_WEIGHT',
+  'EQUITY_SUM_MISMATCH',
+  'CASH_WEIGHT_OUT_OF_RANGE',
+  'CASH_WEIGHT_EXCEEDED',
+  'NON_EQUITY_WEIGHT_OUT_OF_RANGE',
+  'NON_EQUITY_WEIGHT_EXCEEDED',
+  'EQUITY_PLUS_CASH_OUT_OF_RANGE',
+  'TOTAL_WEIGHT_OUT_OF_RANGE',
+  'INVARIANT_FAILED',
+  'DERIVATIVE_ROW_DETECTED',
+  'CASH_CODE_NAME_CONFLICT',
+  'FUND_OF_FUNDS_CONSTITUENT',
+  'FUND_OF_FUNDS_ETF_DETECTED',
+  'NON_EQUITY_NONZERO_SHARES',
+  'NON_ZERO_SHARES_NON_EQUITY',
+  'NON_FINITE_NUMERIC_FIELD',
+  'NEGATIVE_EVAL_AMOUNT',
+  'NEGATIVE_SHARES',
+  'NEGATIVE_REPORTED_RATIO',
+  'UNVALUED_SHARES_ROW',
+  'MIXED_WEIGHT_BASIS',
+  'MISSING_WEIGHT_BASIS',
+  'PARTIAL_REPORTED_RATIO',
+  'NON_POSITIVE_TOTAL_EVAL_AMOUNT',
+  'REPORTED_RATIO_SUM_OUT_OF_RANGE',
+  'RATIO_EVAL_DIVERGENCE',
+  'ZERO_WEIGHT_POSITIVE_SHARES',
+  'ZERO_WEIGHT_UNKNOWN_SHARES',
 ]);
 
-const TRANSIENT_TRANSPORT_REJECT_PREFIXES = [
-  'UPSTREAM_',
-  'FETCH_',
-  'HTTP_',
-  'NETWORK_',
-  'TIMEOUT_',
+const CONTENT_REJECTION_REASON_PREFIXES = [
+  'DERIVATIVE_',
+  'FUND_OF_FUNDS_',
+  'CASH_WEIGHT_',
+  'CASH_CODE_',
+  'NON_EQUITY_',
+  'UNREGISTERED_',
+  'DUPLICATE_CONSTITUENT_',
+  'DUPLICATE_COMPONENT_',
+  'INVARIANT_',
+  'ZERO_WEIGHT_',
 ] as const;
 
 /**
- * `rejected` 스냅샷의 `reject_reason`이 일시적 네트워크·HTTP·타임아웃·사전 마스터 미적재 오류인지 판정한다.
- * - `true`: 전송/HTTP/타임아웃 계열 오류(TTL 내 직전 `verified` 스냅샷 계속 신뢰).
- * - `false`: 파생·재간접·현금/비주식 초과·불변식 실패·중복/미등록 코드·결속/절삭 등 내용 검증 거부(Fail-Closed로 직전 `verified` 무효화).
+ * `rejected` 스냅샷의 `reject_reason`이 실제 ETF 바스켓 구성 내용 위반 사유인지 판정한다.
  */
-export function isTransientTransportEtfRejectReason(
+export function isContentEtfRejectReason(
   rejectReason: string | null | undefined,
 ): boolean {
   if (typeof rejectReason !== 'string') return false;
   const token = rejectReason.trim().split(/[:\s]/, 1)[0]?.toUpperCase() ?? '';
   if (!token) return false;
-  if (TRANSIENT_TRANSPORT_EXACT_REJECT_REASONS.has(token)) return true;
-  return TRANSIENT_TRANSPORT_REJECT_PREFIXES.some((prefix) => token.startsWith(prefix));
+  if (CONTENT_REJECTION_REASONS.has(token)) return true;
+  return CONTENT_REJECTION_REASON_PREFIXES.some((prefix) => token.startsWith(prefix));
+}
+
+/**
+ * `rejected` 스냅샷의 `reject_reason`이 비-내용(전송·HTTP·타임아웃·요청/매핑/드리프트) 사유인지 판정한다.
+ * - `true`: TTL 내 직전 `verified` 스냅샷 계속 신뢰.
+ * - `false`: 실제 바스켓 구성 내용 위반 사유(`isContentEtfRejectReason === true` → 직전 `verified` 즉시 무효화).
+ */
+export function isTransientTransportEtfRejectReason(
+  rejectReason: string | null | undefined,
+): boolean {
+  if (typeof rejectReason !== 'string' || rejectReason.trim().length === 0) return false;
+  return !isContentEtfRejectReason(rejectReason);
 }
 
 export type ConstituentCodeValidationResult =
@@ -2206,7 +2254,7 @@ export function resolveFreshVerifiedEtfBasketSync(options: {
     fetchedAt: snap.fetchedAt,
     id: snap.id,
   });
-  if (newerRejections.some((rej) => !isTransientTransportEtfRejectReason(rej.rejectReason))) {
+  if (newerRejections.some((rej) => isContentEtfRejectReason(rej.rejectReason))) {
     return {
       ok: false,
       status: 'invalid',

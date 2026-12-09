@@ -253,7 +253,7 @@ export async function runSyncEtfPdfCli(
   if (options.dryRun) {
     let plannedCodes: string[] = options.codes ? [...options.codes] : [];
     if (!options.codes && options.dbPath) {
-      const store = new Store(options.dbPath);
+      const store = Store.openInMemoryDryRunSnapshot(options.dbPath);
       try {
         const svc = new EtfPdfSyncService({ store, now: nowFn });
         plannedCodes = svc.selectAutoSyncEtfCodes(effectiveDate);

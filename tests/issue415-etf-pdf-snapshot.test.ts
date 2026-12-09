@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -32,9 +32,11 @@ import {
   reclampSignalBook,
 } from '../server/autopilot/signal-book.ts';
 import {
+  CONTENT_REJECTION_REASONS,
   EtfPdfSyncService,
   decodeBasicHtmlEntities,
   isAllowedEtfPdfUpstreamUrl,
+  isContentEtfRejectReason,
   isTransientTransportEtfRejectReason,
   resolveEtfBasketThreeTier,
   resolveFreshVerifiedEtfBasketSync,
@@ -2882,5 +2884,240 @@ test(
     } finally {
       r2Server.close();
     }
+  }),
+);
+
+test(
+  '415-R3-Final-Polish. [dev-reviewer M1·m1·m3 + Opus R2 Minor] prune 선행 SELECT 무크래시·드리프트/요청 거부 오분류 해소·weight=0 & shares=null 거부·dry-run 비변이',
+  withTempStore(async (store, dir) => {
+    // 1) [dev-reviewer M1] 최신 verified 10건 및 rejected 5건이 꽉 찬 상태에서 과거 as_of_date 백필 적재 시
+    //    방금 넣은 행이 즉시 prune 대상이 되어도 TypeError 크래시 없이 DTO를 반환하고 10건/5건 및 고아 행 0건 유지!
+    for (let d = 1; d <= 10; d += 1) {
+      const ymd = `202612${String(d).padStart(2, '0')}`;
+      store.saveEtfConstituentSnapshot({
+        status: 'verified',
+        etfCode: '069500',
+        asOfDate: ymd,
+        sourceKind: 'kodex_api',
+        equityWeight: 1,
+        cashWeight: 0,
+        nonEquityWeight: 0,
+        payloadSha256: String(d).padStart(64, '1'),
+        fetchedAt: `2026-12-${String(d).padStart(2, '0')}T09:00:00.000Z`,
+        constituents: [
+          {
+            code: '005930',
+            name: '삼성전자',
+            weight: 1,
+            shares: 100,
+            evalAmount: 1_000_000,
+            reportedRatio: 100,
+          },
+        ],
+      });
+    }
+    for (let r = 1; r <= 5; r += 1) {
+      store.saveEtfConstituentSnapshot({
+        status: 'rejected',
+        etfCode: '069500',
+        asOfDate: '20261210',
+        sourceKind: 'kodex_api',
+        payloadSha256: String(r).padStart(64, '2'),
+        rejectReason: `UPSTREAM_TIMEOUT: attempt ${r}`,
+        fetchedAt: `2026-12-10T1${r}:00:00.000Z`,
+      });
+    }
+
+    // 11번째 과거 verified 백필(20261110) — 즉시 prune 삭제되지만 반환값은 정상 생성되어야 함!
+    const backfilledVerified = store.saveEtfConstituentSnapshot({
+      status: 'verified',
+      etfCode: '069500',
+      asOfDate: '20261110',
+      sourceKind: 'kodex_api',
+      equityWeight: 1,
+      cashWeight: 0,
+      nonEquityWeight: 0,
+      payloadSha256: 'a'.repeat(64),
+      fetchedAt: '2026-11-10T09:00:00.000Z',
+      constituents: [
+        {
+          code: '005930',
+          name: '삼성전자',
+          weight: 1,
+          shares: 100,
+          evalAmount: 1_000_000,
+          reportedRatio: 100,
+        },
+      ],
+    });
+    assert.equal(backfilledVerified.action, 'inserted');
+    assert.equal(backfilledVerified.snapshot.asOfDate, '20261110');
+
+    // 6번째 과거 fetched_at rejected 백필(20261110) — 즉시 prune 삭제되지만 크래시 없이 반환되어야 함!
+    const backfilledRejected = store.saveEtfConstituentSnapshot({
+      status: 'rejected',
+      etfCode: '069500',
+      asOfDate: '20261110',
+      sourceKind: 'kodex_api',
+      payloadSha256: 'b'.repeat(64),
+      rejectReason: 'UPSTREAM_HTTP_ERROR',
+      fetchedAt: '2026-11-10T08:00:00.000Z',
+    });
+    assert.equal(backfilledRejected.action, 'recorded_rejected');
+    assert.equal(backfilledRejected.snapshot.asOfDate, '20261110');
+
+    const internalDb = (store as unknown as { db: DatabaseSync }).db;
+    const vCount = (
+      internalDb
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM etf_constituent_snapshots WHERE etf_code = '069500' AND source_kind = 'kodex_api' AND status = 'verified'",
+        )
+        .get() as { cnt: number }
+    ).cnt;
+    const rCount = (
+      internalDb
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM etf_constituent_snapshots WHERE etf_code = '069500' AND source_kind = 'kodex_api' AND status = 'rejected'",
+        )
+        .get() as { cnt: number }
+    ).cnt;
+    assert.equal(vCount, 10);
+    assert.equal(rCount, 5);
+    assert.equal(store.countOrphanEtfConstituents(), 0);
+    assert.equal(store.getLatestVerifiedEtfSnapshot('069500')?.asOfDate, '20261210');
+
+    // 2) [Opus R2 Minor + Nit] TIGER_SNAPSHOT_DRIFT · KODEX_FID_NOT_FOUND · SCHEMA_MISMATCH · SOURCE_BINDING_MISMATCH는
+    //    바스켓 내용 위반이 아니므로 직전 verified(20261208, TTL 내)를 오무효화하지 않아야 함!
+    seedMasters(store, [
+      { code: '102110', name: 'TIGER 200', kind: 'etf', isin: 'KR7102110004' },
+      { code: '005930', name: '삼성전자', kind: 'stock', sector: '전기·전자' },
+    ]);
+    const masterLookup = new Map(
+      store.masterData().instruments.map((i) => [i.code, { kind: i.kind, group: i.group }]),
+    );
+    const verified102110 = store.saveEtfConstituentSnapshot({
+      status: 'verified',
+      etfCode: '102110',
+      asOfDate: '20261208',
+      sourceKind: 'tiger_ajax',
+      equityWeight: 1,
+      cashWeight: 0,
+      nonEquityWeight: 0,
+      payloadSha256: 'c'.repeat(64),
+      fetchedAt: '2026-12-08T09:00:00.000Z',
+      constituents: [
+        {
+          code: '005930',
+          name: '삼성전자',
+          weight: 1,
+          shares: 100,
+          evalAmount: 1_000_000,
+          reportedRatio: 100,
+        },
+      ],
+    });
+    for (const [idx, nonContentCode] of [
+      'TIGER_SNAPSHOT_DRIFT: fixDate 변동',
+      'KODEX_FID_NOT_FOUND: 티커 미발견',
+      'SCHEMA_MISMATCH: 메타 구조 불일치',
+      'SOURCE_BINDING_MISMATCH: 응답 코드 불일치',
+    ].entries()) {
+      assert.equal(isContentEtfRejectReason(nonContentCode), false);
+      assert.equal(isTransientTransportEtfRejectReason(nonContentCode), true);
+      store.saveEtfConstituentSnapshot({
+        status: 'rejected',
+        etfCode: '102110',
+        asOfDate: '20261209',
+        sourceKind: 'tiger_ajax',
+        payloadSha256: String(idx + 1).padStart(64, 'd'),
+        rejectReason: nonContentCode,
+        fetchedAt: `2026-12-09T08:0${idx}:00.000Z`,
+      });
+    }
+    assert.equal(CONTENT_REJECTION_REASONS.has('DERIVATIVE_ROW_DETECTED'), true);
+    assert.equal(CONTENT_REJECTION_REASONS.has('TIGER_SNAPSHOT_DRIFT'), false);
+    assert.equal(CONTENT_REJECTION_REASONS.has('KODEX_FID_NOT_FOUND'), false);
+
+    const preservedAfterDrift = resolveFreshVerifiedEtfBasketSync({
+      store,
+      etfCode: '102110',
+      refDay: '20261209',
+      nowMs: Date.parse('2026-12-09T18:00:00+09:00'),
+      masterInstruments: masterLookup,
+    });
+    assert.equal(preservedAfterDrift.ok, true);
+    if (preservedAfterDrift.ok) {
+      assert.equal(preservedAfterDrift.snapshotId, verified102110.snapshot.id);
+      assert.equal(preservedAfterDrift.asOfDate, '20261208');
+    }
+
+    // 3) [dev-reviewer m1] weight === 0 이고 shares === null(수량 미제공)인 주식/비주식 행은 무음 제외하지 않고 ZERO_WEIGHT_UNKNOWN_SHARES rejected!
+    const zeroEvalNullShares = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261209',
+      refDay: '20261209',
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 1_000_000, reportedRatio: 100 },
+        { rawCode: '000660', name: 'SK하이닉스', shares: null, evalAmount: 0, reportedRatio: 0 },
+      ],
+    });
+    assert.equal(zeroEvalNullShares.status, 'rejected');
+    if (zeroEvalNullShares.status === 'rejected') {
+      assert.equal(zeroEvalNullShares.rejectReasonCode, 'ZERO_WEIGHT_UNKNOWN_SHARES');
+    }
+
+    const zeroRatioNullShares = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261209',
+      refDay: '20261209',
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: null, reportedRatio: 100 },
+        { rawCode: '000660', name: 'SK하이닉스', shares: null, evalAmount: null, reportedRatio: 0 },
+      ],
+    });
+    assert.equal(zeroRatioNullShares.status, 'rejected');
+    if (zeroRatioNullShares.status === 'rejected') {
+      assert.equal(zeroRatioNullShares.rejectReasonCode, 'ZERO_WEIGHT_UNKNOWN_SHARES');
+    }
+
+    // 4) [dev-reviewer m3] scripts/sync-etf-pdf.ts --dry-run 비변이:
+    //    존재하지 않는 DB 경로를 지정해도 빈 SQLite 파일·상위 디렉터리·WAL/SHM을 일절 생성하지 않고 안전하게 드라이런 결과 반환!
+    const missingSubdir = join(dir, 'never-created-dry-run-dir');
+    const missingDbPath = join(missingSubdir, 'workspace.sqlite');
+    assert.equal(existsSync(missingSubdir), false);
+    assert.equal(existsSync(missingDbPath), false);
+
+    const dryMissingOpts = parseSyncEtfPdfArgs([
+      '--db',
+      missingDbPath,
+      '--date',
+      '20261209',
+      '--dry-run',
+    ]);
+    const dryMissingRes = await runSyncEtfPdfCli(dryMissingOpts, {
+      now: () => Date.parse('2026-12-09T18:00:00+09:00'),
+    });
+    assert.equal(dryMissingRes.ok, true);
+    assert.equal(dryMissingRes.dryRun, true);
+    assert.deepEqual(dryMissingRes.plannedCodes, ['069500', '229200']);
+    assert.equal(existsSync(missingSubdir), false);
+    assert.equal(existsSync(missingDbPath), false);
+    assert.equal(existsSync(`${missingDbPath}-wal`), false);
+    assert.equal(existsSync(`${missingDbPath}-shm`), false);
+
+    // 기존 실존 DB에 대해서도 --dry-run 실행 전후 workspace 상태(예: playing=true)가 변이되지 않음을 증명!
+    store.update((s) => {
+      s.playing = true;
+    });
+    const dryExistingOpts = parseSyncEtfPdfArgs([
+      '--db',
+      join(dir, 'workspace.sqlite'),
+      '--date',
+      '20261209',
+      '--dry-run',
+    ]);
+    const dryExistingRes = await runSyncEtfPdfCli(dryExistingOpts, {
+      now: () => Date.parse('2026-12-09T18:00:00+09:00'),
+    });
+    assert.equal(dryExistingRes.ok, true);
+    assert.equal(store.read().playing, true);
   }),
 );
