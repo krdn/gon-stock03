@@ -296,6 +296,9 @@ export const paperAutopilotDailyCloseSchema = z.strictObject({
   ),
   syncTriggered: z.boolean(),
   syncStatus: z.string().nullable(),
+  syncRunId: z.string().min(1).max(80).nullable().optional(),
+  syncCompletedAt: z.iso.datetime().nullable().optional(),
+  syncReasonCode: z.string().max(80).nullable().optional(),
   journalId: z.string().nullable(),
 });
 export type PaperAutopilotDailyClose = z.infer<typeof paperAutopilotDailyCloseSchema>;
@@ -372,6 +375,10 @@ export const AUTOPILOT_MAX_REJECTS_PER_INTENT = 3;
 export const AUTOPILOT_DAILY_ATTEMPT_CAP = 40;
 export const AUTOPILOT_PROTECTIVE_EXIT_DAILY_CAP = AUTOPILOT_LEDGER_HARD_CAP - AUTOPILOT_LEDGER_BUY_CAP;
 export const AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT = 15;
+/** 당일 유효 `approval_key`를 재사용할 수 있는 1차 일시 WS 단절(정각 세션 리셋 등) 시 빠른 재연결 대기(ms). */
+export const AUTOPILOT_WS_INITIAL_RECONNECT_MS = 1_000;
+/** 2차 이상 연속 WS 실패 또는 접속키 재발급이 필요한 재연결의 지수 백오프 기본값(ms). */
+export const AUTOPILOT_WS_RETRY_BASE_MS = 5_000;
 
 /**
  * 2023년 이후 통합 KRX 호가단위(코스피·코스닥 공통 주식 / 국내 상장 ETF)를 계산한다.

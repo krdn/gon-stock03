@@ -10,6 +10,8 @@ import {
   AUTOPILOT_LEDGER_BUY_CAP,
   AUTOPILOT_LEDGER_HARD_CAP,
   AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+  AUTOPILOT_WS_INITIAL_RECONNECT_MS,
+  AUTOPILOT_WS_RETRY_BASE_MS,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   paperAutopilotArmInputSchema,
   paperAutopilotDisarmInputSchema,
@@ -32,7 +34,6 @@ import {
 } from '../../shared/paper-autopilot.ts';
 import { afterCloseBuffer, type ExchangeNotice } from '../../shared/trading-policy.ts';
 import {
-  APPROVAL_COOLDOWN_MS,
   KisNotSent,
   resolveEffectiveExchangeNotice,
   type KisClient,
@@ -350,6 +351,7 @@ export class PaperAutopilot {
   private lastDefensePollAt: string | null = null;
   private lastDefensePollMs = -Infinity;
   private nextWsReconnectAtMs = -Infinity;
+  private wsConnectStartedAtMs = -Infinity;
   private wsReconnectAttempts = 0;
   private supervisorFailureCount = 0;
   private nextSupervisorRetryAtMs = -Infinity;
@@ -478,6 +480,8 @@ export class PaperAutopilot {
         // Sticky Mode Latch: protectiveOnlyLatch가 활성화된 동안에는 WS 복구(onReady)가 절대 일반 매수 가능 상태(live_ws)로 캡을 덮어쓰지 못한다.
         this.phase = this.protectiveOnlyLatch ? 'protective_only' : 'live_ws';
         this.wsReconnectAttempts = 0;
+        this.nextWsReconnectAtMs = -Infinity;
+        this.wsConnectStartedAtMs = -Infinity;
         this.recordEvent(
           'info',
           'ws_mode',
@@ -1146,6 +1150,9 @@ export class PaperAutopilot {
     this.dayPreOpenVerifiedFor = null;
     this.protectiveOnlyLatch = false;
     this.wsMode = 'idle';
+    this.wsReconnectAttempts = 0;
+    this.nextWsReconnectAtMs = -Infinity;
+    this.wsConnectStartedAtMs = -Infinity;
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
       this.haltReason = null;
@@ -1284,6 +1291,9 @@ export class PaperAutopilot {
     this.dayPreOpenVerifiedFor = null;
     this.protectiveOnlyLatch = false;
     this.wsMode = 'idle';
+    this.wsReconnectAttempts = 0;
+    this.nextWsReconnectAtMs = -Infinity;
+    this.wsConnectStartedAtMs = -Infinity;
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
     }
@@ -2300,6 +2310,12 @@ export class PaperAutopilot {
       }
       try {
         dailyClose = this.store.autopilotDailyClose(account, day);
+        if (dailyClose && dailyClose.syncStatus === 'running' && !this.sync.running) {
+          dailyClose = this.reconcileDailyCloseSyncIfRunning(account, day, dailyClose, {
+            persist: !options?.skipPendingFlush,
+            shortBusyTimeout: true,
+          });
+        }
       } catch (err) {
         if (!isSqliteBusyError(err)) throw err;
       }
@@ -3514,6 +3530,9 @@ export class PaperAutopilot {
         this.dayPreOpenVerifiedFor = null;
       }
       this.haltReason = null;
+      this.wsReconnectAttempts = 0;
+      this.nextWsReconnectAtMs = -Infinity;
+      this.wsConnectStartedAtMs = -Infinity;
       this.supervisorFailureCount = 0;
       this.nextSupervisorRetryAtMs = -Infinity;
       this.pendingArmedStatePersist = null;
@@ -3714,6 +3733,9 @@ export class PaperAutopilot {
     this.protectiveOnlyLatch = false;
     this.haltReason = null;
     this.wsMode = 'idle';
+    this.wsReconnectAttempts = 0;
+    this.nextWsReconnectAtMs = -Infinity;
+    this.wsConnectStartedAtMs = -Infinity;
     if (!this.dedicatedRun) {
       this.phase = 'disarmed';
     }
@@ -3807,15 +3829,34 @@ export class PaperAutopilot {
       : 'defense_only_rest';
     const changed = this.wsMode !== 'defense_only_rest' || (this.armed && this.phase !== targetPhase);
     this.wsMode = 'defense_only_rest';
+    this.wsConnectStartedAtMs = -Infinity;
     if (this.armed) {
       this.phase = targetPhase;
     }
-    const backoffMs = Math.max(
-      APPROVAL_COOLDOWN_MS,
-      Math.min(300_000, APPROVAL_COOLDOWN_MS * 2 ** Math.min(4, this.wsReconnectAttempts)),
-    );
+    const nowMs = this.now();
+    const day = seoulDay(nowMs);
+    const attemptIndex = this.wsReconnectAttempts;
     this.wsReconnectAttempts += 1;
-    this.nextWsReconnectAtMs = this.now() + backoffMs;
+    const hasReusableSameDayKey =
+      Boolean(this.realtime.configuredApprovalKey()) &&
+      this.realtime.morningRun().session === day;
+    let backoffMs: number;
+    if (attemptIndex === 0 && hasReusableSameDayKey) {
+      // 1차 일시 연결 단절(KIS 모의 브로커 정각 세션 리셋 등): 당일 유효 approval_key를 재사용하여 1초 후 빠른 재연결을 수행한다.
+      // 재구독 ACK 및 REST 대조(onReady)가 완료되기 전까지는 Fail-Closed DEFENSE_ONLY 상태를 엄격히 유지한다.
+      backoffMs = AUTOPILOT_WS_INITIAL_RECONNECT_MS;
+    } else {
+      const expBackoffMs = Math.min(
+        300_000,
+        AUTOPILOT_WS_RETRY_BASE_MS * 2 ** Math.min(5, Math.max(0, attemptIndex - 1)),
+      );
+      const approvalCooldownMs =
+        typeof this.kis.approvalCooldownRemainingMs === 'function'
+          ? this.kis.approvalCooldownRemainingMs(nowMs)
+          : 60_000;
+      backoffMs = Math.max(expBackoffMs, approvalCooldownMs);
+    }
+    this.nextWsReconnectAtMs = nowMs + backoffMs;
     if (changed) {
       this.recordEvent(
         'warning',
@@ -3859,7 +3900,10 @@ export class PaperAutopilot {
     try {
       let approvalKey = this.realtime.configuredApprovalKey();
       const rtSessionDate = this.realtime.morningRun().session;
-      if (!approvalKey || rtSessionDate !== day || this.wsReconnectAttempts > 0) {
+      // 1차 일시 끊김 재연결(wsReconnectAttempts === 1)에서는 당일 발급된 유효 approval_key를 재사용해
+      // 불필요한 60초 재발급 쿨다운 지연과 일일 20회 발급 상한 소진을 방지한다.
+      // 재사용 재연결까지 연속 실패한 2차 이상 시도(wsReconnectAttempts >= 2) 또는 당일 키 부재 시에만 새 접속키를 발급한다.
+      if (!approvalKey || rtSessionDate !== day || this.wsReconnectAttempts >= 2) {
         approvalKey = await this.kis.issueApprovalKey({ now: this.now });
       }
       if (!this.armed || expectedGen !== this.armGeneration) return;
@@ -3881,6 +3925,7 @@ export class PaperAutopilot {
         expectedGen,
       );
       this.wsMode = 'connecting';
+      this.wsConnectStartedAtMs = this.now();
       this.realtime.startAutopilot(codes, expectedGen);
       // 동기 모의 소켓이 즉시 open + ACK를 완료한 경우 autoReconcile 종료까지 짧게 합류
       await Promise.resolve();
@@ -3890,10 +3935,15 @@ export class PaperAutopilot {
       }
       if (this.realtime.status().phase === 'ready' && this.realtime.socketOwner() === 'autopilot') {
         this.wsMode = 'live_ws';
+        this.wsConnectStartedAtMs = -Infinity;
         this.phase = this.protectiveOnlyLatch ? 'protective_only' : 'live_ws';
       } else if (this.wsMode === 'connecting') {
-        // 아직 구독/대조 진행 중이면 live_ws 전환 전까지 매수는 닫혀 있음(보호 전용이면 protective_only 고정)
-        this.phase = this.protectiveOnlyLatch ? 'protective_only' : 'arming';
+        // 아직 구독/대조 진행 중이면 live_ws 전환 전까지 매수는 닫혀 있음(장중 재연결 시 기존 defense_only_rest 유지)
+        this.phase = this.protectiveOnlyLatch
+          ? 'protective_only'
+          : this.phase === 'defense_only_rest'
+            ? 'defense_only_rest'
+            : 'arming';
       }
     } catch (err) {
       if (!this.armed || expectedGen !== this.armGeneration) return;
@@ -3934,6 +3984,7 @@ export class PaperAutopilot {
     this.realtime.reserveAutopilot(expectedGen);
     this.wsReconnectAttempts = 0;
     this.nextWsReconnectAtMs = -Infinity;
+    this.wsConnectStartedAtMs = -Infinity;
     this.lastDefensePollMs = -Infinity;
     this.inFlightSignalKeys.clear();
     this.shadowRecordedKeys.clear();
@@ -4314,9 +4365,30 @@ export class PaperAutopilot {
             return;
           }
         }
+        // tryEstablishWsOrFallback으로 방금 비동기 WS 재연결·구독 대조(connecting)가 시작된 직후에는
+        // Realtime.autoReconcile()의 paper.refresh(true)와 중복 충돌(EGW00215 초당 건수 초과)하지 않도록 양보한다.
+        if ((this.wsMode as PaperAutopilotWsMode) === 'defense_only_rest') {
+          const heldCount = this.store.autopilotPositions(account).length;
+          const minIntervalMs = Math.max(heldCount * 2_500, 6_000);
+          if (this.now() - this.lastDefensePollMs >= minIntervalMs) {
+            await this.runDefensePollOnce();
+          }
+        }
+      } else if (this.wsMode === 'connecting') {
+        // WS 핸드셰이크·구독 ACK가 지연되는 동안에도 autoReconcile 중복이 없을 때 보수적 주기로 보유분 손절 감시를 유지한다.
         const heldCount = this.store.autopilotPositions(account).length;
         const minIntervalMs = Math.max(heldCount * 2_500, 6_000);
-        if (this.now() - this.lastDefensePollMs >= minIntervalMs) {
+        const connectElapsedMs = Number.isFinite(this.wsConnectStartedAtMs)
+          ? this.now() - this.wsConnectStartedAtMs
+          : Infinity;
+        const autoReconciling =
+          typeof this.realtime.isAutoReconciling === 'function' && this.realtime.isAutoReconciling();
+        if (
+          heldCount > 0 &&
+          !autoReconciling &&
+          connectElapsedMs >= minIntervalMs &&
+          this.now() - this.lastDefensePollMs >= minIntervalMs
+        ) {
           await this.runDefensePollOnce();
         }
       } else if (this.wsMode === 'live_ws') {
@@ -5906,6 +5978,112 @@ export class PaperAutopilot {
   }
 
   /**
+   * `autopilot_daily_close.syncStatus === 'running'` 잔류 레코드를 `MarketDataSync`/`market_sync_runs` 확정 상태와 대조해 갱신한다.
+   */
+  private reconcileDailyCloseSyncIfRunning(
+    account: string,
+    day: string,
+    current: PaperAutopilotDailyClose,
+    options?: { persist?: boolean; shortBusyTimeout?: boolean },
+  ): PaperAutopilotDailyClose {
+    if (current.syncStatus !== 'running') return current;
+    const shouldPersist = options?.persist ?? true;
+    const dayCompact = day.replaceAll('-', '');
+
+    if (!this.sync.running && !this.closed && this.store.isOpen && typeof this.sync.inventory === 'function') {
+      try {
+        if (options?.shortBusyTimeout) {
+          this.store.withBusyTimeoutCap(50, () => {
+            this.sync.inventory(1);
+          });
+        } else {
+          this.sync.inventory(1);
+        }
+      } catch {
+        // SQLITE_BUSY 또는 커스텀 동기화 스텁 예외 격리
+      }
+    }
+
+    let matchedRun = null;
+    if (this.store.isOpen) {
+      try {
+        matchedRun = current.syncRunId
+          ? this.store.syncRunById(current.syncRunId)
+          : this.store.latestSyncRunForTargetDate(dayCompact);
+      } catch (err) {
+        if (!isSqliteBusyError(err)) throw err;
+        return current;
+      }
+    }
+
+    let resolvedStatus: string | null = null;
+    let resolvedRunId: string | null = current.syncRunId ?? matchedRun?.runId ?? null;
+    let resolvedCompletedAt: string | null = null;
+    let resolvedReasonCode: string | null = null;
+
+    if (matchedRun && matchedRun.status !== 'running') {
+      resolvedStatus = matchedRun.status;
+      resolvedCompletedAt = matchedRun.finishedAt ?? new Date(this.now()).toISOString();
+      resolvedReasonCode = matchedRun.reasonCode ?? null;
+    } else if (!this.sync.running) {
+      resolvedStatus = matchedRun ? 'interrupted' : 'failed';
+      resolvedCompletedAt = new Date(this.now()).toISOString();
+      resolvedReasonCode = matchedRun?.reasonCode ?? 'SYNC_NOT_RUNNING';
+    }
+
+    if (resolvedStatus === null) {
+      return current;
+    }
+
+    const projected: PaperAutopilotDailyClose = {
+      ...current,
+      syncStatus: resolvedStatus,
+      syncRunId: resolvedRunId,
+      syncCompletedAt: resolvedCompletedAt,
+      syncReasonCode: resolvedReasonCode,
+    };
+
+    if (!shouldPersist || this.closed || !this.store.isOpen) {
+      return projected;
+    }
+
+    try {
+      const applyUpdate = () =>
+        this.store.updateAutopilotDailyCloseSync({
+          account,
+          day,
+          syncStatus: resolvedStatus,
+          syncRunId: resolvedRunId,
+          syncCompletedAt: resolvedCompletedAt,
+          syncReasonCode: resolvedReasonCode,
+        });
+      const persisted = options?.shortBusyTimeout
+        ? this.store.withBusyTimeoutCap(50, applyUpdate)
+        : applyUpdate();
+      return persisted ?? projected;
+    } catch (err) {
+      if (!isSqliteBusyError(err)) throw err;
+      return projected;
+    }
+  }
+
+  private attachPostCloseSyncCompletionWatcher(account: string, day: string): void {
+    if (typeof this.sync.waitForIdle !== 'function') return;
+    void this.sync
+      .waitForIdle()
+      .then(() => {
+        if (this.closed || !this.store.isOpen) return;
+        const latest = this.store.autopilotDailyClose(account, day);
+        if (latest && latest.syncStatus === 'running') {
+          this.reconcileDailyCloseSyncIfRunning(account, day, latest);
+        }
+      })
+      .catch(() => {
+        // 종료·잠금 경합 시 후속 snapshot/재진입/재기동 경로에서 자가 정합화된다.
+      });
+  }
+
+  /**
    * 장후 자동 마감·포지션 이월·시세 동기화·매매일지 기록(`>= 폐장 + 10분 afterCloseBuffer`, 단일 트랜잭션 멱등).
    */
   async runPostCloseIfDue(dayOverride?: string): Promise<PaperAutopilotDailyClose | null> {
@@ -5916,7 +6094,13 @@ export class PaperAutopilot {
     if (account === 'unconfigured') return null;
 
     const existing = this.store.autopilotDailyClose(account, day);
-    if (existing) return existing;
+    if (existing) {
+      const reconciled = this.reconcileDailyCloseSyncIfRunning(account, day, existing);
+      if (reconciled.syncStatus === 'running') {
+        this.attachPostCloseSyncCompletionWatcher(account, day);
+      }
+      return reconciled;
+    }
 
     const effectiveCloseNotice = this.effectiveNoticeFor(day);
     if (!afterCloseBuffer(dayCompact, nowMs, effectiveCloseNotice)) {
@@ -5925,7 +6109,13 @@ export class PaperAutopilot {
 
     return this.queue.enqueue(3, async () => {
       const doubleCheck = this.store.autopilotDailyClose(account, day);
-      if (doubleCheck) return doubleCheck;
+      if (doubleCheck) {
+        const reconciled = this.reconcileDailyCloseSyncIfRunning(account, day, doubleCheck);
+        if (reconciled.syncStatus === 'running') {
+          this.attachPostCloseSyncCompletionWatcher(account, day);
+        }
+        return reconciled;
+      }
 
       const confirmedCloseHours = resolveConfirmedKrxHours(day, this.effectiveNoticeFor(day));
       if (!confirmedCloseHours) return null;
@@ -6003,8 +6193,12 @@ export class PaperAutopilot {
       const filledBuyCount = todayAutopilotOrders.filter((o) => o.side === 'buy' && o.filled > 0).length;
       const filledSellCount = todayAutopilotOrders.filter((o) => o.side === 'sell' && o.filled > 0).length;
 
+      const completedIso = new Date(this.now()).toISOString();
       let syncTriggered = false;
       let syncStatus: string | null = null;
+      let syncRunId: string | null = null;
+      let syncCompletedAt: string | null = null;
+      let syncReasonCode: string | null = null;
       if (!this.dedicatedRun && this.kis.configured()) {
         try {
           const syncRes = this.sync.start({
@@ -6012,14 +6206,75 @@ export class PaperAutopilot {
             targetDate: dayCompact,
             includeMaster: false,
           });
-          syncTriggered = syncRes.code === 202;
-          syncStatus = String((syncRes.body as { status?: unknown }).status ?? syncRes.code);
+          const bodyObj = (syncRes.body ?? {}) as {
+            runId?: unknown;
+            targetDate?: unknown;
+            status?: unknown;
+            finishedAt?: unknown;
+            reasonCode?: unknown;
+          };
+          const resRunId =
+            typeof bodyObj.runId === 'string' && bodyObj.runId.length > 0 ? bodyObj.runId : null;
+          const resTargetDate =
+            typeof bodyObj.targetDate === 'string' && bodyObj.targetDate.length > 0
+              ? bodyObj.targetDate
+              : null;
+          const resStatus =
+            typeof bodyObj.status === 'string' && bodyObj.status.length > 0
+              ? bodyObj.status
+              : null;
+          const resFinishedAt =
+            typeof bodyObj.finishedAt === 'string' && bodyObj.finishedAt.length > 0
+              ? bodyObj.finishedAt
+              : null;
+          const resReasonCode =
+            typeof bodyObj.reasonCode === 'string' && bodyObj.reasonCode.length > 0
+              ? bodyObj.reasonCode
+              : null;
+
+          if (syncRes.code === 202) {
+            if (resTargetDate !== null && resTargetDate !== dayCompact) {
+              // 타 거래일 동기화가 이미 실행 중이어서 당일 post_close_sync는 시작되지 않음
+              syncTriggered = false;
+              syncStatus = 'skipped';
+              syncRunId = null;
+              syncCompletedAt = completedIso;
+              syncReasonCode = 'COLLECTION_ACTIVE';
+            } else {
+              syncTriggered = true;
+              syncRunId = resRunId;
+              const persistedRun = resRunId ? this.store.syncRunById(resRunId) : null;
+              if (persistedRun && persistedRun.status !== 'running') {
+                syncStatus = persistedRun.status;
+                syncCompletedAt = persistedRun.finishedAt ?? completedIso;
+                syncReasonCode = persistedRun.reasonCode ?? null;
+              } else if (resStatus && resStatus !== 'running') {
+                syncStatus = resStatus;
+                syncCompletedAt = resFinishedAt ?? completedIso;
+                syncReasonCode = resReasonCode;
+              } else {
+                syncStatus = 'running';
+                syncCompletedAt = null;
+                syncReasonCode = resReasonCode;
+              }
+            }
+          } else {
+            // 200 (BEFORE_CLOSE_BUFFER / KIS_UNCONFIGURED) · 409 (COLLECTION_ACTIVE) · 503 (SERVER_SHUTTING_DOWN)
+            syncTriggered = false;
+            syncRunId = resRunId;
+            syncStatus = resStatus && resStatus !== 'running' ? resStatus : 'skipped';
+            syncCompletedAt = resFinishedAt ?? completedIso;
+            syncReasonCode = resReasonCode;
+          }
         } catch {
-          syncStatus = 'skipped';
+          syncTriggered = false;
+          syncStatus = 'failed';
+          syncRunId = null;
+          syncCompletedAt = completedIso;
+          syncReasonCode = 'SYNC_START_FAILED';
         }
       }
 
-      const completedIso = new Date(this.now()).toISOString();
       const journalCode =
         carriedList[0]?.code ??
         todayAutopilotOrders[0]?.code ??
@@ -6053,6 +6308,9 @@ export class PaperAutopilot {
           carriedPositions: carriedList,
           syncTriggered,
           syncStatus,
+          syncRunId,
+          syncCompletedAt,
+          syncReasonCode,
         },
         journalCode,
         journalText: safeJournalText,
@@ -6062,7 +6320,11 @@ export class PaperAutopilot {
       if (saved.inserted) {
         this.recordEvent('info', 'daily_close', '장후 자동 마감 및 이월 완료', safeJournalText);
       }
-      return saved.record;
+      const settledRecord = this.reconcileDailyCloseSyncIfRunning(account, day, saved.record);
+      if (settledRecord.syncStatus === 'running') {
+        this.attachPostCloseSyncCompletionWatcher(account, day);
+      }
+      return settledRecord;
     });
   }
 

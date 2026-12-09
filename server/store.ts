@@ -693,28 +693,69 @@ export class Store {
     this.rotateSettledPaperOrders(koreaDate());
     for (const run of this.dailyRuns()) if (run.status.phase === 'loading') this.saveDaily({ ...run, status: { ...run.status, phase: 'partial', complete: false, error: '수집 중 서버가 재시작되었습니다. 마지막 저장 구간부터 재개하세요.' } });
     this.saveMasterStates(this.masterData().sources.filter(state => state.phase === 'loading').map(state => ({ ...state, phase: 'error', error: '마스터 수집 중 서버가 재시작되었습니다. 다시 수집하세요.' })));
+    const bootNowIso = new Date().toISOString();
     this.db.prepare(`UPDATE market_sync_runs SET status=CASE WHEN succeeded_symbols>0 OR master_refreshed=1 THEN 'partial' ELSE 'interrupted' END,
-      reason_code='SERVER_RESTART', finished_at=?, summary_json=json_set(summary_json,'$.message','동기화 중 서버가 재시작됐습니다. 완료 종목만 보존했습니다.') WHERE status='running'`).run(new Date().toISOString());
+      reason_code='SERVER_RESTART', finished_at=?, summary_json=json_set(summary_json,'$.message','동기화 중 서버가 재시작됐습니다. 완료 종목만 보존했습니다.') WHERE status='running'`).run(bootNowIso);
+    this.recoverRunningAutopilotDailyCloseSync(bootNowIso);
+  }
+  private mapSyncRunRow(r: Record<string, unknown>): SyncRun {
+    return {
+      runId: String(r.id),
+      trigger: r.trigger as SyncRun['trigger'],
+      sourceLabel: String(r.source_label),
+      targetDate: String(r.target_date),
+      status: r.status as SyncRun['status'],
+      reasonCode: (r.reason_code as string | null) ?? null,
+      calendarSource: String(r.calendar_source),
+      calendarVerified: !!r.calendar_verified,
+      scopeLimit: Number(r.scope_limit),
+      totalSymbols: Number(r.total_symbols),
+      succeededSymbols: Number(r.succeeded_symbols),
+      failedSymbols: Number(r.failed_symbols),
+      masterRefreshed: !!r.master_refreshed,
+      startedAt: String(r.started_at),
+      finishedAt: (r.finished_at as string | null) ?? null,
+      summary: JSON.parse(String(r.summary_json)),
+    };
   }
   saveSync(r: SyncRun) {
-    this.db.prepare(`INSERT INTO market_sync_runs
-      (id,trigger,source_label,target_date,status,reason_code,calendar_source,calendar_verified,scope_limit,total_symbols,
-       succeeded_symbols,failed_symbols,master_refreshed,started_at,finished_at,summary_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET status=excluded.status,reason_code=excluded.reason_code,calendar_verified=excluded.calendar_verified,
-       total_symbols=excluded.total_symbols,succeeded_symbols=excluded.succeeded_symbols,failed_symbols=excluded.failed_symbols,
-       master_refreshed=excluded.master_refreshed,finished_at=excluded.finished_at,summary_json=excluded.summary_json`)
-      .run(r.runId,r.trigger,r.sourceLabel,r.targetDate,r.status,r.reasonCode,r.calendarSource,+r.calendarVerified,r.scopeLimit,
-        r.totalSymbols,r.succeededSymbols,r.failedSymbols,+r.masterRefreshed,r.startedAt,r.finishedAt,JSON.stringify(r.summary));
+    const apply = () => {
+      this.db.prepare(`INSERT INTO market_sync_runs
+        (id,trigger,source_label,target_date,status,reason_code,calendar_source,calendar_verified,scope_limit,total_symbols,
+         succeeded_symbols,failed_symbols,master_refreshed,started_at,finished_at,summary_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET status=excluded.status,reason_code=excluded.reason_code,calendar_verified=excluded.calendar_verified,
+         total_symbols=excluded.total_symbols,succeeded_symbols=excluded.succeeded_symbols,failed_symbols=excluded.failed_symbols,
+         master_refreshed=excluded.master_refreshed,finished_at=excluded.finished_at,summary_json=excluded.summary_json`)
+        .run(r.runId,r.trigger,r.sourceLabel,r.targetDate,r.status,r.reasonCode,r.calendarSource,+r.calendarVerified,r.scopeLimit,
+          r.totalSymbols,r.succeededSymbols,r.failedSymbols,+r.masterRefreshed,r.startedAt,r.finishedAt,JSON.stringify(r.summary));
+      if (r.status !== 'running') {
+        this.reconcileAutopilotDailyCloseForSyncRun(r);
+      }
+    };
+    if (r.status !== 'running') {
+      this.runInImmediateTx(apply);
+    } else {
+      apply();
+    }
+  }
+  syncRunById(runId: string): SyncRun | null {
+    const row = this.db
+      .prepare('SELECT * FROM market_sync_runs WHERE id = ?')
+      .get(runId) as Record<string, unknown> | undefined;
+    return row ? this.mapSyncRunRow(row) : null;
+  }
+  latestSyncRunForTargetDate(targetDate: string): SyncRun | null {
+    const row = this.db
+      .prepare('SELECT * FROM market_sync_runs WHERE target_date = ? ORDER BY started_at DESC, rowid DESC LIMIT 1')
+      .get(targetDate) as Record<string, unknown> | undefined;
+    return row ? this.mapSyncRunRow(row) : null;
   }
   syncRuns(limit:number, finishedOnly=false): SyncRun[] {
-    return this.db.prepare(`SELECT * FROM market_sync_runs WHERE (?=0 OR status!='running') ORDER BY started_at DESC,rowid DESC LIMIT ?`)
-      .all(+finishedOnly,limit).map(r => ({
-        runId:String(r.id),trigger:r.trigger as SyncRun['trigger'],sourceLabel:String(r.source_label),targetDate:String(r.target_date),
-        status:r.status as SyncRun['status'],reasonCode:r.reason_code as string|null,calendarSource:String(r.calendar_source),
-        calendarVerified:!!r.calendar_verified,scopeLimit:Number(r.scope_limit),totalSymbols:Number(r.total_symbols),
-        succeededSymbols:Number(r.succeeded_symbols),failedSymbols:Number(r.failed_symbols),masterRefreshed:!!r.master_refreshed,
-        startedAt:String(r.started_at),finishedAt:r.finished_at as string|null,summary:JSON.parse(String(r.summary_json)),
-      }));
+    return (
+      this.db
+        .prepare(`SELECT * FROM market_sync_runs WHERE (?=0 OR status!='running') ORDER BY started_at DESC,rowid DESC LIMIT ?`)
+        .all(+finishedOnly, limit) as Record<string, unknown>[]
+    ).map((r) => this.mapSyncRunRow(r));
   }
   syncCandidateCodes(account: string, days: string[]): string[] {
     return this.db.prepare(`SELECT DISTINCT json_extract(candidate.value,'$.code') AS code
@@ -5448,6 +5489,113 @@ export class Store {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+  /**
+   * `autopilot_daily_close` 레코드의 장후 시세 동기화 상태·완료 시각·사유 메타데이터만 원자적으로 갱신한다.
+   * 평가손익·이월 포지션·일지 연결(`journalId`) 등 기존 마감 본문 필드는 불변 보존한다.
+   */
+  updateAutopilotDailyCloseSync(params: {
+    account: string;
+    day: string;
+    syncTriggered?: boolean;
+    syncStatus: string | null;
+    syncRunId?: string | null;
+    syncCompletedAt?: string | null;
+    syncReasonCode?: string | null;
+  }): PaperAutopilotDailyClose | null {
+    return this.runInImmediateTx(() => {
+      const existing = this.autopilotDailyClose(params.account, params.day);
+      if (!existing) return null;
+      const updated = paperAutopilotDailyCloseSchema.parse({
+        ...existing,
+        ...(params.syncTriggered !== undefined ? { syncTriggered: params.syncTriggered } : {}),
+        syncStatus: params.syncStatus,
+        ...(params.syncRunId !== undefined ? { syncRunId: params.syncRunId } : {}),
+        ...(params.syncCompletedAt !== undefined ? { syncCompletedAt: params.syncCompletedAt } : {}),
+        ...(params.syncReasonCode !== undefined ? { syncReasonCode: params.syncReasonCode } : {}),
+      });
+      this.db
+        .prepare('UPDATE autopilot_daily_close SET body = ? WHERE account = ? AND day = ?')
+        .run(JSON.stringify(updated), params.account, params.day);
+      return updated;
+    });
+  }
+  private reconcileAutopilotDailyCloseForSyncRun(r: SyncRun): void {
+    if (r.status === 'running') return;
+    const targetIsoDay = /^\d{8}$/.test(r.targetDate) ? isoDay(r.targetDate) : '';
+    const rows = this.db
+      .prepare(
+        `SELECT account, day, body FROM autopilot_daily_close
+         WHERE json_extract(body, '$.syncRunId') = ?
+            OR (day = ? AND json_extract(body, '$.syncStatus') = 'running')`,
+      )
+      .all(r.runId, targetIsoDay) as Array<{ account: string; day: string; body: string }>;
+    for (const row of rows) {
+      let existing: PaperAutopilotDailyClose;
+      try {
+        existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+      } catch {
+        continue;
+      }
+      const exactRunMatch = existing.syncRunId === r.runId;
+      const sameDayLegacyRunningMatch =
+        !existing.syncRunId && existing.day === targetIsoDay && existing.syncStatus === 'running';
+      if (!exactRunMatch && !sameDayLegacyRunningMatch) continue;
+      if (existing.syncStatus !== 'running' && existing.syncCompletedAt) continue;
+      const updated = paperAutopilotDailyCloseSchema.parse({
+        ...existing,
+        syncStatus: r.status,
+        syncRunId: existing.syncRunId ?? r.runId,
+        syncCompletedAt: r.finishedAt ?? new Date().toISOString(),
+        syncReasonCode: r.reasonCode ?? null,
+      });
+      this.db
+        .prepare('UPDATE autopilot_daily_close SET body = ? WHERE account = ? AND day = ?')
+        .run(JSON.stringify(updated), String(row.account), String(row.day));
+    }
+  }
+  private recoverRunningAutopilotDailyCloseSync(bootNowIso: string): void {
+    const rows = this.db
+      .prepare(
+        `SELECT account, day, body FROM autopilot_daily_close
+         WHERE json_extract(body, '$.syncStatus') = 'running'`,
+      )
+      .all() as Array<{ account: string; day: string; body: string }>;
+    if (rows.length === 0) return;
+    this.runInImmediateTx(() => {
+      for (const row of rows) {
+        let existing: PaperAutopilotDailyClose;
+        try {
+          existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+        } catch {
+          continue;
+        }
+        if (existing.syncStatus !== 'running') continue;
+        const matchedRun = existing.syncRunId
+          ? this.syncRunById(existing.syncRunId)
+          : this.latestSyncRunForTargetDate(existing.day.replaceAll('-', ''));
+        const nextStatus =
+          matchedRun && matchedRun.status !== 'running' ? matchedRun.status : 'interrupted';
+        const nextReason =
+          matchedRun && matchedRun.status !== 'running'
+            ? (matchedRun.reasonCode ?? null)
+            : 'SERVER_RESTART';
+        const nextCompletedAt =
+          matchedRun && matchedRun.status !== 'running'
+            ? (matchedRun.finishedAt ?? bootNowIso)
+            : bootNowIso;
+        const updated = paperAutopilotDailyCloseSchema.parse({
+          ...existing,
+          syncStatus: nextStatus,
+          syncRunId: existing.syncRunId ?? matchedRun?.runId ?? null,
+          syncCompletedAt: nextCompletedAt,
+          syncReasonCode: nextReason,
+        });
+        this.db
+          .prepare('UPDATE autopilot_daily_close SET body = ? WHERE account = ? AND day = ?')
+          .run(JSON.stringify(updated), String(row.account), String(row.day));
+      }
+    });
   }
   /**
    * 로컬 종목 마스터(`market_instruments` → `market_removed` → 워크스페이스 기본 `instruments`)에서

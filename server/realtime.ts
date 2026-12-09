@@ -48,7 +48,8 @@ export interface AutopilotRealtimeHooks {
   onDisconnected?: (reason: string) => void;
   onReconcileFailed?: () => void;
 }
-type Socket = Pick<WebSocket, 'on' | 'send' | 'pong' | 'terminate'>;
+type Socket = Pick<WebSocket, 'on' | 'send' | 'pong' | 'terminate'> & { ping?: () => void };
+const CLIENT_WS_PING_INTERVAL_MS = 20_000;
 export type SocketFactory = (url: string) => Socket;
 
 /**
@@ -443,6 +444,7 @@ export class Realtime {
   private watchdog?: ReturnType<typeof setInterval>;
   private attempts = 0;
   private lastFrame = 0;
+  private lastPingSentAt = 0;
   private required: boolean;
   private readonly wsUrl: string;
   constructor(private store: Store, private paper: PaperBroker, private config?: RealtimeConfig, private connect: SocketFactory = socketFactory, private now = Date.now, wsUrl = DEFAULT_WS_URL, private envNotice?: ExchangeNotice) {
@@ -475,6 +477,10 @@ export class Realtime {
   }
   socketOwner(): RealtimeSocketOwner {
     return this.owner;
+  }
+  /** 구독 ACK 이후 REST 계좌·주문 자동 대조(`autoReconcile`)가 진행 중인지 반환한다. */
+  isAutoReconciling(): boolean {
+    return this.autoReconciling;
   }
   configuredHtsId(): string {
     return (this.config?.htsId || process.env.KIS_HTS_ID || '').trim();
@@ -729,6 +735,7 @@ export class Realtime {
     this.quoteTime = 0; this.volume = -1; this.stopped = false; this.history = []; this.seen.clear();
     this.invalidate('구독 확인과 REST 대조 전 신규 주문 차단'); this.state.phase = 'connecting';
     this.lastFrame = this.now();
+    this.lastPingSentAt = this.lastFrame;
     let socket: Socket;
     try {
       const safeWsUrl = assertPaperKisWsEndpoint(this.wsUrl);
@@ -752,12 +759,38 @@ export class Realtime {
       try { if (binary) throw new Error(); this.receive(data.toString()); }
       catch { this.failed(generation, '실시간 응답 계약 오류 · REST 대조 필요'); }
     });
+    // RFC 6455 제어 프레임(ping/pong)은 전송 계층 생존 시각(lastFrame)만 갱신하며 시세 신선도(quoteTime 5초 가드)는 절대 갱신하지 않는다.
+    socket.on('ping', () => {
+      if (generation === this.generation) this.lastFrame = this.now();
+    });
+    socket.on('pong', () => {
+      if (generation === this.generation) this.lastFrame = this.now();
+    });
     socket.on('error', () => this.failed(generation));
     socket.on('close', () => this.failed(generation));
     this.watchdog = setInterval(() => {
+      const currentNow = this.now();
+      const silenceMs = (this.paper.timingPolicy?.silenceSeconds ?? 45) * 1000;
       if (!this.sessionOpen() || this.store.read().risk.halted) this.stop(true);
-      else if (this.now() - this.lastFrame > (this.paper.timingPolicy?.silenceSeconds ?? 45) * 1000 || this.now() < this.lastFrame) this.failed(generation, '실시간 수신 시간 초과 · REST 대조 필요');
-      else if (this.paper.contractExpired() || (this.state.phase === 'ready' && !this.status().fresh)) this.pauseStrategies();
+      else if (currentNow - this.lastFrame > silenceMs || currentNow < this.lastFrame) this.failed(generation, '실시간 수신 시간 초과 · REST 대조 필요');
+      else {
+        if (this.paper.contractExpired() || (this.state.phase === 'ready' && !this.status().fresh)) this.pauseStrategies();
+        const pingIntervalMs = Math.min(CLIENT_WS_PING_INTERVAL_MS, Math.max(1_000, Math.floor(silenceMs / 2)));
+        if (
+          silenceMs > 2_000 &&
+          this.acknowledgements.size === 2 &&
+          typeof socket.ping === 'function' &&
+          currentNow - this.lastFrame >= pingIntervalMs &&
+          currentNow - this.lastPingSentAt >= pingIntervalMs
+        ) {
+          try {
+            this.lastPingSentAt = currentNow;
+            socket.ping();
+          } catch {
+            // 송신 실패 시 lastFrame이 전진하지 않으므로 silenceMs 경계에서 Fail-Closed 전환된다.
+          }
+        }
+      }
     }, 1000);
     this.watchdog.unref();
     this.event('KIS 실시간 연결 시작', '구독 확인·REST 대조와 신선한 시세가 필요합니다.', 'info');

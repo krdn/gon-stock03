@@ -3109,6 +3109,13 @@ export class KisClient {
     return { brokerId: parsed.data.output.ODNO, organization: parsed.data.output.KRX_FWDG_ORD_ORGNO };
   }
   /**
+   * 다음 WebSocket `approval_key` 재발급까지 남은 최소 대기 시간(ms)을 반환한다(비밀값 미노출).
+   */
+  approvalCooldownRemainingMs(nowMs = this.now()): number {
+    if (!Number.isFinite(this.nextApprovalAt)) return 0;
+    return Math.max(0, this.nextApprovalAt - nowMs);
+  }
+  /**
    * 직렬 전송 큐를 통해 KIS 모의 WebSocket `approval_key`를 메모리에만 발급·갱신한다.
    * - 최소 60초 재발급 쿨다운(`APPROVAL_COOLDOWN_MS`) 및 일일 최대 20회 상한(`APPROVAL_DAILY_LIMIT`)을 강제한다.
    * - 발급된 키는 `/api/state`, 로그, SQLite에 절대 저장·노출하지 않는다.
