@@ -6,7 +6,9 @@ import test, { type TestContext } from 'node:test';
 import {
   allocateSignalBookBudgets,
   buildAutopilotSignalBook,
+  hasTrustedEtfBasket,
   reclampSignalBook,
+  safeWeightedRoom,
   summarizeEtfWeightsFailure,
   summarizeUntrustedEtfBasket,
   type PromotedStudioCandidateInput,
@@ -924,5 +926,234 @@ test(
         process.env.KIS_APP_SECRET = prevEnvSecret;
       }
     }
+  }),
+);
+
+test(
+  '401-2-R2-1. [Major 1] safeWeightedRoom 및 ETF 바스켓 초소형 양수 비중(1.9e-12, 1e-305) 입력 시 무한 루프 없이 즉시 유한 정수를 반환하고 한도 불변식을 보존한다',
+  withTempStore(async (store) => {
+    const startMs = Date.now();
+    // 1) maxRoom 지정 및 미지정 모두에서 1.9e-12, 1e-305 초소형 비중이 즉시 종료됨을 검증
+    for (const tinyWeight of [1.9e-12, 1e-305, Number.MIN_VALUE]) {
+      const capped = safeWeightedRoom(2_333_500, tinyWeight, 2_500_000);
+      assert.equal(capped, 2_500_000, `maxRoom capped for weight=${tinyWeight}`);
+      assert.equal(Number.isSafeInteger(capped), true);
+
+      const uncapped = safeWeightedRoom(2_333_500, tinyWeight);
+      assert.equal(uncapped, Number.MAX_SAFE_INTEGER, `MAX_SAFE_INTEGER capped for weight=${tinyWeight}`);
+      assert.equal(Number.isSafeInteger(uncapped), true);
+    }
+
+    // 2) hasTrustedEtfBasket을 실제로 통과하는 초소형 비중 포함 ETF 바스켓(1.0 + 1.9e-12, 1.0 + 1e-305) 종단간 검증
+    seedMasters(store, [
+      { code: '091160', name: 'KODEX 반도체', kind: 'etf', sector: '지수' },
+      { code: '069500', name: 'KODEX 200', kind: 'etf', sector: '지수' },
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    ]);
+    for (const code of ['091160', '069500', '005930', '000660']) {
+      store.saveMorningScanSymbol(code, '20261202', 'cal-v1', 'passed', makeKrxTradingBars(code, '20261202'));
+    }
+
+    for (const tinyWeight of [1.9e-12, 1e-305]) {
+      const tinyBasket = new Map<string, number>([
+        ['005930', 1],
+        ['000660', tinyWeight],
+      ]);
+      assert.equal(hasTrustedEtfBasket(new Map([['091160', tinyBasket]]), '091160'), true);
+
+      const fakeKis = {
+        etfWeights: async (code: string) => {
+          if (code === '091160') return tinyBasket;
+          throw new Error('ETF 구성비 미확인');
+        },
+      } as unknown as KisClient;
+
+      const book = await buildAutopilotSignalBook({
+        store,
+        kis: fakeKis,
+        account: 'acc-tiny-weight',
+        day: '2026-12-03',
+        nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+        openTime: '09:00',
+        policy: {
+          ...DEFAULT_PAPER_AUTOPILOT_POLICY,
+          maxPositionAmount: 2_500_000,
+          maxOrderAmount: 1_000_000,
+        },
+        connection: makeConnection({
+          positions: [{ code: '069500', name: 'KODEX 200', qty: 2, average: 83_250, price: 83_250 }],
+        }),
+      });
+
+      assert.equal(paperAutopilotSignalBookSchema.safeParse(book).success, true);
+      const etf091160 = book.candidates.find((c) => c.code === '091160')!;
+      assert.equal(etf091160.vetoed, false);
+      assert.ok(etf091160.exposureRoom <= 2_500_000 - 166_500);
+      assert.ok(etf091160.allocatedBudget * (1 + tinyWeight) + 166_500 <= 2_500_000);
+    }
+
+    assert.ok(Date.now() - startMs < 2_000, '초소형 비중 처리가 지연 없이 즉시 완료되어야 한다');
+  }),
+);
+
+test('401-2-R2-2. [Major 2 · Nit 1] 256자 초과 미종결 JSON·배열 조각, == 패딩·/ 접두 24자 Base64 토큰, [REDACTED] 경계 절단, Zod rt_cd 우선순위를 검증한다', () => {
+  const prevEnvSecret = process.env.KIS_APP_SECRET;
+  process.env.KIS_APP_SECRET = 'ENV_CANARY_APP_SECRET_987654321';
+  try {
+    // 1) Nit 1: null/원시 원소가 섞인 issues 배열에서도 예외 없이 동작하고 rt_cd 오류를 output2 누락보다 우선 분류
+    assert.equal(
+      summarizeEtfWeightsFailure({
+        issues: [
+          null,
+          'malformed-issue',
+          { path: ['output2'], code: 'invalid_type' },
+          { path: ['rt_cd'], code: 'invalid_literal' },
+        ],
+      }),
+      'rt_cd_nonzero(응답 결과 코드 비정상)',
+    );
+
+    // 2) Major 2a: 256자 초과 거대/미종결 JSON 객체 및 배열(환경변수 시크릿 포함 미종결 배열 포함) 원시 본문 비노출
+    const longUnclosedJson = new Error(
+      `Upstream parse failure: {"rt_cd":"1","msg1":"UNCLOSED_JSON_LEAK_CANARY","detail":"${'x'.repeat(420)}`,
+    );
+    const longClosedJson = new Error(
+      `Upstream body error: {"rt_cd":"1","msg1":"LONG_CLOSED_JSON_CANARY","pad":"${'z'.repeat(420)}"}`,
+    );
+    const longUnclosedArray = new Error(
+      `Upstream rows error: [{"stck_shrn_iscd":"005930","secret":"UNCLOSED_ARRAY_CANARY","pad":"${'y'.repeat(420)}`,
+    );
+    const envInsideUnclosedArray = new Error(
+      'Upstream array leak: ["ENV_CANARY_APP_SECRET_987654321", "TAIL_AFTER_REDACTED_CANARY"',
+    );
+
+    for (const [label, err, canary] of [
+      ['longUnclosedJson', longUnclosedJson, 'UNCLOSED_JSON_LEAK_CANARY'],
+      ['longClosedJson', longClosedJson, 'LONG_CLOSED_JSON_CANARY'],
+      ['longUnclosedArray', longUnclosedArray, 'UNCLOSED_ARRAY_CANARY'],
+      ['envInsideUnclosedArray-1', envInsideUnclosedArray, 'ENV_CANARY_APP_SECRET_987654321'],
+      ['envInsideUnclosedArray-2', envInsideUnclosedArray, 'TAIL_AFTER_REDACTED_CANARY'],
+    ] as const) {
+      const out = summarizeEtfWeightsFailure(err);
+      assert.equal(out.includes(canary), false, `${label} leaked ${canary}: ${out}`);
+      assert.equal(out.includes('stck_shrn_iscd'), false, `${label} leaked field: ${out}`);
+    }
+
+    // 3) Major 2b: \b 비단어 경계를 우회하던 == 패딩 및 /, + 시작 24자 이상 Base64 토큰 마스킹
+    const base64BoundaryErr = new Error(
+      'Auth token1 AbCdEfGhIjKlMnOpQrStUv== token2 /AbCdEfGhIjKlMnOpQrStUvW= token3 +1234567890abcdefghijkl==',
+    );
+    const base64Summary = summarizeEtfWeightsFailure(base64BoundaryErr);
+    for (const token of [
+      'AbCdEfGhIjKlMnOpQrStUv==',
+      'AbCdEfGhIjKlMnOpQrStUv',
+      '/AbCdEfGhIjKlMnOpQrStUvW=',
+      'AbCdEfGhIjKlMnOpQrStUvW',
+      '+1234567890abcdefghijkl==',
+      '1234567890abcdefghijkl',
+    ]) {
+      assert.equal(base64Summary.includes(token), false, `Base64 token leaked(${token}): ${base64Summary}`);
+    }
+
+    // 4) Major 2c: 80자 절단 경계에 [REDACTED]가 걸릴 때 [REDACTE 등 중도 절단 발생 0건
+    for (let prefixLen = 60; prefixLen <= 82; prefixLen++) {
+      const boundaryErr = new Error(
+        `${'P'.repeat(prefixLen)} AbCdEfGhIjKlMnOpQrStUv== trailing_context`,
+      );
+      const boundarySummary = summarizeEtfWeightsFailure(boundaryErr);
+      assert.equal(
+        boundarySummary.includes('AbCdEfGhIjKlMnOpQrStUv'),
+        false,
+        `prefixLen=${prefixLen}: ${boundarySummary}`,
+      );
+      assert.equal(
+        /\[REDACTE(?!D\])/.test(boundarySummary),
+        false,
+        `[REDACTED] 중도 절단 감지(prefixLen=${prefixLen}): ${boundarySummary}`,
+      );
+    }
+  } finally {
+    if (prevEnvSecret === undefined) {
+      delete process.env.KIS_APP_SECRET;
+    } else {
+      process.env.KIS_APP_SECRET = prevEnvSecret;
+    }
+  }
+});
+
+test(
+  '401-2-R2-3. [Minor 1 · Minor 2] 정상 평가 ETF와 미평가 ETF·미평가 주식 혼재 시 미평가 대상만 정확히 분리 경고하고 전역 차단 문구를 정합화한다',
+  withTempStore(async (store) => {
+    seedMasters(store, [
+      { code: '069500', name: 'KODEX 200', kind: 'etf', sector: '지수' },
+      { code: '122630', name: 'KODEX 레버리지', kind: 'etf', sector: '지수' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+      { code: '035420', name: 'NAVER', sector: '인터넷' },
+    ]);
+    // 122630, 000660은 확정 일봉 미적재 + price=null, average=0 → 미평가(unvalued)
+    // 069500은 price=83,250 확정 평가액 보유 ETF
+    store.saveMorningScanSymbol('069500', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('069500', '20261202'));
+    store.saveMorningScanSymbol('035420', '20261202', 'cal-v1', 'passed', makeKrxTradingBars('035420', '20261202'));
+
+    const kis = createKisWithEtfFailureMode('empty_output2');
+
+    // (1) 정상 평가 보유 ETF(069500) + 미평가 보유 ETF(122630)만 보유(미평가 주식 없음)
+    const etfOnlyMixedBook = await buildAutopilotSignalBook({
+      store,
+      kis,
+      account: 'acc-r2-minor-1',
+      day: '2026-12-03',
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      openTime: '09:00',
+      policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+      connection: makeConnection({
+        positions: [
+          { code: '069500', name: 'KODEX 200', qty: 2, average: 83_250, price: 83_250 },
+          { code: '122630', name: 'KODEX 레버리지', qty: 3, average: 0, price: null },
+        ],
+      }),
+    });
+    const etfUnvaluedWarn = etfOnlyMixedBook.warnings.find((w) =>
+      w.includes('평가단가를 확정할 수 없어'),
+    )!;
+    assert.ok(etfUnvaluedWarn, `ETF 미평가 경고 존재: ${JSON.stringify(etfOnlyMixedBook.warnings)}`);
+    assert.equal(etfUnvaluedWarn.includes('122630'), true, '미평가 ETF 122630 포함');
+    assert.equal(etfUnvaluedWarn.includes('069500'), false, '정상 평가된 ETF 069500 미포함');
+    assert.equal(
+      etfOnlyMixedBook.warnings.some((w) => w.includes('보유 주식(')),
+      false,
+      '미평가 일반 주식이 없으면 주식 미평가 경고가 중복 출력되지 않아야 한다',
+    );
+
+    // (2) 정상 평가 보유 ETF(069500) + 미평가 보유 ETF(122630) + 미평가 보유 주식(000660) 동시 존재
+    const bothMixedBook = await buildAutopilotSignalBook({
+      store,
+      kis,
+      account: 'acc-r2-minor-2',
+      day: '2026-12-03',
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      openTime: '09:00',
+      policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+      connection: makeConnection({
+        positions: [
+          { code: '069500', name: 'KODEX 200', qty: 2, average: 83_250, price: 83_250 },
+          { code: '122630', name: 'KODEX 레버리지', qty: 3, average: 0, price: null },
+          { code: '000660', name: 'SK하이닉스', qty: 5, average: 0, price: null },
+        ],
+      }),
+    });
+    const stockUnvaluedWarn = bothMixedBook.warnings.find((w) =>
+      w.includes('평가단가를 확인할 수 없어'),
+    )!;
+    assert.ok(stockUnvaluedWarn, `주식 미평가 경고 존재: ${JSON.stringify(bothMixedBook.warnings)}`);
+    assert.equal(stockUnvaluedWarn.includes('000660'), true, '미평가 주식 000660 포함');
+    assert.equal(stockUnvaluedWarn.includes('122630'), false, '미평가 ETF 122630 중복 미포함');
+    assert.equal(stockUnvaluedWarn.includes('069500'), false, '정상 평가 ETF 069500 미포함');
+    assert.equal(
+      stockUnvaluedWarn.includes('포트폴리오 전역 신규 배분을 보수적으로 차단합니다.'),
+      true,
+      `전역 차단 동작과 경고 문구 정합: ${stockUnvaluedWarn}`,
+    );
   }),
 );

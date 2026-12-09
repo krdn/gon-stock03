@@ -25,7 +25,7 @@ import {
   type StrategyRule,
 } from '../../shared/strategy-rules.ts';
 import { KisFailure, type KisClient } from '../kis.ts';
-import { redactSensitive, sliceCodePointSafe } from '../redact.ts';
+import { MAX_REDACT_INPUT_LENGTH, redactSensitive } from '../redact.ts';
 import { previousKrxTradingDay, type Store } from '../store.ts';
 
 /** 위험 공시 제목 즉시 거부(veto) 정규식. */
@@ -734,7 +734,14 @@ export function summarizeUntrustedEtfBasket(weights: ReadonlyMap<string, number>
  */
 export function summarizeEtfWeightsFailure(error: unknown): string {
   if (error && typeof error === 'object' && Array.isArray((error as { issues?: unknown }).issues)) {
-    const issues = (error as { issues: Array<{ path?: unknown; code?: unknown }> }).issues;
+    const rawIssues = (error as { issues: unknown[] }).issues;
+    const issues = rawIssues.filter(
+      (iss): iss is { path?: unknown; code?: unknown } =>
+        Boolean(iss) && typeof iss === 'object',
+    );
+    if (issues.some((iss) => Array.isArray(iss.path) && iss.path[0] === 'rt_cd')) {
+      return 'rt_cd_nonzero(응답 결과 코드 비정상)';
+    }
     const output2RootIssue = issues.find(
       (iss) => Array.isArray(iss.path) && iss.path.length === 1 && iss.path[0] === 'output2',
     );
@@ -743,9 +750,6 @@ export function summarizeEtfWeightsFailure(error: unknown): string {
         return 'empty_output2(output2 빈 배열 · 모의 미지원 또는 구성종목 미제공)';
       }
       return 'missing_output2(output2 필드 누락·형식 불일치)';
-    }
-    if (issues.some((iss) => Array.isArray(iss.path) && iss.path[0] === 'rt_cd')) {
-      return 'rt_cd_nonzero(응답 결과 코드 비정상)';
     }
     return 'schema_mismatch(구성종목 응답 스키마 불일치)';
   }
@@ -792,21 +796,45 @@ export function summarizeEtfWeightsFailure(error: unknown): string {
     return 'request_failed(구성비 조회 예외)';
   }
 
-  const preRedacted = redactSensitive(trimmedMsg, [], process.env, 256);
-  const bodyStripped = preRedacted
+  // R2-Major2: 선절단이나 마스킹 마커 삽입 전에 닫힌·미종결 꼬리 JSON 객체/배열/태그/URL을 먼저 제거해
+  // 거대·불완전 원시 응답 조각 노출을 원천 차단하고, 최종 80자 절단은 redactSensitive에 위임해 [REDACTED] 경계를 보존한다.
+  const boundedRaw = trimmedMsg.length > 16_384 ? trimmedMsg.slice(0, 16_384) : trimmedMsg;
+  const structureStripped = boundedRaw
     .replace(/https?:\/\/\S+/gi, '[URL]')
-    .replace(/\{[\s\S]*\}/g, '[RAW_BODY_OMITTED]')
-    .replace(/\[\s*(?:\{|"|'|-?\d)[\s\S]*\]/g, '[RAW_BODY_OMITTED]')
-    .replace(/<[^>]+>/g, '')
-    .replace(/\b[A-Za-z0-9+/=_-]{24,}\b/g, '[REDACTED]')
+    .replace(/\{[\s\S]*$/g, '[RAW_BODY_OMITTED]')
+    .replace(
+      /\[\s*(?:\]|(?:\{|"|'|-?\d|true\b|false\b|null\b|\[)[\s\S]*$)/g,
+      '[RAW_BODY_OMITTED]',
+    )
+    .replace(
+      /"[^"\r\n]{1,64}"\s*:\s*(?:"[^"]*"|-?\d+(?:\.\d+)?|true\b|false\b|null\b)/g,
+      '[RAW_BODY_OMITTED]',
+    )
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/<[^>]*$/g, ' ');
+  const preRedacted = redactSensitive(structureStripped, [], process.env, MAX_REDACT_INPUT_LENGTH);
+  const tokenStripped = preRedacted
+    .replace(
+      /(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{24,}(?![A-Za-z0-9+/=_-])/g,
+      '[REDACTED]',
+    )
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
-  const postRedacted = redactSensitive(sliceCodePointSafe(bodyStripped, 80), [], process.env, 80).trim();
+  const postRedacted = redactSensitive(tokenStripped, [], process.env, 80).trim();
   return `request_failed(${postRedacted || '구성비 조회 예외'})`;
 }
 
-function safeWeightedRoom(remainingExposureCap: number, weight: number): number {
+/**
+ * 잔여 노출 한도(`remainingExposureCap`)를 기초 비중(`weight`)으로 나눈 안전 정수 주문 가능 한도를 계산한다.
+ * 초소형 양수 비중(`1.9e-12`, `1e-305` 등)에서 `quotient`가 `Number.MAX_SAFE_INTEGER`를 초과해
+ * `room - 1 === room`으로 무한 루프에 빠지지 않도록 `safeCap` 선클램프와 단조 감소 불변식 가드를 강제한다(R2-Major1).
+ */
+export function safeWeightedRoom(
+  remainingExposureCap: number,
+  weight: number,
+  maxRoom?: number,
+): number {
   if (
     !Number.isFinite(remainingExposureCap) ||
     remainingExposureCap <= 0 ||
@@ -815,9 +843,27 @@ function safeWeightedRoom(remainingExposureCap: number, weight: number): number 
   ) {
     return 0;
   }
-  let room = Math.max(0, Math.floor(remainingExposureCap / weight));
+  const safeCap = Math.max(
+    0,
+    Math.min(
+      typeof maxRoom === 'number' && Number.isFinite(maxRoom)
+        ? Math.floor(maxRoom)
+        : Number.MAX_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER,
+    ),
+  );
+  if (safeCap <= 0) {
+    return 0;
+  }
+  const quotient = remainingExposureCap / weight;
+  let room =
+    !Number.isFinite(quotient) || quotient >= safeCap
+      ? safeCap
+      : Math.max(0, Math.floor(quotient));
   while (room > 0 && room * weight > remainingExposureCap) {
-    room -= 1;
+    const next = room - 1;
+    if (next >= room || next < 0) return 0;
+    room = next;
   }
   return room;
 }
@@ -972,14 +1018,20 @@ function computeCandidateWorstCaseExposureRoom(params: {
   for (const [compCode, weight] of weights) {
     if (weight <= 0) continue;
     const rem = effectiveCap - (params.constituentExposure.get(compCode) ?? 0);
-    constituentRoom = Math.min(constituentRoom, safeWeightedRoom(rem, weight));
+    constituentRoom = Math.min(
+      constituentRoom,
+      safeWeightedRoom(rem, weight, params.effectiveMaxPosition),
+    );
   }
 
   let sectorRoom = params.effectiveMaxPosition;
   for (const [sec, secWeight] of sectorWeights) {
     if (secWeight <= 0) continue;
     const rem = effectiveCap - ((params.sectorExposure.get(sec) ?? 0) + params.unclassifiedSectorExposure);
-    sectorRoom = Math.min(sectorRoom, safeWeightedRoom(rem, secWeight + unclassifiedWeight));
+    sectorRoom = Math.min(
+      sectorRoom,
+      safeWeightedRoom(rem, secWeight + unclassifiedWeight, params.effectiveMaxPosition),
+    );
   }
   if (unclassifiedWeight > 0) {
     let maxOtherKnownSectorExposure = 0;
@@ -990,7 +1042,10 @@ function computeCandidateWorstCaseExposureRoom(params: {
     }
     const remUnclassified =
       effectiveCap - (maxOtherKnownSectorExposure + params.unclassifiedSectorExposure);
-    sectorRoom = Math.min(sectorRoom, safeWeightedRoom(remUnclassified, unclassifiedWeight));
+    sectorRoom = Math.min(
+      sectorRoom,
+      safeWeightedRoom(remUnclassified, unclassifiedWeight, params.effectiveMaxPosition),
+    );
   }
 
   return {
@@ -1414,7 +1469,8 @@ export async function buildAutopilotSignalBook(
   // 보유 포지션 평가액 및 미확인 보유 ETF(#401-2 최악 상한 vs 미평가 전역 차단) / 평가 불가 보유(R3-1) 판정
   let unvaluedHeldEtf = false;
   let hasUnvaluedHeldStock = false;
-  const unvaluedHoldingCodes: string[] = [];
+  const unvaluedHeldEtfCodes: string[] = [];
+  const unvaluedHeldStockCodes: string[] = [];
   const valuedUnverifiedHeldEtfs: Array<{ code: string; value: number; reason: string }> = [];
   const allocationHoldings: SignalBookAllocationHolding[] = holdings.map((h) => {
     const kind = resolveKind(h.code);
@@ -1427,11 +1483,12 @@ export async function buildAutopilotSignalBook(
     const unvalued = h.qty > 0 && (unitPrice <= 0 || !Number.isFinite(rawValue) || rawValue <= 0);
     const value = unvalued ? 0 : rawValue;
     if (unvalued) {
-      unvaluedHoldingCodes.push(h.code);
       if (kind === 'etf') {
         unvaluedHeldEtf = true;
+        unvaluedHeldEtfCodes.push(h.code);
       } else {
         hasUnvaluedHeldStock = true;
+        unvaluedHeldStockCodes.push(h.code);
       }
     } else if (kind === 'etf' && !hasTrustedEtfBasket(etfBaskets, h.code)) {
       valuedUnverifiedHeldEtfs.push({
@@ -1464,11 +1521,10 @@ export async function buildAutopilotSignalBook(
   );
 
   if (unvaluedHeldEtf) {
-    const unvaluedEtfSummary = holdings
-      .filter((h) => resolveKind(h.code) === 'etf')
-      .map((h) => {
-        const reason = etfFailureReasons.get(h.code);
-        return reason ? `${h.code}(${reason})` : h.code;
+    const unvaluedEtfSummary = unvaluedHeldEtfCodes
+      .map((code) => {
+        const reason = etfFailureReasons.get(code);
+        return reason ? `${code}(${reason})` : code;
       })
       .join(', ');
     warnings.push(
@@ -1496,9 +1552,9 @@ export async function buildAutopilotSignalBook(
     );
   }
 
-  if (unvaluedHoldingCodes.length > 0) {
+  if (unvaluedHeldStockCodes.length > 0) {
     warnings.push(
-      `보유 종목(${unvaluedHoldingCodes.join(', ')}) 평가단가를 확인할 수 없어 관련 노출 범위 신규 배분을 보수적으로 차단합니다.`,
+      `보유 주식(${unvaluedHeldStockCodes.join(', ')}) 평가단가를 확인할 수 없어 포트폴리오 전역 신규 배분을 보수적으로 차단합니다.`,
     );
   }
   if (!balanceConfirmed) {
