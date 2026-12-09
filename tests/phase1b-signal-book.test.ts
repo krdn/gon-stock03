@@ -851,7 +851,10 @@ test(
       assert.ok(bTight < bMid && bMid < bLoose && bLoose === bOrig, `${code}: ${bTight} < ${bMid} < ${bLoose} === ${bOrig}`);
     }
 
-    // 5) Fail-Closed 규칙 (c): unvaluedHeldEtf=true 또는 스냅샷 누락 보유 ETF → 전면 차단(0원)
+    // 5) Fail-Closed 규칙 (c) · #401-2:
+    // - unvaluedHeldEtf=true 또는 평가액 미확정(unvalued) 보유 ETF → 전면 차단(0원)
+    // - 양수 평가액이 확정된 스냅샷 누락 보유 ETF(122630: 500,000원) → 전 종목·섹터 최악 상한(500,000원) 차감
+    // - 대액 미확인 보유 ETF(122630: 2,000,000원 >= 한도) → 최악 상한 포화로 전면 차단(0원)
     const unvaluedBook = reclampSignalBook(
       { ...book, unvaluedHeldEtf: true },
       {
@@ -876,7 +879,24 @@ test(
       availableCash: 15_000_000,
       resolveSector,
     });
-    for (const c of missingHeldEtfBook.candidates) {
+    assert.equal(missingHeldEtfBook.candidates.find((c) => c.code === '069500')!.exposureRoom, 142_857);
+    assert.equal(missingHeldEtfBook.candidates.find((c) => c.code === '069500')!.allocatedBudget, 0);
+    assert.equal(missingHeldEtfBook.candidates.find((c) => c.code === '000660')!.exposureRoom, 100_000);
+    assert.equal(missingHeldEtfBook.candidates.find((c) => c.code === '000660')!.allocatedBudget, 100_000);
+    assert.equal(missingHeldEtfBook.candidates.find((c) => c.code === '005930')!.exposureRoom, 0);
+    assert.equal(missingHeldEtfBook.candidates.find((c) => c.code === '005930')!.allocatedBudget, 0);
+    assert.equal(missingHeldEtfBook.candidates.find((c) => c.code === '035420')!.exposureRoom, 900_000);
+    assert.equal(missingHeldEtfBook.candidates.find((c) => c.code === '035420')!.allocatedBudget, 900_000);
+
+    const saturatedMissingHeldEtfBook = reclampSignalBook(book, {
+      policy: basePolicy,
+      risk,
+      holdings: [...holdings, { code: '122630', value: 2_000_000, kind: 'etf' }],
+      totalEquity: 17_000_000,
+      availableCash: 15_000_000,
+      resolveSector,
+    });
+    for (const c of saturatedMissingHeldEtfBook.candidates) {
       assert.equal(c.exposureRoom, 0);
       assert.equal(c.allocatedBudget, 0);
     }
