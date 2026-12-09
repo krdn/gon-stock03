@@ -114,6 +114,7 @@ export type ProdCtlErrorCode =
   | 'SECRET_FILE_DETECTED'
   | 'REHEARSAL_ROW_COUNT_MISMATCH'
   | 'STAGING_BUILD_FAILED'
+  | 'RELEASE_SWAP_FAILED'
   | 'PREVIOUS_RELEASE_MISSING'
   | 'DEPLOY_METADATA_MISSING_OR_CORRUPT'
   | 'SCHEMA_INCOMPATIBLE_FOR_ROLLBACK'
@@ -126,11 +127,19 @@ export type ProdCtlErrorCode =
 
 export class ProdCtlError extends Error {
   readonly code: ProdCtlErrorCode;
+  readonly warnings?: readonly string[];
 
-  constructor(code: ProdCtlErrorCode, message: string) {
-    super(message);
+  constructor(
+    code: ProdCtlErrorCode,
+    message: string,
+    options?: { warnings?: readonly string[]; cause?: unknown },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = 'ProdCtlError';
     this.code = code;
+    if (options?.warnings && options.warnings.length > 0) {
+      this.warnings = [...options.warnings];
+    }
   }
 }
 
@@ -167,6 +176,7 @@ export interface LastDeployMetadata {
   deployedAt: string;
   rolledBackAt?: string;
   rollbackReason?: string;
+  warnings?: string[];
 }
 
 export interface SqliteSchemaSignature {
@@ -225,6 +235,10 @@ export interface ProdCtlDependencies {
   }) => Promise<void>;
   readSchemaSignature?: (dataDir: string) => SqliteSchemaSignature;
   probeReleaseResearchSchema?: (releaseDir: string) => ResearchSchemaSignature | null;
+  renameFn?: (oldPath: string, newPath: string) => void;
+  trashRmFn?: (targetPath: string, options: { recursive: boolean; force: boolean }) => void;
+  onWarn?: (message: string) => void;
+  writeLastDeployMetadata?: (filePath: string, payload: LastDeployMetadata) => void;
   healthcheckRetries?: number;
   healthcheckRetryDelayMs?: number;
 }
@@ -1147,7 +1161,7 @@ export function rehearseSnapshotWithRowCountCheck(params: {
   };
 }
 
-function inspectOfflineWorkspaceDbUnsettled(dataDir: string): {
+export function inspectOfflineWorkspaceDbUnsettled(dataDir: string): {
   unsettledOrderCount: number;
   unacknowledgedForeignCount: number;
 } {
@@ -1168,12 +1182,21 @@ function inspectOfflineWorkspaceDbUnsettled(dataDir: string): {
     if (tables.has('paper_orders')) {
       const rows = db.prepare('SELECT body FROM paper_orders').all() as Array<{ body?: unknown }>;
       for (const row of rows) {
-        if (typeof row.body !== 'string') continue;
+        if (typeof row.body !== 'string') {
+          unsettledOrderCount += 1;
+          continue;
+        }
         try {
-          const parsed = JSON.parse(row.body) as { status?: unknown };
+          const parsed: unknown = JSON.parse(row.body);
+          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+            unsettledOrderCount += 1;
+            continue;
+          }
+          const st = (parsed as { status?: unknown }).status;
           if (
-            typeof parsed.status === 'string' &&
-            NON_TERMINAL_ORDER_STATUSES.has(parsed.status)
+            typeof st !== 'string' ||
+            st.trim().length === 0 ||
+            NON_TERMINAL_ORDER_STATUSES.has(st)
           ) {
             unsettledOrderCount += 1;
           }
@@ -1192,7 +1215,7 @@ function inspectOfflineWorkspaceDbUnsettled(dataDir: string): {
       if (cols.has('status')) {
         const r = db
           .prepare(
-            "SELECT COUNT(*) AS cnt FROM foreign_orders WHERE status IS NULL OR status NOT IN ('acknowledged', 'expired_zero_fill')",
+            "SELECT COUNT(*) AS cnt FROM foreign_orders WHERE status IS NULL OR typeof(status) != 'text' OR status NOT IN ('acknowledged', 'expired_zero_fill')",
           )
           .get() as { cnt?: unknown };
         unacknowledgedForeignCount = Number(r?.cnt ?? 0);
@@ -1423,9 +1446,9 @@ async function verifyLiveServiceDeploySafe(params: {
 
   const ledgerOrders = (ledgerResp.body as { orders: unknown[] }).orders;
   const unsettled = ledgerOrders.filter((o) => {
-    if (typeof o !== 'object' || o === null) return true;
+    if (typeof o !== 'object' || o === null || Array.isArray(o)) return true;
     const st = (o as { status?: unknown }).status;
-    return typeof st !== 'string' || NON_TERMINAL_ORDER_STATUSES.has(st);
+    return typeof st !== 'string' || st.trim().length === 0 || NON_TERMINAL_ORDER_STATUSES.has(st);
   });
   if (unsettled.length > 0) {
     throw new ProdCtlError(
@@ -1935,6 +1958,12 @@ function readLastDeployMetadata(lastDeployPath: string): LastDeployMetadata | nu
     if (typeof obj.deployedAt !== 'string' || obj.deployedAt.trim().length === 0) return null;
     if (obj.rolledBackAt !== undefined && typeof obj.rolledBackAt !== 'string') return null;
     if (obj.rollbackReason !== undefined && typeof obj.rollbackReason !== 'string') return null;
+    if (
+      obj.warnings !== undefined &&
+      (!Array.isArray(obj.warnings) || !obj.warnings.every((w) => typeof w === 'string'))
+    ) {
+      return null;
+    }
     return obj as unknown as LastDeployMetadata;
   } catch {
     return null;
@@ -2045,6 +2074,16 @@ export function swapActiveAndPreviousDirectories(
       chmodSync(paths.activeDir, 0o700);
       chmodSync(paths.previousDir, 0o700);
     } catch (swapErr) {
+      if (step === 3) {
+        try {
+          if (existsSync(paths.previousDir) && !existsSync(swapTemp)) {
+            renameSync(paths.previousDir, swapTemp);
+            step = 2;
+          }
+        } catch {
+          /* best-effort compensating restore */
+        }
+      }
       if (step === 2) {
         try {
           if (existsSync(paths.activeDir) && !existsSync(paths.previousDir)) {
@@ -2085,7 +2124,7 @@ export function promoteStagingToActiveDirectory(params: {
   renameFn?: (oldPath: string, newPath: string) => void;
   rmFn?: (targetPath: string, options: { recursive: boolean; force: boolean }) => void;
   onWarn?: (message: string) => void;
-}): { trashCleanupWarning?: string } {
+}): { trashCleanupWarning?: string; trashPrevPath?: string } {
   const { paths, stagingDir } = params;
   const renameFn = params.renameFn ?? renameSync;
   const rmFn = params.rmFn ?? rmSync;
@@ -2165,7 +2204,27 @@ export function promoteStagingToActiveDirectory(params: {
       }
     }
   }
-  return trashCleanupWarning ? { trashCleanupWarning } : {};
+  return trashCleanupWarning
+    ? {
+        trashCleanupWarning,
+        ...(existsSync(trashPrev) ? { trashPrevPath: trashPrev } : {}),
+      }
+    : {};
+}
+
+function createProdCtlErrorWithWarnings(
+  code: ProdCtlErrorCode,
+  message: string,
+  trashCleanupWarning?: string,
+  cause?: unknown,
+): ProdCtlError {
+  if (!trashCleanupWarning) {
+    return new ProdCtlError(code, message, cause !== undefined ? { cause } : undefined);
+  }
+  return new ProdCtlError(code, `${message} [부차 경고: ${trashCleanupWarning}]`, {
+    warnings: [trashCleanupWarning],
+    ...(cause !== undefined ? { cause } : {}),
+  });
 }
 
 function toBaselineFromMetadata(meta: LastDeployMetadata): SqliteSchemaBaseline {
@@ -2224,6 +2283,7 @@ export async function runProdCtl(
   const readSchemaSignature = deps.readSchemaSignature ?? readSqliteSchemaSignature;
   const probeReleaseResearchSchema =
     deps.probeReleaseResearchSchema ?? probeReleaseInitialResearchSchema;
+  const writeLastDeployMetadata = deps.writeLastDeployMetadata ?? writeAtomicJson0600;
   const healthRetries = deps.healthcheckRetries ?? DEFAULT_HEALTHCHECK_RETRIES;
   const healthRetryDelayMs = deps.healthcheckRetryDelayMs ?? DEFAULT_HEALTHCHECK_RETRY_DELAY_MS;
 
@@ -2676,12 +2736,13 @@ export async function runProdCtl(
       const previousActiveSha = existsSync(paths.activeDir)
         ? readReleaseSha(paths.activeDir)
         : null;
+      const hadActiveBeforeStop = existsSync(paths.activeDir);
+      const hadPreviousBeforeStop = existsSync(paths.previousDir);
+      const stagingPathToPromote = stagingDir;
+      let promoteResult: { trashCleanupWarning?: string; trashPrevPath?: string } = {};
+      let promotedToActive = false;
 
       await systemctl.stop();
-
-      // 원자적 실디렉터리 교체: old previous -> trash, active -> previous, staging -> active (부분 실패 보상 복구)
-      const promoteResult = promoteStagingToActiveDirectory({ paths, stagingDir });
-      stagingDir = null;
 
       const deployMeta: LastDeployMetadata = {
         schemaVersion: 1,
@@ -2696,7 +2757,100 @@ export async function runProdCtl(
         preSchemaHash: preSchema.schemaHash,
         deployedAt: new Date(nowFn()).toISOString(),
       };
-      writeAtomicJson0600(paths.lastDeployPath, deployMeta);
+
+      try {
+        // 원자적 실디렉터리 교체: old previous -> trash, active -> previous, staging -> active (부분 실패 보상 복구)
+        promoteResult = promoteStagingToActiveDirectory({
+          paths,
+          stagingDir: stagingPathToPromote,
+          renameFn: deps.renameFn,
+          rmFn: deps.trashRmFn,
+          onWarn: deps.onWarn,
+        });
+        stagingDir = null;
+        promotedToActive = true;
+
+        if (promoteResult.trashCleanupWarning) {
+          deployMeta.warnings = [promoteResult.trashCleanupWarning];
+        }
+        writeLastDeployMetadata(paths.lastDeployPath, deployMeta);
+      } catch (swapOrMetaErr) {
+        if (promotedToActive) {
+          try {
+            if (existsSync(paths.activeDir) && !existsSync(stagingPathToPromote)) {
+              renameSync(paths.activeDir, stagingPathToPromote);
+              stagingDir = stagingPathToPromote;
+            }
+          } catch {
+            /* best-effort staging 복귀 */
+          }
+          if (hadActiveBeforeStop) {
+            try {
+              if (!existsSync(paths.activeDir) && existsSync(paths.previousDir)) {
+                renameSync(paths.previousDir, paths.activeDir);
+                chmodSync(paths.activeDir, 0o700);
+              }
+            } catch {
+              /* best-effort active 원상 복구 */
+            }
+          }
+          if (hadPreviousBeforeStop && promoteResult.trashPrevPath) {
+            try {
+              if (!existsSync(paths.previousDir) && existsSync(promoteResult.trashPrevPath)) {
+                renameSync(promoteResult.trashPrevPath, paths.previousDir);
+                chmodSync(paths.previousDir, 0o700);
+                promoteResult = { ...promoteResult, trashPrevPath: undefined };
+              }
+            } catch {
+              /* best-effort previous 원상 복구 */
+            }
+          }
+        }
+
+        const activeRestored = hadActiveBeforeStop
+          ? existsSync(paths.activeDir) &&
+            (!previousActiveSha || readReleaseSha(paths.activeDir) === previousActiveSha)
+          : !existsSync(paths.activeDir);
+        const restoreSummary = activeRestored
+          ? hadActiveBeforeStop
+            ? hadPreviousBeforeStop && !existsSync(paths.previousDir)
+              ? 'active 원상 복구 완료(구 previous는 교체 중 정리됨)'
+              : 'active 원상 복구 완료'
+            : '초기 미배치 상태 복구 완료'
+          : 'active 원상 복구 미확인';
+
+        let restartSummary: string;
+        if (options.offlineService === true) {
+          restartSummary = '재기동 생략(--offline-service 정지 상태 유지)';
+        } else if (!hadActiveBeforeStop || !activeRestored) {
+          restartSummary = '재기동 생략(기존 active 디렉터리 복구 미확인)';
+        } else {
+          try {
+            await systemctl.start();
+            restartSummary = '직전 active 릴리스 best-effort 재기동 1회 성공';
+          } catch (restartErr) {
+            const restartDetail = redactSensitive(
+              restartErr instanceof Error ? restartErr.message : String(restartErr),
+            );
+            restartSummary = `직전 active 릴리스 best-effort 재기동 1회 실패(${restartDetail})`;
+          }
+        }
+
+        const errCode: ProdCtlErrorCode =
+          swapOrMetaErr instanceof ProdCtlError ? swapOrMetaErr.code : 'RELEASE_SWAP_FAILED';
+        const rawErrMsg = redactSensitive(
+          swapOrMetaErr instanceof Error ? swapOrMetaErr.message : String(swapOrMetaErr),
+        );
+        throw createProdCtlErrorWithWarnings(
+          errCode,
+          `서비스 정지 후 릴리스 디렉터리 승격·last-deploy.json 기록 중 오류가 발생했습니다(${rawErrMsg}; 보상 복구=${restoreSummary}; 재기동=${restartSummary}). 수동 복구 점검: 'systemctl --user status ${PROD_SERVICE_UNIT}', 'journalctl --user -u ${PROD_SERVICE_UNIT} -n 100 --no-pager', 'npm run prod:ctl -- status'로 서비스·디렉터리 상태를 확인하고, 필요 시 'npm run prod:ctl -- deploy${options.offlineService ? ' --offline-service' : ''}' 또는 'npm run prod:ctl -- rollback --offline-service'로 복구하세요.`,
+          promoteResult.trashCleanupWarning,
+          swapOrMetaErr,
+        );
+      }
+
+      const trashWarning = promoteResult.trashCleanupWarning;
+      const stopVerifyManualHint = `수동 복구 점검: 'systemctl --user status ${PROD_SERVICE_UNIT}', 'journalctl --user -u ${PROD_SERVICE_UNIT} -n 100 --no-pager' 및 ${paths.compatPort}/${paths.primaryPort} 포트 리스너 종료를 먼저 확인한 뒤, DB 스키마 변경이 없으면 'npm run prod:ctl -- rollback --offline-service'(원장 복원이 필요하면 'npm run prod:ctl -- restore --snapshot ${backupSummary.snapshotName} --confirm-restore' 후 롤백)를 실행하세요.`;
 
       let health: { ok: true } | { ok: false; reason: string };
       try {
@@ -2730,9 +2884,10 @@ export async function runProdCtl(
           stoppedState = await systemctl.isActive();
         } catch (stateErr) {
           const detail = stateErr instanceof Error ? stateErr.message : String(stateErr);
-          throw new ProdCtlError(
+          throw createProdCtlErrorWithWarnings(
             'HEALTHCHECK_FAILED',
-            `배포 후 헬스체크 실패(${health.reason}) 후 ${PROD_SERVICE_UNIT} 정지 상태 조회에 실패해 스키마 판독·자동 롤백을 중단했습니다(${detail}${stopErrMessage ? `; stop 오류: ${stopErrMessage}` : ''}).`,
+            `배포 후 헬스체크 실패(${health.reason}) 후 ${PROD_SERVICE_UNIT} 정지 상태 조회에 실패해 스키마 판독·자동 롤백을 중단했습니다(${detail}${stopErrMessage ? `; stop 오류: ${stopErrMessage}` : ''}). ${stopVerifyManualHint}`,
+            trashWarning,
           );
         }
         let remainingListeners: LoopbackListenerEntry[];
@@ -2740,18 +2895,20 @@ export async function runProdCtl(
           remainingListeners = await inspectLoopbackListeners([paths.compatPort, paths.primaryPort]);
         } catch (listenerErr) {
           const detail = listenerErr instanceof Error ? listenerErr.message : String(listenerErr);
-          throw new ProdCtlError(
+          throw createProdCtlErrorWithWarnings(
             'HEALTHCHECK_FAILED',
-            `배포 후 헬스체크 실패(${health.reason}) 후 정지 상태 루프백 리스너 확인에 실패해 스키마 판독·자동 롤백을 중단했습니다(${detail}${stopErrMessage ? `; stop 오류: ${stopErrMessage}` : ''}).`,
+            `배포 후 헬스체크 실패(${health.reason}) 후 정지 상태 루프백 리스너 확인에 실패해 스키마 판독·자동 롤백을 중단했습니다(${detail}${stopErrMessage ? `; stop 오류: ${stopErrMessage}` : ''}). ${stopVerifyManualHint}`,
+            trashWarning,
           );
         }
         const confirmedStopped =
           (stoppedState === 'inactive' || stoppedState === 'failed') &&
           remainingListeners.length === 0;
         if (!confirmedStopped) {
-          throw new ProdCtlError(
+          throw createProdCtlErrorWithWarnings(
             'HEALTHCHECK_FAILED',
-            `배포 후 헬스체크 실패(${health.reason}) 후 ${PROD_SERVICE_UNIT} 정지 확인에 실패해(service=${stoppedState}, listeners=${remainingListeners.length}${stopErrMessage ? `, stop 오류: ${stopErrMessage}` : ''}) 스키마 판독 및 자동 롤백을 중단했습니다(Fail-Closed).`,
+            `배포 후 헬스체크 실패(${health.reason}) 후 ${PROD_SERVICE_UNIT} 정지 확인에 실패해(service=${stoppedState}, listeners=${remainingListeners.length}${stopErrMessage ? `, stop 오류: ${stopErrMessage}` : ''}) 스키마 판독 및 자동 롤백을 중단했습니다(Fail-Closed). ${stopVerifyManualHint}`,
+            trashWarning,
           );
         }
 
@@ -2764,15 +2921,16 @@ export async function runProdCtl(
         });
 
         if (!schemaUnchanged) {
-          throw new ProdCtlError(
+          throw createProdCtlErrorWithWarnings(
             'HEALTHCHECK_FAILED_SCHEMA_CHANGED_MANUAL_RESTORE_REQUIRED',
             `배포 후 헬스체크 실패(${health.reason}) 및 DB 스키마 변경(workspace user_version ${preSchema.workspaceUserVersion}->${postFailSchema.workspaceUserVersion}, schema_version ${String(preSchema.workspaceSchemaVersion)}->${String(postFailSchema.workspaceSchemaVersion)}, research user_version ${String(preSchema.researchUserVersion)}->${String(postFailSchema.researchUserVersion)})이 감지되어 자동 코드 롤백을 중단했습니다. 수동 복구: npm run prod:ctl -- restore --snapshot ${backupSummary.snapshotName} --confirm-restore`,
+            trashWarning,
           );
         }
 
         if (hasPreviousRelease) {
           swapActiveAndPreviousDirectories(paths);
-          writeAtomicJson0600(paths.lastDeployPath, {
+          writeLastDeployMetadata(paths.lastDeployPath, {
             ...deployMeta,
             activeSha: previousActiveSha ?? 'rolled-back',
             previousSha: gitTarget.targetSha,
@@ -2806,20 +2964,23 @@ export async function runProdCtl(
             } catch (stopErr) {
               stopDetail = ` (정지 중 추가 오류: ${stopErr instanceof Error ? stopErr.message : String(stopErr)})`;
             }
-            throw new ProdCtlError(
+            throw createProdCtlErrorWithWarnings(
               'AUTO_ROLLBACK_HEALTHCHECK_FAILED',
-              `신규 릴리스 헬스체크 실패(${health.reason}) 후 직전 릴리스 자동 코드 롤백마저 헬스체크에 실패(${rollbackHealth.reason})하여 서비스를 안전 정지했습니다${stopDetail}. 수동 복구: systemctl --user status ${PROD_SERVICE_UNIT} 및 journalctl --user -u ${PROD_SERVICE_UNIT}를 점검하거나, 원장 복원이 필요하면 'npm run prod:ctl -- restore --snapshot ${backupSummary.snapshotName} --confirm-restore'를 실행하세요.`,
+              `신규 릴리스 헬스체크 실패(${health.reason}) 후 직전 릴리스 자동 코드 롤백마저 헬스체크에 실패(${rollbackHealth.reason})하여 서비스를 안전 정지했습니다${stopDetail}. 수동 복구: 'systemctl --user status ${PROD_SERVICE_UNIT}', 'journalctl --user -u ${PROD_SERVICE_UNIT} -n 100 --no-pager'를 점검하거나(현재 active/previous가 이미 자동 롤백으로 교체된 상태이므로 수동 rollback 재실행 주의), 원장 복원이 필요하면 'npm run prod:ctl -- restore --snapshot ${backupSummary.snapshotName} --confirm-restore'를 실행하세요.`,
+              trashWarning,
             );
           }
-          throw new ProdCtlError(
+          throw createProdCtlErrorWithWarnings(
             'HEALTHCHECK_FAILED_AUTO_ROLLED_BACK',
             `신규 릴리스 헬스체크 실패(${health.reason})로 라이브 SQLite 원장은 유지한 채 직전 릴리스로 자동 코드 롤백했습니다.`,
+            trashWarning,
           );
         }
 
-        throw new ProdCtlError(
+        throw createProdCtlErrorWithWarnings(
           'HEALTHCHECK_FAILED',
-          `배포 후 헬스체크 실패(${health.reason}) 및 롤백 가능한 previous 릴리스가 없습니다.`,
+          `배포 후 헬스체크 실패(${health.reason}) 및 롤백 가능한 previous 릴리스가 없습니다. 수동 복구 점검: 'systemctl --user status ${PROD_SERVICE_UNIT}', 'journalctl --user -u ${PROD_SERVICE_UNIT} -n 100 --no-pager'를 확인하고, 필요 시 'npm run prod:ctl -- restore --snapshot ${backupSummary.snapshotName} --confirm-restore'를 검토하세요.`,
+          trashWarning,
         );
       }
 
@@ -2831,9 +2992,7 @@ export async function runProdCtl(
         preDeployBackupSnapshot: backupSummary.snapshotName,
         rehearsalTempCleaned: rehearsal.rehearsalTempCleaned,
         healthOk: true,
-        ...(promoteResult.trashCleanupWarning
-          ? { warnings: [promoteResult.trashCleanupWarning] }
-          : {}),
+        ...(trashWarning ? { warnings: [trashWarning] } : {}),
       };
     } finally {
       if (stagingDir && existsSync(stagingDir)) {
@@ -2953,17 +3112,71 @@ export async function runProdCtl(
 
       const beforeActiveSha = existsSync(paths.activeDir) ? readReleaseSha(paths.activeDir) : null;
       const targetPrevSha = readReleaseSha(paths.previousDir);
+      const hadActiveBeforeStop = existsSync(paths.activeDir);
+      let swappedDirectories = false;
 
       await systemctl.stop();
-      swapActiveAndPreviousDirectories(paths);
+      try {
+        swapActiveAndPreviousDirectories(paths, deps.renameFn);
+        swappedDirectories = true;
 
-      writeAtomicJson0600(paths.lastDeployPath, {
-        ...lockedLastDeploy,
-        activeSha: targetPrevSha ?? lockedLastDeploy.previousSha ?? 'previous',
-        previousSha: beforeActiveSha,
-        rolledBackAt: new Date(nowFn()).toISOString(),
-        rollbackReason: 'manual_rollback',
-      });
+        writeLastDeployMetadata(paths.lastDeployPath, {
+          ...lockedLastDeploy,
+          activeSha: targetPrevSha ?? lockedLastDeploy.previousSha ?? 'previous',
+          previousSha: beforeActiveSha,
+          rolledBackAt: new Date(nowFn()).toISOString(),
+          rollbackReason: 'manual_rollback',
+        });
+      } catch (swapOrMetaErr) {
+        if (swappedDirectories) {
+          try {
+            if (hadActiveBeforeStop) {
+              swapActiveAndPreviousDirectories(paths);
+            } else if (existsSync(paths.activeDir) && !existsSync(paths.previousDir)) {
+              renameSync(paths.activeDir, paths.previousDir);
+              chmodSync(paths.previousDir, 0o700);
+            }
+          } catch {
+            /* best-effort 디렉터리 원상 복구 */
+          }
+        }
+
+        const activeRestored = hadActiveBeforeStop
+          ? existsSync(paths.activeDir) &&
+            (!beforeActiveSha || readReleaseSha(paths.activeDir) === beforeActiveSha)
+          : !existsSync(paths.activeDir) && existsSync(paths.previousDir);
+        const restoreSummary = activeRestored
+          ? 'active/previous 원상 복구 완료'
+          : '디렉터리 원상 복구 미확인';
+
+        let restartSummary: string;
+        if (options.offlineService === true) {
+          restartSummary = '재기동 생략(--offline-service 정지 상태 유지)';
+        } else if (!hadActiveBeforeStop || !activeRestored) {
+          restartSummary = '재기동 생략(기존 active 디렉터리 복구 미확인)';
+        } else {
+          try {
+            await systemctl.start();
+            restartSummary = '기존 active 릴리스 best-effort 재기동 1회 성공';
+          } catch (restartErr) {
+            const restartDetail = redactSensitive(
+              restartErr instanceof Error ? restartErr.message : String(restartErr),
+            );
+            restartSummary = `기존 active 릴리스 best-effort 재기동 1회 실패(${restartDetail})`;
+          }
+        }
+
+        const errCode: ProdCtlErrorCode =
+          swapOrMetaErr instanceof ProdCtlError ? swapOrMetaErr.code : 'RELEASE_SWAP_FAILED';
+        const rawErrMsg = redactSensitive(
+          swapOrMetaErr instanceof Error ? swapOrMetaErr.message : String(swapOrMetaErr),
+        );
+        throw new ProdCtlError(
+          errCode,
+          `서비스 정지 후 롤백 디렉터리 교체·last-deploy.json 기록 중 오류가 발생했습니다(${rawErrMsg}; 보상 복구=${restoreSummary}; 재기동=${restartSummary}). 수동 복구 점검: 'systemctl --user status ${PROD_SERVICE_UNIT}', 'journalctl --user -u ${PROD_SERVICE_UNIT} -n 100 --no-pager', 'npm run prod:ctl -- status'로 서비스·디렉터리 상태를 확인하고, 필요 시 'npm run prod:ctl -- rollback${options.offlineService ? ' --offline-service' : ''}'로 재시도하세요.`,
+          { cause: swapOrMetaErr },
+        );
+      }
 
       let health: { ok: true } | { ok: false; reason: string };
       try {
@@ -2983,12 +3196,16 @@ export async function runProdCtl(
         };
       }
       if (!health.ok) {
+        let stopDetail = '';
         try {
           await systemctl.stop();
-        } catch {
-          /* 비정상 기동 프로세스 안전 정지 시 부차 오류 격리 */
+        } catch (stopErr) {
+          stopDetail = ` (정지 중 추가 오류: ${stopErr instanceof Error ? stopErr.message : String(stopErr)})`;
         }
-        throw new ProdCtlError('HEALTHCHECK_FAILED', `롤백 후 헬스체크 실패: ${health.reason}`);
+        throw new ProdCtlError(
+          'HEALTHCHECK_FAILED',
+          `롤백 후 헬스체크 실패(${health.reason})로 서비스를 안전 정지했습니다${stopDetail}. 수동 복구 점검: 'systemctl --user status ${PROD_SERVICE_UNIT}', 'journalctl --user -u ${PROD_SERVICE_UNIT} -n 100 --no-pager', 'npm run prod:ctl -- status'로 기동 실패 원인을 확인하고(현재 active/previous가 이미 교체된 상태임에 유의), 원장 복원이 필요하면 'npm run prod:ctl -- restore --snapshot ${lockedLastDeploy.preDeployBackupSnapshot} --confirm-restore'를 검토하세요.`,
+        );
       }
 
       return {
@@ -3254,7 +3471,22 @@ if (isDirectEntry) {
       const msg = redactSensitive(
         err instanceof Error ? err.message : 'prod-ctl 실행 중 오류가 발생했습니다.',
       );
-      console.error(JSON.stringify({ ok: false, code, error: msg }, null, 2));
+      const warnings =
+        err instanceof ProdCtlError && err.warnings && err.warnings.length > 0
+          ? err.warnings.map((w) => redactSensitive(w))
+          : undefined;
+      console.error(
+        JSON.stringify(
+          {
+            ok: false,
+            code,
+            error: msg,
+            ...(warnings ? { warnings } : {}),
+          },
+          null,
+          2,
+        ),
+      );
       process.exitCode = 1;
       process.exit(1);
     }

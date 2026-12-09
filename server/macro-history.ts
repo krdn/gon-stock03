@@ -2,6 +2,7 @@ import { seoulDay } from './morning.ts';
 import { addDays, marketDate } from '../shared/market-data.ts';
 import {
   MACRO_SERIES_META,
+  MIN_MACRO_SERIES_FROM_YMD,
   MacroQueryValidationError,
   macroSeriesIdSchema,
   parseMacroSeriesSearchParams,
@@ -29,7 +30,7 @@ export const DEFAULT_MACRO_BUCKET_LOOKBACK_DAYS = 3665;
  * FRED 4종 전 역사 시계열 최대 크기가 약 275KiB(`<< 512KiB`)이므로 단일 고정 시작일로 정규화해
  * 과거 `from` 변조 스탬피드(동시·순차 구간 이동)에서도 시리즈당 업스트림 호출을 정확히 1회로 제한한다.
  */
-export const EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD = '19000101';
+export const EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD = MIN_MACRO_SERIES_FROM_YMD;
 /** 전체 인메모리 버킷 캐시 최대 엔트리 상한 (`4시리즈 × {default, extended} = 8`). */
 export const MAX_MACRO_CACHE_ENTRIES = 8;
 
@@ -71,11 +72,50 @@ function ymdToIso(ymd: string): string {
 }
 
 /**
+ * 버킷 시작일·요구 시작일을 최소 하한(`19000101`) 이상으로 클램프한다.
+ * 어떤 내부 경로에서도 `19000101` 이전 날짜로 `single-flight` 및 시리즈 캐시를 우회하지 못하게 보장한다.
+ */
+export function clampMacroBucketFromYmd(ymd: string): string {
+  return ymd < EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD ? EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD : ymd;
+}
+
+/** 내부 버킷 선택 및 하한 클램프 계산 결과. */
+export interface ResolvedMacroBucketPlan {
+  bucketKind: 'default' | 'extended';
+  desiredBucketFromYmd: string;
+  effectiveRequiredFromYmd: string;
+}
+
+/**
+ * 요청 시작일과 서버 기준 오늘 일자로부터 버킷 종류, 조회 시작일, 캐시·`single-flight` 비교용 시작일을 계산한다.
+ * 모든 시작일은 `max(date, '19000101')` 하한으로 클램프한다.
+ */
+export function resolveMacroBucketPlan(
+  fromYmd: string,
+  todayYmd: string,
+): ResolvedMacroBucketPlan {
+  const defaultBucketFromYmd = clampMacroBucketFromYmd(
+    addDays(todayYmd, -DEFAULT_MACRO_BUCKET_LOOKBACK_DAYS),
+  );
+  const effectiveRequiredFromYmd = clampMacroBucketFromYmd(fromYmd);
+  const bucketKind: 'default' | 'extended' =
+    effectiveRequiredFromYmd >= defaultBucketFromYmd ? 'default' : 'extended';
+  const desiredBucketFromYmd = clampMacroBucketFromYmd(
+    bucketKind === 'default' ? defaultBucketFromYmd : EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD,
+  );
+  return {
+    bucketKind,
+    desiredBucketFromYmd,
+    effectiveRequiredFromYmd,
+  };
+}
+
+/**
  * 화이트리스트 검증된 시리즈 ID와 버킷 시작일(`YYYYMMDD`)만으로 고정 FRED CSV URL을 생성한다.
  */
 export function buildFixedFredCsvUrl(seriesId: MacroSeriesId, bucketFromYmd: string): string {
   const safeId = macroSeriesIdSchema.parse(seriesId);
-  const safeFrom = marketDate.parse(bucketFromYmd);
+  const safeFrom = clampMacroBucketFromYmd(marketDate.parse(bucketFromYmd));
   return `${FRED_FIXED_ORIGIN}${FRED_FIXED_CSV_PATH}?id=${safeId}&cosd=${ymdToIso(safeFrom)}`;
 }
 
@@ -273,6 +313,14 @@ export class MacroHistoryService {
     const nowMs = this.now();
     const todayYmd = seoulDay(nowMs).replaceAll('-', '');
     const maxAllowedYmd = addDays(todayYmd, 1);
+    if (
+      input.from < MIN_MACRO_SERIES_FROM_YMD ||
+      input.to < MIN_MACRO_SERIES_FROM_YMD
+    ) {
+      throw new MacroQueryValidationError(
+        `조회 시작일(from)과 종료일(to)은 ${MIN_MACRO_SERIES_FROM_YMD} 이후여야 합니다.`,
+      );
+    }
     if (input.to > maxAllowedYmd) {
       throw new MacroQueryValidationError(
         '조회 종료일(to)은 서버 기준 오늘 + 1일을 초과할 수 없습니다.',
@@ -332,17 +380,16 @@ export class MacroHistoryService {
       };
     }
 
-    const defaultBucketFromYmd = addDays(todayYmd, -DEFAULT_MACRO_BUCKET_LOOKBACK_DAYS);
-    const bucketKind: 'default' | 'extended' =
-      fromYmd >= defaultBucketFromYmd ? 'default' : 'extended';
+    const { bucketKind, desiredBucketFromYmd, effectiveRequiredFromYmd } = resolveMacroBucketPlan(
+      fromYmd,
+      todayYmd,
+    );
     const bucketKey = `${seriesId}:${bucketKind}`;
-    const desiredBucketFromYmd =
-      bucketKind === 'default' ? defaultBucketFromYmd : EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD;
 
     // 1) 유효한 인메모리 버킷 캐시 히트 검사
     const existing = this.cache.get(bucketKey);
     if (existing) {
-      if (nowMs < existing.expiresAtMs && existing.bucketFromYmd <= fromYmd) {
+      if (nowMs < existing.expiresAtMs && existing.bucketFromYmd <= effectiveRequiredFromYmd) {
         return {
           id: seriesId,
           name: meta.name,
@@ -364,7 +411,7 @@ export class MacroHistoryService {
         bucketKind,
         bucketKey,
         desiredBucketFromYmd,
-        fromYmd,
+        effectiveRequiredFromYmd,
         maxAllowedYmd,
       );
       return {
@@ -399,15 +446,22 @@ export class MacroHistoryService {
     requiredFromYmd: string,
     maxAllowedYmd: string,
   ): Promise<{ bucket: CachedMacroBucket; fromCache: boolean }> {
+    const clampedDesiredFromYmd = clampMacroBucketFromYmd(desiredBucketFromYmd);
+    const clampedRequiredFromYmd = clampMacroBucketFromYmd(requiredFromYmd);
+
     for (;;) {
       const cached = this.cache.get(bucketKey);
-      if (cached && this.now() < cached.expiresAtMs && cached.bucketFromYmd <= requiredFromYmd) {
+      if (
+        cached &&
+        this.now() < cached.expiresAtMs &&
+        cached.bucketFromYmd <= clampedRequiredFromYmd
+      ) {
         return { bucket: cached, fromCache: true };
       }
 
       const running = this.inFlight.get(bucketKey);
       if (running) {
-        if (running.bucketFromYmd <= requiredFromYmd) {
+        if (running.bucketFromYmd <= clampedRequiredFromYmd) {
           const joined = await running.promise;
           return { bucket: joined, fromCache: false };
         }
@@ -419,7 +473,7 @@ export class MacroHistoryService {
       const promise = this.fetchBucketFromUpstream(
         seriesId,
         bucketKind,
-        desiredBucketFromYmd,
+        clampedDesiredFromYmd,
         maxAllowedYmd,
       ).then(entry => {
         // 오직 정상 검증·파싱 완료(유효 행 >= 1)된 응답만 15분 캐시에 저장
@@ -427,7 +481,7 @@ export class MacroHistoryService {
         return entry;
       });
 
-      const job: InFlightBucketJob = { bucketFromYmd: desiredBucketFromYmd, promise };
+      const job: InFlightBucketJob = { bucketFromYmd: clampedDesiredFromYmd, promise };
       this.inFlight.set(bucketKey, job);
       try {
         const fetched = await promise;

@@ -673,14 +673,53 @@ test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/backtest/williams');
 
-  // 1) 상단 리서치 실험 모드 탭 키보드 전환 및 aria-controls / tabpanel 연결 검증
+  // 1) 상단 리서치 실험 모드 탭 키보드 전환 및 양쪽 탭 aria-controls / tabpanel DOM 정합성 검증
   const modeTablist = page.getByRole('tablist', { name: '리서치 실험 모드 선택' });
   const basicTab = modeTablist.getByRole('tab', { name: /① 기본 무조건 돌파 분석/ });
   const exAnteTab = modeTablist.getByRole('tab', { name: /② 장전 사전정보 조건부 알파 실험실/ });
+  const assertAllModeTabAriaControlsValid = async (expectedActiveId: 'basic' | 'exante') => {
+    const controlsCheck = await modeTablist.evaluate(tablistEl => {
+      const tabEls = Array.from(tablistEl.querySelectorAll<HTMLElement>('[role="tab"]'));
+      return tabEls.map(tabEl => {
+        const controlsId = tabEl.getAttribute('aria-controls');
+        const target = controlsId ? document.getElementById(controlsId) : null;
+        return {
+          tabId: tabEl.id,
+          selected: tabEl.getAttribute('aria-selected'),
+          controlsId,
+          targetExists: target !== null,
+          targetRole: target?.getAttribute('role') ?? null,
+          targetLabelledBy: target?.getAttribute('aria-labelledby') ?? null,
+          targetHidden: target?.hidden ?? null,
+          targetDisplay: target ? window.getComputedStyle(target).display : null,
+        };
+      });
+    });
+
+    expect(controlsCheck).toHaveLength(2);
+    for (const item of controlsCheck) {
+      expect(item.controlsId).toBeTruthy();
+      expect(item.targetExists).toBe(true);
+      expect(item.targetRole).toBe('tabpanel');
+      expect(item.targetLabelledBy).toBe(item.tabId);
+      const isExpectedActive = item.tabId === `wr-mode-tab-${expectedActiveId}`;
+      expect(item.selected).toBe(isExpectedActive ? 'true' : 'false');
+      expect(item.targetHidden).toBe(!isExpectedActive);
+      if (isExpectedActive) {
+        expect(item.targetDisplay).not.toBe('none');
+      } else {
+        expect(item.targetDisplay).toBe('none');
+      }
+    }
+  };
+
   await expect(basicTab).toHaveAttribute('aria-selected', 'true');
   await expect(basicTab).toHaveAttribute('aria-controls', 'wr-mode-tabpanel-basic');
   await expect(exAnteTab).toHaveAttribute('aria-controls', 'wr-mode-tabpanel-exante');
   await expect(page.locator('#wr-mode-tabpanel-basic')).toHaveAttribute('role', 'tabpanel');
+  await expect(page.locator('#wr-mode-tabpanel-exante')).toHaveAttribute('role', 'tabpanel');
+  await expect(page.locator('#wr-mode-tabpanel-exante')).toBeHidden();
+  await assertAllModeTabAriaControlsValid('basic');
 
   await basicTab.focus();
   await page.keyboard.press('ArrowRight');
@@ -690,6 +729,8 @@ test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+
     'aria-labelledby',
     'wr-mode-tab-exante',
   );
+  await expect(page.locator('#wr-mode-tabpanel-basic')).toBeHidden();
+  await assertAllModeTabAriaControlsValid('exante');
 
   // 2) 원클릭 묶음 수집 실행 -> 069500, 122630, 261240 순차 수집 + FRED 매크로 브리지 조회
   const bundleBtn = page.getByRole('button', {
@@ -777,6 +818,7 @@ test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+
   ).toBe(true);
 
   await basicTab.click();
+  await assertAllModeTabAriaControlsValid('basic');
   await expect(page.getByRole('status', { name: '수익성 종합 판정' })).toBeVisible();
   await expect(
     page.getByRole('table', { name: 'K 곱하기 추세 이평 30개 조합 민감도 히트맵' }),

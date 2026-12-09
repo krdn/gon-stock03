@@ -1232,7 +1232,7 @@ test('#360-20 (R3-M3·R3-M4): 비래핑/절단 경계 2·3개 백슬래시, 이�
   const outCrLfOpaque = redactSensitive(jsonCrLfOpaque, [], {});
   assert.equal((JSON.parse(outCrLfOpaque) as { detail: string }).detail, 'Authorization=[REDACTED]\r\nX-Next: ok');
 
-  // R3-M4: PLAIN_KV_REGEX JSON.stringify 5종(미닫힘 인용·내부 따옴표·빈 헤더·\n 다음 줄·말미 \\"})
+  // R3-M4: replacePlainSensitiveKvLinear JSON.stringify 5종(미닫힘 인용·내부 따옴표·빈 헤더·\n 다음 줄·말미 \\"})
   const plainKvCases: Array<{
     name: string;
     obj: Record<string, string>;
@@ -3491,7 +3491,7 @@ test('#371-8 (R4 Major 1): L1 내부 컨테이너 문맥의 L2 진입 대칭 검
   assert.equal(outTruncL2.includes(SYNTH_BEARER_JWT), false);
 });
 
-test('#371-9 (R4 Minor 1): = 직후 직렬화 JSON 판정(isSerializedJsonAfterEquals) 닫힘·경계 보강 및 평문 혼합 Fail-Open 차단 검증', () => {
+test('#371-9 (R4 Minor 1): 인라인 직렬화 JSON 판정(isInlineSerializedJsonStringAt) 닫힘·경계 보강 및 평문 혼합 Fail-Open 차단 검증', () => {
   const S = 'SAMPLE';
   // 1) 감사 보고서 재현(a="[] ...", a="{} ...", a="[{ ...") 및 변형 -> 모두 depth=0 판정 및 시크릿 완전 마스킹
   const plainAfterEqualsCases: Array<{
@@ -3614,7 +3614,7 @@ test('#371-9 (R4 Minor 1): = 직후 직렬화 JSON 판정(isSerializedJsonAfterE
       raw: `nested=${JSON.stringify(JSON.stringify([{ msg: `Bearer\t${SYNTH_BEARER_JWT}` }]))}; ok=1`,
       anchor: 'Bearer',
       expectedDepth: 2,
-      forbidden: [SYNTH_BEARER_JWT],
+      forbidden: [S, SYNTH_BEARER_JWT],
       preserved: ['ok=1'],
     },
     {
@@ -3668,4 +3668,946 @@ test('#371-9 (R4 Minor 1): = 직후 직렬화 JSON 판정(isSerializedJsonAfterE
   const truncEqSlice = truncEqRaw.slice(0, 256);
   assert.equal(new JsonDepthCursor(truncEqSlice).depthAt(truncEqSlice.indexOf('Bearer')), 2);
   assert.equal(redactSensitive(truncEqRaw, [], {}, 256).includes(SYNTH_BEARER_JWT), false);
+});
+
+test('#404-1: 이중·다중 직렬화 msg 내 appsecret=\\"...\\"·\\\\\\"...\\\\\\"·작은따옴표·비인용 k=v·쿼리스트링 Fail-Closed 마스킹 및 연쇄 JSON.parse 무결성 검증', () => {
+  const SEC1 = 'SYNTH_APPSECRET_D2_01';
+  const KEY1 = 'SYNTH_APPKEY_D2_01';
+  const SEC2 = 'SYNTH_APPSECRET_D3_02';
+  const KEY2 = 'SYNTH_APPKEY_D3_02';
+  const SEC_L4 = 'SYNTH_APPSECRET_D4_04';
+
+  const serializedCases: Array<{
+    name: string;
+    raw: string;
+    parseDepth: number;
+    forbidden: string[];
+    verifyParsed?: (unwrapped: unknown, outerParsed: unknown) => void;
+  }> = [
+    {
+      name: '단일 직렬화 msg 내 appsecret=\\"...\\" appkey=\\"...\\"',
+      raw: JSON.stringify({
+        msg: `error: appsecret="${SEC1}" appkey="${KEY1}" status=401`,
+        code: 'E_AUTH',
+      }),
+      parseDepth: 1,
+      forbidden: [SEC1, KEY1],
+      verifyParsed: (u) => {
+        const obj = u as { msg: string; code: string };
+        assert.equal(obj.code, 'E_AUTH');
+        assert.ok(obj.msg.includes('status=401'));
+      },
+    },
+    {
+      name: '이중 직렬화 msg 내 detail 속 appsecret=\\\\\\"...\\\\\\" 및 appkey=\\\\\\"...\\\\\\"',
+      raw: JSON.stringify({
+        msg: JSON.stringify({
+          detail: `upstream error: appsecret="${SEC1}" appkey="${KEY1}" retry=false`,
+          status: 403,
+        }),
+        level: 'error',
+      }),
+      parseDepth: 2,
+      forbidden: [SEC1, KEY1],
+      verifyParsed: (inner, outer) => {
+        assert.equal((outer as { level: string }).level, 'error');
+        const innerObj = inner as { detail: string; status: number };
+        assert.equal(innerObj.status, 403);
+        assert.ok(innerObj.detail.includes('retry=false'));
+      },
+    },
+    {
+      name: '이중 직렬화 루트 문자열 내 appsecret=\\\\\\"...\\\\\\" 및 내부 이스케이프 따옴표(\\\\\\\\\\\\\\")',
+      raw: JSON.stringify(
+        JSON.stringify(`error: appsecret="my\\"${SEC1}\\"tail" appkey="${KEY1}" ok=1`),
+      ),
+      parseDepth: 2,
+      forbidden: [SEC1, KEY1, 'my\\"', 'tail'],
+      verifyParsed: (inner) => {
+        assert.ok(String(inner).includes('ok=1'));
+      },
+    },
+    {
+      name: '단일·이중 직렬화 내 구두점(, / : / } / ])으로 시작하는 인용 시크릿 Fail-Closed 마스킹',
+      raw: JSON.stringify({
+        msg: JSON.stringify({
+          d1: `appsecret=",${SEC1}"`,
+          d2: `appkey=":${KEY1}"`,
+          d3: `secret="}${SEC2}"`,
+          d4: `password="]${KEY2}"`,
+        }),
+      }),
+      parseDepth: 2,
+      forbidden: [SEC1, KEY1, SEC2, KEY2],
+    },
+    {
+      name: '이중 직렬화 내 \\\\n·\\\\t 경계 뒤 인용/비인용 appsecret 및 말미 비인용 k=v 닫는 \\" 보존',
+      raw: JSON.stringify({
+        msg: JSON.stringify({
+          detail: `line1\nappsecret\t=\t"${SEC1}"\nappkey=${KEY1}`,
+          trailingUnquoted: `prefix appsecret=${SEC2}`,
+          other: 'keep_me',
+        }),
+      }),
+      parseDepth: 2,
+      forbidden: [SEC1, KEY1, SEC2],
+      verifyParsed: (inner) => {
+        const obj = inner as { detail: string; trailingUnquoted: string; other: string };
+        assert.equal(obj.other, 'keep_me');
+        assert.ok(obj.detail.includes('line1\n'));
+        assert.equal(obj.trailingUnquoted, 'prefix appsecret=[REDACTED]');
+      },
+    },
+    {
+      name: '이중 직렬화 내 작은따옴표·이스케이프 아포스트로피(\\\\\\\')·미닫힘 큰/작은따옴표 + 형제 필드 보존',
+      raw: JSON.stringify({
+        msg: JSON.stringify({
+          sqClosed: `appsecret='a\\'${SEC1}' status=401`,
+          sqInspect: `{ 'appsecret': 'b\\'${KEY1}' }`,
+          dqUnclosed: `error: appsecret="${SEC2}`,
+          sqUnclosed: `error: appkey='${KEY2}`,
+          sibling: 'keep_sibling',
+        }),
+      }),
+      parseDepth: 2,
+      forbidden: [SEC1, KEY1, SEC2, KEY2],
+      verifyParsed: (inner) => {
+        const obj = inner as Record<string, string>;
+        assert.equal(obj.sibling, 'keep_sibling');
+        assert.ok(obj.sqClosed!.includes('status=401'));
+      },
+    },
+    {
+      name: '접두 문구("원문 응답: {...}")가 포함된 msg 내 인라인 이중 직렬화 JSON 마스킹',
+      raw: JSON.stringify({
+        msg: `원문 응답: ${JSON.stringify({
+          detail: `appsecret="${SEC1}" Authorization: Bearer 'a\\'${KEY1}'`,
+          cano: 50123456,
+        })}`,
+        ok: false,
+      }),
+      parseDepth: 1,
+      forbidden: [SEC1, KEY1, '50123456'],
+      verifyParsed: (outer) => {
+        const obj = outer as { msg: string; ok: boolean };
+        assert.equal(obj.ok, false);
+        const innerJson = obj.msg.slice('원문 응답: '.length);
+        const innerParsed = JSON.parse(innerJson) as { detail: string; cano: string };
+        assert.equal(innerParsed.cano, '[REDACTED]');
+      },
+    },
+    {
+      name: '삼중 직렬화(depth=3) msg 내 JSON 키·숫자 원시값·인라인 appsecret=\\\\\\\\\\\\\\"...\\\\\\\\\\\\\\"·비인용 k=v 마스킹',
+      raw: JSON.stringify({
+        outer: JSON.stringify({
+          msg: JSON.stringify({
+            appsecret: SEC1,
+            cano: 50998877,
+            detail: `line1\nappsecret\t=\t"${SEC2}" appkey=${KEY2}`,
+            keep: 'safe_val',
+          }),
+        }),
+      }),
+      parseDepth: 3,
+      forbidden: [SEC1, SEC2, KEY2, '50998877'],
+      verifyParsed: (inner3) => {
+        const obj = inner3 as { appsecret: string; cano: string; detail: string; keep: string };
+        assert.equal(obj.appsecret, '[REDACTED]');
+        assert.equal(obj.cano, '[REDACTED]');
+        assert.equal(obj.keep, 'safe_val');
+      },
+    },
+    {
+      name: '사중 직렬화(depth=4) 루트 체인 내 appsecret 인용·JSON 키 마스킹',
+      raw: JSON.stringify(
+        JSON.stringify(
+          JSON.stringify(
+            JSON.stringify({
+              appsecret: SEC1,
+              detail: `appsecret="${SEC_L4}"`,
+              ok: 1,
+            }),
+          ),
+        ),
+      ),
+      parseDepth: 4,
+      forbidden: [SEC1, SEC_L4],
+      verifyParsed: (inner4) => {
+        const obj = inner4 as { appsecret: string; detail: string; ok: number };
+        assert.equal(obj.appsecret, '[REDACTED]');
+        assert.equal(obj.ok, 1);
+      },
+    },
+    {
+      name: '이중 직렬화 msg 내 절대/상대 URL 쿼리스트링(인용 포함)·웹훅 마스킹 및 JSON.parse 무결성',
+      raw: JSON.stringify({
+        msg: JSON.stringify({
+          url1: `https://openapi.example.test/uapi/domestic-stock/v1/order?appsecret=${SEC1}&appkey=${KEY1}`,
+          url2: `https://openapi.example.test/oauth2/token?a=1&appsecret="${SEC2}"&b=2`,
+          relPath: `/api/check?appkey=${KEY2}&mode=paper`,
+          multilineUrl: `GET https://openapi.example.test/uapi/quote?appsecret=${SEC1}\nnext_line=preserved`,
+          webhook: `https://hooks.slack.com/services/T999/B999/${SEC_L4}`,
+          status: 502,
+        }),
+      }),
+      parseDepth: 2,
+      forbidden: [SEC1, KEY1, SEC2, KEY2, SEC_L4, 'T999', 'B999'],
+      verifyParsed: (inner) => {
+        const obj = inner as Record<string, unknown>;
+        assert.equal(obj.status, 502);
+        assert.equal(obj.url1, 'https://openapi.example.test/uapi/domestic-stock/v1/order');
+        assert.equal(obj.url2, 'https://openapi.example.test/oauth2/token');
+        assert.equal(obj.relPath, '/api/check');
+        assert.ok(String(obj.multilineUrl).includes('\nnext_line=preserved'));
+        assert.equal(obj.webhook, 'https://hooks.slack.com/services/[REDACTED]');
+      },
+    },
+    {
+      name: '단일·이중·삼중 직렬화 내 빈 값(appsecret=)이 바깥 JSON 닫는 따옴표 및 후속 k="v" 시크릿/메타데이터를 침범하지 않음',
+      raw: JSON.stringify({
+        d1Empty: 'error: appsecret=',
+        d1EmptyBeforeQuoted: `appsecret= appkey="${KEY1}" status=401`,
+        d2Wrap: JSON.stringify({
+          detail: 'error: appsecret=',
+          emptyBeforeSingle: `appsecret= appkey='${KEY2}' status=401`,
+          emptyBeforeMeta: 'appsecret= status=401',
+          next: 'keep_d2',
+        }),
+        d3Wrap: JSON.stringify({
+          msg: JSON.stringify({ detail: 'error: appsecret=', next: 'keep_d3' }),
+        }),
+        after: 'keep_d1',
+      }),
+      parseDepth: 1,
+      forbidden: [KEY1, KEY2],
+      verifyParsed: (outer) => {
+        const o = outer as {
+          d1Empty: string;
+          d1EmptyBeforeQuoted: string;
+          d2Wrap: string;
+          d3Wrap: string;
+          after: string;
+        };
+        assert.equal(o.after, 'keep_d1');
+        assert.equal(o.d1EmptyBeforeQuoted, 'appsecret= appkey=[REDACTED] status=401');
+        const p2 = JSON.parse(o.d2Wrap) as {
+          detail: string;
+          emptyBeforeSingle: string;
+          emptyBeforeMeta: string;
+          next: string;
+        };
+        assert.equal(p2.next, 'keep_d2');
+        assert.equal(p2.emptyBeforeSingle, 'appsecret= appkey=[REDACTED] status=401');
+        assert.equal(p2.emptyBeforeMeta, 'appsecret= status=401');
+        const p3Outer = JSON.parse(o.d3Wrap) as { msg: string };
+        const p3Inner = JSON.parse(p3Outer.msg) as { detail: string; next: string };
+        assert.equal(p3Inner.next, 'keep_d3');
+      },
+    },
+  ];
+
+  // maxLength 윈도우 절단 경계에 걸린 이중 직렬화 appsecret=\\\"...\\\" 잔여 조각 0건 검증
+  const truncDoubleSecret = JSON.stringify({
+    msg: JSON.stringify({
+      detail: `prefix appsecret="${'S'.repeat(1_200)}" tail`,
+    }),
+  });
+  const outTruncDouble = redactSensitive(truncDoubleSecret, [], {}, 64);
+  assert.equal(outTruncDouble.includes('SSSS'), false, `절단 경계 이중 직렬화 시크릿 조각 누출 금지: ${outTruncDouble}`);
+  assert.ok(outTruncDouble.includes('appsecret=[REDACTED]'), `절단 경계 마스킹 표식 포함 필수: ${outTruncDouble}`);
+
+  const unwrapJsonDepth = (input: string, depth: number): { outer: unknown; inner: unknown } => {
+    let cur: unknown = input;
+    let first: unknown;
+    for (let d = 0; d < depth; d += 1) {
+      if (typeof cur === 'string') {
+        cur = JSON.parse(cur);
+      } else if (cur && typeof cur === 'object') {
+        const rec = cur as Record<string, unknown>;
+        const strKey = ['msg', 'outer', 'wrapped'].find((k) => typeof rec[k] === 'string');
+        assert.ok(strKey, `depth=${d + 1} 언래핑 대상 문자열 필드가 존재해야 한다`);
+        cur = JSON.parse(rec[strKey] as string);
+      }
+      if (d === 0) first = cur;
+    }
+    return { outer: first, inner: cur };
+  };
+
+  for (const tc of serializedCases) {
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+
+    for (const secret of tc.forbidden) {
+      assert.equal(p1.includes(secret), false, `[${tc.name}] 민감값 평문 잔존 금지(${secret}): ${p1}`);
+    }
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성 불일치`);
+    assert.equal(p3, p2, `[${tc.name}] 3패스 멱등성 불일치`);
+
+    let unwrapped!: { outer: unknown; inner: unknown };
+    assert.doesNotThrow(() => {
+      unwrapped = unwrapJsonDepth(p1, tc.parseDepth);
+    }, `[${tc.name}] ${tc.parseDepth}단계 JSON.parse 무결성 실패: ${p1}`);
+    tc.verifyParsed?.(unwrapped.inner, unwrapped.outer);
+  }
+});
+
+test('#404-2: 신규 민감 키 acct_pw·crtfc_key의 필드 판별·JSON·쿼리스트링·k=v·이중 직렬화·구조화 객체 마스킹 검증', () => {
+  const PW_SEC = 'SYNTH_ACCT_PW_9081';
+  const DART_SEC = 'SYNTH_DART_CRTFC_KEY_abcdef123456';
+
+  // 1) isSensitiveFieldName 정규화·접미 판별 및 비민감 유사 키 비오탐 확인
+  for (const sensitiveKey of [
+    'acct_pw',
+    'acctPw',
+    'acct-pw',
+    'ACCT_PW',
+    'kis_acct_pw',
+    'kisAcctPw',
+    'order_acct_pw',
+    'crtfc_key',
+    'crtfcKey',
+    'crtfc-key',
+    'CRTFC_KEY',
+    'opendart_crtfc_key',
+    'opendartCrtfcKey',
+    'dart_crtfc_key',
+  ]) {
+    assert.equal(
+      isSensitiveFieldName(sensitiveKey),
+      true,
+      `민감 키로 판정되어야 한다: ${sensitiveKey}`,
+    );
+  }
+
+  for (const safeKey of [
+    'acct_type',
+    'acct_status',
+    'account_name',
+    'crtfc_yn',
+    'crtfc_status',
+    'corp_code',
+    'bgn_de',
+  ]) {
+    assert.equal(
+      isSensitiveFieldName(safeKey),
+      false,
+      `비민감 키는 오탐 판정되면 안 된다: ${safeKey}`,
+    );
+  }
+
+  // 2) JSON·이중 직렬화 JSON·숫자 원시값·k=v·k="v"·쿼리스트링·폼 본문 전 포맷 검증
+  const formatCases: Array<{
+    name: string;
+    raw: string;
+    forbidden: string[];
+    preserved?: string[];
+    parseDepth?: 1 | 2;
+  }> = [
+    {
+      name: '단일 JSON 문자열 및 숫자 원시값 acct_pw / crtfc_key',
+      raw: JSON.stringify({
+        acct_pw: PW_SEC,
+        acctPw: PW_SEC,
+        crtfc_key: DART_SEC,
+        crtfcKey: DART_SEC,
+        kis_acct_pw: 135790,
+        corp_code: '00126380',
+      }),
+      forbidden: [PW_SEC, DART_SEC, '135790'],
+      preserved: ['00126380'],
+      parseDepth: 1,
+    },
+    {
+      name: '이중 직렬화 msg 내 JSON 키 및 인라인 acct_pw=\\\\\\"...\\\\\\"·crtfc_key=\\\\\\"...\\\\\\"',
+      raw: JSON.stringify({
+        msg: JSON.stringify({
+          acct_pw: PW_SEC,
+          crtfc_key: DART_SEC,
+          detail: `failed: acct_pw="${PW_SEC}" crtfc_key="${DART_SEC}" acct-pw='${PW_SEC}' corp_code=00126380`,
+        }),
+      }),
+      forbidden: [PW_SEC, DART_SEC],
+      preserved: ['corp_code=00126380'],
+      parseDepth: 2,
+    },
+    {
+      name: 'OpenDART 절대 URL 쿼리스트링 crtfc_key 제거 및 이중 직렬화 JSON 무결성',
+      raw: JSON.stringify({
+        msg: JSON.stringify({
+          requestUrl: `https://opendart.fss.or.kr/api/list.json?crtfc_key=${DART_SEC}&bgn_de=20261209&page_count=100`,
+          status: 200,
+        }),
+      }),
+      forbidden: [DART_SEC],
+      preserved: ['https://opendart.fss.or.kr/api/list.json'],
+      parseDepth: 2,
+    },
+    {
+      name: '상대 경로 쿼리스트링 및 URL-encoded 폼 본문(k=v&k2=v2)',
+      raw: `GET /api/list.json?crtfc_key=${DART_SEC}&acct_pw=${PW_SEC} body: crtfc_key=${DART_SEC}&acct_pw=${PW_SEC}&corp_code=00126380`,
+      forbidden: [DART_SEC, PW_SEC],
+      preserved: ['GET /api/list.json', 'corp_code=00126380'],
+    },
+    {
+      name: '평문 logfmt k=v / k: "v" / 대소문자·하이픈 변형',
+      raw: `ACCT_PW="${PW_SEC}" CRTFC-KEY: ${DART_SEC}, kis_acct_pw=${PW_SEC}; opendart_crtfc_key='${DART_SEC}' status=400`,
+      forbidden: [PW_SEC, DART_SEC],
+      preserved: ['status=400'],
+    },
+  ];
+
+  for (const tc of formatCases) {
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    for (const secret of tc.forbidden) {
+      assert.equal(p1.includes(secret), false, `[${tc.name}] 민감값 누출 금지(${secret}): ${p1}`);
+    }
+    for (const keep of tc.preserved ?? []) {
+      assert.ok(p1.includes(keep), `[${tc.name}] 비민감 문맥 보존(${keep}): ${p1}`);
+    }
+    assert.equal(p2, p1, `[${tc.name}] 2패스 멱등성 불일치`);
+    if (tc.parseDepth === 1) {
+      assert.doesNotThrow(() => JSON.parse(p1), `[${tc.name}] JSON.parse 실패`);
+    } else if (tc.parseDepth === 2) {
+      assert.doesNotThrow(() => {
+        const outer = JSON.parse(p1) as { msg: string };
+        JSON.parse(outer.msg);
+      }, `[${tc.name}] 이중 JSON.parse 실패`);
+    }
+  }
+
+  // 3) redactSensitiveValue 구조화 객체 + Error.cause 체인 마스킹 검증
+  const errWithSecrets = new Error(`OpenDART failed: crtfc_key="${DART_SEC}"`, {
+    cause: {
+      acct_pw: PW_SEC,
+      crtfcKey: DART_SEC,
+      corp_code: '00126380',
+    },
+  });
+  const safeStruct = redactSensitiveValue(
+    {
+      kisAcctPw: PW_SEC,
+      opendart_crtfc_key: DART_SEC,
+      err: errWithSecrets,
+      meta: { acct_type: '01', crtfc_yn: 'Y' },
+    },
+    [],
+    {},
+  );
+  const serializedStruct = JSON.stringify(safeStruct);
+  assert.equal(serializedStruct.includes(PW_SEC), false);
+  assert.equal(serializedStruct.includes(DART_SEC), false);
+  assert.equal(safeStruct.kisAcctPw, '[REDACTED]');
+  assert.equal(safeStruct.opendart_crtfc_key, '[REDACTED]');
+  assert.deepEqual(safeStruct.meta, { acct_type: '01', crtfc_yn: 'Y' });
+});
+
+test('#404-3: 정상 로그 과도 마스킹(false positive) 0건, #391 n1 다중 인라인 구분자 깊이 정합성 및 16→64→128KiB O(N) 선형 시간 검증', () => {
+  // 1) 정상 운영·매매·리서치·DART 로그 문자열 오탐 0건 회귀 확인
+  const safeLogs = [
+    '[INFO] market-sync completed: symbol=069500 bars=240 elapsedMs=18',
+    JSON.stringify({
+      level: 'info',
+      msg: 'order check ok: acct_type=01 crtfc_yn=Y corp_code=00126380 status=200',
+    }),
+    JSON.stringify({
+      level: 'warn',
+      msg: JSON.stringify({
+        detail: 'retry backoff scheduled: attempt=2 delayMs=500 reason="upstream_503"',
+        acct_status: 'ACTIVE',
+        crtfc_status: 'VERIFIED',
+      }),
+    }),
+    'path\\\\nappsecret_notice_is_plain_identifier_without_kv',
+    JSON.stringify(JSON.stringify({ msg: 'Bearer\\tLiteralNotAToken and key_count=3' })),
+  ];
+
+  for (const safe of safeLogs) {
+    assert.equal(redactSensitive(safe, [], {}), safe, `정상 로그 오탐 마스킹 금지: ${safe}`);
+  }
+
+  // 2) #391 n1: = 뿐 아니라 공백·\t·:·,·;·( 뒤 인라인 직렬화 JSON 문자열 깊이(2) 정확 판정 및 비-JSON 거부(0)
+  const innerL2 = JSON.stringify(JSON.stringify({ a: 'Authorization: Bearer "SAMPLE"' }));
+  for (const [label, prefix] of [
+    ['등호(=)', 'payload='],
+    ['공백( )', '[INFO] '],
+    ['탭(\\t)', '[INFO]\t'],
+    ['콜론(:)', 'payload:'],
+    ['콤마(,)', 'first,'],
+    ['세미콜론(;)', 'first;'],
+    ['여는 괄호(()', 'log('],
+  ] as const) {
+    const raw = `${prefix}${innerL2}${prefix === 'log(' ? ')' : ' ok=1'}`;
+    const cursor = new JsonDepthCursor(raw);
+    assert.equal(
+      cursor.depthAt(raw.indexOf('Authorization')),
+      2,
+      `[#391 n1 ${label}] 인라인 직렬화 JSON은 depth=2로 판정되어야 한다`,
+    );
+    const out = redactSensitive(raw, [], {});
+    assert.equal(out.includes('SAMPLE'), false, `[#391 n1 ${label}] 시크릿 누출 금지: ${out}`);
+  }
+
+  for (const nonJsonPrefix of ['payload:', '[INFO] ', 'first,', 'first;', 'log(']) {
+    const rawNonJson = `${nonJsonPrefix}"[] Authorization: Bearer "SAMPLE""${nonJsonPrefix === 'log(' ? ')' : ''}`;
+    const cursor = new JsonDepthCursor(rawNonJson);
+    assert.equal(
+      cursor.depthAt(rawNonJson.indexOf('Authorization')),
+      0,
+      `[#391 n1 ${nonJsonPrefix}] 비-JSON 인용 문자열은 depth=0이어야 한다`,
+    );
+    assert.equal(redactSensitive(rawNonJson, [], {}).includes('SAMPLE'), false);
+  }
+
+  // 3) 대용량·적대적 이중/다중 직렬화 입력 16→64→128KiB 5회 중앙값 O(N) 선형 처리 시간 검증
+  const measureMedian5 = (fn: () => void): number => {
+    for (let i = 0; i < 3; i += 1) fn();
+    const samples: number[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const t0 = performance.now();
+      fn();
+      samples.push(performance.now() - t0);
+    }
+    samples.sort((a, b) => a - b);
+    return samples[2]!;
+  };
+
+  const MAX_LEN = 320 * 1024;
+  const benches: Array<{
+    name: string;
+    build: (n: number) => string;
+    verify: (out: string) => void;
+  }> = [
+    {
+      name: '이중 직렬화 appsecret=\\\\\\"...\\\\\\" + 이스케이프 백슬래시 대량 반복',
+      build: (n) =>
+        JSON.stringify({
+          msg: JSON.stringify({
+            detail: `${'acct_type=01 '.repeat(Math.floor(n / 26))}appsecret="SYNTH_BENCH_SEC" ${'a\\\\b '.repeat(Math.floor(n / 20))}`,
+          }),
+        }),
+      verify: (out) => {
+        assert.equal(out.includes('SYNTH_BENCH_SEC'), false);
+        const outer = JSON.parse(out) as { msg: string };
+        JSON.parse(outer.msg);
+      },
+    },
+    {
+      name: '적대적 미매칭 민감 키 접두 + 다중 백슬래시 따옴표 폭탄',
+      build: (n) =>
+        JSON.stringify({
+          msg: JSON.stringify({
+            detail: `${'appsecret_note ' .repeat(Math.floor(n / 30))}${'\\"x\\" '.repeat(Math.floor(n / 24))}crtfc_key="SYNTH_BENCH_DART"`,
+          }),
+        }),
+      verify: (out) => {
+        assert.equal(out.includes('SYNTH_BENCH_DART'), false);
+        const outer = JSON.parse(out) as { msg: string };
+        JSON.parse(outer.msg);
+      },
+    },
+    {
+      name: '이중 직렬화 대용량 쿼리스트링 URL',
+      build: (n) =>
+        JSON.stringify({
+          msg: JSON.stringify({
+            url: `https://opendart.fss.or.kr/api/list.json?${'p=1&'.repeat(Math.floor(n / 8))}crtfc_key=SYNTH_BENCH_QS`,
+            status: 200,
+          }),
+        }),
+      verify: (out) => {
+        assert.equal(out.includes('SYNTH_BENCH_QS'), false);
+        const outer = JSON.parse(out) as { msg: string };
+        const inner = JSON.parse(outer.msg) as { url: string; status: number };
+        assert.equal(inner.url, 'https://opendart.fss.or.kr/api/list.json');
+        assert.equal(inner.status, 200);
+      },
+    },
+    {
+      name: '쿼리스트링 없는 http:// 및 /uapi/ 대량 반복(m3 O(N) 검증)',
+      build: (n) =>
+        `${'http://'.repeat(Math.floor(n / 14))} ${'/uapi/item'.repeat(Math.floor(n / 20))}`,
+      verify: (out) => {
+        assert.ok(out.startsWith('http://'));
+      },
+    },
+  ];
+
+  for (const b of benches) {
+    const s16 = b.build(16_384);
+    const s64 = b.build(65_536);
+    const s128 = b.build(131_072);
+    let out128 = '';
+    const m16 = measureMedian5(() => {
+      redactSensitive(s16, [], {}, MAX_LEN);
+    });
+    const m64 = measureMedian5(() => {
+      redactSensitive(s64, [], {}, MAX_LEN);
+    });
+    const m128 = measureMedian5(() => {
+      out128 = redactSensitive(s128, [], {}, MAX_LEN);
+    });
+    b.verify(out128);
+    assert.ok(
+      m128 < 500 && m128 < Math.max(50, m16 * 20) && m128 < Math.max(50, m64 * 5),
+      `[${b.name}] 16→64→128KiB O(N) 선형성 초과(16KiB=${m16.toFixed(2)}ms, 64KiB=${m64.toFixed(2)}ms, 128KiB=${m128.toFixed(2)}ms)`,
+    );
+  }
+});
+
+test('#404-4 (R2 감사 보완 M1·m1·m2·m3): 공백 뒤 비민감 k=v 형태 시크릿 Fail-Closed 마스킹, 백슬래시 포함 URL userinfo, 지수 표기 숫자 원시값 및 반복 http:// 선형성 검증', () => {
+  // 1) [Major M1] 구분자 뒤 공백 이후 '=' 포함 시크릿 9종 + 인용 결합 변형 전수 Fail-Closed 마스킹
+  const m1Cases: Array<{
+    name: string;
+    raw: string;
+    forbidden: string[];
+    preserved?: string[];
+    parseDepth?: 1 | 2;
+  }> = [
+    {
+      name: '1. password: Abc=123xyz',
+      raw: 'password: Abc=123xyz',
+      forbidden: ['Abc', '123xyz'],
+    },
+    {
+      name: '2. password= Abc=123xyz',
+      raw: 'password= Abc=123xyz',
+      forbidden: ['Abc', '123xyz'],
+    },
+    {
+      name: '3. passwd: P4ss=w0rd!',
+      raw: 'passwd: P4ss=w0rd!',
+      forbidden: ['P4ss', 'w0rd!'],
+    },
+    {
+      name: '4. secret: hunter2=status',
+      raw: 'secret: hunter2=status',
+      forbidden: ['hunter2', '=status'],
+    },
+    {
+      name: '5. token: abc.def=ghi',
+      raw: 'token: abc.def=ghi',
+      forbidden: ['abc.def', 'ghi'],
+    },
+    {
+      name: '6. password:\\tAbc=123xyz',
+      raw: 'password:\tAbc=123xyz',
+      forbidden: ['Abc', '123xyz'],
+    },
+    {
+      name: '7. password: abc = def',
+      raw: 'password: abc = def',
+      forbidden: ['abc', 'def'],
+    },
+    {
+      name: '8. JSON msg 내 password: Abc=123xyz user=x (시크릿 마스킹 + 후속 user=x 보존)',
+      raw: JSON.stringify({ msg: 'login failed password: Abc=123xyz user=x' }),
+      forbidden: ['Abc', '123xyz'],
+      preserved: ['login failed ', ' user=x'],
+      parseDepth: 1,
+    },
+    {
+      name: '9. 이중 직렬화 d2 msg 내 password: Abc=123xyz 연쇄 JSON.parse 무결성',
+      raw: JSON.stringify({ msg: JSON.stringify({ log: 'password: Abc=123xyz' }) }),
+      forbidden: ['Abc', '123xyz'],
+      parseDepth: 2,
+    },
+    {
+      name: '10. 공백 뒤 abc="def" 및 abc=\'def\' 형태 시크릿 Fail-Closed 마스킹 + status=401 보존',
+      raw: `password: abc="def_sec" status=401 | secret= lhs='rhs_sec' retry=false`,
+      forbidden: ['abc', 'def_sec', 'lhs', 'rhs_sec'],
+      preserved: ['status=401', 'retry=false'],
+    },
+  ];
+
+  for (const tc of m1Cases) {
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    assert.ok(p1.includes('[REDACTED]'), `[M1 ${tc.name}] 마스킹 표식 누락: ${p1}`);
+    for (const leak of tc.forbidden) {
+      assert.equal(p1.includes(leak), false, `[M1 ${tc.name}] 평문 누출 금지(${leak}): ${p1}`);
+    }
+    for (const keep of tc.preserved ?? []) {
+      assert.ok(p1.includes(keep), `[M1 ${tc.name}] 비민감 문맥 보존(${keep}): ${p1}`);
+    }
+    assert.equal(p2, p1, `[M1 ${tc.name}] 2패스 멱등성 불일치`);
+    if (tc.parseDepth === 1) {
+      assert.doesNotThrow(() => JSON.parse(p1), `[M1 ${tc.name}] JSON.parse 실패: ${p1}`);
+    } else if (tc.parseDepth === 2) {
+      assert.doesNotThrow(() => {
+        const outer = JSON.parse(p1) as { msg: string };
+        JSON.parse(outer.msg);
+      }, `[M1 ${tc.name}] 이중 JSON.parse 실패: ${p1}`);
+    }
+  }
+
+  // 2) [Minor m1] 백슬래시 포함 URL userinfo 마스킹 및 직렬화 깊이별 닫는 따옴표/형제 이메일 보존
+  const m1UrlPlain = redactSensitive('GET https://user:pa\\ss@host.example/x?foo=1', [], {});
+  assert.equal(m1UrlPlain, 'GET https://[REDACTED]@host.example/x');
+  assert.equal(m1UrlPlain.includes('pa\\ss'), false);
+
+  const m1UrlD1 = redactSensitive(
+    JSON.stringify({ url: 'https://user:pa\\ss@host.example/x', email: 'alice@example.com' }),
+    [],
+    {},
+  );
+  const parsedUrlD1 = JSON.parse(m1UrlD1) as { url: string; email: string };
+  assert.equal(parsedUrlD1.url, 'https://[REDACTED]@host.example/x');
+  assert.equal(parsedUrlD1.email, 'alice@example.com');
+
+  const m1UrlD2 = redactSensitive(
+    JSON.stringify({
+      msg: JSON.stringify({
+        noAuthUrl: 'https://host.example',
+        authUrl: 'https://admin:sec\\ret\\@host.example/v1',
+        contact: 'ops@example.com',
+      }),
+    }),
+    [],
+    {},
+  );
+  const parsedUrlD2 = JSON.parse((JSON.parse(m1UrlD2) as { msg: string }).msg) as {
+    noAuthUrl: string;
+    authUrl: string;
+    contact: string;
+  };
+  assert.equal(parsedUrlD2.noAuthUrl, 'https://host.example');
+  assert.equal(parsedUrlD2.authUrl, 'https://[REDACTED]@host.example/v1');
+  assert.equal(parsedUrlD2.contact, 'ops@example.com');
+
+  // JSON 개행(\n) 뒤 다음 줄 이메일 주소와 오결합하지 않아야 한다
+  const urlThenNewlineEmail = redactSensitive(
+    JSON.stringify({ msg: 'https://host.example\nalice@example.com' }),
+    [],
+    {},
+  );
+  assert.equal(
+    (JSON.parse(urlThenNewlineEmail) as { msg: string }).msg,
+    'https://host.example\nalice@example.com',
+  );
+
+  // 3) [Minor m2] JSON 지수 표기 숫자 원시값(d0~d3) Fail-Closed 마스킹
+  const expD0 = redactSensitive('{"cano": 5012e3, "acct_pw": 1234E+2, "token": -9.8e-1, "ok": 1e2}', [], {});
+  const parsedExpD0 = JSON.parse(expD0) as Record<string, unknown>;
+  assert.equal(parsedExpD0.cano, '[REDACTED]');
+  assert.equal(parsedExpD0.acct_pw, '[REDACTED]');
+  assert.equal(parsedExpD0.token, '[REDACTED]');
+  assert.equal(parsedExpD0.ok, 100);
+
+  const expD3Raw = JSON.stringify({
+    a: JSON.stringify({
+      msg: '{"cano":5012e3,"acct_pw":1234E2,"safe":5}',
+    }),
+  });
+  const expD3Out = redactSensitive(expD3Raw, [], {});
+  assert.equal(expD3Out.includes('5012e3'), false);
+  assert.equal(expD3Out.includes('1234E2'), false);
+  const expD3Inner = JSON.parse(
+    (JSON.parse((JSON.parse(expD3Out) as { a: string }).a) as { msg: string }).msg,
+  ) as { cano: string; acct_pw: string; safe: number };
+  assert.equal(expD3Inner.cano, '[REDACTED]');
+  assert.equal(expD3Inner.acct_pw, '[REDACTED]');
+  assert.equal(expD3Inner.safe, 5);
+});
+
+test('#404-5 (R3 감사 보완 R2-M1·R2-m1·R2-n1·R2-n2): 다중 URL 목록 userinfo 커서 점프 회귀 봉합, 메타데이터 키 형태 시크릿 Fail-Closed 마스킹 및 다중 직렬화 리터럴 \\n/\\t 보호 검증', () => {
+  const wrapAtDepth = (base: string, depth: 0 | 1 | 2 | 3): string => {
+    if (depth === 0) return base;
+    if (depth === 1) return JSON.stringify({ msg: base });
+    if (depth === 2) return JSON.stringify({ msg: JSON.stringify({ log: base }) });
+    return JSON.stringify({ outer: JSON.stringify({ msg: JSON.stringify({ log: base }) }) });
+  };
+
+  const unwrapAtDepth = (input: string, depth: 0 | 1 | 2 | 3): string => {
+    if (depth === 0) return input;
+    const p1 = JSON.parse(input) as Record<string, string>;
+    if (depth === 1) return p1.msg!;
+    if (depth === 2) return (JSON.parse(p1.msg!) as { log: string }).log;
+    const p2 = JSON.parse(p1.outer!) as { msg: string };
+    return (JSON.parse(p2.msg) as { log: string }).log;
+  };
+
+  // 1) [Major R2-M1] 다중 URL 목록(콤마·세미콜론·파이프·괄호·인접 스킴) 6종 + 비밀번호 내 ,/; 포함 케이스 (d0~d3 전수)
+  const urlListFixtures: Array<{ name: string; raw: string; expected: string }> = [
+    {
+      name: '1. origins 콤마 구분 2번째 URL userinfo',
+      raw: 'origins=https://a.example,https://user:SYNTHPW@b.example/x',
+      expected: 'origins=https://a.example,https://[REDACTED]@b.example/x',
+    },
+    {
+      name: '2. proxy 포트 포함 콤마 구분 2번째 URL userinfo',
+      raw: 'proxy=http://a:1,http://u:SYNTHPW@p:8080',
+      expected: 'proxy=http://a:1,http://[REDACTED]@p:8080',
+    },
+    {
+      name: '3. 세미콜론(;) 구분 2번째 URL userinfo',
+      raw: 'https://a.example;https://user:SYNTHPW@b.example',
+      expected: 'https://a.example;https://[REDACTED]@b.example',
+    },
+    {
+      name: '4. 파이프(|) 구분 2번째 URL userinfo',
+      raw: 'https://a.example|http://u:SYNTHPW@b.example',
+      expected: 'https://a.example|http://[REDACTED]@b.example',
+    },
+    {
+      name: '5. 닫는 괄호()) 직후 2번째 URL userinfo',
+      raw: '(https://a.example)https://u:SYNTHPW@b',
+      expected: '(https://a.example)https://[REDACTED]@b',
+    },
+    {
+      name: '6. 공백·구분자 없이 인접한 https://xhttps:// userinfo',
+      raw: 'https://xhttps://u:SYNTHPW@h/',
+      expected: 'https://xhttps://[REDACTED]@h/',
+    },
+    {
+      name: '7. 단일 URL 비밀번호 내 콤마(,)·세미콜론(;) 포함 userinfo 정상 마스킹',
+      raw: 'https://user:p,a;ss_SYNTHPW@host.example/x',
+      expected: 'https://[REDACTED]@host.example/x',
+    },
+    {
+      name: '8. 양쪽 URL 모두 userinfo 포함 콤마 목록',
+      raw: 'https://u1:SYNTHPW@a.example,https://u2:SYNTHPW@b.example',
+      expected: 'https://[REDACTED]@a.example,https://[REDACTED]@b.example',
+    },
+    {
+      name: '9. 첫 URL에 경로(/v1) 포함 + 콤마 구분 2·3번째 URL userinfo',
+      raw: 'origins=https://a.example/v1,http://b.example,https://user:SYNTHPW@c.example/x',
+      expected: 'origins=https://a.example/v1,http://b.example,https://[REDACTED]@c.example/x',
+    },
+  ];
+
+  for (const uf of urlListFixtures) {
+    for (const depth of [0, 1, 2, 3] as const) {
+      const wrapped = wrapAtDepth(uf.raw, depth);
+      const p1 = redactSensitive(wrapped, [], {});
+      const p2 = redactSensitive(p1, [], {});
+      assert.equal(
+        p1.includes('SYNTHPW'),
+        false,
+        `[R2-M1 ${uf.name} d=${depth}] SYNTHPW 누출 금지: ${p1}`,
+      );
+      assert.equal(p2, p1, `[R2-M1 ${uf.name} d=${depth}] 2패스 멱등성 불일치`);
+      const actualInner = unwrapAtDepth(p1, depth);
+      assert.equal(
+        actualInner,
+        uf.expected,
+        `[R2-M1 ${uf.name} d=${depth}] 언래핑 결과 불일치`,
+      );
+    }
+  }
+
+  // 2) [Minor R2-m1] 메타데이터 키 이름으로 시작하는 시크릿 값(status=hunter2, code=SYNTHPW9, host=SYNTHPW9 등) d0~d3 전수 Fail-Closed 마스킹
+  const metadataShapedSecrets: Array<{
+    name: string;
+    raw: string;
+    forbidden: string[];
+    expected: string;
+  }> = [
+    {
+      name: 'password: status=hunter2',
+      raw: 'password: status=hunter2',
+      forbidden: ['hunter2', 'status=hunter2'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: 'password= status=hunter2',
+      raw: 'password= status=hunter2',
+      forbidden: ['hunter2'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: 'password: code=SYNTHPW9',
+      raw: 'password: code=SYNTHPW9',
+      forbidden: ['SYNTHPW9'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: 'password= code=SYNTHPW9',
+      raw: 'password= code=SYNTHPW9',
+      forbidden: ['SYNTHPW9'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: 'password: host=SYNTHPW9 next',
+      raw: 'password: host=SYNTHPW9 next',
+      forbidden: ['SYNTHPW9'],
+      expected: 'password=[REDACTED] next',
+    },
+    {
+      name: 'password= host=SYNTHPW9 next',
+      raw: 'password= host=SYNTHPW9 next',
+      forbidden: ['SYNTHPW9'],
+      expected: 'password=[REDACTED] next',
+    },
+    {
+      name: 'secret: reason=SYNTHPW9',
+      raw: 'secret: reason=SYNTHPW9',
+      forbidden: ['SYNTHPW9'],
+      expected: 'secret=[REDACTED]',
+    },
+    {
+      name: 'password: status=401 (콜론 구분자는 숫자여도 Fail-Closed 마스킹)',
+      raw: 'password: status=401',
+      forbidden: ['status=401'],
+      expected: 'password=[REDACTED]',
+    },
+  ];
+
+  for (const ms of metadataShapedSecrets) {
+    for (const depth of [0, 1, 2, 3] as const) {
+      const wrapped = wrapAtDepth(ms.raw, depth);
+      const p1 = redactSensitive(wrapped, [], {});
+      const p2 = redactSensitive(p1, [], {});
+      for (const secret of ms.forbidden) {
+        assert.equal(
+          p1.includes(secret),
+          false,
+          `[R2-m1 ${ms.name} d=${depth}] 시크릿 누출 금지(${secret}): ${p1}`,
+        );
+      }
+      assert.equal(p2, p1, `[R2-m1 ${ms.name} d=${depth}] 2패스 멱등성 불일치`);
+      assert.equal(
+        unwrapAtDepth(p1, depth),
+        ms.expected,
+        `[R2-m1 ${ms.name} d=${depth}] 기대 결과 불일치`,
+      );
+    }
+  }
+
+  // 빈 `key=` 뒤 검증된 안전 비민감 메타데이터 리터럴(status=401, method=GET, retry=false, elapsed=15ms)은 기존처럼 보존
+  for (const safeEmptyKv of [
+    'appsecret= status=401',
+    'appsecret= method=GET',
+    'appsecret= retry=false',
+    'appsecret= elapsed=15ms',
+    'appsecret= host=localhost:4303',
+  ]) {
+    for (const depth of [0, 1, 2] as const) {
+      const wrapped = wrapAtDepth(safeEmptyKv, depth);
+      const out = redactSensitive(wrapped, [], {});
+      assert.equal(unwrapAtDepth(out, depth), safeEmptyKv, `안전 메타데이터 보존(${safeEmptyKv} d=${depth})`);
+    }
+  }
+
+  // 3) [Nit R2-n1] 다중 직렬화(d1/d2/d3) 내 리터럴 백슬래시+n/t(`\\n`, `\\t`)가 포함된 시크릿 및 URL 쿼리 꼬리 잔류 0건 검증
+  for (const depth of [1, 2, 3] as const) {
+    const kvWithLiteralBs = wrapAtDepth(
+      'appsecret=head\\nSYNTH_LITERAL_N_TAIL appkey=head\\tSYNTH_LITERAL_T_TAIL ok=1',
+      depth,
+    );
+    const outKv = redactSensitive(kvWithLiteralBs, [], {});
+    assert.equal(outKv.includes('SYNTH_LITERAL_N_TAIL'), false, `[R2-n1 kv d=${depth}] 리터럴 \\n 뒤 시크릿 잔류 금지`);
+    assert.equal(outKv.includes('SYNTH_LITERAL_T_TAIL'), false, `[R2-n1 kv d=${depth}] 리터럴 \\t 뒤 시크릿 잔류 금지`);
+    assert.equal(unwrapAtDepth(outKv, depth), 'appsecret=[REDACTED] appkey=[REDACTED] ok=1');
+
+    const urlWithLiteralBs = wrapAtDepth(
+      'https://openapi.example.test/uapi/check?token=head\\nSYNTH_QS_N_TAIL&b=head\\tSYNTH_QS_T_TAIL',
+      depth,
+    );
+    const outUrl = redactSensitive(urlWithLiteralBs, [], {});
+    assert.equal(outUrl.includes('SYNTH_QS_N_TAIL'), false, `[R2-n1 url d=${depth}] 쿼리 리터럴 \\n 꼬리 잔류 금지`);
+    assert.equal(outUrl.includes('SYNTH_QS_T_TAIL'), false, `[R2-n1 url d=${depth}] 쿼리 리터럴 \\t 꼬리 잔류 금지`);
+    assert.equal(unwrapAtDepth(outUrl, depth), 'https://openapi.example.test/uapi/check');
+  }
 });

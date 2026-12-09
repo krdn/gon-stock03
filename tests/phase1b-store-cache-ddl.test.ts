@@ -4270,7 +4270,8 @@ test('#386-4 [일반 table 대상 CREATE TEMP TRIGGER ... INSTEAD OF ... 조기 
         err instanceof ResearchHttpError &&
         err.status === 409 &&
         err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER' &&
-        err.message.includes('INSTEAD OF'),
+        err.message.includes('INSTEAD OF') &&
+        err.message.includes('일반 테이블'),
     );
     assert.equal(
       createdMigrationTableExplicit,
@@ -4329,7 +4330,8 @@ test('#386-4 [일반 table 대상 CREATE TEMP TRIGGER ... INSTEAD OF ... 조기 
         err instanceof ResearchHttpError &&
         err.status === 409 &&
         err.code === 'SCHEMA_MIGRATION_AMBIGUOUS_TEMP_TRIGGER' &&
-        err.message.includes('INSTEAD OF'),
+        err.message.includes('INSTEAD OF') &&
+        err.message.includes('일반 테이블'),
     );
     assert.equal(createdMigrationTableUnqual, false);
     assert.deepEqual(
@@ -4703,6 +4705,26 @@ test('#393-R2-m4 [ensureWalJournalMode 비유한 budgetMs · monotonicNow 방어
             };
           })(),
         },
+        { label: '[#393 n5] 고정 상수 시계(0)', clock: () => 0 },
+        { label: '[#393 n5] 고정 상수 시계(1000)', clock: () => 1_000 },
+        { label: '[#393 n5] 고정 유닉스 상수 시계(1700000000000)', clock: () => 1_700_000_000_000 },
+        { label: '[#393 n5] 음수 시계(-50)', clock: () => -50 },
+        {
+          label: '[#393 n5] 역행 비단조 시계(1000 -> 999)',
+          clock: (() => {
+            let calls = 0;
+            return () => {
+              calls += 1;
+              return calls <= 2 ? 1_000 : 999;
+            };
+          })(),
+        },
+        {
+          label: '[#393 n5] 예외 throw 시계',
+          clock: () => {
+            throw new Error('broken injected clock');
+          },
+        },
       ];
 
       for (const item of badClocks) {
@@ -4742,6 +4764,25 @@ test('#393-R2-m4 [ensureWalJournalMode 비유한 budgetMs · monotonicNow 방어
           clockReads >= 4 && elapsed < 1_000,
           `비유한 budgetMs(${String(badBudget)})는 5000ms 기본 예산으로 폴백해 유한 재시도 후 종료해야 한다(reads=${clockReads}, elapsed=${elapsed.toFixed(1)}ms)`,
         );
+        const restored = targetDb.prepare('PRAGMA busy_timeout').get() as { timeout?: number };
+        assert.equal(restored.timeout, 5_000);
+      }
+
+      // 3) [#393 n5] 0.001ms씩만 미세 증가하는 병적 모의 시계도 누적 Atomics.wait 하한으로 예산 내 유한 종료
+      {
+        let microNow = 100;
+        const t0 = performance.now();
+        assert.throws(
+          () =>
+            ensureFn.call(rebound, 60, () => {
+              microNow += 0.001;
+              return microNow;
+            }),
+          (err: { errcode?: number; message?: string }) =>
+            err?.errcode === 5 || /locked|busy/i.test(String(err?.message ?? '')),
+        );
+        const elapsed = performance.now() - t0;
+        assert.ok(elapsed < 400, `미세 증가 시계도 누적 대기 하한으로 신속히 종료해야 한다(${elapsed.toFixed(1)}ms)`);
         const restored = targetDb.prepare('PRAGMA busy_timeout').get() as { timeout?: number };
         assert.equal(restored.timeout, 5_000);
       }

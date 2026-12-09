@@ -126,15 +126,18 @@ npm run prod:ctl -- deploy
   7. 헬스체크 실패 시 WAL·기동 중 스키마 변경 경합을 막기 위해 먼저 `systemctl --user stop gon-stock03.service`로 서비스를 정지한 뒤, 정지 상태와 `4303`/`4304` 루프백 리스너 종료를 검증합니다.
      - **정지 미확인 Fail-Closed 3개 분기(`HEALTHCHECK_FAILED`)**: ① `systemctl --user is-active` 정지 상태 조회 실패, ② `4303`/`4304` 루프백 리스너 조회 실패, ③ 정지 미확인(서비스가 `inactive`/`failed`가 아니거나 리스너가 1개 이상 잔존) 중 하나라도 발생하면 DB 스키마 판독 및 자동 롤백을 즉시 중단(Fail-Closed)합니다. 이때 `active`에는 실패한 신규 릴리스가, `previous`에는 직전 릴리스가 그대로 남아 있으므로 아래 수동 점검·복구 절차를 따릅니다.
      - **정지 확인 후 스키마 호환성 판정**: `workspace.sqlite`·`research.sqlite` 스키마가 직전 배포 전 기준과 호환되면 라이브 SQLite를 건드리지 않고 직전 `previous` 릴리스로 즉시 자동 롤백·재기동(`HEALTHCHECK_FAILED_AUTO_ROLLED_BACK`; 롤백 기동마저 실패하면 서비스를 안전 정지하고 `AUTO_ROLLBACK_HEALTHCHECK_FAILED` 보고)합니다. 스키마가 변경되었거나 호환성을 검증할 수 없으면 자동 롤백을 중단(`HEALTHCHECK_FAILED_SCHEMA_CHANGED_MANUAL_RESTORE_REQUIRED`)하고 사전 백업 스냅샷 기반 수동 `restore` 명령을 안내합니다.
+       - **주의 (`AUTO_ROLLBACK_HEALTHCHECK_FAILED`)**: 이 오류 시점에는 자동 롤백으로 이미 `active`(직전 릴리스)와 `previous`(실패한 신규 릴리스)가 교체된 상태입니다. 직후 수동 `rollback [--offline-service]`를 재실행하면 실패했던 신규 릴리스로 다시 되돌아갈 수 있으므로, 반드시 `npm run prod:ctl -- status`로 `activeReleaseSha`를 먼저 확인하세요.
 - **수동 점검·복구 명령 (Fail-Closed 정지 미확인 또는 자동 롤백 중단 시)**:
   ```bash
-  # 1) 서비스 상태 · 최근 로그 · 4303/4304 리스너 · 배포 메타(preDeployBackupSnapshot) 확인
+  # 1) 서비스 상태 · 최근 로그 · 4303/4304 리스너 · 배포 메타(activeReleaseSha / preDeployBackupSnapshot) 확인
   systemctl --user status gon-stock03.service
   journalctl --user -u gon-stock03.service -n 100 --no-pager
   ss -ltnp | grep -E '4303|4304'
   npm run prod:ctl -- status
 
-  # 2) DB 스키마 변경이 없는 경우 직전 릴리스(previous)로 코드 롤백
+  # 2) DB 스키마 변경이 없고 active에 실패한 신규 릴리스가 아직 남아 있는 경우(HEALTHCHECK_FAILED 정지 미확인 등)에만 코드 롤백
+  #    ※ 주의: AUTO_ROLLBACK_HEALTHCHECK_FAILED 시점에는 이미 active/previous가 자동 교체된 상태이므로
+  #       수동 rollback [--offline-service]를 재실행하면 실패했던 신규 릴리스로 다시 되돌아갑니다!
   #    - 서비스가 active로 정상 응답 중이면:
   npm run prod:ctl -- rollback
   #    - 서비스가 정지(inactive/failed)되고 4303/4304 리스너가 0건이면(필요 시 먼저 systemctl --user stop gon-stock03.service):

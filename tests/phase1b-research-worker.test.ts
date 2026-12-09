@@ -47,8 +47,11 @@ import {
 import { loadSyntheticBenchmarkDataset } from '../server/research/datasets.ts';
 import { evaluateAndCreateCandidate } from '../server/research/promotion.ts';
 import {
+  ABLATION_REQUIRED_TOP_LEVEL_KEYS,
   ABLATION_STORED_CORRUPT_ERROR_CODE,
   DEFAULT_BASELINE_GENOME_ID,
+  PAIRED_METRIC_DIFF_KEYS,
+  RESEARCH_GENOMES_ARTIFACT_COLUMNS,
   ResearchStore,
   assertDbAndSidecarsSafe,
   assertIsolatedResearchDbPath,
@@ -58,6 +61,7 @@ import {
 } from '../server/research/research-store.ts';
 import {
   createResearchMount,
+  type ResearchAblationWarnLogEntry,
   type ResearchMountOptions,
 } from '../server/research/routes.ts';
 import { ResearchHttpError } from '../server/research/types.ts';
@@ -4307,7 +4311,7 @@ test('30. [#386 Minor-1] 외부 손상 ablation_json("{broken", "[1,2]", 스키�
   });
   let seededGenomes = seedStore.listGenomes({ limit: 20 });
   const baseGenome = seededGenomes[0]!.genome;
-  for (let extraIdx = 0; seededGenomes.length < 6; extraIdx += 1) {
+  for (let extraIdx = 0; seededGenomes.length < 8; extraIdx += 1) {
     const cloned = structuredClone(baseGenome) as unknown as Record<string, any>;
     delete cloned.id;
     cloned.execution = {
@@ -4321,9 +4325,17 @@ test('30. [#386 Minor-1] 외부 손상 ablation_json("{broken", "[1,2]", 스키�
     seedStore.saveGenome({ rawGenome: cloned });
     seededGenomes = seedStore.listGenomes({ limit: 20 });
   }
-  assert.ok(seededGenomes.length >= 6, '회귀 검증용 고유 게놈이 최소 6개 필요합니다.');
-  const [gBroken, gArray, gEmptyObj, gPartialSchema, gConcurrentValid, gFreshCompute] =
-    seededGenomes;
+  assert.ok(seededGenomes.length >= 8, '회귀 검증용 고유 게놈이 최소 8개 필요합니다.');
+  const [
+    gBroken,
+    gArray,
+    gEmptyObj,
+    gPartialSchema,
+    gConcurrentCorrupt,
+    gCorruptGenomeRow,
+    gConcurrentValid,
+    gFreshCompute,
+  ] = seededGenomes;
   seedStore.close();
 
   const corruptCases: ReadonlyArray<{
@@ -4374,6 +4386,9 @@ test('30. [#386 Minor-1] 외부 손상 ablation_json("{broken", "[1,2]", 스키�
     for (const c of corruptCases) {
       upd.run(c.rawJson, c.sentinelUpdatedAt, c.genomeId);
     }
+    rawWriter
+      .prepare('UPDATE main.research_genomes SET genome_json = ?, updated_at = ? WHERE genome_id = ?')
+      .run('{broken-genome-json', '2026-12-07T01:00:05.000Z', gCorruptGenomeRow!.genomeId);
     rawWriter.exec('PRAGMA wal_checkpoint(TRUNCATE);');
   } finally {
     rawWriter.close();
@@ -4408,10 +4423,22 @@ test('30. [#386 Minor-1] 외부 손상 ablation_json("{broken", "[1,2]", 스키�
     string,
     { persisted: boolean; existingAblation: AblationReport | null; storedCorrupt: boolean }
   >();
+  const warnLogs: ResearchAblationWarnLogEntry[] = [];
+  const prepareSliceCalls = new Map<string, number>();
+  let computeWorkersSpawned = 0;
 
   const warmSrv = await startDirectResearchMountServer({
     workspaceDbPath: wsPath,
     researchDbPath: dbPath,
+    onAblationPrepareSlice: (gid) => {
+      prepareSliceCalls.set(gid, (prepareSliceCalls.get(gid) ?? 0) + 1);
+    },
+    onComputeWorkerSpawned: () => {
+      computeWorkersSpawned += 1;
+    },
+    onWarnLog: (entry) => {
+      warnLogs.push(entry);
+    },
     beforeAblationCasCommit: (gid) => {
       if (gid === gConcurrentValid!.genomeId) {
         const extDb = new DatabaseSync(dbPath);
@@ -4422,6 +4449,18 @@ test('30. [#386 Minor-1] 외부 손상 ablation_json("{broken", "[1,2]", 스키�
               'UPDATE main.research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?',
             )
             .run(JSON.stringify(validConcurrentSentinel), '2026-12-07T02:00:00.000Z', gid);
+        } finally {
+          extDb.close();
+        }
+      } else if (gid === gConcurrentCorrupt!.genomeId) {
+        const extDb = new DatabaseSync(dbPath);
+        try {
+          extDb.exec('PRAGMA busy_timeout = 5000;');
+          extDb
+            .prepare(
+              'UPDATE main.research_genomes SET ablation_json = ?, updated_at = ? WHERE genome_id = ?',
+            )
+            .run('{concurrent-corrupt', '2026-12-07T02:00:09.000Z', gid);
         } finally {
           extDb.close();
         }
@@ -4438,58 +4477,73 @@ test('30. [#386 Minor-1] 외부 손상 ablation_json("{broken", "[1,2]", 스키�
 
   const origGlobalFetch = globalThis.fetch;
   try {
-    // 1) 손상 4종("{broken", "[1,2]", "{}", '{"seed":"only-seed"}') POST 재산출:
-    //    ① DB 원본 행 무변이 보존, ② 잡/응답 failed + ABLATION_STORED_CORRUPT 명시 표기
+    // 1) [#393 n1] 사전 손상 4종("{broken", "[1,2]", "{}", '{"seed":"only-seed"}') POST 요청:
+    //    ① computePool 3팔 연산·슬라이스 준비 선행 전 조기 409(ABLATION_STORED_CORRUPT) 판정,
+    //    ② 구조화된 warn 로그(phase='precheck') 기록,
+    //    ③ DB 원본 행 무변이 보존 및 후속 GET failed + ABLATION_STORED_CORRUPT 명시 표기
     for (const c of corruptCases) {
       const preWarmGet = await fetch(`${warmSrv.baseUrl}/api/research/ablation/${c.genomeId}`);
       assert.equal(preWarmGet.status, 404);
       assert.equal(((await preWarmGet.json()) as Record<string, unknown>).status, 'idle');
 
+      const workersBefore = computeWorkersSpawned;
       const postRes = await fetch(`${warmSrv.baseUrl}/api/research/ablation/${c.genomeId}`, {
         method: 'POST',
         headers: POST_HEADERS,
         body: '{}',
       });
-      assert.equal(postRes.status, 202, `${c.label}: POST 재산출 진입 시 202 running이어야 합니다.`);
-      const postBody = (await postRes.json()) as { jobId: string; status: string; genomeId: string };
-      assert.equal(postBody.status, 'running');
-      assert.equal(postBody.genomeId, c.genomeId);
-
-      // 폴링으로 failed + ABLATION_STORED_CORRUPT 전이 확인
-      let settledBody: Record<string, unknown> | null = null;
-      const pollDeadline = Date.now() + 20_000;
-      while (Date.now() < pollDeadline) {
-        const pollRes = await fetch(`${warmSrv.baseUrl}/api/research/ablation/${c.genomeId}`);
-        assert.equal(
-          pollRes.status,
-          404,
-          `${c.label}: 손상 행은 절대 200으로 노출되어서는 안 됩니다.`,
-        );
-        const body = (await pollRes.json()) as Record<string, unknown>;
-        if (body.status !== 'running') {
-          settledBody = body;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 25));
-      }
-
-      assert.ok(settledBody !== null, `${c.label}: 작업이 제한 시간 내에 종결되어야 합니다.`);
       assert.equal(
-        settledBody.status,
-        'failed',
-        `${c.label}: CAS 패배 시 조용히 idle로 되돌아가지 않고 failed로 명시되어야 합니다.`,
+        postRes.status,
+        409,
+        `${c.label}: 사전 손상 행 POST는 computePool 진입 전 즉시 409로 조기 거부되어야 합니다.`,
       );
+      const postBody = (await postRes.json()) as {
+        code: string;
+        jobId?: string;
+        errorCode?: string;
+        genomeId?: string;
+      };
+      assert.equal(postBody.code, ABLATION_STORED_CORRUPT_ERROR_CODE);
+      assert.equal(postBody.errorCode, ABLATION_STORED_CORRUPT_ERROR_CODE);
+      assert.equal(postBody.genomeId, c.genomeId);
+      const earlyJobId = postBody.jobId;
+      assert.ok(typeof earlyJobId === 'string' && earlyJobId.startsWith('abl-'));
+      assert.equal(
+        prepareSliceCalls.get(c.genomeId) ?? 0,
+        0,
+        `${c.label}: 조기 손상 판정 시 데이터셋 슬라이스 준비가 0회여야 합니다.`,
+      );
+      assert.equal(
+        computeWorkersSpawned,
+        workersBefore,
+        `${c.label}: 조기 손상 판정 시 computePool 워커가 0회 실행되어야 합니다.`,
+      );
+
+      const matchedWarn = warnLogs.find(
+        (w) => w.genomeId === c.genomeId && w.phase === 'precheck' && w.jobId === earlyJobId,
+      );
+      assert.ok(matchedWarn, `${c.label}: 조기 손상 판정 시 구조화된 warn 로그(precheck)가 기록되어야 합니다.`);
+      assert.equal(matchedWarn.errorCode, ABLATION_STORED_CORRUPT_ERROR_CODE);
+
+      const pollRes = await fetch(`${warmSrv.baseUrl}/api/research/ablation/${c.genomeId}`);
+      assert.equal(
+        pollRes.status,
+        404,
+        `${c.label}: 손상 행은 절대 200으로 노출되어서는 안 됩니다.`,
+      );
+      const settledBody = (await pollRes.json()) as Record<string, unknown>;
+      assert.equal(settledBody.status, 'failed');
       assert.equal(settledBody.code, 'ABLATION_NOT_COMPUTED');
       assert.equal(settledBody.error, 'ABLATION_NOT_COMPUTED');
       assert.equal(settledBody.errorCode, ABLATION_STORED_CORRUPT_ERROR_CODE);
-      assert.equal(settledBody.jobId, postBody.jobId);
+      assert.equal(settledBody.jobId, earlyJobId);
       assert.equal(settledBody.genomeId, c.genomeId);
 
       const jobEntry = warmSrv.service.ablationJobs.get(c.genomeId);
       assert.ok(jobEntry, `${c.label}: ablationJobs 레지스트리에 failed 항목이 유지되어야 합니다.`);
       assert.equal(jobEntry.status, 'failed');
       assert.equal(jobEntry.errorCode, ABLATION_STORED_CORRUPT_ERROR_CODE);
-      assert.equal(jobEntry.jobId, postBody.jobId);
+      assert.equal(jobEntry.jobId, earlyJobId);
 
       const casInfo = casObserved.get(c.genomeId);
       assert.deepEqual(casInfo, {
@@ -4512,8 +4566,70 @@ test('30. [#386 Minor-1] 외부 손상 ablation_json("{broken", "[1,2]", 스키�
       if (clientParsed.kind === 'not_computed') {
         assert.equal(clientParsed.status, 'failed');
         assert.equal(clientParsed.errorCode, ABLATION_STORED_CORRUPT_ERROR_CODE);
-        assert.equal(clientParsed.jobId, postBody.jobId);
+        assert.equal(clientParsed.jobId, earlyJobId);
       }
+    }
+
+    // 1-b) [#393 n1] 손상된 genome_json 행 POST 시에도 computePool 진입 전 조기 409(GENOME_STORED_CORRUPT) 및 warn 로그 기록
+    {
+      const workersBefore = computeWorkersSpawned;
+      const corruptGenomePost = await fetch(
+        `${warmSrv.baseUrl}/api/research/ablation/${gCorruptGenomeRow!.genomeId}`,
+        { method: 'POST', headers: POST_HEADERS, body: '{}' },
+      );
+      assert.equal(corruptGenomePost.status, 409);
+      const corruptGenomeBody = (await corruptGenomePost.json()) as { code: string };
+      assert.equal(corruptGenomeBody.code, 'GENOME_STORED_CORRUPT');
+      assert.equal(prepareSliceCalls.get(gCorruptGenomeRow!.genomeId) ?? 0, 0);
+      assert.equal(computeWorkersSpawned, workersBefore);
+      assert.ok(
+        warnLogs.some(
+          (w) =>
+            w.genomeId === gCorruptGenomeRow!.genomeId &&
+            w.phase === 'precheck' &&
+            w.errorCode === 'GENOME_STORED_CORRUPT',
+        ),
+      );
+    }
+
+    // 1-c) 연산 진행 중 외부 동시 손상(CAS 패배 경로 :1196-1212): 202 진입 후 CAS 패배 시 원본 보존·failed 전이·warn 로그(cas_commit) 검증
+    {
+      const racePost = await fetch(
+        `${warmSrv.baseUrl}/api/research/ablation/${gConcurrentCorrupt!.genomeId}`,
+        { method: 'POST', headers: POST_HEADERS, body: '{}' },
+      );
+      assert.equal(racePost.status, 202);
+      const racePostBody = (await racePost.json()) as { jobId: string; status: string };
+      assert.equal(racePostBody.status, 'running');
+
+      let raceSettled: Record<string, unknown> | null = null;
+      const pollDeadline = Date.now() + 20_000;
+      while (Date.now() < pollDeadline) {
+        const pollRes = await fetch(
+          `${warmSrv.baseUrl}/api/research/ablation/${gConcurrentCorrupt!.genomeId}`,
+        );
+        assert.equal(pollRes.status, 404);
+        const body = (await pollRes.json()) as Record<string, unknown>;
+        if (body.status !== 'running') {
+          raceSettled = body;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(raceSettled !== null);
+      assert.equal(raceSettled.status, 'failed');
+      assert.equal(raceSettled.errorCode, ABLATION_STORED_CORRUPT_ERROR_CODE);
+      assert.equal(raceSettled.jobId, racePostBody.jobId);
+      assert.ok(
+        warnLogs.some(
+          (w) =>
+            w.genomeId === gConcurrentCorrupt!.genomeId &&
+            w.phase === 'cas_commit' &&
+            w.jobId === racePostBody.jobId &&
+            w.errorCode === ABLATION_STORED_CORRUPT_ERROR_CODE,
+        ),
+        '동시 CAS 손상 충돌 경로에서도 구조화된 warn 로그(cas_commit)가 기록되어야 합니다.',
+      );
     }
 
     // DB 원본 손상 값 및 updated_at 타임스탬프가 1바이트도 덮어써지지 않았음을 직접 확인
@@ -4535,6 +4651,12 @@ test('30. [#386 Minor-1] 외부 손상 ablation_json("{broken", "[1,2]", 스키�
           `${c.label}: 원본 행의 updated_at이 변경되지 않아야 합니다.`,
         );
       }
+      const concCorruptRow = sel.get(gConcurrentCorrupt!.genomeId) as {
+        ablation_json: unknown;
+        updated_at: unknown;
+      };
+      assert.equal(concCorruptRow.ablation_json, '{concurrent-corrupt');
+      assert.equal(concCorruptRow.updated_at, '2026-12-07T02:00:09.000Z');
     } finally {
       verifyDb.close();
     }
@@ -4807,6 +4929,15 @@ test('32. [#393 R2 m2 & m3] 실제 runPairedAblation/induceGuardrails 결과 통
       { label: 'arms.E.simulation.equityCurve 비수치 원소', payload: mutateClone((d) => { d.arms.E.simulation.equityCurve = [100, 'bad']; }) },
       { label: 'arms.U.evaluation.metrics 누락', payload: mutateClone((d) => delete d.arms.U.evaluation.metrics) },
       { label: 'arms.E.evaluation.metrics.independentRoundTrips 비정수', payload: mutateClone((d) => { d.arms.E.evaluation.metrics.independentRoundTrips = 1.5; }) },
+      // [#393 n3] dates / equityCurve / dailyReturns 시계열 배열 길이 관계 및 3팔 정렬 불변식 검증
+      { label: '[#393 n3] arms.E.simulation.dates 빈 배열', payload: mutateClone((d) => { d.arms.E.simulation.dates = []; d.arms.E.simulation.equityCurve = []; d.arms.E.simulation.dailyReturns = []; d.arms.E.simulation.evalDates = []; }) },
+      { label: '[#393 n3] arms.E.simulation.equityCurve 길이 !== dates 길이', payload: mutateClone((d) => { d.arms.E.simulation.equityCurve = d.arms.E.simulation.equityCurve.slice(0, -1); }) },
+      { label: '[#393 n3] arms.U.simulation.dailyReturns 빈 배열', payload: mutateClone((d) => { d.arms.U.simulation.dailyReturns = []; d.arms.U.simulation.evalDates = []; }) },
+      { label: '[#393 n3] arms.H.simulation.dailyReturns 길이 !== dates - evalStartIndex', payload: mutateClone((d) => { d.arms.H.simulation.dailyReturns = d.arms.H.simulation.dailyReturns.slice(0, -1); d.arms.H.simulation.evalDates = d.arms.H.simulation.evalDates.slice(0, -1); }) },
+      { label: '[#393 n3] arms.E.simulation.dailyReturns 길이 > dates 길이(evalStartIndex 미지정)', payload: mutateClone((d) => { delete d.arms.E.simulation.evalStartIndex; delete d.arms.E.simulation.evalDates; d.arms.E.simulation.dailyReturns = new Array(d.arms.E.simulation.dates.length + 1).fill(0.01); }) },
+      { label: '[#393 n3] arms.E.simulation.evalDates 길이 !== dailyReturns 길이', payload: mutateClone((d) => { d.arms.E.simulation.evalDates = d.arms.E.simulation.evalDates.slice(0, -1); }) },
+      { label: '[#393 n3] 3팔(U vs E) dates/equityCurve 시계열 길이 불일치', payload: mutateClone((d) => { d.arms.U.simulation.dates = d.arms.U.simulation.dates.slice(0, -1); d.arms.U.simulation.equityCurve = d.arms.U.simulation.equityCurve.slice(0, -1); d.arms.U.simulation.evalStartIndex = 4; }) },
+      { label: '[#393 n3] 3팔(H vs E) dailyReturns 시계열 길이 불일치', payload: mutateClone((d) => { d.arms.H.simulation.evalStartIndex = 6; d.arms.H.simulation.dailyReturns = d.arms.H.simulation.dailyReturns.slice(1); d.arms.H.simulation.evalDates = d.arms.H.simulation.evalDates.slice(1); }) },
     ];
 
     for (const item of invalidShapes) {
@@ -4946,6 +5077,35 @@ test('32. [#393 R2 m2 & m3] 실제 runPairedAblation/induceGuardrails 결과 통
     }
     assert.equal(hookCalls, 0);
     assert.equal(store.getGenomeOrThrow(gTarget!.genomeId).ablation, null);
+
+    // 4) [#393 n4] 스키마/컬럼 변경 시 검증기 상수(RESEARCH_GENOMES_ARTIFACT_COLUMNS · ABLATION_REQUIRED_TOP_LEVEL_KEYS · PAIRED_METRIC_DIFF_KEYS)와
+    //    실제 SQLite 카탈로그 · 런타임 산출물 간 1:1 정합성 자동 가드
+    const inspectDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const tableCols = inspectDb
+        .prepare('PRAGMA main.table_info(research_genomes)')
+        .all() as Array<{ name?: unknown }>;
+      const actualArtifactJsonCols = tableCols
+        .map((c) => String(c.name ?? ''))
+        .filter((name) => name.endsWith('_json'));
+      assert.deepEqual(
+        actualArtifactJsonCols,
+        [...RESEARCH_GENOMES_ARTIFACT_COLUMNS],
+        'research_genomes 테이블의 *_json 컬럼 변경 시 검증기와 Test 32를 동시 갱신해야 합니다.',
+      );
+    } finally {
+      inspectDb.close();
+    }
+    assert.deepEqual(
+      Object.keys(realPairedReport).sort(),
+      [...ABLATION_REQUIRED_TOP_LEVEL_KEYS].sort(),
+      'AblationReport 최상위 필드 변경 시 isValidStoredAblationShape와 Test 32를 동시 갱신해야 합니다.',
+    );
+    assert.deepEqual(
+      Object.keys(realPairedReport.eMinusU).sort(),
+      [...PAIRED_METRIC_DIFF_KEYS].sort(),
+      'PairedMetricDiffs 필드 변경 시 isValidPairedMetricDiffsShape와 Test 32를 동시 갱신해야 합니다.',
+    );
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
