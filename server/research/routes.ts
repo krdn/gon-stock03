@@ -161,7 +161,21 @@ export interface ResearchMountOptions {
   onAblationPrepareSlice?: (genomeId: string) => void;
   /** 테스트·관측용: 콜드 `GET /api/research/ablation/:genomeId` immutable 읽기 직후 훅. */
   afterColdAblationImmutableRead?: (attempt: number) => void;
+  /** 구조화된 연구 경고 로그 싱크(미지정 시 `console.warn` JSON 출력, 원시 DB 페이로드 비노출). */
+  onWarnLog?: (entry: ResearchAblationWarnLogEntry) => void;
   eagerInit?: boolean;
+}
+
+export interface ResearchAblationWarnLogEntry {
+  readonly event:
+    | 'ablation_stored_corrupt_rejected'
+    | 'ablation_stored_corrupt_cas_conflict'
+    | 'genome_stored_corrupt_rejected';
+  readonly phase: 'precheck' | 'cas_commit';
+  readonly genomeId: string;
+  readonly jobId: string;
+  readonly errorCode: string;
+  readonly message: string;
 }
 
 export interface ResearchServiceInstance {
@@ -1081,26 +1095,118 @@ export function createResearchMount(
           const body = await readStrictJsonBody(req);
           assertAllowedObjectKeys(body, new Set(), 'POST /api/research/ablation/:genomeId');
 
-          const rec = svc.store.getGenomeOrThrow(genomeId);
-          if (rec.ablation !== null) {
+          const emitAblationWarn = (entry: ResearchAblationWarnLogEntry): void => {
+            try {
+              if (mergedOptions.onWarnLog) {
+                mergedOptions.onWarnLog(entry);
+              } else {
+                console.warn(
+                  JSON.stringify({
+                    level: 'warn',
+                    scope: 'research.ablation',
+                    ...entry,
+                  }),
+                );
+              }
+            } catch {
+              // 경고 로거 오류가 요청 실패 처리를 방해하지 않도록 격리
+            }
+          };
+
+          // [#393 n1] 무거운 computePool 3팔 연산 및 permit 획득 선행 전에 원시 행 무결성·손상 여부를 조기 판정
+          const precheck = svc.store.inspectGenomeForAblationOrThrow(genomeId);
+          if (
+            !precheck.ablationStoredCorrupt &&
+            !precheck.genomeStoredCorrupt &&
+            precheck.record !== null &&
+            precheck.record.ablation !== null
+          ) {
             sendJson(res, 200, {
-              genomeId: rec.genomeId,
-              ablation: rec.ablation,
-              guardrailEvidence: rec.guardrailEvidence ?? [],
+              genomeId: precheck.record.genomeId,
+              ablation: precheck.record.ablation,
+              guardrailEvidence: precheck.record.guardrailEvidence ?? [],
             });
             return;
           }
 
           // genomeId 단위 single-flight: 이미 실행 중인 작업이 있으면 풀 포화 여부와 무관하게 동일 jobId로 202 반환
-          const existingJob = svc.ablationJobs.get(rec.genomeId);
+          const existingJob = svc.ablationJobs.get(precheck.genomeId);
           if (existingJob && existingJob.status === 'running') {
             sendJson(res, 202, {
               status: 'running',
               jobId: existingJob.jobId,
-              genomeId: rec.genomeId,
+              genomeId: precheck.genomeId,
             });
             return;
           }
+
+          if (precheck.ablationStoredCorrupt) {
+            const jobId = `abl-${randomUUID()}`;
+            const corruptMessage =
+              '저장된 ablation_json 레코드가 손상되었거나 필수 스키마를 충족하지 않아 원본 행 보존(Fail-Closed)을 위해 덮어쓰기를 중단했습니다.';
+            svc.ablationJobs.set(precheck.genomeId, {
+              jobId,
+              genomeId: precheck.genomeId,
+              status: 'failed',
+              errorCode: ABLATION_STORED_CORRUPT_ERROR_CODE,
+              message: corruptMessage,
+              updatedAt: Date.now(),
+            });
+            pruneFailedAblationJobs(svc.ablationJobs);
+            mergedOptions.onAblationCasResult?.({
+              genomeId: precheck.genomeId,
+              persisted: false,
+              existingAblation: null,
+              storedCorrupt: true,
+            });
+            emitAblationWarn({
+              event: 'ablation_stored_corrupt_rejected',
+              phase: 'precheck',
+              genomeId: precheck.genomeId,
+              jobId,
+              errorCode: ABLATION_STORED_CORRUPT_ERROR_CODE,
+              message: corruptMessage,
+            });
+            throw new ResearchHttpError(
+              409,
+              ABLATION_STORED_CORRUPT_ERROR_CODE,
+              corruptMessage,
+              {
+                errorCode: ABLATION_STORED_CORRUPT_ERROR_CODE,
+                genomeId: precheck.genomeId,
+                jobId,
+              },
+            );
+          }
+
+          if (precheck.genomeStoredCorrupt || precheck.record === null) {
+            const jobId = `abl-${randomUUID()}`;
+            const corruptGenomeMsg = `저장된 연구 게놈 행(${precheck.genomeId})이 손상되었거나 필수 스키마를 충족하지 않아 Ablation 계산을 시작할 수 없습니다(Fail-Closed).`;
+            svc.ablationJobs.set(precheck.genomeId, {
+              jobId,
+              genomeId: precheck.genomeId,
+              status: 'failed',
+              errorCode: 'GENOME_STORED_CORRUPT',
+              message: corruptGenomeMsg,
+              updatedAt: Date.now(),
+            });
+            pruneFailedAblationJobs(svc.ablationJobs);
+            emitAblationWarn({
+              event: 'genome_stored_corrupt_rejected',
+              phase: 'precheck',
+              genomeId: precheck.genomeId,
+              jobId,
+              errorCode: 'GENOME_STORED_CORRUPT',
+              message: corruptGenomeMsg,
+            });
+            throw new ResearchHttpError(409, 'GENOME_STORED_CORRUPT', corruptGenomeMsg, {
+              errorCode: 'GENOME_STORED_CORRUPT',
+              genomeId: precheck.genomeId,
+              jobId,
+            });
+          }
+
+          const rec = precheck.record;
 
           // running 레지스트리 상한 및 풀 선행 permit 확보를 데이터셋/슬라이스 준비보다 먼저 수행
           const maxRunningJobs = svc.computePool.getTotalCapacity();
@@ -1195,15 +1301,24 @@ export function createResearchMount(
               });
               if (!casResult.persisted && casResult.storedCorrupt) {
                 // [Minor-1 Fail-Closed] WHERE ablation_json IS NULL 불변식으로 원본 손상 행을 보존하고
-                // 조용한 idle 복귀 대신 failed + ABLATION_STORED_CORRUPT로 명시 표기한다.
+                // 조용한 idle 복귀 대신 failed + ABLATION_STORED_CORRUPT로 명시 표기 및 구조화된 warn 로그를 남긴다.
+                const corruptMessage =
+                  '저장된 ablation_json 레코드가 손상되었거나 필수 스키마를 충족하지 않아 원본 행 보존(Fail-Closed)을 위해 덮어쓰기를 중단했습니다.';
+                emitAblationWarn({
+                  event: 'ablation_stored_corrupt_cas_conflict',
+                  phase: 'cas_commit',
+                  genomeId: rec.genomeId,
+                  jobId,
+                  errorCode: ABLATION_STORED_CORRUPT_ERROR_CODE,
+                  message: corruptMessage,
+                });
                 if (svc.ablationJobs.get(rec.genomeId)?.jobId === jobId) {
                   svc.ablationJobs.set(rec.genomeId, {
                     jobId,
                     genomeId: rec.genomeId,
                     status: 'failed',
                     errorCode: ABLATION_STORED_CORRUPT_ERROR_CODE,
-                    message:
-                      '저장된 ablation_json 레코드가 손상되었거나 필수 스키마를 충족하지 않아 원본 행 보존(Fail-Closed)을 위해 덮어쓰기를 중단했습니다.',
+                    message: corruptMessage,
                     updatedAt: Date.now(),
                   });
                   pruneFailedAblationJobs(svc.ablationJobs);
