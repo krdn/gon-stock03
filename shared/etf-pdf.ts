@@ -47,8 +47,13 @@ export const KODEX_FID_REGEX = /^[A-Z0-9]{4,12}$/;
 export const TIGER_KR7_ISIN_REGEX = /^KR7[0-9A-Z]{9}$/;
 /** ETF/구성종목 6자리 단축코드 정규식. */
 export const ETF_SYMBOL_CODE_REGEX = /^[0-9A-Z]{6}$/;
-/** 국내 상장 주식 6자리 단축코드 정규식 (KRX 전 상장주 첫 자리 숫자 `0-9` + 5자리 영숫자). */
+/** 국내 상장 증권 6자리 단축코드 기본 형식 정규식 (첫 자리 숫자 `0-9` + 5자리 영숫자). */
 export const DOMESTIC_EQUITY_CODE_REGEX = /^\d[0-9A-Z]{5}$/;
+/**
+ * KRX 단축코드 체계상 일반·우선주(`0`~`4`) 및 외국주권(`9`)이 아닌 비주식 대역(`5`~`8`: ELW·ETN·신주인수권·채권, 해외 중국 A주 `600519` 등 충돌 대역).
+ * `knownStockCodes`에 명시 등록된 예외가 아닌 한 `equity` 분류에서 원천 배제한다.
+ */
+export const KRX_NON_EQUITY_BAND_CODE_REGEX = /^[5678][0-9A-Z]{5}$/;
 
 /** 예탁결제원 표준 원화예금·설정현금 코드. */
 export const KSD_KRW_CASH_CODE = 'KRD010010001';
@@ -67,12 +72,12 @@ export const ALLOWED_EXACT_KRW_CASH_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * 파생상품(선물·옵션·스왑·워런트·레버리지·인버스 등) 행 즉시 거부 정규식.
+ * 파생상품·상장지수채권(선물·옵션·스왑·워런트·ELW·ETN·레버리지·인버스 등) 행 즉시 거부 정규식.
  * - KRX 전체 비-ETF 상장주 2,772종 전수 대조 검증 결과 `007610`(`선도전기`) 오탐 방지를 위해
  *   단독 `선도` 대신 `선도환|FX선도|통화선도|금리선도`를 사용한다.
  */
 const DERIVATIVE_NAME_PATTERN =
-  /선물|옵션|스왑|스왐|워런트|ELW|인버스|레버리지|TRS|선도환|FX선도|통화선도|금리선도|\bFUTURES?\b|\bOPTIONS?\b|\bSWAP\b|\bFORWARD\b/i;
+  /선물|옵션|스왑|스왐|워런트|ELW|\bETN\b|상장지수채권|인버스|레버리지|TRS|선도환|FX선도|통화선도|금리선도|\bFUTURES?\b|\bOPTIONS?\b|\bSWAP\b|\bFORWARD\b/i;
 
 /**
  * 현금(`cash_weight`) 및 국내 주식(`equity`)에서 명시적으로 배제해 `non_equity`로 분류할 비현금·회계 항목 명칭 정규식.
@@ -444,6 +449,44 @@ export function classifyEtfPdfRow(
       name,
       isFundOfFunds: true,
       reason: '타 ETF 편입(재간접 ETF)',
+    };
+  }
+
+  if (code === '000000') {
+    return {
+      kind: 'non_equity',
+      code,
+      name,
+      isFundOfFunds: false,
+      reason: '더미 코드(000000) 주식 배제',
+    };
+  }
+
+  const isExplicitKnownStock = Boolean(context?.knownStockCodes?.has(code));
+  if (KRX_NON_EQUITY_BAND_CODE_REGEX.test(code) && !isExplicitKnownStock) {
+    return {
+      kind: 'non_equity',
+      code,
+      name,
+      isFundOfFunds: false,
+      reason: 'KRX 비주식 대역(5~8 · ELW/ETN/채권/해외 6자리 코드) 배제',
+    };
+  }
+
+  if (context?.knownStockCodes && context.knownStockCodes.size > 0) {
+    if (DOMESTIC_EQUITY_CODE_REGEX.test(code) && isExplicitKnownStock) {
+      return {
+        kind: 'equity',
+        code,
+        name: name || code,
+      };
+    }
+    return {
+      kind: 'non_equity',
+      code,
+      name,
+      isFundOfFunds: false,
+      reason: '종목 마스터 미등록 6자리 비주식 코드',
     };
   }
 

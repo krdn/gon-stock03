@@ -8,9 +8,13 @@ import { koreaDate, type KisClient } from './kis.ts';
 import type { Store } from './store.ts';
 import { MarketDataClosedError, type MarketData } from './market-data.ts';
 
+/** 일봉 동기화 완료 후 비치명적 후속 훅(`onPostSync`)의 최대 벽시계 대기 시간 상한 (`30,000ms`). */
+export const DEFAULT_POST_SYNC_HOOK_TIMEOUT_MS = 30_000;
+
 export class MarketDataSync {
   private active: SyncRun | null = null;
   private activeJob: Promise<void> | null = null;
+  private persistedFinalRunId: string | null = null;
   private closed = false;
   get running() {
     return !this.closed && this.active !== null;
@@ -44,6 +48,7 @@ export class MarketDataSync {
       targetDate: string;
       trigger: 'manual' | 'post_close';
     }) => Promise<void> | void,
+    private postSyncTimeoutMs = DEFAULT_POST_SYNC_HOOK_TIMEOUT_MS,
   ) {}
   setPostSyncHook(
     hook: (ctx: {
@@ -51,8 +56,12 @@ export class MarketDataSync {
       targetDate: string;
       trigger: 'manual' | 'post_close';
     }) => Promise<void> | void,
+    timeoutMs?: number,
   ): void {
     this.onPostSync = hook;
+    if (timeoutMs !== undefined) {
+      this.postSyncTimeoutMs = timeoutMs;
+    }
   }
   private canWriteStore(): boolean {
     return !this.closed && this.store.isOpen;
@@ -62,11 +71,14 @@ export class MarketDataSync {
       this.active = null;
       return;
     }
-    if (this.active?.finishedAt) {
-      try {
-        this.store.saveSync(this.active);
-      } catch {
-        // 종료 경계에서 저장소가 이미 닫힌 경우 쓰기 예외를 격리한다.
+    if (this.active?.finishedAt && this.activeJob === null) {
+      if (this.persistedFinalRunId !== this.active.runId) {
+        try {
+          this.store.saveSync(this.active);
+          this.persistedFinalRunId = this.active.runId;
+        } catch {
+          // 종료 경계에서 저장소가 이미 닫힌 경우 쓰기 예외를 격리한다.
+        }
       }
       this.active = null;
     }
@@ -145,18 +157,17 @@ export class MarketDataSync {
         run.reasonCode ??= error instanceof MarketDataClosedError ? error.code : 'COLLECTION_FAILED';
       })
       .finally(() => {
+        if (this.activeJob === job) this.activeJob = null;
         if (!this.canWriteStore()) {
           this.active = null;
-          if (this.activeJob === job) this.activeJob = null;
           return;
         }
         if (run.status === 'running') {
           run.status = run.succeededSymbols ? 'partial' : 'failed';
           run.reasonCode ??= 'COLLECTION_INCOMPLETE';
         }
-        run.finishedAt = new Date().toISOString();
+        run.finishedAt ??= new Date().toISOString();
         this.persistFinished();
-        if (this.activeJob === job) this.activeJob = null;
       })
       .catch(() => {
         if (this.canWriteStore()) {
@@ -267,15 +278,30 @@ export class MarketDataSync {
     if (!this.canWriteStore()) return;
     run.status = run.failedSymbols ? (run.succeededSymbols ? 'partial' : 'failed') : 'succeeded';
     if (!run.calendarVerified) run.reasonCode = 'CALENDAR_UNVERIFIED';
+    run.finishedAt = new Date().toISOString();
+    this.store.saveSync(run);
+    this.persistedFinalRunId = run.runId;
     if (this.onPostSync && this.canWriteStore()) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await this.onPostSync({
-          runId: run.runId,
-          targetDate: run.targetDate,
-          trigger: run.trigger,
-        });
+        const boundedTimeoutMs = Math.max(1, Math.trunc(this.postSyncTimeoutMs));
+        await Promise.race([
+          Promise.resolve(
+            this.onPostSync({
+              runId: run.runId,
+              targetDate: run.targetDate,
+              trigger: run.trigger,
+            }),
+          ),
+          new Promise<void>((resolveTimeout) => {
+            timer = setTimeout(resolveTimeout, boundedTimeoutMs);
+            timer.unref?.();
+          }),
+        ]);
       } catch {
-        // 비치명적 후속 연계: ETF PDF 수집 예외가 일봉 동기화(SyncRun) 결과를 실패시키지 않는다.
+        // 비치명적 후속 연계: ETF PDF 수집 예외·시간 초과가 이미 저장된 일봉 동기화(SyncRun) 완료 상태를 실패시키지 않는다.
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
       }
     }
   }

@@ -4,14 +4,17 @@
  * - KIS 주문·토큰·큐·IPC 락을 일절 점유하지 않으며, 상시 운영 보호 경로(`FIXED_PROTECTED_LIVE_DIRS`) 직접 접근을 기본 차단한다.
  * - `node --import tsx` 및 `npx tsx` 실행을 모두 지원한다.
  */
-import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ETF_PDF_MAX_SYNC_CODES,
   normalizeEtfAsOfDate,
 } from '../shared/etf-pdf.ts';
-import { resolveFixedProtectedLiveDirs } from '../server/backup.ts';
+import {
+  isSameOrInsidePath,
+  resolveCanonicalPhysicalPath,
+  resolveFixedProtectedLiveDirs,
+} from '../server/backup.ts';
 import {
   EtfPdfSyncHttpError,
   EtfPdfSyncService,
@@ -64,13 +67,9 @@ export interface SyncEtfPdfCliOptions {
   readonly json: boolean;
 }
 
-function isSameOrInsideDir(candidatePath: string, protectedDir: string): boolean {
-  const rel = path.relative(protectedDir, candidatePath);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
 /**
  * `--allow-live-db`가 없는 상태에서 운영 서버 영속 데이터 보호 경로 내부 SQLite 파일을 지정하면 거부한다.
+ * 다단계 미존재 하위 디렉터리가 포함된 심볼릭 링크 우회도 최근접 실존 상위 디렉터리 `realpathSync` 순회(`resolveCanonicalPhysicalPath`)로 차단한다.
  */
 export function assertSafeEtfPdfDbPath(
   rawDbPath: string,
@@ -83,16 +82,12 @@ export function assertSafeEtfPdfDbPath(
   }
   if (trimmed === ':memory:') return trimmed;
   const resolved = path.resolve(trimmed);
-  const canonicalTarget = existsSync(resolved)
-    ? realpathSync(resolved)
-    : existsSync(path.dirname(resolved))
-      ? path.join(realpathSync(path.dirname(resolved)), path.basename(resolved))
-      : resolved;
+  const canonicalTarget = resolveCanonicalPhysicalPath(resolved);
 
   if (!allowLiveDb) {
     const protectedDirs = resolveFixedProtectedLiveDirs({ env, includeProtectedBackupDirs: true });
     for (const prot of protectedDirs) {
-      if (isSameOrInsideDir(canonicalTarget, prot)) {
+      if (isSameOrInsidePath(canonicalTarget, prot)) {
         throw new SyncEtfPdfCliError(
           'PROTECTED_LIVE_DB_BLOCKED',
           '운영 서버 보호 데이터 경로의 DB는 --allow-live-db 없이 직접 열 수 없습니다.',

@@ -1055,6 +1055,14 @@ export function makeServer(
             }
           }
 
+          if (includeConstituents && explicitCodes === undefined) {
+            throw new EtfPdfSyncHttpError(
+              400,
+              'CODES_REQUIRED_FOR_CONSTITUENTS',
+              'includeConstituents=true 조회 시 codes(또는 code) 파라미터로 대상 종목(최대 50개)을 명시하세요.',
+            );
+          }
+
           const summaries = store.listEtfSnapshotSummaries(explicitCodes);
           const snapshots = summaries.map((item) => {
             const freshness = item.latestVerified

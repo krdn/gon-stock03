@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import { gzipSync } from 'node:zlib';
 
 import {
   ALLOWED_EXACT_KRW_CASH_NAMES,
+  KRX_NON_EQUITY_BAND_CODE_REGEX,
   classifyEtfPdfRow,
   evaluateEtfSnapshotFreshness,
   validateAndNormalizeEtfPdfRows,
@@ -32,7 +33,9 @@ import {
 } from '../server/autopilot/signal-book.ts';
 import {
   EtfPdfSyncService,
+  decodeBasicHtmlEntities,
   isAllowedEtfPdfUpstreamUrl,
+  resolveEtfBasketThreeTier,
   resolveFreshVerifiedEtfBasketSync,
 } from '../server/etf-pdf-sync.ts';
 import { makeServer } from '../server/http.ts';
@@ -1910,5 +1913,469 @@ test(
     await applyExposure(unsupportedMorning, store, vtsFailKis, nowMs);
     assert.equal(unsupportedMorning.exposureComplete, false);
     assert.equal(unsupportedMorning.candidates[0].limit, 0);
+  }),
+);
+
+test(
+  '415-R1-M1. [선제 감사 M1] 비주식 6자리(000000·KRX ELW/ETN·중국 A주·마스터 미등록) equity 오분류 우회 원천 차단 & 빈 마스터 DB Fail-Closed',
+  withTempStore(async (store) => {
+    const knownStockCodes = new Set(['005930', '007610', '0126Z0']);
+    const knownEtfCodes = new Set(['069500', '102110']);
+
+    // 1) 정상 국내 상장주(005930 삼성전자 · 007610 선도전기 · 0126Z0 삼성에피스홀딩스)는 100% 통과 유지
+    const validDomesticRes = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261209',
+      refDay: '20261209',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 600_000, reportedRatio: 60 },
+        { rawCode: '007610', name: '선도전기', shares: 100, evalAmount: 200_000, reportedRatio: 20 },
+        { rawCode: '0126Z0', name: '삼성에피스홀딩스', shares: 50, evalAmount: 150_000, reportedRatio: 15 },
+        { rawCode: 'KRD010010001', name: '원화예금', shares: 0, evalAmount: 50_000, reportedRatio: 5 },
+      ],
+    });
+    assert.equal(validDomesticRes.status, 'verified');
+    if (validDomesticRes.status === 'verified') {
+      assert.equal(validDomesticRes.constituents.length, 3);
+    }
+
+    // 2) 더미 000000(미수수익·임시항목), KRX ELW(58J345), KRX ETN(500027), 중국 A주(600519), 마스터 미등록 6자리(000001) 모두 차단
+    assert.equal(KRX_NON_EQUITY_BAND_CODE_REGEX.test('58J345'), true);
+    assert.equal(KRX_NON_EQUITY_BAND_CODE_REGEX.test('500027'), true);
+    assert.equal(KRX_NON_EQUITY_BAND_CODE_REGEX.test('600519'), true);
+    assert.equal(KRX_NON_EQUITY_BAND_CODE_REGEX.test('0126Z0'), false);
+
+    // (2-a) 더미 코드 000000 (미수수익 및 일반 명칭 모두 equity 배제)
+    const dummyAccrued = classifyEtfPdfRow(
+      { rawCode: '000000', name: '미수수익' },
+      { knownStockCodes, knownEtfCodes },
+    );
+    assert.notEqual(dummyAccrued.kind, 'equity');
+    const dummyGeneric = classifyEtfPdfRow(
+      { rawCode: '000000', name: '기타정산항목' },
+      { knownStockCodes, knownEtfCodes },
+    );
+    assert.equal(dummyGeneric.kind, 'non_equity');
+
+    const dummySnap = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261209',
+      refDay: '20261209',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 990_000, reportedRatio: 99 },
+        { rawCode: '000000', name: '미수수익', shares: 1, evalAmount: 10_000, reportedRatio: 1 },
+      ],
+    });
+    assert.equal(dummySnap.status, 'rejected');
+
+    // (2-b) KRX ELW (58J345) — 명칭에 ELW가 없더라도 5번 대역 및 미등록 가드로 차단
+    const elwByName = classifyEtfPdfRow(
+      { rawCode: '58J345', name: '한국J345삼성전자콜ELW' },
+      { knownStockCodes, knownEtfCodes },
+    );
+    assert.equal(elwByName.kind, 'derivative');
+    const elwBandOnly = classifyEtfPdfRow({ rawCode: '58J345', name: '한국J345콜' });
+    assert.equal(elwBandOnly.kind, 'non_equity');
+    const elwSnap = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261209',
+      refDay: '20261209',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 950_000, reportedRatio: 95 },
+        { rawCode: '58J345', name: '한국J345콜', shares: 100, evalAmount: 50_000, reportedRatio: 5 },
+      ],
+    });
+    assert.equal(elwSnap.status, 'rejected');
+
+    // (2-c) KRX ETN (500027) — ETN/상장지수채권 키워드 derivative 감지 + 키워드 생략 시에도 5번 대역 non_equity 차단 + '현금' 위장 차단
+    const etnByKeyword = classifyEtfPdfRow({
+      rawCode: '500027',
+      name: '신한 코스피 콘도르 4/10% ETN',
+    });
+    assert.equal(etnByKeyword.kind, 'derivative');
+    const etnByKorKeyword = classifyEtfPdfRow({
+      rawCode: '500027',
+      name: '신한 상장지수채권 27호',
+    });
+    assert.equal(etnByKorKeyword.kind, 'derivative');
+    const etnDisguisedAsCash = classifyEtfPdfRow({
+      rawCode: '500027',
+      name: '현금',
+    });
+    assert.equal(etnDisguisedAsCash.kind, 'non_equity');
+    const etnSnap = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261209',
+      refDay: '20261209',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 950_000, reportedRatio: 95 },
+        { rawCode: '500027', name: '신한 코스피 ETN', shares: 10, evalAmount: 50_000, reportedRatio: 5 },
+      ],
+    });
+    assert.equal(etnSnap.status, 'rejected');
+    if (etnSnap.status === 'rejected') {
+      assert.equal(etnSnap.rejectReasonCode, 'DERIVATIVE_ROW_DETECTED');
+    }
+
+    // (2-d) 중국 A주(600519 귀주모태주 · 000001 심천평안은행): 6번 대역 및 knownStockCodes 미등록 가드로 차단
+    const china600519 = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261209',
+      refDay: '20261209',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 900_000, reportedRatio: 90 },
+        { rawCode: '600519', name: '귀주모태주', shares: 10, evalAmount: 100_000, reportedRatio: 10 },
+      ],
+    });
+    assert.equal(china600519.status, 'rejected');
+    const china000001 = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261209',
+      refDay: '20261209',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 900_000, reportedRatio: 90 },
+        { rawCode: '000001', name: '심천평안은행', shares: 10, evalAmount: 100_000, reportedRatio: 10 },
+      ],
+    });
+    assert.equal(china000001.status, 'rejected');
+
+    // 3) 빈 마스터 DB(market_instruments 0건)에서 EtfPdfSyncService.sync는 외부 HTTP 0회 · MASTER_INSTRUMENTS_UNAVAILABLE로 즉시 거부
+    assert.equal(store.masterData().instruments.length, 0);
+    let upstreamCallsOnEmptyMaster = 0;
+    const emptyMasterSvc = new EtfPdfSyncService({
+      store,
+      transport: async () => {
+        upstreamCallsOnEmptyMaster += 1;
+        throw new Error('빈 마스터 DB에서 외부 HTTP가 호출되면 안 됩니다.');
+      },
+      now: () => Date.parse('2026-12-09T18:00:00+09:00'),
+    });
+    const emptySyncRes = await emptyMasterSvc.sync({
+      codes: ['069500', '102110', '148020'],
+      targetDate: '20261209',
+    });
+    assert.equal(upstreamCallsOnEmptyMaster, 0);
+    assert.equal(emptySyncRes.verifiedCount, 0);
+    assert.equal(emptySyncRes.rejectedCount, 3);
+    for (const item of emptySyncRes.results) {
+      assert.equal(item.outcome, 'rejected');
+      assert.equal(item.reasonCode, 'MASTER_INSTRUMENTS_UNAVAILABLE');
+    }
+
+    // 4) 읽기 측 resolveFreshVerifiedEtfBasketSync / resolveEtfBasketThreeTier 이중 방어
+    seedMasters(store, [
+      { code: '069500', name: 'KODEX 200', kind: 'etf', isin: 'KR7069500007' },
+      { code: '102110', name: 'TIGER 200', kind: 'etf', isin: 'KR7102110004' },
+      { code: '005930', name: '삼성전자', kind: 'stock', sector: '전기·전자' },
+    ]);
+    const masterLookup = new Map(
+      store.masterData().instruments.map((i) => [i.code, { kind: i.kind, group: i.group }]),
+    );
+    const refNowMs = Date.parse('2026-12-09T18:00:00+09:00');
+
+    // SQLite에 비정상 미등록 6자리 코드(600519)가 직접 적재된 스냅샷을 읽을 때 masterInstruments 대조로 invalid 거부
+    store.saveEtfConstituentSnapshot({
+      status: 'verified',
+      etfCode: '069500',
+      asOfDate: '20261209',
+      sourceKind: 'kodex_api',
+      equityWeight: 1,
+      cashWeight: 0,
+      nonEquityWeight: 0,
+      payloadSha256: 'a'.repeat(64),
+      fetchedAt: '2026-12-09T09:00:00.000Z',
+      constituents: [
+        {
+          code: '005930',
+          name: '삼성전자',
+          weight: 0.9,
+          shares: 90,
+          evalAmount: 900_000,
+          reportedRatio: 90,
+        },
+        {
+          code: '600519',
+          name: '귀주모태주',
+          weight: 0.1,
+          shares: 10,
+          evalAmount: 100_000,
+          reportedRatio: 10,
+        },
+      ],
+    });
+    const readWithMaster = resolveFreshVerifiedEtfBasketSync({
+      store,
+      etfCode: '069500',
+      refDay: '20261209',
+      nowMs: refNowMs,
+      masterInstruments: masterLookup,
+    });
+    assert.equal(readWithMaster.ok, false);
+    if (!readWithMaster.ok) {
+      assert.equal(readWithMaster.status, 'invalid');
+      assert.equal(readWithMaster.reason, 'unregistered_constituent_code');
+    }
+
+    // masterInstruments가 생략된 호출에서도 5~8번 비주식 대역(600519)은 non_equity_band_code로 즉시 invalid 거부
+    const readWithoutMaster = resolveFreshVerifiedEtfBasketSync({
+      store,
+      etfCode: '069500',
+      refDay: '20261209',
+      nowMs: refNowMs,
+    });
+    assert.equal(readWithoutMaster.ok, false);
+    if (!readWithoutMaster.ok) {
+      assert.equal(readWithoutMaster.status, 'invalid');
+      assert.equal(readWithoutMaster.reason, 'non_equity_band_code');
+    }
+
+    // 3단계 리졸버의 KIS 폴백에서도 5~8번 비주식 대역(500027 ETN) 또는 000000 반환 시 kis_untrusted로 거부
+    const threeTierEtn = await resolveEtfBasketThreeTier({
+      store,
+      kis: {
+        etfWeights: async () =>
+          new Map([
+            ['005930', 0.95],
+            ['500027', 0.05],
+          ]),
+      },
+      etfCode: '069500',
+      refDay: '20261209',
+      nowMs: refNowMs,
+      masterInstruments: masterLookup,
+    });
+    assert.equal(threeTierEtn.ok, false);
+    if (!threeTierEtn.ok) {
+      assert.equal(threeTierEtn.origin, 'kis_untrusted');
+    }
+  }),
+);
+
+test(
+  '415-R1-Minors-Nits. [선제 감사 m1~m3 · n1~n3] 조회 상한·SyncRun 선저장 및 벽시계 상한·fetched_at UTC 정규화·HTML 엔티티·빈 배열·다단계 심볼릭 링크 차단',
+  withTempStore(async (store, dir) => {
+    // [n1] decodeBasicHtmlEntities 단일 패스 치환: &amp;quot; 이중 디코딩 방지 + 10진/16진 엔티티 처리
+    assert.equal(
+      decodeBasicHtmlEntities('&amp;quot;A&nbsp;&amp;&lt;B&gt;&#39;&apos;&#65;&#x42;'),
+      '&quot;A &<B>\'\'AB',
+    );
+
+    // [m3] saveEtfConstituentSnapshot fetched_at UTC ISO-8601 정규화 (+09:00 vs Z 사전순 역전 원천 차단)
+    const snapKst18 = store.saveEtfConstituentSnapshot({
+      status: 'verified',
+      etfCode: '069500',
+      asOfDate: '20261209',
+      sourceKind: 'kodex_api',
+      equityWeight: 1,
+      cashWeight: 0,
+      nonEquityWeight: 0,
+      payloadSha256: '1'.repeat(64),
+      // 2026-12-09 18:00 KST === 09:00:00.000Z
+      fetchedAt: '2026-12-09T18:00:00+09:00',
+      constituents: [
+        {
+          code: '005930',
+          name: '삼성전자',
+          weight: 1,
+          shares: 100,
+          evalAmount: 1_000_000,
+          reportedRatio: 100,
+        },
+      ],
+    });
+    assert.equal(snapKst18.snapshot.fetchedAt, '2026-12-09T09:00:00.000Z');
+
+    // 같은 asOfDate, 동순위 공식 원천(tiger_ajax)에서 1시간 뒤인 10:00:00.000Z(19:00 KST) 저장 시 정확히 최신으로 선택됨
+    const snapUtc10 = store.saveEtfConstituentSnapshot({
+      status: 'verified',
+      etfCode: '069500',
+      asOfDate: '20261209',
+      sourceKind: 'tiger_ajax',
+      equityWeight: 1,
+      cashWeight: 0,
+      nonEquityWeight: 0,
+      payloadSha256: '2'.repeat(64),
+      fetchedAt: '2026-12-09T10:00:00.000Z',
+      constituents: [
+        {
+          code: '000660',
+          name: 'SK하이닉스',
+          weight: 1,
+          shares: 50,
+          evalAmount: 1_000_000,
+          reportedRatio: 100,
+        },
+      ],
+    });
+    assert.equal(snapUtc10.snapshot.fetchedAt, '2026-12-09T10:00:00.000Z');
+    const latestWinner = store.getLatestVerifiedEtfSnapshot('069500');
+    assert.equal(latestWinner?.id, snapUtc10.snapshot.id);
+    assert.equal(latestWinner?.sourceKind, 'tiger_ajax');
+
+    // [n2] listEtfSnapshotSummaries([])에 빈 배열 전달 시 전체 스캔 폴백 없이 즉시 [] 반환
+    assert.deepEqual(store.listEtfSnapshotSummaries([]), []);
+
+    // [m1] 60개 ETF 스냅샷 적재 시 기본 요약 조회는 50개로 상한되며, codes 미지정 includeConstituents=1 요청은 HTTP 400 거부
+    for (let i = 0; i < 60; i += 1) {
+      const etfCode = `41${String(i).padStart(4, '0')}`;
+      store.saveEtfConstituentSnapshot({
+        status: 'rejected',
+        etfCode,
+        asOfDate: '20261209',
+        sourceKind: 'kodex_api',
+        payloadSha256: 'e'.repeat(64),
+        rejectReason: 'TEST_REJECTED',
+        fetchedAt: '2026-12-09T11:00:00+09:00',
+      });
+    }
+    assert.equal(store.listEtfSnapshotSummaries().length, 50);
+
+    const kis = new KisClient({
+      key: 'R1_KEY',
+      secret: 'R1_SECRET',
+      account: '50123456',
+      product: '01',
+    });
+    const probe = createServer();
+    const baseUrl = await new Promise<string>((resolveBase) => {
+      probe.listen(0, '127.0.0.1', () => {
+        const addr = probe.address() as AddressInfo;
+        resolveBase(`http://127.0.0.1:${addr.port}`);
+      });
+    });
+    const port = Number(new URL(baseUrl).port);
+    await new Promise<void>((r) => probe.close(() => r()));
+
+    const srv = makeServer(
+      store,
+      kis,
+      [port],
+      undefined,
+      { now: () => Date.parse('2026-12-09T18:00:00+09:00') },
+    );
+    await new Promise<void>((r) => srv.listen(port, '127.0.0.1', () => r()));
+    try {
+      const unboundedConstituentsRes = await fetch(
+        `${baseUrl}/api/data/etf-pdf?includeConstituents=1`,
+        { headers: { Origin: baseUrl } },
+      );
+      assert.equal(unboundedConstituentsRes.status, 400);
+      const unboundedErr = (await unboundedConstituentsRes.json()) as { reasonCode: string };
+      assert.equal(unboundedErr.reasonCode, 'CODES_REQUIRED_FOR_CONSTITUENTS');
+
+      const defaultSummaryRes = await fetch(`${baseUrl}/api/data/etf-pdf`, {
+        headers: { Origin: baseUrl },
+      });
+      assert.equal(defaultSummaryRes.status, 200);
+      const defaultSummaryJson = (await defaultSummaryRes.json()) as { snapshots: unknown[] };
+      assert.equal(defaultSummaryJson.snapshots.length, 50);
+    } finally {
+      await srv.closeHttpListener(1_000);
+      await srv.shutdownGracefully(1_000);
+    }
+
+    // [m2] MarketDataSync.collect: onPostSync 실행 전 SyncRun finishedAt 선저장 및 onPostSync 벽시계 타임아웃 상한 검증
+    seedMasters(store, [
+      { code: '069500', name: 'KODEX 200', kind: 'etf', isin: 'KR7069500007' },
+    ]);
+    const bars069500 = makeKrxTradingBars('069500', '20261208', 60);
+    const syncKis = new KisClient(
+      { key: 'M2_KEY', secret: 'M2_SEC', account: '50123456', product: '01' },
+      async (input) => {
+        const u = new URL(
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        );
+        if (u.pathname.endsWith('/oauth2/tokenP')) {
+          return Response.json({
+            access_token: 'tok-m2',
+            expires_in: 86_400,
+            access_token_token_expired: '2026-12-11 00:00:00',
+          });
+        }
+        if (u.pathname.endsWith('/inquire-daily-itemchartprice')) {
+          const fromParam = u.searchParams.get('FID_INPUT_DATE_1') ?? '00000000';
+          const toParam = u.searchParams.get('FID_INPUT_DATE_2') ?? '99999999';
+          return Response.json({
+            rt_cd: '0',
+            output2: bars069500
+              .filter((b) => b.date >= fromParam && b.date <= toParam)
+              .map((b) => ({
+                stck_bsop_date: b.date,
+                stck_oprc: String(b.open),
+                stck_hgpr: String(b.high),
+                stck_lwpr: String(b.low),
+                stck_clpr: String(b.close),
+                acml_vol: String(b.volume),
+              })),
+          });
+        }
+        return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+      },
+      0,
+    );
+    const mkt = new MarketData(store, syncKis);
+    let persistedStatusDuringHook: string | null = null;
+    let persistedFinishedAtDuringHook: string | null = null;
+    let clearHangingHookTimer: (() => void) | undefined;
+    const mktSync = new MarketDataSync(
+      store,
+      syncKis,
+      mkt,
+      () => false,
+      async (ctx) => {
+        const saved = store.syncRuns(5, true).find((r) => r.runId === ctx.runId);
+        persistedStatusDuringHook = saved?.status ?? null;
+        persistedFinishedAtDuringHook = saved?.finishedAt ?? null;
+        await new Promise<void>((resolveHang) => {
+          const t = setTimeout(resolveHang, 5_000);
+          t.unref?.();
+          clearHangingHookTimer = () => {
+            clearTimeout(t);
+            resolveHang();
+          };
+        });
+      },
+      80,
+    );
+    const wallStartMs = Date.now();
+    const started = mktSync.start({
+      trigger: 'manual',
+      targetDate: '20261208',
+      limit: 1,
+      includeMaster: false,
+    });
+    assert.equal(started.code, 202);
+    await mktSync.waitForIdle();
+    const elapsedWallMs = Date.now() - wallStartMs;
+    clearHangingHookTimer?.();
+
+    assert.equal(persistedStatusDuringHook, 'succeeded');
+    assert.equal(typeof persistedFinishedAtDuringHook, 'string');
+    assert.equal(elapsedWallMs < 2_000, true);
+    const finalSavedRun = store.syncRuns(5, true)[0];
+    assert.equal(finalSavedRun?.status, 'succeeded');
+    assert.equal(finalSavedRun?.finishedAt, persistedFinishedAtDuringHook);
+
+    // [n3] assertSafeEtfPdfDbPath: 다단계 미존재 하위 디렉터리가 낀 심볼릭 링크 보호 경로 우회 차단 (로컬·CI 공통 격리 HOME 검증)
+    const fakeHome = join(dir, 'fake-live-home');
+    const fakeProtectedLiveData = join(fakeHome, 'srv', 'gon-stock03', 'data');
+    mkdirSync(fakeProtectedLiveData, { recursive: true });
+    const symlinkDir = join(dir, 'symlink-to-live');
+    symlinkSync(fakeProtectedLiveData, symlinkDir);
+    assert.throws(
+      () =>
+        assertSafeEtfPdfDbPath(
+          join(symlinkDir, 'nonexistent-level-1', 'nonexistent-level-2', 'workspace.sqlite'),
+          false,
+          { HOME: fakeHome },
+        ),
+      /운영 서버 보호 데이터 경로/,
+    );
   }),
 );

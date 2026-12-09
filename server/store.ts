@@ -1,5 +1,6 @@
 import { addDays, type DailyRun, type MasterInstrument, type MasterSnapshot, type MasterState, type RemovedInstrument, type StoredBar, type SyncRun } from '../shared/market-data.ts';
 import {
+  ETF_PDF_MAX_SYNC_CODES,
   ETF_SYMBOL_CODE_REGEX,
   KODEX_FID_REGEX,
   TIGER_KR7_ISIN_REGEX,
@@ -7680,9 +7681,11 @@ export class Store {
     if (!/^[0-9a-f]{64}$/.test(input.payloadSha256)) {
       throw new Error('유효하지 않은 ETF 스냅샷 payload_sha256입니다.');
     }
-    if (!Number.isFinite(Date.parse(input.fetchedAt))) {
+    const parsedFetchedAtMs = Date.parse(input.fetchedAt);
+    if (!Number.isFinite(parsedFetchedAtMs)) {
       throw new Error('유효하지 않은 ETF 스냅샷 수집 시각(fetched_at)입니다.');
     }
+    const canonicalFetchedAt = new Date(parsedFetchedAtMs).toISOString();
 
     if (input.status === 'verified') {
       const check = verifyEtfBasketInvariants({
@@ -7725,7 +7728,7 @@ export class Store {
             input.payloadSha256,
             safeReason,
             input.syncRunId ?? null,
-            input.fetchedAt,
+            canonicalFetchedAt,
           );
         const insertedId = Number(res.lastInsertRowid);
         this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
@@ -7756,7 +7759,7 @@ export class Store {
              SET fetched_at = ?, sync_run_id = COALESCE(?, sync_run_id)
              WHERE id = ?`,
           )
-          .run(input.fetchedAt, input.syncRunId ?? null, existingId);
+          .run(canonicalFetchedAt, input.syncRunId ?? null, existingId);
         this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
         const updatedRow = this.db
           .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
@@ -7796,7 +7799,7 @@ export class Store {
           input.reportedRatioSum ?? null,
           input.payloadSha256,
           input.syncRunId ?? null,
-          input.fetchedAt,
+          canonicalFetchedAt,
         );
       const snapshotId = Number(res.lastInsertRowid);
       const insertConstituent = this.db.prepare(
@@ -7893,19 +7896,28 @@ export class Store {
     return row ? this.mapEtfSnapshotMetaRow(row) : null;
   }
 
-  /** 저장된 ETF별 최신 `verified`·`rejected` 스냅샷 요약을 조회한다 (`GET /api/data/etf-pdf`용). */
-  listEtfSnapshotSummaries(codes?: readonly string[]): Array<{
+  /**
+   * 저장된 ETF별 최신 `verified`·`rejected` 스냅샷 요약을 조회한다 (`GET /api/data/etf-pdf`용).
+   * - `codes`가 명시되면(`[]` 포함) 해당 코드만 조회하고, 생략(`undefined`) 시 `defaultLimit`(기본 `50`)까지만 조회한다.
+   */
+  listEtfSnapshotSummaries(
+    codes?: readonly string[],
+    defaultLimit = ETF_PDF_MAX_SYNC_CODES,
+  ): Array<{
     etfCode: string;
     latestVerified: StoredEtfConstituentSnapshotMeta | null;
     latestRejected: StoredEtfConstituentSnapshotMeta | null;
   }> {
     let targetCodes: string[];
-    if (codes && codes.length > 0) {
+    if (codes !== undefined) {
       targetCodes = [...new Set(codes.filter((c) => ETF_SYMBOL_CODE_REGEX.test(c)))];
     } else {
+      const safeLimit = Math.max(1, Math.min(500, Math.trunc(defaultLimit)));
       const rows = this.db
-        .prepare('SELECT DISTINCT etf_code FROM etf_constituent_snapshots ORDER BY etf_code ASC')
-        .all() as Array<{ etf_code: string }>;
+        .prepare(
+          'SELECT DISTINCT etf_code FROM etf_constituent_snapshots ORDER BY etf_code ASC LIMIT ?',
+        )
+        .all(safeLimit) as Array<{ etf_code: string }>;
       targetCodes = rows.map((r) => String(r.etf_code));
     }
     return targetCodes.map((etfCode) => {

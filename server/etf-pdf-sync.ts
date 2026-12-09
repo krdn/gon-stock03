@@ -8,6 +8,7 @@ import {
   ETF_PDF_REQUEST_TIMEOUT_MS,
   ETF_SYMBOL_CODE_REGEX,
   KODEX_FID_REGEX,
+  KRX_NON_EQUITY_BAND_CODE_REGEX,
   TIGER_KR7_ISIN_REGEX,
   etfPdfSyncInputSchema,
   evaluateEtfSnapshotFreshness,
@@ -99,20 +100,44 @@ type SafeUpstreamFetchResult =
       readonly detail: string;
     };
 
-function decodeBasicHtmlEntities(raw: string): string {
-  return raw
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const codePoint = Number(dec);
+const HTML_ENTITY_SINGLE_PASS_RE =
+  /&(?:nbsp|amp|lt|gt|quot|apos|#39|#(\d+)|#x([0-9a-f]+));/gi;
+
+/**
+ * 기본 HTML 엔티티를 단일 패스 콜백으로 디코딩한다(`&amp;quot;` 등의 이중 디코딩 방지).
+ */
+export function decodeBasicHtmlEntities(raw: string): string {
+  return raw.replace(HTML_ENTITY_SINGLE_PASS_RE, (match, dec?: string, hex?: string) => {
+    if (dec !== undefined) {
+      const codePoint = Number.parseInt(dec, 10);
       return Number.isInteger(codePoint) && codePoint >= 32 && codePoint <= 0x10ffff
         ? String.fromCodePoint(codePoint)
         : '';
-    });
+    }
+    if (hex !== undefined) {
+      const codePoint = Number.parseInt(hex, 16);
+      return Number.isInteger(codePoint) && codePoint >= 32 && codePoint <= 0x10ffff
+        ? String.fromCodePoint(codePoint)
+        : '';
+    }
+    switch (match.toLowerCase()) {
+      case '&nbsp;':
+        return ' ';
+      case '&amp;':
+        return '&';
+      case '&lt;':
+        return '<';
+      case '&gt;':
+        return '>';
+      case '&quot;':
+        return '"';
+      case '&apos;':
+      case '&#39;':
+        return "'";
+      default:
+        return match;
+    }
+  });
 }
 
 /**
@@ -1715,11 +1740,68 @@ export class EtfPdfSyncService {
     const runPromise = (async (): Promise<EtfPdfSyncRunSummary> => {
       const master = this.store.masterData();
       const state = this.store.read();
-      const masterMap = new Map<string, MasterInstrument>(
-        master.instruments.map((i) => [i.code, i]),
-      );
       const seedEtfNames = new Map<string, string>(
         state.instruments.filter((i) => i.market === 'ETF').map((i) => [i.code, i.name]),
+      );
+
+      // M1: 종목 마스터(market_instruments)가 비어 있으면 재간접 ETF·국내 상장주 대조가 불가능하므로
+      // 외부 HTTP 요청이나 verified 적재를 일절 수행하지 않고 Fail-Closed로 즉시 거부한다.
+      if (master.instruments.length === 0) {
+        const commitFetchedAt = new Date(this.now()).toISOString();
+        const emptyMasterResults: EtfPdfSymbolSyncOutcome[] = [];
+        for (const code of codesToSync) {
+          if (!this.canWriteStore()) break;
+          const fallbackAdapter = detectSupportedEtfAdapterSource(undefined, seedEtfNames.get(code));
+          if (fallbackAdapter) {
+            emptyMasterResults.push(
+              this.recordRejectedIfWritable({
+                etfCode: code,
+                asOfDate: targetDateCompact,
+                sourceKind: fallbackAdapter,
+                reasonCode: 'MASTER_INSTRUMENTS_UNAVAILABLE',
+                detail:
+                  '종목 마스터(market_instruments)가 비어 있어 재간접 ETF·상장주 검증이 불가하므로 수집을 거부합니다.',
+                syncRunId,
+                fetchedAt: commitFetchedAt,
+                usedPrevTradingDayFallback: false,
+              }),
+            );
+          } else {
+            emptyMasterResults.push({
+              code,
+              sourceKind: null,
+              outcome: 'rejected',
+              asOfDate: targetDateCompact,
+              snapshotId: null,
+              constituentCount: 0,
+              equityWeight: 0,
+              cashWeight: 0,
+              nonEquityWeight: 0,
+              usedPrevTradingDayFallback: false,
+              reasonCode: 'MASTER_INSTRUMENTS_UNAVAILABLE',
+              message:
+                'MASTER_INSTRUMENTS_UNAVAILABLE: 종목 마스터(market_instruments)가 비어 있어 수집을 거부합니다.',
+            });
+          }
+        }
+        const emptyMasterSummary: EtfPdfSyncRunSummary = {
+          syncRunId,
+          trigger,
+          targetDate: targetDateCompact,
+          startedAt,
+          finishedAt: new Date(this.now()).toISOString(),
+          totalRequested: codesToSync.length,
+          verifiedCount: 0,
+          rejectedCount: emptyMasterResults.filter((r) => r.outcome === 'rejected').length,
+          unsupportedCount: emptyMasterResults.filter((r) => r.outcome === 'unsupported').length,
+          results: emptyMasterResults,
+        };
+        this.lastCompletedRun = emptyMasterSummary;
+        return emptyMasterSummary;
+      }
+
+      const masterMap = new Map<string, MasterInstrument>(
+        master.instruments.map((i) => [i.code, i]),
       );
       const knownEtfCodes = new Set<string>(
         master.instruments.filter((i) => i.kind === 'etf' || i.group === 'EF').map((i) => i.code),
@@ -1834,9 +1916,12 @@ export function resolveFreshVerifiedEtfBasketSync(options: {
     };
   }
 
+  const hasMasterInstruments = Boolean(
+    options.masterInstruments && options.masterInstruments.size > 0,
+  );
   const weights = new Map<string, number>();
   for (const c of snap.constituents) {
-    if (!DOMESTIC_EQUITY_CODE_REGEX.test(c.code)) {
+    if (!DOMESTIC_EQUITY_CODE_REGEX.test(c.code) || c.code === '000000') {
       return {
         ok: false,
         status: 'invalid',
@@ -1844,12 +1929,37 @@ export function resolveFreshVerifiedEtfBasketSync(options: {
         snapshotMeta: snap,
       };
     }
-    const masterItem = options.masterInstruments?.get(c.code);
-    if (masterItem && (masterItem.kind === 'etf' || masterItem.group === 'EF')) {
+    if (hasMasterInstruments) {
+      const masterItem = options.masterInstruments!.get(c.code);
+      if (!masterItem) {
+        return {
+          ok: false,
+          status: 'invalid',
+          reason: 'unregistered_constituent_code',
+          snapshotMeta: snap,
+        };
+      }
+      if (masterItem.kind === 'etf' || masterItem.group === 'EF') {
+        return {
+          ok: false,
+          status: 'invalid',
+          reason: 'fund_of_funds_constituent',
+          snapshotMeta: snap,
+        };
+      }
+      if (masterItem.kind !== 'stock') {
+        return {
+          ok: false,
+          status: 'invalid',
+          reason: 'non_stock_constituent',
+          snapshotMeta: snap,
+        };
+      }
+    } else if (KRX_NON_EQUITY_BAND_CODE_REGEX.test(c.code)) {
       return {
         ok: false,
         status: 'invalid',
-        reason: 'fund_of_funds_constituent',
+        reason: 'non_equity_band_code',
         snapshotMeta: snap,
       };
     }
@@ -1947,9 +2057,32 @@ export async function resolveEtfBasketThreeTier(options: {
 
   try {
     const kisWeights = await options.kis.etfWeights(options.etfCode);
+    const hasMasterInstruments = Boolean(
+      options.masterInstruments && options.masterInstruments.size > 0,
+    );
     for (const compCode of kisWeights.keys()) {
-      const masterItem = options.masterInstruments?.get(compCode);
-      if (masterItem && (masterItem.kind === 'etf' || masterItem.group === 'EF')) {
+      if (compCode === '000000') {
+        return {
+          ok: false,
+          origin: 'kis_untrusted',
+          untrustedWeights: kisWeights,
+          snapshotMissReason: syncRes.reason,
+        };
+      }
+      if (hasMasterInstruments) {
+        const masterItem = options.masterInstruments!.get(compCode);
+        if (
+          (masterItem && (masterItem.kind !== 'stock' || masterItem.group === 'EF')) ||
+          (!masterItem && KRX_NON_EQUITY_BAND_CODE_REGEX.test(compCode))
+        ) {
+          return {
+            ok: false,
+            origin: 'kis_untrusted',
+            untrustedWeights: kisWeights,
+            snapshotMissReason: syncRes.reason,
+          };
+        }
+      } else if (KRX_NON_EQUITY_BAND_CODE_REGEX.test(compCode)) {
         return {
           ok: false,
           origin: 'kis_untrusted',
