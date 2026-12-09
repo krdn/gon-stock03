@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
@@ -479,7 +479,7 @@ test('terminateChildProcess: SIGTERM 정상 종료 및 미응답 시 SIGKILL 폴
   assert.equal(existsSync(probeDir), false, 'SIGKILL 폴백 종료 후에도 probeDir이 정리되어야 합니다.');
 });
 
-test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소, 40자리 액션 SHA, OS 버전 캐시 키, 슬래시 없는 아티팩트 이름을 유지한다', () => {
+test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소, 40자리 액션 SHA, OS 버전 캐시 키, 슬래시 없는 아티팩트 이름을 유지한다', async () => {
   const appWorkflow = readFileSync(new URL('../.github/workflows/application.yml', import.meta.url), 'utf8');
   const cfgWorkflow = readFileSync(new URL('../.github/workflows/workflow-config.yml', import.meta.url), 'utf8');
 
@@ -510,6 +510,118 @@ test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소,
     appWorkflow,
     /key: playwright-\$\{\{ runner\.os \}\}-\$\{\{ steps\.os-info\.outputs\.version \}\}-\$\{\{ hashFiles\('package-lock\.json'\) \}\}/,
   );
+  assert.match(appWorkflow, /99-playwright-ci-resilience\.conf/);
+  assert.match(appWorkflow, /Acquire::Retries "3";/);
+  assert.match(appWorkflow, /Acquire::http::Timeout "20";/);
+  assert.match(appWorkflow, /Acquire::http::Pipeline-Depth "0";/);
+  assert.match(appWorkflow, /DPkg::Lock::Timeout "60";/);
+  assert.doesNotMatch(
+    appWorkflow,
+    /--foreground/,
+    'timeout --foreground는 sudo apt-get 손자 프로세스를 고아로 남겨 dpkg 락 경합을 유발하므로 금지되어야 한다',
+  );
+  assert.match(appWorkflow, /timeout -k 10s 180s npx playwright install-deps chromium/);
+  assert.match(appWorkflow, /timeout -k 10s 240s npx playwright install-deps chromium/);
+  assert.match(appWorkflow, /sudo pkill -TERM -x apt-get/);
+  assert.match(appWorkflow, /sudo pkill -KILL -x apt-get/);
+  assert.match(appWorkflow, /sudo dpkg --configure -a \|\| true/);
+
+  // [R1-M1 실측 검증] --foreground 없는 timeout -k가 손자 프로세스까지 프로세스 그룹 단위로 종료하는지 검증
+  // (timeout은 직접 자식 sh 종료 즉시 반환하므로 병렬 부하 시 손자의 SIGTERM 처리·subreaper 회수 지연을 고려해 짧은 폴링으로 확인)
+  if (process.platform === 'linux') {
+    const pgRes = spawnSync(
+      'timeout',
+      ['-k', '1s', '0.25s', 'sh', '-c', 'sleep 30 & echo $!; wait'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(pgRes.status, 124, 'timeout 만료 시 종료 코드 124를 반환해야 한다');
+    const grandchildPid = Number(pgRes.stdout.trim());
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 1);
+    const isSleepGrandchildAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const closeParen = stat.lastIndexOf(')');
+        if (closeParen < 0) return false;
+        const comm = stat.slice(stat.indexOf('('), closeParen + 1);
+        const state = stat.slice(closeParen + 2).trimStart()[0];
+        if (comm !== '(sleep)' || state === 'Z' || state === 'X') {
+          return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    let grandchildAlive = isSleepGrandchildAlive(grandchildPid);
+    const deadline = Date.now() + 1_500;
+    while (grandchildAlive && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      grandchildAlive = isSleepGrandchildAlive(grandchildPid);
+    }
+    if (grandchildAlive) {
+      try {
+        process.kill(grandchildPid, 'SIGKILL');
+      } catch {
+        // ignore cleanup race
+      }
+    }
+    assert.equal(
+      grandchildAlive,
+      false,
+      `--foreground 없는 timeout 종료 후 손자 프로세스(pid=${grandchildPid})가 고아로 남지 않고 종료되어야 한다`,
+    );
+  }
+
+  const awkMatch = /awk '([^']+)' \/etc\/apt\/apt-mirrors\.txt/.exec(appWorkflow);
+  assert.ok(awkMatch, 'application.yml에 apt-mirrors.txt 우선순위 강등 awk 스크립트가 존재해야 한다');
+  const awkProgram = awkMatch[1]!;
+
+  const prioritizedMirrors = [
+    'http://us-east-1.ec2.archive.ubuntu.com/ubuntu/\tpriority:1',
+    'https://archive.ubuntu.com/ubuntu/\tpriority:2',
+    'https://security.ubuntu.com/ubuntu/\tpriority:3',
+    '',
+  ].join('\n');
+  const awkRes1 = spawnSync('awk', [awkProgram], {
+    input: prioritizedMirrors,
+    encoding: 'utf8',
+  });
+  assert.equal(awkRes1.status, 0);
+  assert.equal(
+    awkRes1.stdout,
+    [
+      'http://us-east-1.ec2.archive.ubuntu.com/ubuntu/\tpriority:99',
+      'https://archive.ubuntu.com/ubuntu/\tpriority:2',
+      'https://security.ubuntu.com/ubuntu/\tpriority:3',
+      '',
+    ].join('\n'),
+  );
+
+  const unprioritizedMirrors = [
+    'http://us-west-2.ec2.archive.ubuntu.com/ubuntu/',
+    'https://archive.ubuntu.com/ubuntu/',
+    '',
+  ].join('\n');
+  const awkRes2 = spawnSync('awk', [awkProgram], {
+    input: unprioritizedMirrors,
+    encoding: 'utf8',
+  });
+  assert.equal(awkRes2.status, 0);
+  assert.equal(
+    awkRes2.stdout,
+    [
+      'http://us-west-2.ec2.archive.ubuntu.com/ubuntu/',
+      'https://archive.ubuntu.com/ubuntu/\tpriority:1',
+      '',
+    ].join('\n'),
+  );
+
   assert.match(appWorkflow, /\n  application:\n    needs: \[fast, e2e\]\n    if: always\(\)\n/);
 
   const uploadBlocks = appWorkflow.split(/uses:\s*actions\/upload-artifact@[0-9a-f]{40}/).slice(1);
