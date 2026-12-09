@@ -4,7 +4,14 @@ import { randomUUID } from 'node:crypto';
 import { Store } from '../server/store.ts';
 import { KisClient } from '../server/kis.ts';
 import { MarketData, parseMaster } from '../server/market-data.ts';
-import { addDays, dailyInput, masterSourceLabel } from '../shared/market-data.ts';
+import {
+  addDays,
+  dailyInput,
+  KOSDAQ_STANDARD_SECTOR_BY_CODE,
+  KOSPI_STANDARD_SECTOR_BY_CODE,
+  masterSourceLabel,
+  resolveMasterStandardSector,
+} from '../shared/market-data.ts';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -262,4 +269,66 @@ test('today opens after close plus ten minutes only on verified trading days', t
       if (allowed) assert.doesNotThrow(start); else assert.throws(start, /오늘/);
     }
   } finally { store.close(); }
+});
+
+test('standard sector tables enforce trimmed labels, market isolation, non-sector index exclusion and atomic refresh overwrite (#401)', () => {
+  assert.equal(KOSPI_STANDARD_SECTOR_BY_CODE.size, 24);
+  assert.equal(KOSDAQ_STANDARD_SECTOR_BY_CODE.size, 22);
+  for (const [code, label] of [...KOSPI_STANDARD_SECTOR_BY_CODE, ...KOSDAQ_STANDARD_SECTOR_BY_CODE]) {
+    assert.match(code, /^\d{4}$/);
+    assert.notEqual(code, '0000');
+    assert.equal(label, label.trim());
+    assert.ok(label.length > 0);
+  }
+  // 비업종 지수·규모·소속부 코드 및 시장 교차 코드 거부
+  for (const nonSector of ['0000', '0001', '0002', '0003', '0004', '0163', '0503', '1028', '    ', 'toSt']) {
+    assert.equal(resolveMasterStandardSector('KOSPI', nonSector), undefined);
+  }
+  for (const nonSector of ['0000', '1001', '1002', '1003', '1004', '1042', '1043', '1049', '0013', '    ']) {
+    assert.equal(resolveMasterStandardSector('KOSDAQ', nonSector), undefined);
+  }
+  assert.equal(resolveMasterStandardSector('KOSDAQ', '1032'), '통신');
+  assert.equal(resolveMasterStandardSector('KOSDAQ', '1033'), 'IT 서비스');
+
+  // 기존 DB에 적재된 오염된 '자동차' 행이 재동기화(saveMasters) 시 표준 업종으로 원자 교체됨을 검증
+  const store = new Store(':memory:');
+  try {
+    store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        sha256: 'a'.repeat(64),
+        collectedAt: '2026-12-08T07:00:00.000Z',
+        rows: [
+          {
+            code: '000020',
+            isin: 'KR7000020008',
+            name: '동화약품',
+            exchange: 'KOSPI',
+            kind: 'stock',
+            group: 'ST',
+            sector: '자동차',
+            tradingHalted: false,
+            liquidation: false,
+          },
+        ],
+      },
+    ]);
+    assert.equal(store.masterData().instruments[0].sector, '자동차');
+
+    const refreshed = parseMaster(
+      Buffer.from(
+        '000020   KR7000020008' +
+          'DongwhaPharm'.padEnd(40, ' ') +
+          'ST3002700090000 NN0NNY NNYNYNNNN0NNNNNNNN0000052300000100001NNN'.padEnd(227, ' ') +
+          '\n',
+        'ascii',
+      ),
+      'KOSPI',
+    );
+    store.saveMasters([refreshed]);
+    assert.equal(store.masterData().instruments[0].sector, '제약');
+  } finally {
+    store.close();
+  }
 });
