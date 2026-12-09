@@ -17,10 +17,12 @@ const ENV_SECRET_KEYS = [
   'GON_STOCK_ALERT_WEBHOOK_URL',
   'KIS_APP_KEY',
   'KIS_APP_SECRET',
+  'KIS_ACCT_PW',
   'KIS_CANO',
   'KIS_HTS_ID',
   'KIS_WS_APPROVAL_KEY',
   'OPENDART_API_KEY',
+  'OPENDART_CRTFC_KEY',
   'INFISICAL_CLIENT_SECRET',
   'INFISICAL_TOKEN',
 ] as const;
@@ -38,6 +40,8 @@ const EXACT_NORMALIZED_SENSITIVE_KEYS = new Set<string>([
   'kisappkey',
   'apikey',
   'opendartapikey',
+  'crtfckey',
+  'opendartcrtfckey',
   'approvalkey',
   'kiswsapprovalkey',
   'secretkey',
@@ -50,6 +54,8 @@ const EXACT_NORMALIZED_SENSITIVE_KEYS = new Set<string>([
   'password',
   'passwd',
   'passphrase',
+  'acctpw',
+  'kisacctpw',
   'authorization',
   'proxyauthorization',
   'webhookurl',
@@ -67,7 +73,7 @@ const EXACT_NORMALIZED_SENSITIVE_KEYS = new Set<string>([
 ]);
 
 /**
- * 필드명(camelCase / snake_case / kebab-case 무관)이 민감 자격증명·토큰·계좌·웹훅 키인지 판정한다(`M9`).
+ * 필드명(camelCase / snake_case / kebab-case 무관)이 민감 자격증명·토큰·계좌·웹훅 키인지 판정한다(`M9`·`#404`).
  */
 export function isSensitiveFieldName(rawKey: string): boolean {
   if (!rawKey) return false;
@@ -84,6 +90,7 @@ export function isSensitiveFieldName(rawKey: string): boolean {
     normalized.endsWith('apitoken') ||
     normalized.endsWith('appkey') ||
     normalized.endsWith('apikey') ||
+    normalized.endsWith('crtfckey') ||
     normalized.endsWith('secretkey') ||
     normalized.endsWith('privatekey') ||
     normalized.endsWith('approvalkey') ||
@@ -91,12 +98,13 @@ export function isSensitiveFieldName(rawKey: string): boolean {
     normalized.endsWith('clientsecret') ||
     normalized.endsWith('webhookurl') ||
     normalized.endsWith('password') ||
-    normalized.endsWith('passphrase')
+    normalized.endsWith('passphrase') ||
+    normalized.endsWith('acctpw')
   );
 }
 
 const SENSITIVE_FIELD_PATTERN =
-  '(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bot[_-]?token|api[_-]?token|infisical[_-]?token|token|app[_-]?key|kis[_-]?app[_-]?key|api[_-]?key|opendart[_-]?api[_-]?key|approval[_-]?key|kis[_-]?ws[_-]?approval[_-]?key|secret[_-]?key|private[_-]?key|app[_-]?secret|kis[_-]?app[_-]?secret|client[_-]?secret|infisical[_-]?client[_-]?secret|secret|password|passwd|passphrase|proxy[_-]?authorization|authorization|webhook[_-]?url|gon[_-]?stock[_-]?alert[_-]?webhook[_-]?url|alert[_-]?webhook[_-]?url|cano|kis[_-]?cano|acnt[_-]?prdt[_-]?cd|kis[_-]?acnt[_-]?prdt[_-]?cd|account[_-]?no|account[_-]?number|hts[_-]?id|kis[_-]?hts[_-]?id|cust[_-]?id)';
+  '(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bot[_-]?token|api[_-]?token|infisical[_-]?token|token|app[_-]?key|kis[_-]?app[_-]?key|api[_-]?key|opendart[_-]?api[_-]?key|opendart[_-]?crtfc[_-]?key|crtfc[_-]?key|approval[_-]?key|kis[_-]?ws[_-]?approval[_-]?key|secret[_-]?key|private[_-]?key|app[_-]?secret|kis[_-]?app[_-]?secret|client[_-]?secret|infisical[_-]?client[_-]?secret|secret|password|passwd|passphrase|kis[_-]?acct[_-]?pw|acct[_-]?pw|proxy[_-]?authorization|authorization|webhook[_-]?url|gon[_-]?stock[_-]?alert[_-]?webhook[_-]?url|alert[_-]?webhook[_-]?url|cano|kis[_-]?cano|acnt[_-]?prdt[_-]?cd|kis[_-]?acnt[_-]?prdt[_-]?cd|account[_-]?no|account[_-]?number|hts[_-]?id|kis[_-]?hts[_-]?id|cust[_-]?id)';
 
 const AUTH_HEADER_KEY_PATTERN = 'proxy[_-]?authorization|authorization';
 // RFC 9110 tchar 스킴 문자(., + 포함: OAuth2.0, JWT+DPoP 등) 허용
@@ -189,30 +197,16 @@ const AUTH_MULTI_EXTRA_TOKEN_STEP_REGEX = new RegExp(
 export const MAX_REDACT_INPUT_LENGTH = 8_192;
 export const REDACT_BOUNDARY_SLACK_LENGTH = 1_024;
 
-const JSON_STRING_KV_REGEX = new RegExp(
-  `"(${SENSITIVE_FIELD_PATTERN})"\\s*:\\s*"(?:\\\\.|[^"\\\\])*"`,
+const QUOTED_SENSITIVE_KEY_ANCHOR_REGEX = new RegExp(
+  `(["'])(${SENSITIVE_FIELD_PATTERN})`,
   'gi',
 );
-
-const UNCLOSED_JSON_STRING_KV_REGEX = new RegExp(
-  `"(${SENSITIVE_FIELD_PATTERN})"\\s*:\\s*"(?:\\\\.|[^"\\\\])*\\\\?$`,
-  'gi',
-);
-
-const ESCAPED_JSON_STRING_KV_REGEX = new RegExp(
-  `\\\\"(${SENSITIVE_FIELD_PATTERN})\\\\"[ \\t]*:[ \\t]*\\\\"${ESCAPED_QUOTE_BODY_PATTERN}(?:\\\\"|\\\\\\\\(?=")|(?=")|(?:\\\\\\\\)?\\\\?(?=\\r|\\n|$))`,
-  'gi',
-);
-
-const SINGLE_QUOTED_KV_REGEX = new RegExp(
-  `'(${SENSITIVE_FIELD_PATTERN})'[ \\t]*:[ \\t]*${SINGLE_QUOTE_VALUE_PATTERN}`,
-  'gi',
-);
-
-const JSON_PRIMITIVE_KV_REGEX = new RegExp(
-  `"(${SENSITIVE_FIELD_PATTERN})"\\s*:\\s*(?!null\\b|true\\b|false\\b)(-?\\d+(?:\\.\\d+)?)`,
-  'gi',
-);
+const SENSITIVE_FIELD_ANCHOR_REGEX = new RegExp(SENSITIVE_FIELD_PATTERN, 'gi');
+const JSON_NUMBER_PRIMITIVE_STEP_REGEX = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+const ABS_URL_PREFIX_REGEX = /https?:(?:\/\/|\\+\/\\+\/)/gi;
+const ABS_URL_PREFIX_STEP_REGEX = /https?:(?:\/\/|\\+\/\\+\/)/iy;
+const REL_API_URL_PREFIX_REGEX = /\/(?:uapi|oauth2)\//gi;
+const RESIDUAL_QUERY_ANCHOR_REGEX = /\?([A-Za-z0-9_.-]+)=/g;
 
 // 5a/5c/5d) Authorization / Proxy-Authorization 고정 키워드 앵커 + 스킴 스티키 스텝(R7-M1·R7-M2·R8-M3)
 const AUTH_HEADER_KEY_ANCHOR_REGEX = new RegExp(
@@ -227,16 +221,6 @@ const AUTH_SCHEME_STEP_REGEX = new RegExp(AUTH_SCHEME_PATTERN, 'y');
 // 5b) 공백 다중 토큰 스킴(ApiKey id secret, HMAC-SHA256 appId ts nonce sig 등) — 스킴별 필수 인수·후속 문맥 안전 검증
 const AUTH_HEADER_MULTI_TOKEN_KV_REGEX = new RegExp(
   `${SCHEME_START_BOUNDARY}(${AUTH_HEADER_KEY_PATTERN})${HWS_STAR}[:=]${HWS_STAR}(?:${KNOWN_REPEATABLE_AUTH_SCHEMES}${HWS_PLUS})?(${MULTI_TOKEN_AUTH_SCHEMES})${HWS_PLUS}${AUTH_SINGLE_TOKEN_PATTERN}((?:${HWS_PLUS}${AUTH_MULTI_EXTRA_TOKEN_PATTERN}){0,5})`,
-  'gi',
-);
-
-const PLAIN_KV_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})${HWS_STAR}[:=]${HWS_STAR}(?:\\[REDACTED\\]|${ESCAPED_QUOTE_VALUE_PATTERN}|${DOUBLE_QUOTE_VALUE_PATTERN}|${SINGLE_QUOTE_VALUE_PATTERN}|[^\\s,;'"&}\\]\\)\\r\\n\\\\]+(?:\\\\(?:"|\\\\)[^\\s,;'"&}\\]\\)\\r\\n\\\\]*)*)`,
-  'gi',
-);
-
-const UNCLOSED_PLAIN_KV_REGEX = new RegExp(
-  `${SCHEME_START_BOUNDARY}(${SENSITIVE_FIELD_PATTERN})${HWS_STAR}[:=]${HWS_STAR}(?:\\\\"(?![ \\t\\r\\n]*(?:[,}\\]:]|\\\\[rnt]|$))${ESCAPED_QUOTE_BODY_PATTERN}|"(?![ \\t\\r\\n]*(?:[,}\\]:]|$))(?:\\\\.|[^"\\\\])*|'(?![ \\t\\r\\n]*(?:[,;}\\]:]|$))(?![ \\t]*[\\r\\n])(?:\\\\.|[^'\\\\])*)(?:\\\\\\\\)?\\\\?$`,
   'gi',
 );
 
@@ -901,58 +885,89 @@ function skipParamListSeparator(text: string, pos: number, jsonDepth: JsonDepth 
 }
 
 /**
- * 직렬화 깊이 `qDepth ∈ {0, 1, 2}` (`unit = 1 << qDepth`, `openBs = unit - 1`)에 맞춰
- * 큰따옴표(`"`, `\"`, `\\\"`) 값을 역추적 없이 단방향 O(k)으로 스캔한다(R8-M3).
- * 미닫힘 값도 바깥 JSON 종료 따옴표(`"` 또는 `depth=2`의 `\"`) 직전에서 안전하게 정지한다.
+ * 큰따옴표(`"`) 직전 연속 백슬래시 개수 `bs`로부터 해당 따옴표의 직렬화 깊이 `r = ctz(bs + 1)`을 계산한다(#404).
+ * - `bs = 0` (`"`) -> `0`
+ * - `bs = 1, 5, ...` (`bs % 4 === 1`, `\"`) -> `1`
+ * - `bs = 3, 11, ...` (`bs % 8 === 3`, `\\\"`) -> `2`
+ * - `bs = 7, 23, ...` (`bs % 16 === 7`, `\\\\\\\"`) -> `3`
  */
-function scanDoubleQuotedBodyAtDepth(text: string, bodyStart: number, qDepth: JsonDepth): number {
+function quoteDepthFromBackslashes(bs: number): number {
+  let depth = 0;
+  let rem = bs;
+  while (rem % 2 === 1) {
+    depth += 1;
+    rem = (rem - 1) / 2;
+  }
+  return depth;
+}
+
+function exactQuoteBackslashes(qDepth: number): number {
+  return qDepth <= 0 ? 0 : 2 ** qDepth - 1;
+}
+
+function countFactorsOfTwo(bs: number): number {
+  let tz = 0;
+  let rem = bs;
+  while (rem > 0 && rem % 2 === 0) {
+    tz += 1;
+    rem /= 2;
+  }
+  return tz;
+}
+
+/**
+ * 임의 직렬화 깊이 `qDepth >= 0` (`openBs = 2^qDepth - 1`)에 맞춰
+ * 큰따옴표(`"`, `\"`, `\\\"`, `\\\\\\\"`, ...) 본문을 역추적 없이 단방향 O(k)으로 스캔한다(R8-M3·#404).
+ * - 매칭 닫는 따옴표(`r === qDepth`)는 함께 소비하고 `closed: true`를 반환한다.
+ * - 미닫힘 값은 바깥 JSON 종료 따옴표(`r < qDepth`) 직전에서 정지해 모든 직렬화 계층의 `JSON.parse` 무결성을 보존한다.
+ */
+function scanDoubleQuotedBodyGeneral(
+  text: string,
+  bodyStart: number,
+  qDepth: number,
+): { end: number; closed: boolean } {
   const len = text.length;
   let i = bodyStart;
   while (i < len) {
     const ch = text.charCodeAt(i);
     if (ch === 13 /* '\r' */ || ch === 10 /* '\n' */) {
-      return i;
+      return { end: i, closed: false };
     }
     if (ch === 34 /* '"' */) {
-      // 선행 백슬래시 0개: qDepth=0이면 값의 닫는 '"', qDepth>=1이면 바깥 JSON 닫는 '"' 직전에서 정지
-      return qDepth === 0 ? i + 1 : i;
+      return qDepth === 0 ? { end: i + 1, closed: true } : { end: i, closed: false };
     }
     if (ch === 92 /* '\\' */) {
       let bsEnd = i;
       while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
       const bs = bsEnd - i;
       if (bsEnd >= len) {
-        return bsEnd;
+        return { end: bsEnd, closed: false };
       }
       const after = text.charCodeAt(bsEnd);
       if (after === 34 /* '"' */) {
-        if (qDepth === 0) {
-          if (bs % 2 === 0) return bsEnd + 1; // 닫는 '"'
-          i = bsEnd + 1; // 이스케이프된 내부 '\"'
-          continue;
+        const r = quoteDepthFromBackslashes(bs);
+        if (r < qDepth) {
+          return { end: bsEnd - exactQuoteBackslashes(r), closed: false };
         }
-        if (qDepth === 1) {
-          if (bs % 2 === 0) return bsEnd; // 바깥 JSON 닫는 '"' 직전 정지(말미 리터럴 '\' 소비)
-          if (bs % 4 === 1) return bsEnd + 1; // 닫는 '\"'
-          i = bsEnd + 1; // 이스케이프된 내부 '\\\"'
-          continue;
+        if (r === qDepth) {
+          return { end: bsEnd + 1, closed: true };
         }
-        // qDepth === 2 (unit = 4, openBs = 3)
-        if (bs % 2 === 0) return bsEnd; // L2 바깥 JSON 닫는 '"' 직전 정지
-        if (bs % 4 === 1) return bsEnd - 1; // L1 바깥 JSON 닫는 '\"' 직전 정지
-        if (bs % 8 === 3) return bsEnd + 1; // 닫는 '\\\"'
-        i = bsEnd + 1; // 이스케이프된 내부 '\\\\\\\"' (bs % 8 === 7)
+        i = bsEnd + 1;
         continue;
       }
       if (after === 13 /* '\r' */ || after === 10 /* '\n' */) {
-        return bsEnd;
+        return { end: bsEnd, closed: false };
       }
       i = bsEnd;
       continue;
     }
     i += 1;
   }
-  return len;
+  return { end: len, closed: false };
+}
+
+function scanDoubleQuotedBodyAtDepth(text: string, bodyStart: number, qDepth: number): number {
+  return scanDoubleQuotedBodyGeneral(text, bodyStart, qDepth).end;
 }
 
 /**
@@ -1078,9 +1093,17 @@ function scanQuotedValueAtDepth(
     if (bsEnd >= len || text.charCodeAt(bsEnd) !== 34 /* '"' */) {
       return undefined;
     }
-    if (bs === 3) {
-      // depth=2 여는 큰따옴표 `\\\"`
-      return { kind: 'quoted', end: scanDoubleQuotedBodyAtDepth(text, bsEnd + 1, 2) };
+    const qDepth = quoteDepthFromBackslashes(bs);
+    if (qDepth >= 2 && bs === exactQuoteBackslashes(qDepth)) {
+      // depth>=2 여는 큰따옴표 (`\\\"`, `\\\\\\\"`, ...) — 닫는 외곽 경계(`\"}"` 등)가 아닐 때 소비
+      let j = bsEnd + 1;
+      while (j < len && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9)) {
+        j += 1;
+      }
+      if (j >= len) return { kind: 'empty', end: pos };
+      const next = text.charCodeAt(j);
+      if (next === 58 /* ':' */) return null;
+      return { kind: 'quoted', end: scanDoubleQuotedBodyAtDepth(text, bsEnd + 1, qDepth) };
     }
     if (bs === 1) {
       if (jsonDepth === 2) {
@@ -1177,7 +1200,7 @@ function scanSingleAuthToken(text: string, pos: number, jsonDepth: JsonDepth): n
 }
 
 const CUSTOM_AUTH_PARAM_KEY_HINT_REGEX =
-  /(?:api|key|secret|tok(?:en)?|pwd|pass|auth|sig|jwt|code|pin|mac|cred|hash|salt|nonce|client|user|session|cookie)/i;
+  /(?:api|key|secret|tok(?:en)?|pwd|pass|acct[_-]?pw|crtfc|auth|sig|jwt|code|pin|mac|cred|hash|salt|nonce|client|user|session|cookie)/i;
 const VERIFIED_LOG_TAIL_ARG_STEP_REGEX =
   /(?:\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}|[A-Za-z0-9.-]+:\d{1,5}|\/[^\s,;'"}\]\)\r\n\\]+|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?|\d{2}:\d{2}:\d{2}|(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b|[A-Za-z][A-Za-z0-9_.-]*=[^\s,;'"}\]\)\r\n\\]+)/y;
 
@@ -1950,6 +1973,1041 @@ export function sliceCodePointSafe(text: string, maxUnits: number): string {
   return text.slice(0, end);
 }
 
+function isAsciiWordCode(ch: number): boolean {
+  return (
+    (ch >= 48 && ch <= 57) /* '0'-'9' */ ||
+    (ch >= 65 && ch <= 90) /* 'A'-'Z' */ ||
+    (ch >= 97 && ch <= 122) /* 'a'-'z' */ ||
+    ch === 95 /* '_' */
+  );
+}
+
+/**
+ * 민감 필드 앵커 시작점 `matchStart`가 단어 경계 또는 JSON/로그 이스케이프 개행·탭(`\n`, `\r`, `\t`, `\\n`, `\\\\n` 등) 직후인지 O(1)로 판정한다(#404).
+ */
+function isSensitiveFieldStartBoundary(
+  text: string,
+  matchStart: number,
+  jsonDepth: JsonDepth,
+): boolean {
+  if (matchStart <= 0) return true;
+  const prev = text.charCodeAt(matchStart - 1);
+  if (!isAsciiWordCode(prev)) return true;
+  if (prev !== 110 /* 'n' */ && prev !== 114 /* 'r' */ && prev !== 116 /* 't' */) {
+    return false;
+  }
+  const bs = countPrecedingBackslashes(text, matchStart - 1);
+  if (bs <= 0) return false;
+  if (jsonDepth <= 1) {
+    return bs % 2 === 1;
+  }
+  const tz = countFactorsOfTwo(bs);
+  return tz < jsonDepth || bs === 2 ** tz;
+}
+
+/**
+ * 민감 키-값 주변의 수평 공백(`' '`, `'\t'`) 및 직렬화 깊이별 이스케이프 탭(`\t`, `\\t`, `\\\\t` 등)을 단방향으로 건너뛴다(#404).
+ */
+function skipSensitiveKvHws(text: string, pos: number, jsonDepth: JsonDepth): number {
+  const len = text.length;
+  let i = pos;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (ch === 32 /* ' ' */ || ch === 9 /* '\t' */) {
+      i += 1;
+      continue;
+    }
+    if (ch === 92 /* '\\' */) {
+      let bsEnd = i;
+      while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+      const bs = bsEnd - i;
+      if (bsEnd < len && text.charCodeAt(bsEnd) === 116 /* 't' */) {
+        const leadingOk =
+          i > pos ||
+          (jsonDepth <= 1
+            ? countPrecedingBackslashes(text, i) % 2 === 0
+            : countPrecedingBackslashes(text, i) % 4 === 0);
+        if (leadingOk) {
+          if (jsonDepth <= 1 && bs === 1) {
+            i = bsEnd + 1;
+            continue;
+          }
+          if (jsonDepth >= 2) {
+            const tz = countFactorsOfTwo(bs);
+            if (bs === 2 ** tz) {
+              i = bsEnd + 1;
+              continue;
+            }
+          }
+        }
+      }
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * 직렬화 깊이 `qDepth >= 0`의 JSON 구조 공백(`' '`, `'\t'`, `\r`, `\n`, 이스케이프 `\n`·`\r`·`\t`)을 단방향으로 건너뛴다(#404).
+ */
+function skipJsonStructWsAtDepth(text: string, pos: number, qDepth: number): number {
+  const len = text.length;
+  let i = pos;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (
+      ch === 32 /* ' ' */ ||
+      ch === 9 /* '\t' */ ||
+      ch === 13 /* '\r' */ ||
+      ch === 10 /* '\n' */
+    ) {
+      i += 1;
+      continue;
+    }
+    if (qDepth >= 1 && ch === 92 /* '\\' */) {
+      let bsEnd = i;
+      while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+      const bs = bsEnd - i;
+      if (bsEnd < len) {
+        const after = text.charCodeAt(bsEnd);
+        if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
+          const tz = countFactorsOfTwo(bs);
+          if (tz < qDepth && bs === 2 ** tz) {
+            i = bsEnd + 1;
+            continue;
+          }
+        }
+      }
+    }
+    break;
+  }
+  return i;
+}
+
+function hasExactBackslashesBeforeQuote(text: string, pos: number, expectedBs: number): boolean {
+  if (pos + expectedBs >= text.length) return false;
+  for (let k = 0; k < expectedBs; k += 1) {
+    if (text.charCodeAt(pos + k) !== 92 /* '\\' */) return false;
+  }
+  return text.charCodeAt(pos + expectedBs) === 34 /* '"' */;
+}
+
+function isJsonClosingBoundaryAfterQuote(text: string, afterQuotePos: number): boolean {
+  const len = text.length;
+  let j = afterQuotePos;
+  while (j < len) {
+    const c = text.charCodeAt(j);
+    if (c === 32 /* ' ' */ || c === 9 /* '\t' */) {
+      j += 1;
+      continue;
+    }
+    break;
+  }
+  if (j >= len) return true;
+  const next = text.charCodeAt(j);
+  if (
+    next === 44 /* ',' */ ||
+    next === 125 /* '}' */ ||
+    next === 93 /* ']' */ ||
+    next === 58 /* ':' */ ||
+    next === 34 /* '"' */ ||
+    next === 13 /* '\r' */ ||
+    next === 10 /* '\n' */
+  ) {
+    return true;
+  }
+  if (next === 92 /* '\\' */) {
+    let bsEnd = j;
+    while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+    if (bsEnd >= len) return true;
+    const esc = text.charCodeAt(bsEnd);
+    return (
+      esc === 34 /* '"' */ ||
+      esc === 110 /* 'n' */ ||
+      esc === 114 /* 'r' */ ||
+      esc === 116 /* 't' */ ||
+      esc === 13 /* '\r' */ ||
+      esc === 10 /* '\n' */
+    );
+  }
+  return false;
+}
+
+/**
+ * 4) 모든 직렬화 깊이(`qDepth >= 0`: `"key"`, `\"key\"`, `\\\"key\\\"`, ...)의 JSON 문자열·미닫힘 문자열·숫자 원시값 및
+ * 단일 따옴표(`'key': '...'`) 민감 키-값을 단방향 O(N) 선형 스캔으로 마스킹한다(#404).
+ */
+function replaceJsonSensitiveKvLinear(text: string): string {
+  QUOTED_SENSITIVE_KEY_ANCHOR_REGEX.lastIndex = 0;
+  const depthCursor = new JsonDepthCursor(text);
+  let out = '';
+  let lastWritten = 0;
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    QUOTED_SENSITIVE_KEY_ANCHOR_REGEX.lastIndex = cursor;
+    const m = QUOTED_SENSITIVE_KEY_ANCHOR_REGEX.exec(text);
+    if (!m) break;
+
+    const quotePos = m.index;
+    const quoteCh = m[1]!;
+    const key = m[2]!;
+    const keyNameEnd = QUOTED_SENSITIVE_KEY_ANCHOR_REGEX.lastIndex;
+
+    if (quoteCh === '"') {
+      const leadBs = countPrecedingBackslashes(text, quotePos);
+      const qDepth = quoteDepthFromBackslashes(leadBs);
+      const keyQuoteBs = exactQuoteBackslashes(qDepth);
+      const keyStart = quotePos - keyQuoteBs;
+      if (keyStart < lastWritten || !hasExactBackslashesBeforeQuote(text, keyNameEnd, keyQuoteBs)) {
+        cursor = keyNameEnd;
+        continue;
+      }
+
+      const afterKeyQuote = keyNameEnd + keyQuoteBs + 1;
+      const colonPos = skipJsonStructWsAtDepth(text, afterKeyQuote, qDepth);
+      if (colonPos >= text.length || text.charCodeAt(colonPos) !== 58 /* ':' */) {
+        cursor = afterKeyQuote;
+        continue;
+      }
+
+      const valStart = skipJsonStructWsAtDepth(text, colonPos + 1, qDepth);
+      if (valStart >= text.length) {
+        cursor = colonPos + 1;
+        continue;
+      }
+
+      const qStr = `${'\\'.repeat(keyQuoteBs)}"`;
+
+      // 4a) 동일 직렬화 깊이의 JSON 문자열(닫힘 및 미닫힘 경계 조각 포함)
+      if (hasExactBackslashesBeforeQuote(text, valStart, keyQuoteBs)) {
+        let valBsEnd = valStart;
+        while (valBsEnd < text.length && text.charCodeAt(valBsEnd) === 92 /* '\\' */) {
+          valBsEnd += 1;
+        }
+        if (valBsEnd - valStart === keyQuoteBs) {
+          const scanned = scanDoubleQuotedBodyGeneral(text, valStart + keyQuoteBs + 1, qDepth);
+          out += text.slice(lastWritten, keyStart);
+          out += `${qStr}${key}${qStr}:${qStr}[REDACTED]${qStr}`;
+          lastWritten = scanned.end;
+          cursor = scanned.end;
+          continue;
+        }
+      }
+
+      // 4b) JSON 숫자 원시값("cano": 50123456, \"acct_pw\": 123456 등)
+      JSON_NUMBER_PRIMITIVE_STEP_REGEX.lastIndex = valStart;
+      if (JSON_NUMBER_PRIMITIVE_STEP_REGEX.exec(text)) {
+        const numEnd = JSON_NUMBER_PRIMITIVE_STEP_REGEX.lastIndex;
+        if (numEnd >= text.length || !isAsciiWordCode(text.charCodeAt(numEnd))) {
+          out += text.slice(lastWritten, keyStart);
+          out += `${qStr}${key}${qStr}:${qStr}[REDACTED]${qStr}`;
+          lastWritten = numEnd;
+          cursor = numEnd;
+          continue;
+        }
+      }
+
+      cursor = afterKeyQuote;
+      continue;
+    }
+
+    // 4c) 단일 따옴표 키-값 ('key': '...') — 직렬화 깊이 0/1/2 이스케이프 아포스트로피 및 외곽 JSON 경계 인식
+    const jsonDepth = depthCursor.depthAt(quotePos);
+    const leadBs = countPrecedingBackslashes(text, quotePos);
+    const isEscapedSingleQuote =
+      jsonDepth === 0
+        ? leadBs % 2 === 1
+        : leadBs % ((1 << jsonDepth) * 2) === 1 << jsonDepth;
+    if (
+      isEscapedSingleQuote ||
+      quotePos < lastWritten ||
+      keyNameEnd >= text.length ||
+      text.charCodeAt(keyNameEnd) !== 39 /* '\'' */
+    ) {
+      cursor = keyNameEnd;
+      continue;
+    }
+
+    const colonPos = skipSensitiveKvHws(text, keyNameEnd + 1, jsonDepth);
+    if (colonPos >= text.length || text.charCodeAt(colonPos) !== 58 /* ':' */) {
+      cursor = keyNameEnd + 1;
+      continue;
+    }
+
+    const valStart = skipSensitiveKvHws(text, colonPos + 1, jsonDepth);
+    if (valStart >= text.length || text.charCodeAt(valStart) !== 39 /* '\'' */) {
+      cursor = colonPos + 1;
+      continue;
+    }
+
+    SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.lastIndex = valStart;
+    if (SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.exec(text)) {
+      cursor = valStart;
+      continue;
+    }
+
+    let valEnd = -1;
+    if (jsonDepth === 0) {
+      SINGLE_QUOTE_VALUE_STEP_REGEX.lastIndex = valStart;
+      if (SINGLE_QUOTE_VALUE_STEP_REGEX.exec(text)) {
+        valEnd = SINGLE_QUOTE_VALUE_STEP_REGEX.lastIndex;
+      }
+    } else {
+      valEnd = scanSingleQuotedBodyInJson(text, valStart + 1, jsonDepth);
+    }
+
+    if (valEnd > valStart) {
+      out += text.slice(lastWritten, quotePos);
+      out += `'${key}':'[REDACTED]'`;
+      lastWritten = valEnd;
+      cursor = valEnd;
+      continue;
+    }
+
+    cursor = valStart + 1;
+  }
+
+  if (lastWritten === 0) return text;
+  return out + text.slice(lastWritten);
+}
+
+/**
+ * `k=v` / `k:v` 위치 `pos`에서 임의 직렬화 깊이(`"`, `\"`, `\\\"`, `\\\\\\\"`, `'...'`)의 인용 민감 값을 스캔한다(#404).
+ * - 외곽 JSON 닫는 따옴표(`qDepth < jsonDepth` 또는 미닫힘/후속 JSON 키가 이어지는 닫는 경계)는 보존해 `JSON.parse` 파괴를 차단한다.
+ * - 구두점(`,`, `:`, `}`, `]`)으로 시작하는 실제 인용 시크릿(`appsecret=",SECRET"`)은 닫힘 구조를 확인해 Fail-Closed로 마스킹한다.
+ */
+function scanPlainKvQuotedValue(
+  text: string,
+  pos: number,
+  jsonDepth: JsonDepth,
+): number | null | undefined {
+  const len = text.length;
+  if (pos >= len) return undefined;
+  const ch = text.charCodeAt(pos);
+
+  if (ch === 39 /* '\'' */) {
+    SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.lastIndex = pos;
+    if (SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.exec(text)) {
+      return null;
+    }
+    if (jsonDepth === 0) {
+      SINGLE_QUOTE_VALUE_STEP_REGEX.lastIndex = pos;
+      return SINGLE_QUOTE_VALUE_STEP_REGEX.exec(text)
+        ? SINGLE_QUOTE_VALUE_STEP_REGEX.lastIndex
+        : null;
+    }
+    return scanSingleQuotedBodyInJson(text, pos + 1, jsonDepth);
+  }
+
+  let qDepth = -1;
+  let bodyStart = -1;
+  if (ch === 34 /* '"' */) {
+    qDepth = 0;
+    bodyStart = pos + 1;
+  } else if (ch === 92 /* '\\' */) {
+    let bsEnd = pos;
+    while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+    const bs = bsEnd - pos;
+    if (bsEnd >= len || text.charCodeAt(bsEnd) !== 34 /* '"' */) {
+      return undefined;
+    }
+    const candidateDepth = quoteDepthFromBackslashes(bs);
+    if (bs !== exactQuoteBackslashes(candidateDepth)) {
+      return null;
+    }
+    qDepth = candidateDepth;
+    bodyStart = bsEnd + 1;
+  } else {
+    return undefined;
+  }
+
+  if (qDepth > 6) {
+    return null;
+  }
+
+  // qDepth < jsonDepth: 바깥 JSON 컨테이너 닫는 따옴표(예: {"msg":"appsecret="}, {"msg":"{\"a\":\"appsecret=\"}"}) 보존
+  if (qDepth < jsonDepth) {
+    if (isJsonClosingBoundaryAfterQuote(text, bodyStart)) {
+      return null;
+    }
+    return scanDoubleQuotedBodyGeneral(text, bodyStart, qDepth).end;
+  }
+
+  if (!isJsonClosingBoundaryAfterQuote(text, bodyStart)) {
+    return scanDoubleQuotedBodyGeneral(text, bodyStart, qDepth).end;
+  }
+
+  // 따옴표 직후가 JSON 닫는 경계 문자(',', '}', ']', ':', '"', 개행, EOF)인 경우:
+  // O(1) 선행 판정으로 EOF·개행·바깥 따옴표·형제 JSON 필드(`"appsecret=", "other": ...`)를 스캔 없이 즉시 제외한다.
+  const firstNonWs = skipJsonStructWsAtDepth(text, bodyStart, qDepth);
+  if (firstNonWs >= len) return null;
+  const boundaryCh = text.charCodeAt(firstNonWs);
+  if (
+    boundaryCh === 34 /* '"' */ ||
+    boundaryCh === 13 /* '\r' */ ||
+    boundaryCh === 10 /* '\n' */ ||
+    boundaryCh === 92 /* '\\' */
+  ) {
+    return null;
+  }
+  const quoteBs = exactQuoteBackslashes(qDepth);
+  if (boundaryCh === 44 /* ',' */ || boundaryCh === 58 /* ':' */) {
+    const afterSep = skipJsonStructWsAtDepth(text, firstNonWs + 1, qDepth);
+    if (afterSep >= len || hasExactBackslashesBeforeQuote(text, afterSep, quoteBs)) {
+      return null;
+    }
+  }
+
+  const scanned = scanDoubleQuotedBodyGeneral(text, bodyStart, qDepth);
+  if (!scanned.closed) {
+    return null;
+  }
+  if (boundaryCh === 125 /* '}' */ || boundaryCh === 93 /* ']' */) {
+    const afterBoundaryWs = skipJsonStructWsAtDepth(text, firstNonWs + 1, qDepth);
+    if (afterBoundaryWs >= scanned.end - quoteBs - 1) {
+      return null;
+    }
+  }
+  return scanned.end;
+}
+
+/**
+ * `k=v` / `k:v` 비인용 민감 값을 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404 · R2-n1).
+ * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`)와 검증된 JSON 이스케이프 개행·탭(`tz < jsonDepth`: d0/d1의 `\n`·`\t`, d2의 `\n`·`\\n`·`\\t`) 직전에서 정지한다.
+ * - 다중 직렬화(d2/d3) 내부의 리터럴 백슬래시+`n`/`r`/`t`(`\\\\n`, `\\\\t` 등 `tz >= jsonDepth`)에서는 조기 정지하지 않고
+ *   끝까지 소비해 리터럴 `\n`/`\t` 뒤 시크릿 꼬리 잔류를 Fail-Closed로 원천 차단한다.
+ * - 값 내부의 리터럴 이스케이프 따옴표(`foo\"bar_secret`) 및 말미 리터럴 백슬래시(`SECRET\\"` -> `\\`)는 빠짐없이 소비한다.
+ */
+function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: JsonDepth): number {
+  const len = text.length;
+  let i = valStart;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (
+      (ch === 34 /* '"' */ || ch === 39 /* '\'' */) &&
+      i > valStart &&
+      text.charCodeAt(i - 1) === 61 /* '=' */
+    ) {
+      const attachedQuoted = scanPlainKvQuotedValue(text, i, jsonDepth);
+      if (attachedQuoted !== undefined && attachedQuoted !== null && attachedQuoted > i) {
+        i = attachedQuoted;
+        continue;
+      }
+    }
+    if (
+      ch === 32 /* ' ' */ ||
+      ch === 9 /* '\t' */ ||
+      ch === 13 /* '\r' */ ||
+      ch === 10 /* '\n' */ ||
+      ch === 44 /* ',' */ ||
+      ch === 59 /* ';' */ ||
+      ch === 39 /* '\'' */ ||
+      ch === 34 /* '"' */ ||
+      ch === 38 /* '&' */ ||
+      ch === 125 /* '}' */ ||
+      ch === 93 /* ']' */ ||
+      ch === 41 /* ')' */
+    ) {
+      return i;
+    }
+    if (ch === 92 /* '\\' */) {
+      let bsEnd = i;
+      while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+      const bs = bsEnd - i;
+      if (bsEnd >= len) {
+        return i === valStart ? valStart : bsEnd;
+      }
+      const after = text.charCodeAt(bsEnd);
+      if (after === 34 /* '"' */) {
+        const r = quoteDepthFromBackslashes(bs);
+        const outerQuoteBs = exactQuoteBackslashes(r);
+        if (r < jsonDepth) {
+          return bsEnd - outerQuoteBs;
+        }
+        if (i > valStart && text.charCodeAt(i - 1) === 61 /* '=' */ && bs === outerQuoteBs) {
+          const attachedQuoted = scanPlainKvQuotedValue(text, i, jsonDepth);
+          if (attachedQuoted !== undefined && attachedQuoted !== null && attachedQuoted > i) {
+            i = attachedQuoted;
+            continue;
+          }
+        }
+        if (isJsonClosingBoundaryAfterQuote(text, bsEnd + 1)) {
+          return bsEnd - outerQuoteBs;
+        }
+        i = bsEnd + 1;
+        continue;
+      }
+      if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
+        const tz = countFactorsOfTwo(bs);
+        // R2-n1 Fail-Closed: d2/d3 리터럴 `\n`/`\t`(`bs >= 4`, `tz >= jsonDepth`)에서 조기 정지하면 후행 시크릿이 잔류하므로
+        // 오직 외곽 직렬화 계층의 실제 제어문자 이스케이프(`tz < jsonDepth`, d0는 `tz === 0`)에서만 정지한다.
+        const isEscapedWs = jsonDepth <= 1 ? tz === 0 : tz < jsonDepth;
+        if (isEscapedWs) {
+          return bsEnd - 2 ** tz;
+        }
+        i = bsEnd + 1;
+        continue;
+      }
+      if (after === 13 /* '\r' */ || after === 10 /* '\n' */) {
+        return i;
+      }
+      i = bsEnd;
+      continue;
+    }
+    i += 1;
+  }
+  return len;
+}
+
+/**
+ * 빈 `key= ` 직후에 이어진 `<rhsKey>=<rhsVal>`에서 `<rhsVal>`이 명백히 안전한 비민감 로그 메타데이터 리터럴인지 O(1)(최대 24자)로 검증한다(#404 R3 R2-m1).
+ * - `status=hunter2`, `code=SYNTHPW9`, `host=SYNTHPW9` 등 자유 문자열이나 시크릿 후보 값은 모두 `false`로 거부해 Fail-Closed 마스킹한다.
+ */
+function isSafeFollowingLogMetadataValue(
+  text: string,
+  rhsKeyLower: string,
+  metaValStart: number,
+): boolean {
+  const len = text.length;
+  if (metaValStart >= len) return false;
+  const maxScanEnd = Math.min(len, metaValStart + 25);
+  let k = metaValStart;
+  while (k < maxScanEnd) {
+    const ch = text.charCodeAt(k);
+    if (
+      ch === 32 /* ' ' */ ||
+      ch === 9 /* '\t' */ ||
+      ch === 13 /* '\r' */ ||
+      ch === 10 /* '\n' */ ||
+      ch === 44 /* ',' */ ||
+      ch === 59 /* ';' */ ||
+      ch === 38 /* '&' */ ||
+      ch === 125 /* '}' */ ||
+      ch === 93 /* ']' */ ||
+      ch === 41 /* ')' */ ||
+      ch === 34 /* '"' */ ||
+      ch === 39 /* '\'' */
+    ) {
+      break;
+    }
+    if (ch === 92 /* '\\' */) {
+      let bsEnd = k;
+      while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+      if (bsEnd < len) {
+        const after = text.charCodeAt(bsEnd);
+        if (
+          after !== 34 /* '"' */ &&
+          after !== 110 /* 'n' */ &&
+          after !== 114 /* 'r' */ &&
+          after !== 116 /* 't' */ &&
+          after !== 13 /* '\r' */ &&
+          after !== 10 /* '\n' */
+        ) {
+          return false;
+        }
+      }
+      break;
+    }
+    k += 1;
+  }
+  if (k === metaValStart || k - metaValStart > 24) {
+    return false;
+  }
+  const rawVal = text.slice(metaValStart, k);
+
+  switch (rhsKeyLower) {
+    case 'status':
+    case 'httpstatus':
+    case 'http_status':
+    case 'statuscode':
+    case 'status_code':
+    case 'code':
+    case 'port':
+    case 'attempt':
+    case 'count':
+      return /^\d{1,6}$/.test(rawVal);
+    case 'retry':
+    case 'retried':
+      return /^(?:true|false|\d{1,3})$/i.test(rawVal);
+    case 'method':
+      return /^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)$/i.test(rawVal);
+    case 'elapsed':
+    case 'elapsedms':
+    case 'duration':
+    case 'durationms':
+    case 'latency':
+    case 'latencyms':
+      return /^\d+(?:\.\d+)?(?:ms|s)?$/i.test(rawVal);
+    case 'level':
+      return /^(?:info|warn|warning|error|debug|trace|fatal)$/i.test(rawVal);
+    case 'host':
+      return /^(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?$/i.test(rawVal);
+    default:
+      return false;
+  }
+}
+
+/**
+ * `key=` / `key:` 뒤 공백(`valStart > sepPos + 1`)이 있을 때 `valStart`의 토큰이 빈 값 뒤 이어지는 별도 필드인지 판정한다(#404 R2 M1 · R3 R2-m1).
+ * - `rhsKey`가 등록된 민감 필드(`isSensitiveFieldName`)이면 다음 루프에서 즉시 마스킹되므로 항상 별도 필드로 인정한다.
+ * - 비민감 로그 메타데이터 키는 ① 앞 구분자가 `=`인 빈 값 패턴(`appsecret= status=401`)이고 ② `=` 앞 공백이 없으며
+ *   ③ 키별 안전 리터럴 형식(`isSafeFollowingLogMetadataValue`)을 충족할 때만 별도 필드로 인정하고,
+ *   `password: status=hunter2`, `password= code=SYNTHPW9`, `password: host=SYNTHPW9` 등은 모두 Fail-Closed 마스킹한다.
+ */
+function isSeparateFollowingKvAt(
+  text: string,
+  sepCh: number,
+  valStart: number,
+  jsonDepth: JsonDepth,
+): boolean {
+  PARAM_KEY_STEP_REGEX.lastIndex = valStart;
+  const m = PARAM_KEY_STEP_REGEX.exec(text);
+  if (!m) return false;
+  const rhsKey = m[0];
+  const rhsKeyEnd = PARAM_KEY_STEP_REGEX.lastIndex;
+  const eqPos = skipSensitiveKvHws(text, rhsKeyEnd, jsonDepth);
+  if (eqPos >= text.length || text.charCodeAt(eqPos) !== 61 /* '=' */) {
+    return false;
+  }
+  if (isSensitiveFieldName(rhsKey)) {
+    return true;
+  }
+  if (sepCh !== 61 /* '=' */ || eqPos !== rhsKeyEnd) {
+    return false;
+  }
+  return isSafeFollowingLogMetadataValue(text, rhsKey.toLowerCase(), eqPos + 1);
+}
+
+/**
+ * 7) 일반 및 다중 직렬화 JSON 문자열 내부의 `key=value` / `key:value` (인용 `"`·`\"`·`\\\"`·`'...'`·미닫힘·비인용 모두 포함)를
+ * 깊이 인식 단방향 O(N) 선형 스캔으로 Fail-Closed 마스킹한다(#404).
+ */
+function replacePlainSensitiveKvLinear(text: string): string {
+  SENSITIVE_FIELD_ANCHOR_REGEX.lastIndex = 0;
+  const depthCursor = new JsonDepthCursor(text);
+  let out = '';
+  let lastWritten = 0;
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    SENSITIVE_FIELD_ANCHOR_REGEX.lastIndex = cursor;
+    const m = SENSITIVE_FIELD_ANCHOR_REGEX.exec(text);
+    if (!m) break;
+
+    const matchStart = m.index;
+    const key = m[0]!;
+    const keyEnd = SENSITIVE_FIELD_ANCHOR_REGEX.lastIndex;
+    const jsonDepth = depthCursor.depthAt(matchStart);
+
+    if (!isSensitiveFieldStartBoundary(text, matchStart, jsonDepth)) {
+      cursor = keyEnd;
+      continue;
+    }
+
+    const sepPos = skipSensitiveKvHws(text, keyEnd, jsonDepth);
+    if (sepPos >= text.length) {
+      cursor = sepPos;
+      continue;
+    }
+    const sepCh = text.charCodeAt(sepPos);
+    if (sepCh !== 58 /* ':' */ && sepCh !== 61 /* '=' */) {
+      cursor = keyEnd;
+      continue;
+    }
+
+    const valStart = skipSensitiveKvHws(text, sepPos + 1, jsonDepth);
+    if (valStart >= text.length) {
+      cursor = valStart;
+      continue;
+    }
+
+    if (valStart > sepPos + 1 && isSeparateFollowingKvAt(text, sepCh, valStart, jsonDepth)) {
+      cursor = valStart;
+      continue;
+    }
+
+    if (text.startsWith('[REDACTED]', valStart)) {
+      const valEnd = valStart + 10;
+      out += text.slice(lastWritten, matchStart);
+      out += `${key}=[REDACTED]`;
+      lastWritten = valEnd;
+      cursor = valEnd;
+      continue;
+    }
+
+    const quotedEnd = scanPlainKvQuotedValue(text, valStart, jsonDepth);
+    if (quotedEnd !== undefined) {
+      if (quotedEnd !== null && quotedEnd > valStart) {
+        out += text.slice(lastWritten, matchStart);
+        out += `${key}=[REDACTED]`;
+        lastWritten = quotedEnd;
+        cursor = quotedEnd;
+        continue;
+      }
+      cursor = valStart;
+      continue;
+    }
+
+    let unquotedEnd = scanPlainKvUnquotedValue(text, valStart, jsonDepth);
+    if (unquotedEnd > valStart) {
+      // `password: abc = def`처럼 값 직후 공백으로 분리된 단독 `=` 대입 꼬리가 이어지면 함께 Fail-Closed 마스킹한다(#404 R2 M1).
+      const afterTokHws = skipSensitiveKvHws(text, unquotedEnd, jsonDepth);
+      if (
+        afterTokHws > unquotedEnd &&
+        afterTokHws < text.length &&
+        text.charCodeAt(afterTokHws) === 61 /* '=' */
+      ) {
+        const rhsValStart = skipSensitiveKvHws(text, afterTokHws + 1, jsonDepth);
+        const rhsQuoted = scanPlainKvQuotedValue(text, rhsValStart, jsonDepth);
+        if (rhsQuoted !== undefined) {
+          if (rhsQuoted !== null && rhsQuoted > rhsValStart) {
+            unquotedEnd = rhsQuoted;
+          }
+        } else {
+          const rhsUnquoted = scanPlainKvUnquotedValue(text, rhsValStart, jsonDepth);
+          if (rhsUnquoted > rhsValStart) {
+            unquotedEnd = rhsUnquoted;
+          }
+        }
+      }
+      out += text.slice(lastWritten, matchStart);
+      out += `${key}=[REDACTED]`;
+      lastWritten = unquotedEnd;
+      cursor = unquotedEnd;
+      continue;
+    }
+
+    cursor = Math.max(keyEnd, valStart);
+  }
+
+  if (lastWritten === 0) return text;
+  return out + text.slice(lastWritten);
+}
+
+function isUrlClosingBoundaryAfterEscapedQuote(text: string, afterQuotePos: number): boolean {
+  if (afterQuotePos >= text.length) return true;
+  const c = text.charCodeAt(afterQuotePos);
+  if (
+    c === 32 /* ' ' */ ||
+    c === 9 /* '\t' */ ||
+    c === 44 /* ',' */ ||
+    c === 59 /* ';' */ ||
+    c === 41 /* ')' */ ||
+    c === 125 /* '}' */ ||
+    c === 93 /* ']' */ ||
+    c === 58 /* ':' */ ||
+    c === 34 /* '"' */ ||
+    c === 13 /* '\r' */ ||
+    c === 10 /* '\n' */
+  ) {
+    return true;
+  }
+  return isJsonClosingBoundaryAfterQuote(text, afterQuotePos);
+}
+
+/**
+ * URL 쿼리스트링(`?...`) 끝 인덱스를 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404 · R2-n1).
+ * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`) 및 외곽 직렬화 계층의 이스케이프 개행·탭(`tz < jsonDepth`)을 침범하지 않아 `JSON.parse` 무결성을 유지한다.
+ * - 다중 직렬화(d2/d3) 쿼리 값 내 리터럴 백슬래시+`n`/`r`/`t`(`\\\\n`, `\\\\t` 등 `tz >= jsonDepth`)에서는 조기 정지하지 않고
+ *   후행 쿼리 파라미터 시크릿까지 Fail-Closed로 완전히 제거한다.
+ * - 쿼리 값 내부의 인용(`?appsecret=\"...\"`, `&appsecret=\\\"...\\\"`)은 닫는 인용까지 함께 제거해 잔여 조각 누출을 차단한다.
+ */
+function scanUrlQueryEnd(text: string, qMarkPos: number, jsonDepth: JsonDepth): number {
+  const len = text.length;
+  let i = qMarkPos + 1;
+  while (i < len) {
+    const ch = text.charCodeAt(i);
+    if (
+      ch === 32 /* ' ' */ ||
+      ch === 9 /* '\t' */ ||
+      ch === 13 /* '\r' */ ||
+      ch === 10 /* '\n' */ ||
+      ch === 34 /* '"' */ ||
+      ch === 39 /* '\'' */ ||
+      ch === 60 /* '<' */ ||
+      ch === 62 /* '>' */ ||
+      ch === 35 /* '#' */
+    ) {
+      return i;
+    }
+    if (ch === 92 /* '\\' */) {
+      let bsEnd = i;
+      while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+      const bs = bsEnd - i;
+      if (bsEnd >= len) {
+        return jsonDepth === 0 ? bsEnd : i;
+      }
+      const after = text.charCodeAt(bsEnd);
+      if (after === 34 /* '"' */) {
+        const r = quoteDepthFromBackslashes(bs);
+        const outerQuoteBs = exactQuoteBackslashes(r);
+        if (r < jsonDepth) {
+          return bsEnd - outerQuoteBs;
+        }
+        if (i > qMarkPos + 1 && text.charCodeAt(i - 1) === 61 /* '=' */ && bs === outerQuoteBs) {
+          i = scanDoubleQuotedBodyGeneral(text, bsEnd + 1, r).end;
+          continue;
+        }
+        if (isUrlClosingBoundaryAfterEscapedQuote(text, bsEnd + 1)) {
+          return bsEnd - outerQuoteBs;
+        }
+        i = bsEnd + 1;
+        continue;
+      }
+      if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
+        const tz = countFactorsOfTwo(bs);
+        // R2-n1 Fail-Closed: d2/d3 리터럴 `\n`/`\t`(`bs >= 4`, `tz >= jsonDepth`)에서 조기 정지하면 후행 시크릿이 잔류하므로
+        // 오직 외곽 직렬화 계층의 실제 제어문자 이스케이프(`tz < jsonDepth`, d0는 `tz === 0`)에서만 정지한다.
+        const isEscapedWs = jsonDepth <= 1 ? tz === 0 : tz < jsonDepth;
+        if (isEscapedWs) {
+          return bsEnd - 2 ** tz;
+        }
+        i = bsEnd + 1;
+        continue;
+      }
+      if (after === 13 /* '\r' */ || after === 10 /* '\n' */) {
+        return i;
+      }
+      i = bsEnd;
+      continue;
+    }
+    i += 1;
+  }
+  return len;
+}
+
+/**
+ * 1) URL userinfo(`https://user:pass@host`)를 직렬화 깊이 인식 단방향 O(N) 스캐너로 마스킹한다(#404 R2 m1).
+ * - 리터럴 백슬래시(`pa\ss`, JSON 직렬화 `pa\\ss`, `pass\@` 등)가 포함된 자격증명도 누락 없이 `[REDACTED]@`로 마스킹한다.
+ * - 이스케이프 닫는 따옴표(`\"`, `\\\"`), 경로 슬래시(`\/`), JSON 개행(`\n`, `\\n`)에서는 즉시 정지해 외곽 `JSON.parse` 무결성과 후속 필드를 보존한다.
+ */
+function replaceUrlUserinfoLinear(text: string): string {
+  ABS_URL_PREFIX_REGEX.lastIndex = 0;
+  const depthCursor = new JsonDepthCursor(text);
+  const len = text.length;
+  let out = '';
+  let lastWritten = 0;
+  let cursor = 0;
+
+  while (cursor < len) {
+    ABS_URL_PREFIX_REGEX.lastIndex = cursor;
+    const m = ABS_URL_PREFIX_REGEX.exec(text);
+    if (!m) break;
+
+    const matchStart = m.index;
+    const userinfoStart = ABS_URL_PREFIX_REGEX.lastIndex;
+    const jsonDepth = depthCursor.depthAt(matchStart);
+
+    let i = userinfoStart;
+    let atPos = -1;
+    let slashStopColonAfterPos = -1;
+    while (i < len) {
+      const ch = text.charCodeAt(i);
+      if (ch === 64 /* '@' */) {
+        atPos = i;
+        break;
+      }
+      if (ch === 47 /* '/' */) {
+        slashStopColonAfterPos = i;
+        break;
+      }
+      if (
+        ch === 32 /* ' ' */ ||
+        ch === 9 /* '\t' */ ||
+        ch === 13 /* '\r' */ ||
+        ch === 10 /* '\n' */ ||
+        ch === 63 /* '?' */ ||
+        ch === 35 /* '#' */ ||
+        ch === 60 /* '<' */ ||
+        ch === 62 /* '>' */ ||
+        ch === 34 /* '"' */ ||
+        ch === 39 /* '\'' */
+      ) {
+        break;
+      }
+      if (ch === 92 /* '\\' */) {
+        let bsEnd = i;
+        while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+        const bs = bsEnd - i;
+        if (bsEnd >= len) {
+          i = bsEnd;
+          break;
+        }
+        const after = text.charCodeAt(bsEnd);
+        if (after === 47 /* '/' */) {
+          slashStopColonAfterPos = i;
+          i = bsEnd;
+          break;
+        }
+        if (
+          after === 34 /* '"' */ ||
+          after === 13 /* '\r' */ ||
+          after === 10 /* '\n' */
+        ) {
+          i = bsEnd;
+          break;
+        }
+        if (
+          jsonDepth >= 1 &&
+          (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */)
+        ) {
+          const tz = countFactorsOfTwo(bs);
+          if (tz < jsonDepth) {
+            i = bsEnd;
+            break;
+          }
+        }
+        i = bsEnd;
+        continue;
+      }
+      i += 1;
+    }
+
+    if (atPos > userinfoStart) {
+      out += text.slice(lastWritten, userinfoStart);
+      out += '[REDACTED]@';
+      lastWritten = atPos + 1;
+      cursor = atPos + 1;
+      continue;
+    }
+
+    if (atPos === userinfoStart) {
+      cursor = atPos + 1;
+      continue;
+    }
+
+    // R2-M1: 첫 URL에 '@'가 없고 ',', ';', '|', ')' 또는 인접 스킴 뒤 두 번째 'https?://'의 '/'에서 정지한 경우,
+    // 해당 슬래시 직전(5='http:' 또는 6='https:')에서 시작하는 다음 스킴 접두 위치를 O(1)로 복원해 두 번째 URL userinfo 누락을 차단한다.
+    let nextPrefixPos = -1;
+    if (slashStopColonAfterPos >= userinfoStart + 5) {
+      const cand6 = slashStopColonAfterPos - 6;
+      if (cand6 >= userinfoStart) {
+        ABS_URL_PREFIX_STEP_REGEX.lastIndex = cand6;
+        if (ABS_URL_PREFIX_STEP_REGEX.exec(text)) {
+          nextPrefixPos = cand6;
+        }
+      }
+      if (nextPrefixPos < 0) {
+        const cand5 = slashStopColonAfterPos - 5;
+        ABS_URL_PREFIX_STEP_REGEX.lastIndex = cand5;
+        if (ABS_URL_PREFIX_STEP_REGEX.exec(text)) {
+          nextPrefixPos = cand5;
+        }
+      }
+    }
+    cursor = nextPrefixPos >= 0 ? nextPrefixPos : Math.max(userinfoStart, i);
+  }
+
+  if (lastWritten === 0) return text;
+  return out + text.slice(lastWritten);
+}
+
+/**
+ * 3) 알려진 URL 접두(`https?://`, `/uapi/`, `/oauth2/`) 뒤의 호스트·경로와 쿼리스트링을 단방향 커서로 스캔해 제거한다(#404 R2 m3).
+ * - `?`가 없는 대량 반복 URL(`'http://'.repeat(N)` 등)에서도 이미 소비한 구간을 되돌아가지 않고 즉시 점프해 엄격한 O(N) 선형 시간을 보장한다.
+ */
+function stripPrefixedUrlQuerystringLinear(text: string, prefixRegex: RegExp): string {
+  prefixRegex.lastIndex = 0;
+  const depthCursor = new JsonDepthCursor(text);
+  const len = text.length;
+  let out = '';
+  let lastWritten = 0;
+  let cursor = 0;
+
+  while (cursor < len) {
+    prefixRegex.lastIndex = cursor;
+    const m = prefixRegex.exec(text);
+    if (!m) break;
+
+    const matchStart = m.index;
+    const pathStart = prefixRegex.lastIndex;
+    let i = pathStart;
+    let qMarkPos = -1;
+
+    while (i < len) {
+      const ch = text.charCodeAt(i);
+      if (ch === 63 /* '?' */) {
+        qMarkPos = i;
+        break;
+      }
+      if (
+        ch === 32 /* ' ' */ ||
+        ch === 9 /* '\t' */ ||
+        ch === 13 /* '\r' */ ||
+        ch === 10 /* '\n' */ ||
+        ch === 34 /* '"' */ ||
+        ch === 39 /* '\'' */ ||
+        ch === 60 /* '<' */ ||
+        ch === 62 /* '>' */
+      ) {
+        i += 1;
+        break;
+      }
+      if (ch === 92 /* '\\' */) {
+        let bsEnd = i;
+        while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+        if (bsEnd < len && text.charCodeAt(bsEnd) === 47 /* '/' */) {
+          i = bsEnd + 1;
+          continue;
+        }
+        i = bsEnd;
+        break;
+      }
+      i += 1;
+    }
+
+    if (qMarkPos > pathStart) {
+      const jsonDepth = depthCursor.depthAt(matchStart);
+      const queryEnd = scanUrlQueryEnd(text, qMarkPos, jsonDepth);
+      if (queryEnd > qMarkPos + 1) {
+        out += text.slice(lastWritten, qMarkPos);
+        lastWritten = queryEnd;
+        cursor = queryEnd;
+        continue;
+      }
+      cursor = qMarkPos + 1;
+      continue;
+    }
+
+    cursor = qMarkPos === pathStart ? qMarkPos + 1 : Math.max(pathStart, i);
+  }
+
+  if (lastWritten === 0) return text;
+  return out + text.slice(lastWritten);
+}
+
+function stripResidualQuerystringLinear(text: string): string {
+  RESIDUAL_QUERY_ANCHOR_REGEX.lastIndex = 0;
+  const depthCursor = new JsonDepthCursor(text);
+  let out = '';
+  let lastWritten = 0;
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    RESIDUAL_QUERY_ANCHOR_REGEX.lastIndex = cursor;
+    const m = RESIDUAL_QUERY_ANCHOR_REGEX.exec(text);
+    if (!m) break;
+
+    const qMarkPos = m.index;
+    const afterAnchor = RESIDUAL_QUERY_ANCHOR_REGEX.lastIndex;
+    const jsonDepth = depthCursor.depthAt(qMarkPos);
+    const queryEnd = scanUrlQueryEnd(text, qMarkPos, jsonDepth);
+
+    if (queryEnd > afterAnchor) {
+      out += text.slice(lastWritten, qMarkPos);
+      lastWritten = queryEnd;
+      cursor = queryEnd;
+      continue;
+    }
+
+    cursor = afterAnchor;
+  }
+
+  if (lastWritten === 0) return text;
+  return out + text.slice(lastWritten);
+}
+
 function runRedactionPass(input: string, candidates: readonly string[]): string {
   let sanitized = input;
   for (const secret of candidates) {
@@ -1958,40 +3016,34 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
     }
   }
 
-  // 1) URL 내 사용자 자격증명(user:pass@host) 마스킹
-  sanitized = sanitized.replace(/(https?:\/\/)[^\s"'<>/@]+@/gi, '$1[REDACTED]@');
+  // 1) URL 내 사용자 자격증명(user:pass@host) 마스킹(리터럴 백슬래시 지원 및 닫는 \" 경계 보존)
+  sanitized = replaceUrlUserinfoLinear(sanitized);
 
-  // 2) 대표 웹훅 서비스 및 일반 웹훅 경로 내 시크릿 토큰 마스킹
+  // 2) 대표 웹훅 서비스 및 일반 웹훅 경로 내 시크릿 토큰 마스킹(이중 직렬화 닫는 \" 경계 보존)
   sanitized = sanitized
     .replace(
-      /(https?:\/\/hooks\.slack\.com\/services\/)[^\s"'<>?#]+/gi,
+      /(https?:\/\/hooks\.slack\.com\/services\/)(?:[^\s"'<>?#\\]|\\+\/)+/gi,
       '$1[REDACTED]',
     )
     .replace(
-      /(https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\/)[^\s"'<>?#]+/gi,
+      /(https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/webhooks\/)(?:[^\s"'<>?#\\]|\\+\/)+/gi,
       '$1[REDACTED]',
     )
     .replace(
-      /(https?:\/\/api\.telegram\.org\/)bot[^\s"'<>?#/]+(?:\/[^\s"'<>?#]*)?/gi,
+      /(https?:\/\/api\.telegram\.org\/)bot[^\s"'<>?#/\\]+(?:\/(?:[^\s"'<>?#\\]|\\+\/)*)?/gi,
       '$1bot[REDACTED]',
     )
     .replace(
-      /(https?:\/\/[^\s"'<>?#/]+)\/(?:webhooks?|hooks?|incoming-webhooks?|tokens?)\/[^\s"'<>?#]+/gi,
+      /(https?:\/\/[^\s"'<>?#/\\]+)\/(?:webhooks?|hooks?|incoming-webhooks?|tokens?)\/(?:[^\s"'<>?#\\]|\\+\/)+/gi,
       '$1/[REDACTED]',
     );
 
-  // 3) URL 경로 뒤 쿼리스트링 제거
-  sanitized = sanitized
-    .replace(/(https?:\/\/[^\s"'<>?]+)\?[^\s"'<>#]+/gi, '$1')
-    .replace(/(\/(?:uapi|oauth2)\/[^\s"'<>?]+)\?[^\s"'<>#]+/gi, '$1');
+  // 3) URL 경로 뒤 쿼리스트링 제거(단방향 O(N) 커서 · 직렬화 깊이별 닫는 따옴표·개행 경계 보존)
+  sanitized = stripPrefixedUrlQuerystringLinear(sanitized, ABS_URL_PREFIX_REGEX);
+  sanitized = stripPrefixedUrlQuerystringLinear(sanitized, REL_API_URL_PREFIX_REGEX);
 
-  // 4) JSON 키-값(닫히지 않은 경계 조각·이스케이프 JSON·단일 따옴표 키 포함) 우선 마스킹
-  sanitized = sanitized
-    .replace(JSON_STRING_KV_REGEX, '"$1":"[REDACTED]"')
-    .replace(UNCLOSED_JSON_STRING_KV_REGEX, '"$1":"[REDACTED]"')
-    .replace(ESCAPED_JSON_STRING_KV_REGEX, '\\"$1\\":\\"[REDACTED]\\"')
-    .replace(SINGLE_QUOTED_KV_REGEX, "'$1':'[REDACTED]'")
-    .replace(JSON_PRIMITIVE_KV_REGEX, '"$1":"[REDACTED]"');
+  // 4) JSON 키-값(모든 직렬화 깊이·미닫힘 경계 조각·단일 따옴표 키·숫자 원시값 포함) 우선 마스킹
+  sanitized = replaceJsonSensitiveKvLinear(sanitized);
 
   // 5) Authorization / Proxy-Authorization 헤더(파라미터 목록·다중 토큰·단일 토큰·커스텀 스킴 전체) 마스킹
   sanitized = replaceAuthHeaderKvLinear(sanitized, 'param')
@@ -2093,16 +3145,14 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
     return isLikelyStandaloneToken(candidate) ? `Token [REDACTED]${suffix}` : match;
   });
 
-  // 7) 일반 key=value / key:value 마스킹 (닫히지 않은 경계 조각 포함)
-  sanitized = sanitized
-    .replace(PLAIN_KV_REGEX, '$1=[REDACTED]')
-    .replace(UNCLOSED_PLAIN_KV_REGEX, '$1=[REDACTED]');
+  // 7) 일반 및 다중 직렬화 key=value / key:value 마스킹 (닫히지 않은 경계 조각 포함)
+  sanitized = replacePlainSensitiveKvLinear(sanitized);
 
   // 8) 한국투자증권 계좌번호(8자리-2자리, 예: 50123456-01) 패턴 마스킹
   sanitized = sanitized.replace(/\b\d{8}-\d{2}\b/g, '[REDACTED]');
 
-  // 9) 잔여 다중 쿼리스트링 파라미터(?a=b&c=d) 제거
-  sanitized = sanitized.replace(/\?[A-Za-z0-9_.-]+=[^\s"'<>#]+/g, '');
+  // 9) 잔여 다중 쿼리스트링 파라미터(?a=b&c=d) 제거(직렬화 깊이 경계 보존)
+  sanitized = stripResidualQuerystringLinear(sanitized);
 
   return sanitized;
 }
