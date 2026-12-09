@@ -1685,6 +1685,9 @@ export function WilliamsResearch() {
   const activeModeTabPanelId =
     labMode === 'basic' ? 'wr-mode-tabpanel-basic' : 'wr-mode-tabpanel-exante';
   const activeModeTabId = labMode === 'basic' ? 'wr-mode-tab-basic' : 'wr-mode-tab-exante';
+  const inactiveModeTabPanelId =
+    labMode === 'basic' ? 'wr-mode-tabpanel-exante' : 'wr-mode-tabpanel-basic';
+  const inactiveModeTabId = labMode === 'basic' ? 'wr-mode-tab-exante' : 'wr-mode-tab-basic';
 
   return (
     <div
@@ -3495,6 +3498,12 @@ export function WilliamsResearch() {
         </>
       )}
       </div>
+      <div
+        id={inactiveModeTabPanelId}
+        role="tabpanel"
+        aria-labelledby={inactiveModeTabId}
+        hidden
+      />
     </div>
   );
 }
