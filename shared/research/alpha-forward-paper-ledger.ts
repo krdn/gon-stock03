@@ -1,0 +1,1333 @@
+/**
+ * Alpha AB v1 사전 등록형 모의 전진 검증(Slice 1) — Append-Only JSONL 정본 해시 체인 · 절단 꼬리 검역 복구 · 파생 SQLite(`journal_mode=DELETE`) 투영기.
+ *
+ * 핵심 불변식:
+ * 1. 정본(Single Source of Truth)은 오직 `alpha-ab-v1-chain.jsonl`과 `alpha-ab-v1-bar-snapshots.jsonl`이다.
+ * 2. 비정상 종료로 마지막 줄이 개행(`\n`) 전 절단된 경우에만 미완결 바이트를 `.corrupt-tail.*`로 분리 검역 복구하고,
+ *    개행으로 완결된 줄의 1바이트 변조도 `HASH_TAMPER_DETECTED`로 즉시 검출·영구 중단한다.
+ * 3. 파생 조회 뷰(`alpha-ab-v1.sqlite`)는 `PRAGMA journal_mode = DELETE`로 `.tmp` 스테이징 파일에 빌드하고
+ *    `PRAGMA integrity_check` 통과 후 원자적 `rename`으로 교체한다 (`-wal`/`-shm` 부수 파일 0개).
+ * 4. 상시 운영 원장 디렉터리(`~/.local/share/gon-stock03/data`) 및 심볼릭 링크 경로는 즉시 `UNSAFE_LEDGER_PATH`로 차단한다.
+ */
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fchmodSync,
+  fsyncSync,
+  ftruncateSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { compareAsciiLex } from '../quant/corporate-actions.ts';
+import {
+  FORWARD_ACTUAL_PORTFOLIO_IDS,
+  FORWARD_CHAIN_GENESIS_PREV_SHA256,
+  ForwardPaperError,
+  assertFrozenConfigMatches,
+  canonicalJsonSha256,
+  canonicalJsonStringify,
+  type ForwardActualPortfolioId,
+  type ForwardBarSnapshotRecord,
+  type ForwardChainPayloadByType,
+  type ForwardChainRecord,
+  type ForwardChainRecordType,
+  type ForwardGateEvaluationSummary,
+  type ForwardPortfolioLedgerState,
+  type ForwardRunLifecycleStatus,
+  type FrozenAlphaForwardPaperConfig,
+  type IntentSealedPayload,
+  type PendingCorporateActionHold,
+} from './alpha-forward-paper-types.ts';
+
+export const FORWARD_CHAIN_FILENAME = 'alpha-ab-v1-chain.jsonl';
+export const FORWARD_BAR_SNAPSHOTS_FILENAME = 'alpha-ab-v1-bar-snapshots.jsonl';
+export const FORWARD_SQLITE_FILENAME = 'alpha-ab-v1.sqlite';
+
+export interface ForwardLedgerPaths {
+  readonly ledgerDir: string;
+  readonly chainPath: string;
+  readonly barSnapshotsPath: string;
+  readonly sqlitePath: string;
+}
+
+export interface TailRecoveryResult {
+  readonly recovered: boolean;
+  readonly quarantinedBytes: number;
+  readonly quarantinePath: string | null;
+}
+
+export interface ReconstructedForwardChainState {
+  readonly runId: string;
+  readonly startedDate: string;
+  readonly frozenConfig: FrozenAlphaForwardPaperConfig;
+  readonly configFreezeSha256: string;
+  readonly headSeq: number;
+  readonly headSha256: string;
+  readonly status: ForwardRunLifecycleStatus;
+  readonly haltReason: string | null;
+  readonly latestStepIndex: number;
+  readonly settledTradingDays: number;
+  readonly missedSealCount: number;
+  readonly consecutiveWitnessMissing: number;
+  readonly totalWitnessMissing: number;
+  readonly portfolios5bp: Readonly<Record<ForwardActualPortfolioId, ForwardPortfolioLedgerState>>;
+  readonly portfolios10bp: Readonly<Record<ForwardActualPortfolioId, ForwardPortfolioLedgerState>>;
+  readonly latestUnsettledIntent: {
+    readonly seq: number;
+    readonly sealSha256: string;
+    readonly payload: IntentSealedPayload;
+  } | null;
+  readonly settledExecDates: ReadonlySet<string>;
+  readonly lastSettledExecDate: string | null;
+  readonly sealedSignalDates: ReadonlySet<string>;
+  readonly pendingCorporateActionHolds: ReadonlyMap<string, PendingCorporateActionHold>;
+  readonly appliedCorporateActionEventIds: ReadonlySet<string>;
+  readonly uncommittedPreSettlementRecords: readonly ForwardChainRecord[];
+  readonly orphanPreSettlementWarnings: readonly string[];
+  readonly latestGateSummary: ForwardGateEvaluationSummary | null;
+  readonly witnessByIntentSeq: ReadonlyMap<
+    number,
+    { readonly status: 'anchored' | 'missing'; readonly receiptId: string | null }
+  >;
+}
+
+export interface ForwardChainVerificationReport {
+  readonly valid: boolean;
+  readonly errorCode: ForwardPaperError['code'] | null;
+  readonly tamperedSeq: number | null;
+  readonly detail: string;
+  readonly recordCount: number;
+  readonly headSha256: string | null;
+  readonly configFreezeSha256: string | null;
+  readonly chainTailRecovery: TailRecoveryResult;
+  readonly snapshotTailRecovery: TailRecoveryResult;
+  readonly corruptTailFiles: readonly string[];
+  readonly state: ReconstructedForwardChainState | null;
+  readonly records: readonly ForwardChainRecord[];
+}
+
+export interface ExternalWitnessReceiptRecord {
+  readonly witnessReceiptId: string;
+  readonly intentSealSha256: string;
+  readonly signalDate?: string;
+  readonly targetExecDate?: string;
+}
+
+export interface WitnessChainAuditReport {
+  readonly valid: boolean;
+  readonly missingFromChainReceipts: readonly ExternalWitnessReceiptRecord[];
+  readonly corruptTailFiles: readonly string[];
+  readonly detail: string;
+}
+
+function isPathInsideOrEqual(targetPath: string, baseDir: string): boolean {
+  const rel = relative(resolve(baseDir), resolve(targetPath));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function assertNotSymlinkIfExists(targetPath: string, label: string): void {
+  if (!existsSync(targetPath)) return;
+  const st = lstatSync(targetPath);
+  if (st.isSymbolicLink()) {
+    throw new ForwardPaperError(
+      'UNSAFE_LEDGER_PATH',
+      `${label} 경로('${targetPath}')에 심볼릭 링크는 허용되지 않습니다.`,
+    );
+  }
+}
+
+/**
+ * 전진 검증 원장 디렉터리가 상시 운영 원장(`~/.local/share/gon-stock03/data`) 및 KIS 락 파일과
+ * 완전히 격리되어 있고 심볼릭 링크가 아닌지 검증한 뒤 표준 파일 경로 묶음을 반환한다.
+ */
+export function resolveSafeForwardLedgerPaths(
+  ledgerDir: string,
+  options?: { ensureDir?: boolean },
+): ForwardLedgerPaths {
+  if (typeof ledgerDir !== 'string' || ledgerDir.trim().length === 0) {
+    throw new ForwardPaperError('UNSAFE_LEDGER_PATH', '유효한 원장 디렉터리 경로가 필요합니다.');
+  }
+  const absDir = resolve(ledgerDir.trim());
+  const protectedLiveDataDir = resolve(homedir(), '.local', 'share', 'gon-stock03', 'data');
+  if (
+    isPathInsideOrEqual(absDir, protectedLiveDataDir) ||
+    isPathInsideOrEqual(protectedLiveDataDir, absDir)
+  ) {
+    throw new ForwardPaperError(
+      'UNSAFE_LEDGER_PATH',
+      `상시 운영 원장 보호 경로('${protectedLiveDataDir}') 내부 또는 상위 경로는 전진 검증 원장으로 사용할 수 없습니다.`,
+    );
+  }
+
+  assertNotSymlinkIfExists(absDir, '원장 디렉터리');
+  if (options?.ensureDir) {
+    if (!existsSync(absDir)) {
+      mkdirSync(absDir, { recursive: true, mode: 0o700 });
+    }
+    chmodSync(absDir, 0o700);
+    assertNotSymlinkIfExists(absDir, '원장 디렉터리');
+  }
+
+  const chainPath = join(absDir, FORWARD_CHAIN_FILENAME);
+  const barSnapshotsPath = join(absDir, FORWARD_BAR_SNAPSHOTS_FILENAME);
+  const sqlitePath = join(absDir, FORWARD_SQLITE_FILENAME);
+
+  assertNotSymlinkIfExists(chainPath, '정본 체인 JSONL');
+  assertNotSymlinkIfExists(barSnapshotsPath, '일봉 스냅샷 JSONL');
+  assertNotSymlinkIfExists(sqlitePath, '파생 SQLite 뷰');
+
+  return { ledgerDir: absDir, chainPath, barSnapshotsPath, sqlitePath };
+}
+
+/**
+ * 서명 전 체인 레코드 본문으로부터 결정론적 `recordSha256` 해시를 계산한다.
+ */
+export function computeChainRecordSha256<T extends ForwardChainRecordType>(
+  unsignedRecord: Omit<ForwardChainRecord<T>, 'recordSha256'>,
+): string {
+  return canonicalJsonSha256({
+    seq: unsignedRecord.seq,
+    runId: unsignedRecord.runId,
+    recordType: unsignedRecord.recordType,
+    recordedAtIso: unsignedRecord.recordedAtIso,
+    configFreezeSha256: unsignedRecord.configFreezeSha256,
+    prevRecordSha256: unsignedRecord.prevRecordSha256,
+    payload: unsignedRecord.payload,
+  });
+}
+
+/**
+ * 서명 완료된 불변 체인 레코드 객체를 생성한다.
+ */
+export function buildSignedChainRecord<T extends ForwardChainRecordType>(params: {
+  readonly seq: number;
+  readonly runId: string;
+  readonly recordType: T;
+  readonly recordedAtIso: string;
+  readonly configFreezeSha256: string;
+  readonly prevRecordSha256: string;
+  readonly payload: ForwardChainPayloadByType[T];
+}): ForwardChainRecord<T> {
+  const unsigned: Omit<ForwardChainRecord<T>, 'recordSha256'> = {
+    seq: params.seq,
+    runId: params.runId,
+    recordType: params.recordType,
+    recordedAtIso: params.recordedAtIso,
+    configFreezeSha256: params.configFreezeSha256,
+    prevRecordSha256: params.prevRecordSha256,
+    payload: params.payload,
+  };
+  const recordSha256 = computeChainRecordSha256(unsigned);
+  return Object.freeze({
+    ...unsigned,
+    recordSha256,
+  });
+}
+
+function appendJsonLineFsync(filePath: string, jsonLineWithoutNewline: string): void {
+  assertNotSymlinkIfExists(filePath, 'JSONL 파일');
+  const openFlags =
+    fsConstants.O_CREAT |
+    fsConstants.O_APPEND |
+    fsConstants.O_WRONLY |
+    (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+  const fd = openSync(filePath, openFlags, 0o600);
+  try {
+    const buf = Buffer.from(`${jsonLineWithoutNewline}\n`, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+    fchmodSync(fd, 0o600);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * 정본 체인 파일(`alpha-ab-v1-chain.jsonl`)에 단일 레코드를 `O_APPEND` + `fsync`로 영속 기록한다.
+ */
+export function appendForwardChainRecord<T extends ForwardChainRecordType>(
+  paths: ForwardLedgerPaths,
+  record: ForwardChainRecord<T>,
+): void {
+  appendJsonLineFsync(paths.chainPath, canonicalJsonStringify(record));
+}
+
+/**
+ * 일봉 입력 스냅샷 파일(`alpha-ab-v1-bar-snapshots.jsonl`)에 단일 스냅샷 레코드를 `O_APPEND` + `fsync`로 기록한다.
+ */
+export function appendForwardBarSnapshotRecord(
+  paths: ForwardLedgerPaths,
+  snapshot: ForwardBarSnapshotRecord,
+): void {
+  appendJsonLineFsync(paths.barSnapshotsPath, canonicalJsonStringify(snapshot));
+}
+
+/**
+ * 비정상 종료로 인해 JSONL 파일의 마지막 줄이 개행(`\n`, `0x0a`) 이전에 절단된 경우,
+ * 미완결 꼬리 바이트를 `.corrupt-tail.<sha12>` 검역 파일로 분리 보존하고 마지막 완결 개행 지점으로 복구한다.
+ * - 주의: 이미 `\n`으로 끝난 완결 줄의 손상·변조는 절대 절단 복구하지 않으며 해시 검증기가 `HASH_TAMPER_DETECTED`로 잡는다.
+ */
+export function recoverTruncatedJsonlTail(
+  filePath: string,
+  options?: { dryRunReadOnly?: boolean },
+): TailRecoveryResult {
+  if (!existsSync(filePath)) {
+    return { recovered: false, quarantinedBytes: 0, quarantinePath: null };
+  }
+  assertNotSymlinkIfExists(filePath, 'JSONL 복구 대상');
+  const buf = readFileSync(filePath);
+  if (buf.length === 0 || buf[buf.length - 1] === 0x0a) {
+    return { recovered: false, quarantinedBytes: 0, quarantinePath: null };
+  }
+
+  const lastNewlineIdx = buf.lastIndexOf(0x0a);
+  const validPrefixLen = lastNewlineIdx >= 0 ? lastNewlineIdx + 1 : 0;
+  const corruptTail = buf.subarray(validPrefixLen);
+  const sha12 = createHash('sha256').update(corruptTail).digest('hex').slice(0, 12);
+  const quarantinePath = `${filePath}.corrupt-tail.${sha12}`;
+
+  if (options?.dryRunReadOnly) {
+    return {
+      recovered: true,
+      quarantinedBytes: corruptTail.length,
+      quarantinePath,
+    };
+  }
+
+  assertNotSymlinkIfExists(quarantinePath, '절단 꼬리 검역 파일');
+  writeFileSync(quarantinePath, corruptTail, { mode: 0o600 });
+  chmodSync(quarantinePath, 0o600);
+
+  const openFlags =
+    fsConstants.O_RDWR |
+    (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0);
+  const fd = openSync(filePath, openFlags, 0o600);
+  try {
+    ftruncateSync(fd, validPrefixLen);
+    fchmodSync(fd, 0o600);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+
+  return {
+    recovered: true,
+    quarantinedBytes: corruptTail.length,
+    quarantinePath,
+  };
+}
+
+function listCorruptTailFiles(ledgerDirAbs: string): readonly string[] {
+  if (!existsSync(ledgerDirAbs)) return [];
+  const found = readdirSync(ledgerDirAbs)
+    .filter((name) => /\.corrupt-tail\.[0-9a-f]{12}$/.test(name))
+    .sort(compareAsciiLex);
+  return Object.freeze(found);
+}
+
+/**
+ * m5: 명시적 복구 명령 전용 — 정본 체인 및 일봉 스냅샷 JSONL의 미완결 절단 꼬리 바이트를 `.corrupt-tail.*`로 검역 분리한다.
+ * (`verify-chain` 기본값 및 `rebuild-sqlite`는 읽기 전용을 유지하며 본 함수를 자동 호출하지 않는다.)
+ */
+export function recoverForwardPaperTruncatedTails(ledgerDir: string): {
+  readonly chainTailRecovery: TailRecoveryResult;
+  readonly snapshotTailRecovery: TailRecoveryResult;
+  readonly corruptTailFiles: readonly string[];
+} {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
+  const chainTailRecovery = recoverTruncatedJsonlTail(paths.chainPath, {
+    dryRunReadOnly: false,
+  });
+  const snapshotTailRecovery = recoverTruncatedJsonlTail(paths.barSnapshotsPath, {
+    dryRunReadOnly: false,
+  });
+  return {
+    chainTailRecovery,
+    snapshotTailRecovery,
+    corruptTailFiles: listCorruptTailFiles(paths.ledgerDir),
+  };
+}
+
+/**
+ * m5: 외부 타임스탬프 증인 영수증 목록의 모든 `intentSealSha256`이 정본 체인의 `INTENT_SEALED` 집합에 100% 포함되는지와
+ * `.corrupt-tail.*` 검역 파일이 0건인지 최종 감사 대조한다(불리한 INTENT 꼬리 삭제 후 MISSED_SEAL_HOLD 유도 공격 검출).
+ */
+export function verifyWitnessReceiptsAgainstChain(params: {
+  readonly records: readonly ForwardChainRecord[];
+  readonly externalReceipts: readonly ExternalWitnessReceiptRecord[];
+  readonly corruptTailFiles?: readonly string[];
+}): WitnessChainAuditReport {
+  const sealedIntentShas = new Set<string>();
+  for (const rec of params.records) {
+    if (rec.recordType === 'INTENT_SEALED') {
+      sealedIntentShas.add(rec.recordSha256);
+    }
+  }
+  const missingFromChainReceipts = params.externalReceipts.filter(
+    (r) => !sealedIntentShas.has(r.intentSealSha256),
+  );
+  const corruptTailFiles = [...(params.corruptTailFiles ?? [])].sort(compareAsciiLex);
+
+  if (missingFromChainReceipts.length > 0) {
+    return {
+      valid: false,
+      missingFromChainReceipts,
+      corruptTailFiles,
+      detail: `외부 증인 영수증 ${missingFromChainReceipts.length}건의 intentSealSha256이 로컬 정본 체인에서 누락되었습니다(INTENT 꼬리 삭제 의심).`,
+    };
+  }
+  if (corruptTailFiles.length > 0) {
+    return {
+      valid: false,
+      missingFromChainReceipts: [],
+      corruptTailFiles,
+      detail: `원장 디렉터리에 절단 꼬리 검역 파일(${corruptTailFiles.join(', ')})이 존재하여 수동 감사가 필요합니다.`,
+    };
+  }
+  return {
+    valid: true,
+    missingFromChainReceipts: [],
+    corruptTailFiles: [],
+    detail: 'WITNESS_AND_TAIL_AUDIT_OK',
+  };
+}
+
+const VALID_RECORD_TYPES: ReadonlySet<string> = new Set<ForwardChainRecordType>([
+  'RUN_BOOTSTRAPPED',
+  'CORP_ACTION_APPLIED',
+  'DIVIDEND_ACCRUED',
+  'DIVIDEND_PAID',
+  'SETTLEMENT_SEALED',
+  'MISSED_SEAL_HOLD',
+  'INTENT_SEALED',
+  'WITNESS_ANCHORED',
+  'WITNESS_MISSING',
+  'PAUSED_OPS_INSPECTION',
+  'HALTED_KILL_SWITCH',
+  'COMPLETED_244D',
+]);
+
+/**
+ * 검증 완료된 레코드 배열로부터 현재 원장 런타임 상태를 결정론적으로 복원한다.
+ */
+export function reconstructForwardChainState(
+  records: readonly ForwardChainRecord[],
+): ReconstructedForwardChainState {
+  if (records.length === 0 || records[0]?.recordType !== 'RUN_BOOTSTRAPPED') {
+    throw new ForwardPaperError(
+      'HASH_TAMPER_DETECTED',
+      '체인 최초 레코드(RUN_BOOTSTRAPPED)가 존재하지 않습니다.',
+    );
+  }
+
+  const first = records[0] as ForwardChainRecord<'RUN_BOOTSTRAPPED'>;
+  const runId = first.runId;
+  const configFreezeSha256 = first.configFreezeSha256;
+  const startedDate = first.payload.startedDate;
+  const frozenConfig = first.payload.frozenConfig;
+
+  let portfolios5bp = first.payload.initialPortfolios5bp;
+  let portfolios10bp = first.payload.initialPortfolios10bp;
+  let status: ForwardRunLifecycleStatus = 'active';
+  let haltReason: string | null = null;
+  let latestStepIndex = -1;
+  let settledTradingDays = 0;
+  let missedSealCount = 0;
+  let consecutiveWitnessMissing = 0;
+  let totalWitnessMissing = 0;
+  let latestUnsettledIntent: {
+    readonly seq: number;
+    readonly sealSha256: string;
+    readonly payload: IntentSealedPayload;
+  } | null = null;
+  const settledExecDates = new Set<string>();
+  let lastSettledExecDate: string | null = null;
+  const sealedSignalDates = new Set<string>();
+  let pendingCorporateActionHolds = new Map<string, PendingCorporateActionHold>();
+  const committedAppliedEventIds = new Set<string>();
+  const stagedPreSettlementEventIds = new Set<string>();
+  const trailingPreSettlementRecords: ForwardChainRecord[] = [];
+  let latestGateSummary: ForwardGateEvaluationSummary | null = null;
+  const witnessByIntentSeq = new Map<
+    number,
+    { readonly status: 'anchored' | 'missing'; readonly receiptId: string | null }
+  >();
+
+  for (const rec of records) {
+    switch (rec.recordType) {
+      case 'MISSED_SEAL_HOLD': {
+        // m4: SETTLEMENT_SEALED 확정 전 크래시 시 missedSealCount 이중 계상을 막기 위해
+        // 카운트는 오직 SETTLEMENT_SEALED에서만 채택하고 미확정 레코드는 고아 후보 버퍼에 기록한다.
+        trailingPreSettlementRecords.push(rec);
+        break;
+      }
+      case 'CORP_ACTION_APPLIED': {
+        const p = rec.payload as ForwardChainPayloadByType['CORP_ACTION_APPLIED'];
+        stagedPreSettlementEventIds.add(p.eventId);
+        trailingPreSettlementRecords.push(rec);
+        break;
+      }
+      case 'DIVIDEND_ACCRUED': {
+        const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_ACCRUED'];
+        stagedPreSettlementEventIds.add(p.eventId);
+        trailingPreSettlementRecords.push(rec);
+        break;
+      }
+      case 'DIVIDEND_PAID': {
+        trailingPreSettlementRecords.push(rec);
+        break;
+      }
+      case 'SETTLEMENT_SEALED': {
+        const p = rec.payload as ForwardChainPayloadByType['SETTLEMENT_SEALED'];
+        portfolios5bp = p.portfolios5bp;
+        portfolios10bp = p.portfolios10bp;
+        settledExecDates.add(p.execDate);
+        if (lastSettledExecDate === null || compareAsciiLex(lastSettledExecDate, p.execDate) < 0) {
+          lastSettledExecDate = p.execDate;
+        }
+        settledTradingDays = settledExecDates.size;
+        missedSealCount = p.missedSealCount;
+        latestStepIndex = Math.max(latestStepIndex, p.stepIndex);
+        latestGateSummary = p.gateSummary;
+
+        const nextHolds = new Map<string, PendingCorporateActionHold>();
+        for (const h of p.pendingCorporateActionHolds ?? []) {
+          nextHolds.set(h.code, h);
+        }
+        pendingCorporateActionHolds = nextHolds;
+
+        for (const eid of stagedPreSettlementEventIds) {
+          committedAppliedEventIds.add(eid);
+        }
+        stagedPreSettlementEventIds.clear();
+        for (const eid of p.appliedCorporateActionEventIds ?? []) {
+          committedAppliedEventIds.add(eid);
+        }
+        trailingPreSettlementRecords.length = 0;
+
+        if (
+          latestUnsettledIntent &&
+          latestUnsettledIntent.payload.targetExecDate <= p.execDate
+        ) {
+          latestUnsettledIntent = null;
+        }
+        break;
+      }
+      case 'INTENT_SEALED': {
+        const p = rec.payload as ForwardChainPayloadByType['INTENT_SEALED'];
+        sealedSignalDates.add(p.signalDate);
+        latestStepIndex = Math.max(latestStepIndex, p.stepIndex);
+        latestUnsettledIntent = {
+          seq: rec.seq,
+          sealSha256: rec.recordSha256,
+          payload: p,
+        };
+        break;
+      }
+      case 'WITNESS_ANCHORED': {
+        const p = rec.payload as ForwardChainPayloadByType['WITNESS_ANCHORED'];
+        consecutiveWitnessMissing = 0;
+        witnessByIntentSeq.set(p.intentSeq, {
+          status: 'anchored',
+          receiptId: p.witnessReceiptId,
+        });
+        if (status === 'paused_witness_outage') {
+          status = 'active';
+          haltReason = null;
+        }
+        break;
+      }
+      case 'WITNESS_MISSING': {
+        const p = rec.payload as ForwardChainPayloadByType['WITNESS_MISSING'];
+        consecutiveWitnessMissing = p.consecutiveWitnessMissing;
+        totalWitnessMissing = p.totalWitnessMissing;
+        witnessByIntentSeq.set(p.intentSeq, {
+          status: 'missing',
+          receiptId: null,
+        });
+        break;
+      }
+      case 'PAUSED_OPS_INSPECTION': {
+        const p = rec.payload as ForwardChainPayloadByType['PAUSED_OPS_INSPECTION'];
+        status =
+          p.pauseKind === 'CONSECUTIVE_WITNESS_OUTAGE'
+            ? 'paused_witness_outage'
+            : 'paused_ops_inspection';
+        haltReason = `${p.pauseKind}: ${p.detail}`;
+        break;
+      }
+      case 'HALTED_KILL_SWITCH': {
+        const p = rec.payload as ForwardChainPayloadByType['HALTED_KILL_SWITCH'];
+        status = 'halted_kill_switch';
+        haltReason = `${p.reason}: ${p.detail}`;
+        latestGateSummary = p.gateSummary;
+        break;
+      }
+      case 'COMPLETED_244D': {
+        const p = rec.payload as ForwardChainPayloadByType['COMPLETED_244D'];
+        status = 'completed_244d';
+        latestGateSummary = p.gateSummary;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  const syncedGateSummary: ForwardGateEvaluationSummary | null =
+    latestGateSummary !== null
+      ? {
+          ...latestGateSummary,
+          missedSealCount,
+          consecutiveWitnessMissing,
+          totalWitnessMissing,
+        }
+      : null;
+
+  const orphanPreSettlementWarnings: string[] = trailingPreSettlementRecords.map((rec) => {
+    if (rec.recordType === 'MISSED_SEAL_HOLD') {
+      const p = rec.payload as ForwardChainPayloadByType['MISSED_SEAL_HOLD'];
+      return `seq=${rec.seq} 미완결 MISSED_SEAL_HOLD(execDate=${p.missedTargetExecDate}, count=${p.missedSealCount})가 SETTLEMENT_SEALED 없이 남아 있습니다.`;
+    }
+    if (rec.recordType === 'CORP_ACTION_APPLIED') {
+      const p = rec.payload as ForwardChainPayloadByType['CORP_ACTION_APPLIED'];
+      return `seq=${rec.seq} 미완결 CORP_ACTION_APPLIED(execDate=${p.execDate}, eventId=${p.eventId})가 SETTLEMENT_SEALED 없이 남아 있습니다.`;
+    }
+    if (rec.recordType === 'DIVIDEND_ACCRUED') {
+      const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_ACCRUED'];
+      return `seq=${rec.seq} 미완결 DIVIDEND_ACCRUED(exDate=${p.exDate}, eventId=${p.eventId})가 SETTLEMENT_SEALED 없이 남아 있습니다.`;
+    }
+    const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_PAID'];
+    return `seq=${rec.seq} 미완결 DIVIDEND_PAID(payExecDate=${p.payExecDate}, eventId=${p.eventId})가 SETTLEMENT_SEALED 없이 남아 있습니다.`;
+  });
+
+  const head = records[records.length - 1]!;
+  return {
+    runId,
+    startedDate,
+    frozenConfig,
+    configFreezeSha256,
+    headSeq: head.seq,
+    headSha256: head.recordSha256,
+    status,
+    haltReason,
+    latestStepIndex,
+    settledTradingDays,
+    missedSealCount,
+    consecutiveWitnessMissing,
+    totalWitnessMissing,
+    portfolios5bp,
+    portfolios10bp,
+    latestUnsettledIntent,
+    settledExecDates,
+    lastSettledExecDate,
+    sealedSignalDates,
+    pendingCorporateActionHolds,
+    appliedCorporateActionEventIds: committedAppliedEventIds,
+    uncommittedPreSettlementRecords: Object.freeze([...trailingPreSettlementRecords]),
+    orphanPreSettlementWarnings: Object.freeze(orphanPreSettlementWarnings),
+    latestGateSummary: syncedGateSummary,
+    witnessByIntentSeq,
+  };
+}
+
+/**
+ * 정본 JSONL 체인을 읽고 `configFreezeSha256` 대조 및 `prevRecordSha256 -> recordSha256` 해시 체인 검증을 수행한다.
+ * - `m5`: 기본값(`quarantineTruncatedTail: false`)은 정본 JSONL 파일을 단 1바이트도 수정하지 않는 완전 읽기 전용이며,
+ *   미완결 절단 꼬리 발견 시 조용히 무시하지 않고 `TRUNCATED_TAIL_DETECTED`를 반환한다(명시적 `quarantineTruncatedTail: true` 또는 `recoverForwardPaperTruncatedTails`에서만 검역 복구).
+ */
+export function verifyForwardPaperChain(
+  ledgerDir: string,
+  options?: {
+    expectedConfigFreezeSha256?: string;
+    quarantineTruncatedTail?: boolean;
+  },
+): ForwardChainVerificationReport {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
+  const quarantine = options?.quarantineTruncatedTail ?? false;
+
+  const chainTailRecovery = recoverTruncatedJsonlTail(paths.chainPath, {
+    dryRunReadOnly: !quarantine,
+  });
+  const snapshotTailRecovery = recoverTruncatedJsonlTail(paths.barSnapshotsPath, {
+    dryRunReadOnly: !quarantine,
+  });
+  const corruptTailFiles = listCorruptTailFiles(paths.ledgerDir);
+
+  if (!quarantine && (chainTailRecovery.recovered || snapshotTailRecovery.recovered)) {
+    return {
+      valid: false,
+      errorCode: 'TRUNCATED_TAIL_DETECTED',
+      tamperedSeq: null,
+      detail: `정본 JSONL 말단에 개행(\\n) 이전 절단된 미완결 바이트(chain=${chainTailRecovery.quarantinedBytes}B, snapshots=${snapshotTailRecovery.quarantinedBytes}B)가 존재합니다. 읽기 전용 검증에서는 정본을 수정하지 않으므로 명시적 복구(recover-tail) 후 재검증하세요.`,
+      recordCount: 0,
+      headSha256: null,
+      configFreezeSha256: null,
+      chainTailRecovery,
+      snapshotTailRecovery,
+      corruptTailFiles,
+      state: null,
+      records: [],
+    };
+  }
+
+  if (!existsSync(paths.chainPath)) {
+    return {
+      valid: true,
+      errorCode: null,
+      tamperedSeq: null,
+      detail: '정본 체인 파일이 아직 생성되지 않았습니다(빈 원장).',
+      recordCount: 0,
+      headSha256: null,
+      configFreezeSha256: null,
+      chainTailRecovery,
+      snapshotTailRecovery,
+      corruptTailFiles,
+      state: null,
+      records: [],
+    };
+  }
+
+  const rawContent = readFileSync(paths.chainPath, 'utf8');
+
+  if (rawContent.length === 0) {
+    return {
+      valid: true,
+      errorCode: null,
+      tamperedSeq: null,
+      detail: '정본 체인에 완결된 레코드가 0건입니다.',
+      recordCount: 0,
+      headSha256: null,
+      configFreezeSha256: null,
+      chainTailRecovery,
+      snapshotTailRecovery,
+      corruptTailFiles,
+      state: null,
+      records: [],
+    };
+  }
+
+  const lines = rawContent.slice(0, -1).split('\n');
+  const parsedRecords: ForwardChainRecord[] = [];
+  let expectedPrevSha = FORWARD_CHAIN_GENESIS_PREV_SHA256;
+  let chainRunId: string | null = null;
+  let chainConfigSha: string | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const seq = i + 1;
+    const rawLine = lines[i]!;
+    if (rawLine.trim().length === 0) {
+      return {
+        valid: false,
+        errorCode: 'HASH_TAMPER_DETECTED',
+        tamperedSeq: seq,
+        detail: `줄 #${seq}에 빈 줄이 삽입되어 정본 체인이 손상되었습니다.`,
+        recordCount: parsedRecords.length,
+        headSha256: parsedRecords.at(-1)?.recordSha256 ?? null,
+        configFreezeSha256: chainConfigSha,
+        chainTailRecovery,
+        snapshotTailRecovery,
+        corruptTailFiles,
+        state: null,
+        records: parsedRecords,
+      };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawLine);
+    } catch {
+      return {
+        valid: false,
+        errorCode: 'HASH_TAMPER_DETECTED',
+        tamperedSeq: seq,
+        detail: `줄 #${seq}의 완결 JSON 구문이 손상·변조되었습니다.`,
+        recordCount: parsedRecords.length,
+        headSha256: parsedRecords.at(-1)?.recordSha256 ?? null,
+        configFreezeSha256: chainConfigSha,
+        chainTailRecovery,
+        snapshotTailRecovery,
+        corruptTailFiles,
+        state: null,
+        records: parsedRecords,
+      };
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        valid: false,
+        errorCode: 'HASH_TAMPER_DETECTED',
+        tamperedSeq: seq,
+        detail: `줄 #${seq}가 유효한 레코드 객체가 아닙니다.`,
+        recordCount: parsedRecords.length,
+        headSha256: parsedRecords.at(-1)?.recordSha256 ?? null,
+        configFreezeSha256: chainConfigSha,
+        chainTailRecovery,
+        snapshotTailRecovery,
+        corruptTailFiles,
+        state: null,
+        records: parsedRecords,
+      };
+    }
+
+    const rec = parsed as Record<string, unknown>;
+    if (
+      rec.seq !== seq ||
+      typeof rec.runId !== 'string' ||
+      rec.runId.length === 0 ||
+      typeof rec.recordType !== 'string' ||
+      !VALID_RECORD_TYPES.has(rec.recordType) ||
+      typeof rec.recordedAtIso !== 'string' ||
+      typeof rec.configFreezeSha256 !== 'string' ||
+      typeof rec.prevRecordSha256 !== 'string' ||
+      typeof rec.recordSha256 !== 'string' ||
+      typeof rec.payload !== 'object' ||
+      rec.payload === null
+    ) {
+      return {
+        valid: false,
+        errorCode: 'HASH_TAMPER_DETECTED',
+        tamperedSeq: seq,
+        detail: `줄 #${seq}의 필수 헤더 필드 또는 seq(${String(rec.seq)} !== ${seq})가 변조되었습니다.`,
+        recordCount: parsedRecords.length,
+        headSha256: parsedRecords.at(-1)?.recordSha256 ?? null,
+        configFreezeSha256: chainConfigSha,
+        chainTailRecovery,
+        snapshotTailRecovery,
+        corruptTailFiles,
+        state: null,
+        records: parsedRecords,
+      };
+    }
+
+    if (seq === 1) {
+      if (rec.recordType !== 'RUN_BOOTSTRAPPED') {
+        return {
+          valid: false,
+          errorCode: 'HASH_TAMPER_DETECTED',
+          tamperedSeq: 1,
+          detail: `최초 레코드(#1)가 RUN_BOOTSTRAPPED가 아닙니다(${rec.recordType}).`,
+          recordCount: 0,
+          headSha256: null,
+          configFreezeSha256: null,
+          chainTailRecovery,
+          snapshotTailRecovery,
+          corruptTailFiles,
+          state: null,
+          records: [],
+        };
+      }
+      chainRunId = rec.runId;
+      chainConfigSha = rec.configFreezeSha256;
+
+      const bootPayload = rec.payload as ForwardChainPayloadByType['RUN_BOOTSTRAPPED'];
+      const recomputedBootConfigSha = canonicalJsonSha256(bootPayload.frozenConfig);
+      if (recomputedBootConfigSha !== chainConfigSha) {
+        return {
+          valid: false,
+          errorCode: 'HASH_TAMPER_DETECTED',
+          tamperedSeq: 1,
+          detail: `RUN_BOOTSTRAPPED 내부 frozenConfig가 configFreezeSha256과 불일치합니다.`,
+          recordCount: 0,
+          headSha256: null,
+          configFreezeSha256: chainConfigSha,
+          chainTailRecovery,
+          snapshotTailRecovery,
+          corruptTailFiles,
+          state: null,
+          records: [],
+        };
+      }
+    } else {
+      if (rec.runId !== chainRunId) {
+        return {
+          valid: false,
+          errorCode: 'HASH_TAMPER_DETECTED',
+          tamperedSeq: seq,
+          detail: `줄 #${seq}의 runId('${rec.runId}')가 체인 헤더('${chainRunId}')와 불일치합니다.`,
+          recordCount: parsedRecords.length,
+          headSha256: parsedRecords.at(-1)?.recordSha256 ?? null,
+          configFreezeSha256: chainConfigSha,
+          chainTailRecovery,
+          snapshotTailRecovery,
+          corruptTailFiles,
+          state: null,
+          records: parsedRecords,
+        };
+      }
+      if (rec.configFreezeSha256 !== chainConfigSha) {
+        return {
+          valid: false,
+          errorCode: 'HASH_TAMPER_DETECTED',
+          tamperedSeq: seq,
+          detail: `줄 #${seq}의 configFreezeSha256이 체인 최초 동결 해시와 불일치합니다.`,
+          recordCount: parsedRecords.length,
+          headSha256: parsedRecords.at(-1)?.recordSha256 ?? null,
+          configFreezeSha256: chainConfigSha,
+          chainTailRecovery,
+          snapshotTailRecovery,
+          corruptTailFiles,
+          state: null,
+          records: parsedRecords,
+        };
+      }
+    }
+
+    if (rec.prevRecordSha256 !== expectedPrevSha) {
+      return {
+        valid: false,
+        errorCode: 'HASH_TAMPER_DETECTED',
+        tamperedSeq: seq,
+        detail: `줄 #${seq}의 prevRecordSha256 링크가 끊어졌습니다(expected=${expectedPrevSha.slice(0, 12)}, actual=${rec.prevRecordSha256.slice(0, 12)}).`,
+        recordCount: parsedRecords.length,
+        headSha256: parsedRecords.at(-1)?.recordSha256 ?? null,
+        configFreezeSha256: chainConfigSha,
+        chainTailRecovery,
+        snapshotTailRecovery,
+        corruptTailFiles,
+        state: null,
+        records: parsedRecords,
+      };
+    }
+
+    const typedRecord = rec as unknown as ForwardChainRecord;
+    const expectedRecordSha = computeChainRecordSha256({
+      seq: typedRecord.seq,
+      runId: typedRecord.runId,
+      recordType: typedRecord.recordType,
+      recordedAtIso: typedRecord.recordedAtIso,
+      configFreezeSha256: typedRecord.configFreezeSha256,
+      prevRecordSha256: typedRecord.prevRecordSha256,
+      payload: typedRecord.payload,
+    });
+
+    if (typedRecord.recordSha256 !== expectedRecordSha) {
+      return {
+        valid: false,
+        errorCode: 'HASH_TAMPER_DETECTED',
+        tamperedSeq: seq,
+        detail: `줄 #${seq}(${typedRecord.recordType})의 recordSha256 불일치가 검출되었습니다(expected=${expectedRecordSha.slice(0, 12)}, actual=${typedRecord.recordSha256.slice(0, 12)}).`,
+        recordCount: parsedRecords.length,
+        headSha256: parsedRecords.at(-1)?.recordSha256 ?? null,
+        configFreezeSha256: chainConfigSha,
+        chainTailRecovery,
+        snapshotTailRecovery,
+        corruptTailFiles,
+        state: null,
+        records: parsedRecords,
+      };
+    }
+
+    parsedRecords.push(typedRecord);
+    expectedPrevSha = typedRecord.recordSha256;
+  }
+
+  if (options?.expectedConfigFreezeSha256 && chainConfigSha) {
+    try {
+      assertFrozenConfigMatches(chainConfigSha, options.expectedConfigFreezeSha256);
+    } catch (err) {
+      if (err instanceof ForwardPaperError && err.code === 'CONFIG_FREEZE_MISMATCH') {
+        return {
+          valid: false,
+          errorCode: 'CONFIG_FREEZE_MISMATCH',
+          tamperedSeq: 1,
+          detail: err.message,
+          recordCount: parsedRecords.length,
+          headSha256: expectedPrevSha,
+          configFreezeSha256: chainConfigSha,
+          chainTailRecovery,
+          snapshotTailRecovery,
+          corruptTailFiles,
+          state: null,
+          records: parsedRecords,
+        };
+      }
+      throw err;
+    }
+  }
+
+  const state = reconstructForwardChainState(parsedRecords);
+  return {
+    valid: true,
+    errorCode: null,
+    tamperedSeq: null,
+    detail: 'CHAIN_VERIFIED_OK',
+    recordCount: parsedRecords.length,
+    headSha256: state.headSha256,
+    configFreezeSha256: state.configFreezeSha256,
+    chainTailRecovery,
+    snapshotTailRecovery,
+    corruptTailFiles,
+    state,
+    records: parsedRecords,
+  };
+}
+
+/**
+ * 체인 검증 실패(`HASH_TAMPER_DETECTED` 또는 `CONFIG_FREEZE_MISMATCH`) 시 즉시 예외를 던지는 엄격 로더.
+ */
+export function loadVerifiedForwardChainOrThrow(
+  ledgerDir: string,
+  options?: {
+    expectedConfigFreezeSha256?: string;
+    quarantineTruncatedTail?: boolean;
+  },
+): ForwardChainVerificationReport {
+  const report = verifyForwardPaperChain(ledgerDir, options);
+  if (!report.valid && report.errorCode) {
+    throw new ForwardPaperError(report.errorCode, report.detail, {
+      tamperedSeq: report.tamperedSeq,
+    });
+  }
+  return report;
+}
+
+// ============================================================================
+// 파생 읽기 전용 SQLite 뷰 투영기 (PRAGMA journal_mode = DELETE · tmp -> rename)
+// ============================================================================
+
+export interface RebuildSqliteResult {
+  readonly sqlitePath: string;
+  readonly journalMode: string;
+  readonly integrityCheck: string;
+  readonly recordCount: number;
+  readonly intentRowCount: number;
+  readonly settlementRowCount: number;
+  readonly tradeRowCount: number;
+}
+
+/**
+ * 정본 `alpha-ab-v1-chain.jsonl`을 전수 검증한 뒤 100% 결정론적으로 파생 `alpha-ab-v1.sqlite` 뷰를 재생성한다.
+ * - `PRAGMA journal_mode = DELETE`로 고정해 읽기 전용 오픈 시 `-wal`/`-shm` 생성 및 권한 오류를 원천 차단한다.
+ * - 스테이징 파일(`alpha-ab-v1.sqlite.tmp`)에서 트랜잭션 기록과 `PRAGMA integrity_check`를 마친 뒤 원자적 `rename`으로 교체한다.
+ */
+export function rebuildForwardPaperSqliteView(
+  ledgerDir: string,
+  options?: { expectedConfigFreezeSha256?: string },
+): RebuildSqliteResult {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: true });
+  const verified = loadVerifiedForwardChainOrThrow(ledgerDir, {
+    expectedConfigFreezeSha256: options?.expectedConfigFreezeSha256,
+    quarantineTruncatedTail: false,
+  });
+
+  const tmpPath = join(dirname(paths.sqlitePath), `${FORWARD_SQLITE_FILENAME}.tmp`);
+  assertNotSymlinkIfExists(tmpPath, 'SQLite 스테이징 파일');
+  if (existsSync(tmpPath)) {
+    unlinkSync(tmpPath);
+  }
+  for (const sidecar of [`${tmpPath}-wal`, `${tmpPath}-shm`, `${tmpPath}-journal`]) {
+    if (existsSync(sidecar)) unlinkSync(sidecar);
+  }
+
+  let journalMode = '';
+  let integrityCheck = '';
+  let intentRowCount = 0;
+  let settlementRowCount = 0;
+  let tradeRowCount = 0;
+
+  const db = new DatabaseSync(tmpPath);
+  try {
+    const jmRow = db.prepare('PRAGMA journal_mode = DELETE').get() as
+      | { journal_mode?: string }
+      | undefined;
+    journalMode = String(jmRow?.journal_mode ?? '').toLowerCase();
+    if (journalMode !== 'delete') {
+      throw new ForwardPaperError(
+        'SQLITE_PROJECTION_FAILED',
+        `SQLite journal_mode가 DELETE로 설정되지 않았습니다(${journalMode}).`,
+      );
+    }
+    db.exec('PRAGMA synchronous = FULL;');
+
+    db.exec(`
+      CREATE TABLE forward_run_meta (
+        run_id TEXT PRIMARY KEY,
+        config_freeze_sha256 TEXT NOT NULL,
+        started_date TEXT NOT NULL,
+        latest_step_index INTEGER NOT NULL,
+        settled_trading_days INTEGER NOT NULL,
+        missed_seal_count INTEGER NOT NULL,
+        consecutive_witness_missing INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        halt_reason TEXT,
+        chain_head_seq INTEGER NOT NULL,
+        chain_head_sha256 TEXT NOT NULL,
+        gate_summary_json TEXT
+      );
+
+      CREATE TABLE forward_intents (
+        seq INTEGER PRIMARY KEY,
+        step_index INTEGER NOT NULL,
+        signal_date TEXT NOT NULL,
+        target_exec_date TEXT NOT NULL,
+        is_rebalance_day INTEGER NOT NULL,
+        kospi_bull_gate INTEGER NOT NULL,
+        input_bars_snapshot_sha256 TEXT NOT NULL,
+        targets_json TEXT NOT NULL,
+        pending_exits_json TEXT NOT NULL,
+        prev_seal_sha256 TEXT NOT NULL,
+        seal_sha256 TEXT NOT NULL,
+        witness_status TEXT NOT NULL,
+        witness_receipt_id TEXT
+      );
+
+      CREATE TABLE forward_settlements (
+        seq INTEGER NOT NULL,
+        step_index INTEGER NOT NULL,
+        exec_date TEXT NOT NULL,
+        settlement_mode TEXT NOT NULL,
+        intent_seal_sha256 TEXT,
+        slippage_bps INTEGER NOT NULL,
+        portfolio_id TEXT NOT NULL,
+        cash_won INTEGER NOT NULL,
+        receivable_div_won INTEGER NOT NULL,
+        market_value_won INTEGER NOT NULL,
+        equity_won INTEGER NOT NULL,
+        drawdown_pct REAL NOT NULL,
+        max_drawdown_pct REAL NOT NULL,
+        cum_fee_won INTEGER NOT NULL,
+        cum_tx_tax_won INTEGER NOT NULL,
+        cum_income_tax_won INTEGER NOT NULL,
+        max_daily_adv_pct REAL NOT NULL,
+        halted_codes_json TEXT NOT NULL,
+        positions_json TEXT NOT NULL,
+        settlement_sha256 TEXT NOT NULL,
+        PRIMARY KEY (seq, slippage_bps, portfolio_id)
+      );
+
+      CREATE TABLE forward_trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        seq INTEGER NOT NULL,
+        exec_date TEXT NOT NULL,
+        portfolio_id TEXT NOT NULL,
+        slippage_bps INTEGER NOT NULL,
+        code TEXT NOT NULL,
+        side TEXT NOT NULL,
+        ref_open_raw REAL NOT NULL,
+        exec_price_raw REAL NOT NULL,
+        qty INTEGER NOT NULL,
+        gross_won INTEGER NOT NULL,
+        fee_won INTEGER NOT NULL,
+        sell_tx_tax_won INTEGER NOT NULL,
+        withheld_tax_won INTEGER NOT NULL,
+        ex_ante_20d_adv_won REAL NOT NULL,
+        ex_ante_20d_adv_pct REAL NOT NULL,
+        defer_reason TEXT
+      );
+
+      CREATE TABLE forward_events (
+        seq INTEGER PRIMARY KEY,
+        record_type TEXT NOT NULL,
+        recorded_at_iso TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        prev_record_sha256 TEXT NOT NULL,
+        record_sha256 TEXT NOT NULL
+      );
+    `);
+
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      if (verified.state) {
+        const st = verified.state;
+        db.prepare(
+          `INSERT INTO forward_run_meta (
+            run_id, config_freeze_sha256, started_date, latest_step_index,
+            settled_trading_days, missed_seal_count, consecutive_witness_missing,
+            status, halt_reason, chain_head_seq, chain_head_sha256, gate_summary_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          st.runId,
+          st.configFreezeSha256,
+          st.startedDate,
+          st.latestStepIndex,
+          st.settledTradingDays,
+          st.missedSealCount,
+          st.consecutiveWitnessMissing,
+          st.status,
+          st.haltReason,
+          st.headSeq,
+          st.headSha256,
+          st.latestGateSummary ? canonicalJsonStringify(st.latestGateSummary) : null,
+        );
+
+        const insertEvent = db.prepare(
+          `INSERT INTO forward_events (
+            seq, record_type, recorded_at_iso, payload_json, prev_record_sha256, record_sha256
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+        );
+
+        const insertIntent = db.prepare(
+          `INSERT INTO forward_intents (
+            seq, step_index, signal_date, target_exec_date, is_rebalance_day,
+            kospi_bull_gate, input_bars_snapshot_sha256, targets_json, pending_exits_json,
+            prev_seal_sha256, seal_sha256, witness_status, witness_receipt_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+
+        const insertSettlement = db.prepare(
+          `INSERT INTO forward_settlements (
+            seq, step_index, exec_date, settlement_mode, intent_seal_sha256,
+            slippage_bps, portfolio_id, cash_won, receivable_div_won, market_value_won,
+            equity_won, drawdown_pct, max_drawdown_pct, cum_fee_won, cum_tx_tax_won,
+            cum_income_tax_won, max_daily_adv_pct, halted_codes_json, positions_json,
+            settlement_sha256
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+
+        const insertTrade = db.prepare(
+          `INSERT INTO forward_trades (
+            seq, exec_date, portfolio_id, slippage_bps, code, side,
+            ref_open_raw, exec_price_raw, qty, gross_won, fee_won,
+            sell_tx_tax_won, withheld_tax_won, ex_ante_20d_adv_won,
+            ex_ante_20d_adv_pct, defer_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+
+        const actualIdsSet = new Set<string>(FORWARD_ACTUAL_PORTFOLIO_IDS);
+
+        for (const rec of verified.records) {
+          insertEvent.run(
+            rec.seq,
+            rec.recordType,
+            rec.recordedAtIso,
+            canonicalJsonStringify(rec.payload),
+            rec.prevRecordSha256,
+            rec.recordSha256,
+          );
+
+          if (rec.recordType === 'INTENT_SEALED') {
+            const p = rec.payload as ForwardChainPayloadByType['INTENT_SEALED'];
+            const witness = st.witnessByIntentSeq.get(rec.seq);
+            insertIntent.run(
+              rec.seq,
+              p.stepIndex,
+              p.signalDate,
+              p.targetExecDate,
+              p.isRebalanceDay ? 1 : 0,
+              p.kospiBullGate ? 1 : 0,
+              p.inputBarsSnapshotSha256,
+              canonicalJsonStringify(p.targets),
+              canonicalJsonStringify({
+                bps5: p.pendingExits5bp,
+                bps10: p.pendingExits10bp,
+              }),
+              rec.prevRecordSha256,
+              rec.recordSha256,
+              witness?.status ?? 'pending',
+              witness?.receiptId ?? null,
+            );
+            intentRowCount += 1;
+          } else if (rec.recordType === 'SETTLEMENT_SEALED') {
+            const p = rec.payload as ForwardChainPayloadByType['SETTLEMENT_SEALED'];
+            for (const summary of [...p.summaries5bp, ...p.summaries10bp]) {
+              const ledgerMap =
+                summary.slippageBps === 5 ? p.portfolios5bp : p.portfolios10bp;
+              const positionsObj = actualIdsSet.has(summary.portfolioId)
+                ? ledgerMap[summary.portfolioId as ForwardActualPortfolioId]?.positions ?? {}
+                : {};
+              insertSettlement.run(
+                rec.seq,
+                p.stepIndex,
+                p.execDate,
+                p.settlementMode,
+                p.intentSealSha256,
+                summary.slippageBps,
+                summary.portfolioId,
+                summary.cashWon,
+                summary.receivableDivWon,
+                summary.marketValueWon,
+                summary.equityWon,
+                summary.drawdownPct,
+                summary.maxDrawdownPct,
+                summary.cumFeeWon,
+                summary.cumSellTxTaxWon,
+                summary.cumIncomeTaxWon,
+                summary.maxDailyAdvPct,
+                canonicalJsonStringify(summary.haltedCodes),
+                canonicalJsonStringify(positionsObj),
+                rec.recordSha256,
+              );
+              settlementRowCount += 1;
+            }
+            for (const tr of p.trades) {
+              insertTrade.run(
+                rec.seq,
+                tr.execDate,
+                tr.portfolioId,
+                tr.slippageBps,
+                tr.code,
+                tr.side,
+                tr.refOpenRaw,
+                tr.execPriceRaw,
+                tr.qty,
+                tr.grossWon,
+                tr.feeWon,
+                tr.sellTxTaxWon,
+                tr.withheldTaxWon,
+                tr.exAnte20dAdvWon,
+                tr.exAnte20dAdvPct,
+                tr.deferReason,
+              );
+              tradeRowCount += 1;
+            }
+          }
+        }
+      }
+      db.exec('COMMIT;');
+    } catch (txErr) {
+      db.exec('ROLLBACK;');
+      throw txErr;
+    }
+
+    const icRow = db.prepare('PRAGMA integrity_check').get() as
+      | { integrity_check?: string }
+      | undefined;
+    integrityCheck = String(icRow?.integrity_check ?? '');
+    if (integrityCheck !== 'ok') {
+      throw new ForwardPaperError(
+        'SQLITE_PROJECTION_FAILED',
+        `파생 SQLite integrity_check에 실패했습니다(${integrityCheck}).`,
+      );
+    }
+  } finally {
+    db.close();
+  }
+
+  chmodSync(tmpPath, 0o600);
+  assertNotSymlinkIfExists(paths.sqlitePath, '파생 SQLite 최종 경로');
+  renameSync(tmpPath, paths.sqlitePath);
+  chmodSync(paths.sqlitePath, 0o600);
+
+  for (const oldSidecar of [`${paths.sqlitePath}-wal`, `${paths.sqlitePath}-shm`]) {
+    if (existsSync(oldSidecar)) {
+      unlinkSync(oldSidecar);
+    }
+  }
+
+  return {
+    sqlitePath: paths.sqlitePath,
+    journalMode,
+    integrityCheck,
+    recordCount: verified.recordCount,
+    intentRowCount,
+    settlementRowCount,
+    tradeRowCount,
+  };
+}
