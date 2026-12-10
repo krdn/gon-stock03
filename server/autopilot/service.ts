@@ -37,6 +37,7 @@ import {
 import { afterCloseBuffer, type ExchangeNotice } from '../../shared/trading-policy.ts';
 import {
   KisNotSent,
+  assertPaperKisRestEndpoint,
   resolveEffectiveExchangeNotice,
   type KisClient,
 } from '../kis.ts';
@@ -3112,6 +3113,83 @@ export class PaperAutopilot {
       this.tryFlushPendingPersistence();
       const cfg = this.store.autopilotConfig();
       this.lastKnownConfig = { revision: cfg.revision, policy: cfg.policy };
+
+      if (parsed.requirePaperAccount === true) {
+        const kisConn = this.kis.connection();
+        const rawRestOrigin =
+          typeof this.kis.restBaseOrigin === 'function'
+            ? this.kis.restBaseOrigin()
+            : (this.kis as unknown as { baseOrigin?: unknown }).baseOrigin;
+        let validPaperRestEndpoint = false;
+        if (typeof rawRestOrigin === 'string' && rawRestOrigin.length > 0) {
+          try {
+            assertPaperKisRestEndpoint(rawRestOrigin);
+            validPaperRestEndpoint = true;
+          } catch {
+            validPaperRestEndpoint = false;
+          }
+        }
+        if (
+          !this.kis.configured() ||
+          !kisConn.configured ||
+          (kisConn.mode as string) !== 'paper' ||
+          !validPaperRestEndpoint
+        ) {
+          throw new AutopilotHttpError(
+            409,
+            'PAPER_ONLY_GUARD_FAILED',
+            'KIS 모의(VTS) 계좌 및 REST 엔드포인트 이중 검증에 실패하여 자율 운용 가동을 차단했습니다.',
+          );
+        }
+      }
+
+      if (
+        parsed.expectedExecutionMode !== undefined &&
+        cfg.policy.executionMode !== parsed.expectedExecutionMode
+      ) {
+        throw new AutopilotHttpError(
+          409,
+          'EXECUTION_MODE_MISMATCH',
+          `자율 운용 실행 모드(${cfg.policy.executionMode})가 요청한 기대 모드(${parsed.expectedExecutionMode})와 일치하지 않습니다.`,
+          {
+            currentExecutionMode: cfg.policy.executionMode,
+            expectedExecutionMode: parsed.expectedExecutionMode,
+          },
+        );
+      }
+
+      if (parsed.requirePreOpenWindow === true) {
+        const guardNowMs = this.now();
+        if (!Number.isFinite(guardNowMs)) {
+          throw new AutopilotHttpError(
+            409,
+            'PRE_OPEN_WINDOW_EXPIRED',
+            '유효한 서버 시각을 확인할 수 없어 장전 자동 무장을 차단했습니다.',
+          );
+        }
+        const guardDay = seoulDay(guardNowMs);
+        const preOpenCal = checkCalendarFreshness(guardDay);
+        const confirmedHours = resolveConfirmedKrxHours(
+          guardDay,
+          this.effectiveNoticeFor(guardDay),
+        );
+        const preOpenWindowStartMs = Date.parse(`${guardDay}T08:35:00+09:00`);
+        if (
+          !preOpenCal.fresh ||
+          !isKrxTradingDay(guardDay) ||
+          confirmedHours === null ||
+          !Number.isFinite(preOpenWindowStartMs) ||
+          guardNowMs < preOpenWindowStartMs ||
+          this.isPostOpenCutoff(guardDay, guardNowMs)
+        ) {
+          throw new AutopilotHttpError(
+            409,
+            'PRE_OPEN_WINDOW_EXPIRED',
+            'KRX 거래일 장전 자동 무장 허용 시간대(08:35~개장 직전)가 아니거나 거래일 달력이 유효하지 않아 가동을 차단했습니다.',
+          );
+        }
+      }
+
       if (parsed.expectedRevision !== undefined && parsed.expectedRevision !== cfg.revision) {
         throw new AutopilotHttpError(
           409,
