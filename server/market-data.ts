@@ -274,7 +274,7 @@ export class MarketData {
   async step(id: string, sync?: {
     syncId:string;
     source: 'post_close_sync'|'manual_sync';
-    calendar: (page: DailyPrice[]) => DailyInput['calendar'];
+    calendar: (bars: DailyPrice[], coverageComplete: boolean) => DailyInput['calendar'];
   }) {
     this.assertWritable('서버가 종료 중이라 일봉 수집을 진행할 수 없습니다.');
     const run = this.store.dailyRun(id);
@@ -299,12 +299,33 @@ export class MarketData {
           duplicates++;
         } else unique.set(row.date, row);
       }
+      const existingBars = this.store.dailyBars(id);
+      const existingByDate = new Map(existingBars.map(bar => [bar.date, bar]));
       const now = new Date().toISOString();
-      const bars = [...unique.values()].sort((a, b) => a.date.localeCompare(b.date)).map(row => ({ ...row, code: run.code, adjustment: run.adjustment, source: 'kis-rest' as const, collectedAt: now }));
+      const newRows: DailyPrice[] = [];
+      for (const row of [...unique.values()].sort((a, b) => a.date.localeCompare(b.date))) {
+        const prior = existingByDate.get(row.date);
+        if (prior) {
+          if (
+            prior.open !== row.open ||
+            prior.high !== row.high ||
+            prior.low !== row.low ||
+            prior.close !== row.close ||
+            prior.volume !== row.volume
+          ) {
+            throw new KisDataError('contract', '같은 거래일에 서로 다른 일봉이 반환되었습니다.');
+          }
+          duplicates++;
+        } else {
+          newRows.push(row);
+        }
+      }
+      const bars = newRows.map(row => ({ ...row, code: run.code, adjustment: run.adjustment, source: 'kis-rest' as const, collectedAt: now }));
+      const allBars = [...existingBars, ...bars].sort((a, b) => a.date.localeCompare(b.date));
       const next: DailyRun = { ...run, nextDate: to === run.to ? null : addDays(to, 1), coverageComplete: to === run.to,
-        quality: { ...run.quality, duplicates: run.quality.duplicates + duplicates, emptyWindows: bars.length ? run.quality.emptyWindows : [...run.quality.emptyWindows, { from, to }] } };
-      if (sync) next.calendar = sync.calendar([...unique.values()]);
-      next.quality = quality(next, [...this.store.dailyBars(id).map(bar => bar.date), ...bars.map(bar => bar.date)]);
+        quality: { ...run.quality, duplicates: run.quality.duplicates + duplicates, emptyWindows: unique.size ? run.quality.emptyWindows : [...run.quality.emptyWindows, { from, to }] } };
+      if (sync) next.calendar = sync.calendar(allBars, next.coverageComplete);
+      next.quality = quality(next, allBars.map(bar => bar.date));
       const complete = next.coverageComplete && next.quality.state === 'passed';
       next.status = { ...run.status, phase: complete ? 'ready' : 'partial', complete, observedAt: now, lastSuccessAt: complete ? now : null, error: null, pages: run.status.pages + 1 };
       this.assertWritable('서버가 종료 중이라 일봉 저장을 중단했습니다.');

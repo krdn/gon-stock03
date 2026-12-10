@@ -12,6 +12,30 @@ import {
 
 export const MAX_ORDERBOOK_AGE_MS = 2_000;
 
+/** 보유 포지션 청산 매도(`side === 'sell'`)에서 직렬 KIS 페이싱(`1,100ms`) 하의 호가창 연속 조회 시 허용하는 현재가(`quote.receivedAt`) 최대 유효기간(ms). */
+export const MAX_SELL_QUOTE_AGE_MS = 10_000;
+
+/**
+ * 체결 현재가(`quote.price`)가 해당 가격대의 KRX 정규 호가단위(`expectedTick`) 또는
+ * KRX/NXT 중간가호가 체결 단위(짝수 호가단위의 `1/2` 틱 및 `5원` 구간의 원 미만 절사 `+2원`)와 일치하는지 판정한다.
+ * - `1원` 구간(`expectedTick === 1`)은 `halfTick = 0`이므로 정규 `1원` 정수만 허용한다.
+ * - 비정규 오염값(소수점, 0 이하, `5원` 구간의 `+1/+3/+4원`, 가격대 경계 횡단 비정합 중간가 `500,250원`·`5,002원` 등)은 `false`로 차단한다.
+ * - 본 함수는 오직 체결 관측가(`quote.price`) 검증에만 사용하며, 호가창 레벨(`asks`/`bids`)·`quote.tickSize`·주문 지정가(`limitPrice`)에는 절대 사용하지 않는다.
+ */
+export function isValidKrxExecutedQuotePrice(price: number, expectedTick: number): boolean {
+  if (
+    !Number.isSafeInteger(price) ||
+    price <= 0 ||
+    !Number.isSafeInteger(expectedTick) ||
+    expectedTick <= 0
+  ) {
+    return false;
+  }
+  if (price % expectedTick === 0) return true;
+  const halfTick = Math.floor(expectedTick / 2);
+  return halfTick > 0 && price % expectedTick === halfTick;
+}
+
 /** 1주 단가가 1회 주문 한도를 초과하는 보유 포지션 청산 매도(`qty === 1`)에 기록하는 고정 감사 사유. */
 export const SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE =
   '1주 보유 청산 예외 적용 (단가 > 1회 주문 한도)';
@@ -60,8 +84,8 @@ export type OrderbookValidationResult =
     };
 
 /**
- * 호가창(`KisOrderbook`)과 현재가(`KisQuote`)의 신선도(2초 이내), 양방향 1호가 존재·양수 잔량,
- * 단조성, KRX 호가단위 정합성, 스프레드(`<= maxSpreadBps`), 상한가 근접 여부를 검증한다.
+ * 호가창(`KisOrderbook`)과 현재가(`KisQuote`)의 신선도(기본 2초 이내, 매도 명시 지정 시 `maxQuoteAgeMs` 이내),
+ * 양방향 1호가 존재·양수 잔량, 단조성, KRX 호가단위 정합성(현재가 중간가 허용 포함), 스프레드(`<= maxSpreadBps`), 상한가 근접 여부를 검증한다.
  */
 export function validateOrderbookForExecution(params: {
   orderbook: KisOrderbook;
@@ -70,8 +94,10 @@ export function validateOrderbookForExecution(params: {
   policy: PaperAutopilotPolicy;
   nowMs: number;
   side: 'buy' | 'sell';
+  /** 청산 매도(`side === 'sell'`)에서 명시 지정된 경우에만 현재가(`quote.receivedAt`) 유효기간(ms)을 오버라이드한다(미지정·비정상 값·매수 시 기본 2초 Fail-Closed). */
+  maxQuoteAgeMs?: number;
 }): OrderbookValidationResult {
-  const { orderbook, quote, kind, policy, nowMs, side } = params;
+  const { orderbook, quote, kind, policy, nowMs, side, maxQuoteAgeMs } = params;
 
   if (quote.stopped) {
     return { ok: false, reasonCode: 'TRADING_HALTED', reason: '거래정지 종목은 자율 주문을 보류합니다.' };
@@ -95,7 +121,7 @@ export function validateOrderbookForExecution(params: {
     !Number.isSafeInteger(quote.tickSize) ||
     quote.tickSize <= 0 ||
     quote.tickSize !== expectedQuoteTick ||
-    quote.price % expectedQuoteTick !== 0
+    !isValidKrxExecutedQuotePrice(quote.price, expectedQuoteTick)
   ) {
     return {
       ok: false,
@@ -104,9 +130,25 @@ export function validateOrderbookForExecution(params: {
     };
   }
 
+  const validRequestedQuoteAgeMs =
+    typeof maxQuoteAgeMs === 'number' && Number.isFinite(maxQuoteAgeMs) && maxQuoteAgeMs > 0
+      ? maxQuoteAgeMs
+      : MAX_ORDERBOOK_AGE_MS;
+  const effectiveMaxQuoteAgeMs =
+    side === 'sell'
+      ? validRequestedQuoteAgeMs
+      : Math.min(validRequestedQuoteAgeMs, MAX_ORDERBOOK_AGE_MS);
   const quoteAgeMs = nowMs - Date.parse(quote.receivedAt);
-  if (!Number.isFinite(quoteAgeMs) || quoteAgeMs < -500 || quoteAgeMs > MAX_ORDERBOOK_AGE_MS) {
-    return { ok: false, reasonCode: 'QUOTE_STALE_OR_INVALID', reason: '현재가 수신 시각이 2초 유효기간을 초과했습니다.' };
+  if (!Number.isFinite(quoteAgeMs) || quoteAgeMs < -500 || quoteAgeMs > effectiveMaxQuoteAgeMs) {
+    const ttlSecondsLabel =
+      effectiveMaxQuoteAgeMs === MAX_ORDERBOOK_AGE_MS
+        ? '2'
+        : String(effectiveMaxQuoteAgeMs / 1_000);
+    return {
+      ok: false,
+      reasonCode: 'QUOTE_STALE_OR_INVALID',
+      reason: `현재가 수신 시각이 ${ttlSecondsLabel}초 유효기간을 초과했습니다.`,
+    };
   }
 
   const bookAgeMs = nowMs - Date.parse(orderbook.observedAt);
@@ -611,6 +653,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
     policy,
     nowMs,
     side: 'sell',
+    maxQuoteAgeMs: MAX_SELL_QUOTE_AGE_MS,
   });
   if (!check.ok) {
     return { ok: false, reasonCode: check.reasonCode, reason: check.reason };

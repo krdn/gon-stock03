@@ -922,6 +922,11 @@ export class KisClient {
       : null;
   }
 
+  /** 현재 KIS 클라이언트에 고정된 REST 엔드포인트 Origin을 반환한다. */
+  restBaseOrigin(): string {
+    return this.baseOrigin;
+  }
+
   private isShuttingDown(): boolean {
     return this.closed || this.clientShutdownController.signal.aborted;
   }

@@ -22,7 +22,7 @@ import {
   type VerifiedEtfConstituent,
 } from '../shared/etf-pdf.ts';
 import { checkCalendarFreshness, isoDay, krxTradingDates } from '../shared/krx-calendar.ts';
-import { addDays, type MasterInstrument } from '../shared/market-data.ts';
+import { addDays, DEFAULT_SYNC_UNIVERSE_CODES, type MasterInstrument } from '../shared/market-data.ts';
 import { type KisClient } from './kis.ts';
 import { seoulDay } from './morning.ts';
 import { redactSensitive } from './redact.ts';
@@ -474,8 +474,8 @@ export class EtfPdfSyncService {
       }
     }
 
-    // 2순위: 감시·후보 유니버스 ETF (핵심 기준 지수 + 관심종목 + 전략 + 장전 후보)
-    for (const coreCode of ['069500', '229200']) {
+    // 2순위: 감시·후보 유니버스 ETF (코어 28종목 유니버스 내 ETF 6종 최우선 + 관심종목 + 전략 + 장전 후보)
+    for (const coreCode of DEFAULT_SYNC_UNIVERSE_CODES) {
       pushIfEligible(coreCode);
     }
     for (const code of state.watchlist) {
