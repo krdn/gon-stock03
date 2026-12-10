@@ -1,0 +1,29 @@
+# ~/.config/systemd/user/gon-stock03-auto-arm.service
+# GON Stock03 평일 08:40 KST KIS 모의 전용 결정론적 HTTP-only 자동 무장 유닛 템플릿 (비루트 systemd --user)
+#
+# 운영 표준 및 잠금·보안 불변식:
+# 1. PrivateTmp=no 명시: 호스트 /tmp/gon-stock03-kis.lock을 #423(08:30 장전 관찰 생성), prod-ctl.ts, 수동 KIS 배치 CLI와
+#    공유하여 외부 운영 스크립트 간 실행을 직렬화합니다.
+#    (참고: 상시 운영 서버 gon-stock03.service는 PrivateTmp=yes이므로 호스트 /tmp/gon-stock03-kis.lock은 외부 운영 스크립트 간 직렬화 전용입니다.)
+# 2. /usr/bin/flock -F -w 60: 60초 내 잠금을 획득하지 못하면 무잠금 폴백 없이 즉시 비정상 종료(exit != 0, Fail-Closed)합니다.
+# 3. WorkingDirectory는 고정 상위 루트(%h/srv/gon-stock03)로 두고 flock 획득 직후 /usr/bin/env --chdir=%h/srv/gon-stock03/active로
+#    작업 디렉터리를 재해석하여 active/previous 원자적 교체 경합을 차단합니다(gon-stock03-backup.service와 동일 컨벤션).
+# 4. SQLite 원장이나 KIS 시크릿 파일을 일절 열지 않는 순수 루프백(127.0.0.1:4304) HTTP 클라이언트만 실행하여 SIGBUS 및 비밀 노출을 차단합니다.
+
+[Unit]
+Description=GON Stock03 Pre-Open Paper Autopilot Auto-Arm Guard (User Service)
+After=gon-stock03.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/srv/gon-stock03
+
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=no
+
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Seoul
+Environment=GON_STOCK_API_BASE_URL=http://127.0.0.1:4304
+
+ExecStart=/usr/bin/flock -F -w 60 /tmp/gon-stock03-kis.lock /usr/bin/env --chdir=%h/srv/gon-stock03/active /usr/bin/node --import tsx %h/srv/gon-stock03/active/scripts/pre-open-auto-arm.ts

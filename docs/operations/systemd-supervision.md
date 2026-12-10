@@ -195,7 +195,7 @@ npm run prod:ctl -- status
   | 잠금 파일 | 참여 주체 | 보장 경계 |
   | --- | --- | --- |
   | `~/.local/state/gon-stock03/prod-ops.lock` (`0600`) | `gon-stock03-backup.service` ↔ `prod-ctl.ts` (`init`/`deploy`/`rollback`/`restore`) | SQLite 온라인 백업·복원 리허설과 운영 원장 교체·`active`/`previous` 디렉터리 원자적 교체 간 동시 실행 충돌을 직렬화합니다. 사용자 상태 디렉터리(`%h/.local/state`)에 위치하므로 `PrivateTmp=yes` 환경에서도 호스트와 동일 inode를 공유합니다. |
-  | `/tmp/gon-stock03-kis.lock` (`0600`) | `prod-ctl.ts` (`init`/`deploy`/`rollback`/`restore`) ↔ OS `flock -n /tmp/gon-stock03-kis.lock ...`로 래핑 실행하는 KIS 배치·동기화·모의전략 CLI | 장후 일봉 동기화(`flock -n /tmp/gon-stock03-kis.lock npx tsx scripts/sync-adjusted-daily.ts`)·기업행위 수집·외부 KIS 배치 실행 중 `prod:ctl`이 운영 서비스를 정지·교체·복원하지 못하도록 직렬화합니다. (`scripts/sync-adjusted-daily.ts`의 스크립트 내부 자체 잠금 기본값은 `/tmp/gon-stock03-kis-sync.lock`으로 별도이며, `prod:ctl`과의 상호 배제는 위 외부 `flock -n /tmp/gon-stock03-kis.lock` 래핑 실행을 전제로 합니다.) `gon-stock03-backup.service`는 KIS API를 호출하지 않는 읽기 전용 SQLite 온라인 백업이므로 `/tmp/gon-stock03-kis.lock`을 획득하지 않습니다. (`prod-ctl.ts`는 항상 `kis.lock` → `prod-ops.lock` 고정 순서로 양쪽 잠금을 모두 획득해 교착을 방지합니다.) |
+  | `/tmp/gon-stock03-kis.lock` (`0600`) | `prod-ctl.ts` (`init`/`deploy`/`rollback`/`restore`) ↔ `gon-stock03-auto-arm.service`(`08:40`, `PrivateTmp=no`) ↔ `#423`(`08:30` 장전 관찰 생성) ↔ OS `flock -n /tmp/gon-stock03-kis.lock ...`로 래핑 실행하는 KIS 배치·동기화·모의전략 CLI | **외부 운영 스크립트 간 직렬화 전용 잠금**입니다. 상시 서버 `gon-stock03.service`는 `PrivateTmp=yes`로 실행되므로 호스트 `/tmp/gon-stock03-kis.lock`과 파일시스템 네임스페이스를 공유하지 않으며, 본 잠금은 외부 운영 스크립트(`#423`·`08:40` 자동 무장·`prod:ctl`·장후 일봉 동기화 `flock -n /tmp/gon-stock03-kis.lock npx tsx scripts/sync-adjusted-daily.ts` 등 수동 운영 CLI) 간 동시 실행을 직렬화합니다(`scripts/sync-adjusted-daily.ts`의 스크립트 내부 자체 잠금 기본값은 `/tmp/gon-stock03-kis-sync.lock`으로 별도이며, `prod:ctl`과의 상호 배제는 위 외부 `flock -n /tmp/gon-stock03-kis.lock` 래핑 실행을 전제로 합니다). 향후 공용 `/tmp` 대신 `0700` 소유자 전용 런타임/상태 디렉터리(예: `%h/.local/state/gon-stock03/kis.lock`)로 이전할 때는 반드시 **`#423`·`08:40` 자동 무장 유닛·`prod:ctl`을 동시에 단일 경로로 통일**해야 합니다. `gon-stock03-backup.service`는 KIS API를 호출하지 않는 읽기 전용 SQLite 온라인 백업이므로 `/tmp/gon-stock03-kis.lock`을 획득하지 않습니다(`prod-ctl.ts`는 항상 `kis.lock` → `prod-ops.lock` 고정 순서로 양쪽 잠금을 모두 획득해 교착을 방지합니다). |
 - **`active` 디렉터리 교체 경합 방어 (`WorkingDirectory` vs `flock` 후 `--chdir`) 및 잠금 대기 여유(`-w 240`)**:
   - `gon-stock03-backup.service`는 `WorkingDirectory=%h/srv/gon-stock03`(교체되지 않는 상위 루트)에서 시작하고, `/usr/bin/flock -F -w 240 %h/.local/state/gon-stock03/prod-ops.lock`으로 배타 잠금을 획득한 **직후** `/usr/bin/env --chdir=%h/srv/gon-stock03/active`로 작업 디렉터리를 재해석한 뒤 `/usr/bin/node --import tsx %h/srv/gon-stock03/active/scripts/backup-sqlite.ts --and-verify ...`를 실행합니다.
   - 이를 통해 `flock` 대기 도중 `prod:ctl deploy`/`rollback`이 `active`를 교체(`rename`)하고 구 `.trash-prev-*`를 삭제하더라도, 백업 프로세스가 구 inode에서 `tsx` 로더를 로드하거나 `ENOENT`로 실패하는 경합을 원천 차단합니다.
@@ -212,3 +212,22 @@ npm run prod:ctl -- status
 ### 4.4 조건부 `protective_only` 재개 운영 정책 (`protectiveResumeOnRestart`)
 - 기본값은 `protectiveResumeOnRestart: false`(OPT-IN)이며, 비활성 시 재기동 후 항상 안전하게 `disarmed` 상태를 유지합니다.
 - `/paper` 관제판에서 `protectiveResumeOnRestart`를 활성화한 경우에도 기동 직후 `evaluateStartupProtectiveResume`의 **8대 필수 진입 게이트**(동일 KRX 거래일, 관리 보유 포지션 존재, 미결/불명 주문 0건, 위험 래치 비활성, 계좌 Lease 및 브로커 실보유 대조 통과, 정규장 신선 시세 확보, 10분 내 재시작 3회 이하)를 전수 통과할 때만 신규 매수가 차단된 보호매도 전용(`protective_only`)으로 진입합니다.
+
+### 4.5 평일 `08:40 KST` KIS 모의 전용 결정론적 자동 무장 (`gon-stock03-auto-arm.timer` · `TIER_2` Opt-In)
+- **설계 목적 및 2중 Fail-Closed 잠금**:
+  - `deploy/systemd/gon-stock03-auto-arm.timer`(`OnCalendar=Mon..Fri *-*-* 08:40:00 Asia/Seoul`, `Persistent=false`, `AccuracySec=5s`)가 `deploy/systemd/gon-stock03-auto-arm.service`를 트리거해 `scripts/pre-open-auto-arm.ts`를 실행합니다.
+  - `Persistent=false`로 고정되어 호스트 지연 부팅 시 `09:00 KST` 정규장 개장 이후 추격 무장이 절대 발생하지 않으며, 스크립트(`08:35:00~08:55:00 KST` 미만)와 서버 `PaperAutopilot.arm()` 최상단 2차 가드(`requirePaperAccount: true`, `expectedExecutionMode: 'live_paper'`, `requirePreOpenWindow: true`)가 기무장 `200 OK` 멱등 분기보다 먼저 모의 계좌·실행 모드·장전 시각 창을 이중 검증합니다.
+  - 스크립트는 `node:sqlite`·`server/store` 등 DB 모듈을 일절 로드하지 않는 순수 `127.0.0.1:4304` 루프백 HTTP 클라이언트로 동작(`SIGBUS` 원천 차단)하며, `POST /api/autopilot/arm` `200 OK` 직후에도 `GET /api/state`를 재조회해 정식 매수 가능 상태(`ARMED_READY`, `exit 0`)와 당일 매수 차단 상태(`ARMED_DEGRADED`, `exit 1`: `ledgerBuyAllowed=false` · `baselineUnverified` · `protectiveOnlyLatch`)를 명확히 분리해 `journalctl --user`에 비민감 JSON(계좌번호·잔고·시크릿·토큰 원문 0건)으로 기록합니다.
+- **호스트 `/tmp/gon-stock03-kis.lock` 직렬화 경계 및 향후 `0700` 전용 경로 이전 규칙**:
+  - 상시 운영 서버 `gon-stock03.service`는 `PrivateTmp=yes`인 반면, `gon-stock03-auto-arm.service`는 **`PrivateTmp=no`를 명시**하고 `/usr/bin/flock -F -w 60 /tmp/gon-stock03-kis.lock`을 사용합니다(60초 타임아웃 시 무잠금 폴백 없이 즉시 비0 종료).
+  - 따라서 호스트 `/tmp/gon-stock03-kis.lock`은 상시 서버 내부와의 잠금이 아니라 **외부 운영 스크립트(`#423` 평일 `08:30` 장전 관찰 생성 · `08:40` 자동 무장 · `prod:ctl` · 수동 운영 CLI) 간 직렬화 전용**입니다. 향후 공용 `/tmp`에서 `0700` 소유자 전용 런타임 디렉터리(예: `%h/.local/state/gon-stock03/kis.lock`)로 이전할 때는 반드시 **`#423`과 `08:40` 자동 무장 유닛 및 `prod:ctl`을 동시에 통일**해야 합니다.
+- **소유자 `TIER_2` Hard Gate 승인 후 수동 활성화 절차 (Opt-In)**:
+  - 코드 배포(`prod:ctl deploy`)만으로는 자동 무장 타이머가 자동 활성화되지 않습니다. 반드시 선행 이슈 점검 및 **소유자 `TIER_2` Hard Gate 명시 승인 후** 운영자가 아래 명령으로 수동 설치·활성화합니다:
+    ```bash
+    cp /home/gon/srv/gon-stock03/active/deploy/systemd/gon-stock03-auto-arm.service ~/.config/systemd/user/
+    cp /home/gon/srv/gon-stock03/active/deploy/systemd/gon-stock03-auto-arm.timer ~/.config/systemd/user/
+    systemctl --user daemon-reload
+    # 소유자 TIER_2 Hard Gate 승인 완료 후에만 실행 (Opt-In):
+    systemctl --user enable --now gon-stock03-auto-arm.timer
+    systemctl --user list-timers gon-stock03-auto-arm.timer
+    ```

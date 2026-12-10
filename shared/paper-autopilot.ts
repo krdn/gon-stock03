@@ -131,6 +131,9 @@ export const paperAutopilotArmInputSchema = z
   .strictObject({
     expectedRevision: z.int().nonnegative().optional(),
     adoptExistingHoldings: z.array(stockCodeSchema).max(50).optional().default([]),
+    requirePaperAccount: z.literal(true).optional(),
+    expectedExecutionMode: paperAutopilotExecutionModeSchema.optional(),
+    requirePreOpenWindow: z.boolean().optional(),
   })
   .default({ adoptExistingHoldings: [] });
 export type PaperAutopilotArmInput = z.infer<typeof paperAutopilotArmInputSchema>;
