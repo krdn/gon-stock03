@@ -129,7 +129,51 @@ export type MasterDataSnapshot = z.infer<typeof masterDataSchema>;
 export const marketQuoteInput = z.object({ code: masterCodeSchema }).strict();
 export const marketQuoteSchema = z.object({ code: masterCodeSchema, price: z.number().positive(), change: z.number(), upper: z.number().nonnegative(), lower: z.number().nonnegative(), tickSize: z.number().nonnegative(), stopped: z.boolean(), receivedAt: z.iso.datetime(), volume: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(), sector: z.string().optional(), liquidation: z.boolean().optional() }) satisfies z.ZodType<KisQuote>;
 
-export const DEFAULT_SYNC_SYMBOL_LIMIT = 30;
+/**
+ * 일봉 자동 동기화 코어 28종목 유니버스(12업종 22대형주 + KODEX/TIGER 패시브 ETF 6종, 중복 없음).
+ * `shared/fixtures.ts`를 변경하지 않고 감시·신호북 기본 풀을 확장한다.
+ */
+export const DEFAULT_SYNC_UNIVERSE_CODES = Object.freeze([
+  // 패시브 ETF 6종
+  '069500',
+  '229200',
+  '102110',
+  '091160',
+  '091170',
+  '143860',
+  // 전기·전자 3종
+  '005930',
+  '000660',
+  '373220',
+  // 운송장비·부품 4종
+  '005380',
+  '000270',
+  '012450',
+  '329180',
+  // 금융·증권·보험 4종
+  '105560',
+  '055550',
+  '006800',
+  '000810',
+  // 제약 2종
+  '207940',
+  '068270',
+  // IT 서비스·통신 3종
+  '035420',
+  '035720',
+  '017670',
+  // 기계·장비 1종
+  '034020',
+  // 화학·금속 2종
+  '051910',
+  '005490',
+  // 유통·음식료·전기·가스 3종
+  '028260',
+  '003230',
+  '015760',
+] as const);
+
+export const DEFAULT_SYNC_SYMBOL_LIMIT = 35;
 export const MAX_SYNC_SYMBOL_LIMIT = 50;
 export const scopeNotice = '우선 범위 수집 기준(범위 밖 미검증)';
 export const syncInput = z.object({
