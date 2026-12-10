@@ -1273,13 +1273,13 @@ export function runPortfolioSimulation(
       const band = Math.max(0, plan.rebalanceBandAbs ?? 0);
 
       // 2-A) 비중 축소(부분 매도)를 먼저 실행해 현금을 확보한다.
-      // 불변식: targetW <= 1e-6인 전량 청산 대상 보유 종목은 모두 선행 루프(1203-1226행)에서 이미 pendingFullExitCodes에 등록되어
-      // 당일 1.0% ADV 한도까지 매도되었으며, 미청산 잔량은 pendingFullExitCodes에 남아 익일 시가로 자동 이월된다.
+      // 불변식: cleanWeights에 등록되지 않은(원시 목표 비중 <= 1e-6) 전량 청산 대상 보유 종목은 모두 선행 루프(1220-1229행)에서
+      // 이미 pendingFullExitCodes에 등록되어 당일 1.0% ADV 한도까지 매도되었으며, 미청산 잔량은 pendingFullExitCodes에 남아 익일 시가로 자동 이월된다.
+      // (n6: weightSum > 1.0 정규화 후 비중이 1e-6 이하로 작아진 종목은 cleanWeights.has(code) === true이므로 오발동 없이 정상 비중 축소 경로를 탄다.)
       for (const [code, pos] of [...positions.entries()]) {
         const bar = assetsByCode.get(code)?.alignedBars[t];
         if (!isTradableDailyBar(bar)) continue;
-        const targetW = cleanWeights.get(code) ?? 0;
-        if (targetW <= 1e-6) {
+        if (!cleanWeights.has(code)) {
           if (!pendingFullExitCodes.has(code)) {
             throw new Error(
               `불변식 위반: 전량 청산 대상(${code})이 선행 pendingFullExitCodes 등록에서 누락됨`,
@@ -1287,6 +1287,7 @@ export function runPortfolioSimulation(
           }
           continue;
         }
+        const targetW = cleanWeights.get(code)!;
         const currentVal = pos.qty * bar.open;
         const currentW = openPortfolioEquity > 0 ? currentVal / openPortfolioEquity : 0;
         if (currentW - targetW > band) {
