@@ -258,6 +258,7 @@ export function StrategyEditor({
           periodError={invalidPeriods}
           periodErrorId="strategy-period-error"
           codeOptions={instruments.map(i => ({ code: i.code, name: i.name }))}
+          previewCode={portfolioMode ? portfolioPrimaryCode : validCode ? code : undefined}
         />
 
         {evidence && (

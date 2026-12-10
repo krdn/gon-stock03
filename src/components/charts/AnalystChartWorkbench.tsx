@@ -42,17 +42,23 @@ export interface DailyChartMeta {
 export interface AnalystChartWorkbenchProps {
   model: SingleSymbolAnalystChartModel;
   timeframe: AnalystChartTimeframe;
-  onSelectTimeframe: (next: AnalystChartTimeframe) => void;
+  onSelectTimeframe?: (next: AnalystChartTimeframe) => void;
   dailyMeta: DailyChartMeta | null;
   dailyLoading: boolean;
   dailyError: string | null;
-  onRetryDaily: () => void;
+  onRetryDaily?: () => void;
   intradayLoading: boolean;
   intradayError: string | null;
   intradayCooldownActive: boolean;
-  onRetryIntraday: () => void;
+  onRetryIntraday?: () => void;
   candidate: PaperAutopilotCandidate | null;
   position: PaperAutopilotPositionState | null;
+  compact?: boolean;
+  showTimeframeTabs?: boolean;
+  showRefreshButton?: boolean;
+  modeBadgeText?: string;
+  subtitleNote?: string;
+  hidePaperMeta?: boolean;
 }
 
 const STEP_NUMERALS = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'] as const;
@@ -92,6 +98,12 @@ export function AnalystChartWorkbench({
   onRetryIntraday,
   candidate,
   position,
+  compact = false,
+  showTimeframeTabs = true,
+  showRefreshButton = true,
+  modeBadgeText,
+  subtitleNote,
+  hidePaperMeta = false,
 }: AnalystChartWorkbenchProps) {
   const [selectedStep, setSelectedStep] = useState<number | null>(1);
   const [hoveredStep, setHoveredStep] = useState<number | null>(null);
@@ -117,12 +129,13 @@ export function AnalystChartWorkbench({
   };
 
   const scopeBadgeText = useMemo(() => {
+    if (modeBadgeText) return modeBadgeText;
     if (timeframe === 'intraday') return '장중 체결 분봉 (당일)';
     if (!dailyMeta || dailyMeta.barScope === 'none') return '미수집 · 대기';
     return dailyMeta.barScope === 'confirmed_latest'
       ? '장후 당일 확정봉 포함'
       : '직전 거래일 확정봉 기준';
-  }, [timeframe, dailyMeta]);
+  }, [modeBadgeText, timeframe, dailyMeta]);
 
   const votesSummary = useMemo(() => {
     if (!candidate) return null;
@@ -203,7 +216,10 @@ export function AnalystChartWorkbench({
   );
 
   return (
-    <div className="ac-workbench" data-testid="analyst-chart-workbench">
+    <div
+      className={`ac-workbench${compact ? ' is-compact' : ''}`}
+      data-testid="analyst-chart-workbench"
+    >
       {/* 1. 상단 종목 타이틀 · 메타 배지 · 시간축 탭 · 전체화면 확대 */}
       <header className="ac-header">
         <div className="ac-title-group">
@@ -221,62 +237,69 @@ export function AnalystChartWorkbench({
           </div>
           <div className="ac-meta-row" data-testid="analyst-chart-meta">
             <span className="ac-meta-badge">{scopeBadgeText}</span>
-            {timeframe === 'daily' && <span className="ac-meta-badge">raw 미보정 일봉</span>}
+            {!hidePaperMeta && timeframe === 'daily' && (
+              <span className="ac-meta-badge">raw 미보정 일봉</span>
+            )}
             {timeframe === 'daily' && dailyMeta?.asOfDate && (
               <span className="ac-meta-badge">
                 기준일 {compactDateToBusinessDay(dailyMeta.asOfDate)} ({dailyMeta.barCount}봉)
               </span>
             )}
-            {timeframe === 'daily' && dailyMeta && dailyMeta.barCount > 0 && (
+            {!hidePaperMeta && timeframe === 'daily' && dailyMeta && dailyMeta.barCount > 0 && (
               <span
                 className={`ac-meta-badge ${dailyMeta.signalBookAligned ? 'is-ok' : 'is-warn'}`}
               >
                 {dailyMeta.signalBookAligned ? 'SignalBook 기준 정합' : 'SignalBook 시차 확인'}
               </span>
             )}
+            {subtitleNote && <span className="ac-meta-badge">{subtitleNote}</span>}
           </div>
         </div>
 
         <div className="ac-controls">
-          <div className="ac-tablist" role="tablist" aria-label="차트 시간축 선택">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={timeframe === 'daily'}
-              className={`ac-tab-btn${timeframe === 'daily' ? ' is-active' : ''}`}
-              data-testid="analyst-tab-daily"
-              onClick={() => onSelectTimeframe('daily')}
-            >
-              일봉
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={timeframe === 'intraday'}
-              className={`ac-tab-btn${timeframe === 'intraday' ? ' is-active' : ''}`}
-              data-testid="analyst-tab-intraday"
-              onClick={() => onSelectTimeframe('intraday')}
-            >
-              <Clock size={14} aria-hidden="true" />
-              장중 분봉
-            </button>
-          </div>
+          {showTimeframeTabs && (
+            <div className="ac-tablist" role="tablist" aria-label="차트 시간축 선택">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={timeframe === 'daily'}
+                className={`ac-tab-btn${timeframe === 'daily' ? ' is-active' : ''}`}
+                data-testid="analyst-tab-daily"
+                onClick={() => onSelectTimeframe?.('daily')}
+              >
+                일봉
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={timeframe === 'intraday'}
+                className={`ac-tab-btn${timeframe === 'intraday' ? ' is-active' : ''}`}
+                data-testid="analyst-tab-intraday"
+                onClick={() => onSelectTimeframe?.('intraday')}
+              >
+                <Clock size={14} aria-hidden="true" />
+                장중 분봉
+              </button>
+            </div>
+          )}
 
-          <button
-            type="button"
-            className="button secondary small-button ac-icon-btn"
-            aria-label={timeframe === 'daily' ? '일봉 다시 불러오기' : '장중 분봉 다시 조회'}
-            disabled={
-              timeframe === 'daily'
-                ? dailyLoading
-                : intradayLoading || intradayCooldownActive
-            }
-            onClick={timeframe === 'daily' ? onRetryDaily : onRetryIntraday}
-            data-testid="analyst-refresh-btn"
-          >
-            <RefreshCw size={14} aria-hidden="true" />
-            {timeframe === 'intraday' && intradayCooldownActive ? '대기(3초)' : '새로고침'}
-          </button>
+          {showRefreshButton && (
+            <button
+              type="button"
+              className="button secondary small-button ac-icon-btn"
+              aria-label={timeframe === 'daily' ? '일봉 다시 불러오기' : '장중 분봉 다시 조회'}
+              disabled={
+                timeframe === 'daily'
+                  ? dailyLoading
+                  : intradayLoading || intradayCooldownActive
+              }
+              onClick={timeframe === 'daily' ? () => onRetryDaily?.() : () => onRetryIntraday?.()}
+              data-testid="analyst-refresh-btn"
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              {timeframe === 'intraday' && intradayCooldownActive ? '대기(3초)' : '새로고침'}
+            </button>
+          )}
 
           <button
             ref={fullscreenTriggerRef}
@@ -396,7 +419,7 @@ export function AnalystChartWorkbench({
           ) : model.candles.length > 0 ? (
             <AnalystChartCanvas
               model={model}
-              height={390}
+              height={compact ? 320 : 390}
               activeStep={activeStep}
               focusRequest={focusRequest}
               onSelectStep={handleSelectStep}

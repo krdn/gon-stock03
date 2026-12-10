@@ -391,11 +391,18 @@ test('데스크톱(/paper): 상시 애널리스트 차트·행 전환·양방향
   await expect(chartSection.getByTestId('analyst-chart-symbol-title')).toContainText('KODEX 200');
   expect(guards.kisCalls).toEqual([]);
 
-  // 5) 전체화면 확대 모달 열기 + Esc 닫기 + 포커스 복귀
+  // 5) 전체화면 확대 모달 열기 + Nit-3 Tab/Shift+Tab 포커스 트랩 + Esc 닫기 + 포커스 복귀
   const fullscreenBtn = chartSection.getByTestId('analyst-fullscreen-btn');
   await fullscreenBtn.click();
   const modal = page.getByTestId('analyst-chart-fullscreen-modal');
   await expect(modal).toBeVisible();
+  const modalCloseBtn = modal.getByRole('button', { name: '전체화면 차트 닫기' });
+  await expect(modalCloseBtn).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  const stayedInsideModal = await modal.evaluate(el => el.contains(document.activeElement));
+  expect(stayedInsideModal).toBe(true);
+  await page.keyboard.press('Tab');
+  await expect(modalCloseBtn).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(modal).toHaveCount(0);
   await expect(fullscreenBtn).toBeFocused();
@@ -413,8 +420,17 @@ test('데스크톱(/paper): 상시 애널리스트 차트·행 전환·양방향
   await activePanel.locator('tbody tr[data-symbol-code="005930"]').click();
   await expect(chartSection.getByTestId('analyst-tab-daily')).toHaveAttribute('aria-selected', 'true');
   intradayMode = 'rate_limit';
+  const reqCountBefore429 = intradayRequests;
   await chartSection.getByTestId('analyst-tab-intraday').click();
   await expect(chartSection.getByTestId('analyst-intraday-error')).toContainText('429');
+  expect(intradayRequests).toBe(reqCountBefore429 + 1);
+
+  // Minor-2: 429 실패 직후 일봉→장중 분봉 빠른 탭 왕복 시 3초 쿨다운이 우회되지 않아 추가 호출 0건
+  await chartSection.getByTestId('analyst-tab-daily').click();
+  await expect(chartSection.getByTestId('analyst-tab-daily')).toHaveAttribute('aria-selected', 'true');
+  await chartSection.getByTestId('analyst-tab-intraday').click();
+  expect(intradayRequests).toBe(reqCountBefore429 + 1);
+
   // 상위 관제판의 즉시 해제 버튼은 여전히 정상 활성화 유지
   await expect(cockpit.getByRole('button', { name: '자율 모의매매 즉시 해제', exact: true })).toBeEnabled();
 

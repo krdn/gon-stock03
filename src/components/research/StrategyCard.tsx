@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Play, Square } from 'lucide-react';
+import { BarChart3, Play, Square } from 'lucide-react';
 import { type Strategy } from '../../../shared/model';
 import { PORTFOLIO_CATALOG, isPortfolioRule, portfolioOnly } from '../../../shared/portfolio-rules';
 import { STRATEGY_CATALOG } from '../../../shared/strategy-rules';
 import { useServerNow, useWorkbench } from '../../context';
+import { StrategyAnalystVisualizer } from '../charts/StrategyAnalystVisualizer';
 import { Badge, Panel } from '../ui';
 import {
   evaluationLabels,
@@ -46,6 +47,7 @@ export function StrategyCard({ strategy: s, kis }: { strategy: Strategy; kis: bo
   else if (blocked) controlNote = (s.active ? '신규 주문 차단 · ' : '전략 시작 차단 · ') + blocked;
   const evaluations = s.evaluations ?? [];
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [chartOpen, setChartOpen] = useState(false);
   const [stopping, setStopping] = useState(false);
   const unit = kis && isKisTickSmaRule(s.rule, s.overlay) ? '이벤트' : '봉';
   const rule = s.rule;
@@ -387,7 +389,26 @@ export function StrategyCard({ strategy: s, kis }: { strategy: Strategy; kis: bo
         >
           이 설정으로 백테스트
         </Link>
+        <button
+          type="button"
+          className="button secondary small-button"
+          aria-expanded={chartOpen}
+          data-testid={`strategy-card-chart-toggle-${s.id}`}
+          onClick={() => setChartOpen(prev => !prev)}
+        >
+          <BarChart3 size={14} aria-hidden="true" />
+          {chartOpen ? '그래프 해설 닫기' : '그래프 해설 보기'}
+        </button>
       </div>
+      {chartOpen && (
+        <StrategyAnalystVisualizer
+          signal={cardRule}
+          overlay={portfolio ? undefined : s.overlay}
+          preferredCode={s.code}
+          compact
+          dataTestId={`strategy-card-visualizer-${s.id}`}
+        />
+      )}
       {kis ? (
         <details className="studio-history" onToggle={e => setHistoryOpen(e.currentTarget.open)}>
           <summary>

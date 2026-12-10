@@ -90,6 +90,53 @@ function required(bar: RuleBar, field: 'open'|'high'|'low'|'volume') {
   return value;
 }
 const toHlc = (b: RuleBar) => ({close:b.close, high:required(b,'high'), low:required(b,'low')});
+
+/** TTM 스퀴즈 단일 봉 판정 결과. */
+export interface TtmSqueezePoint {
+  kcMid: number;
+  kcUpper: number;
+  kcLower: number;
+  momentum: number;
+  squeezeOn: boolean;
+}
+
+/**
+ * TTM 스퀴즈 모멘텀 값(`close - ((midpoint + sma) / 2)`)을 계산한다.
+ * `shared/analyst-chart/indicators.ts`와 단일 진실 원천으로 공유된다.
+ */
+export function computeTtmSqueezeMomentum(
+  hlc: readonly { high: number; low: number; close: number }[],
+  end: number,
+  period: number,
+): number {
+  const window = hlc.slice(end - period, end);
+  if (window.length < period) return Number.NaN;
+  const midpoint = (Math.max(...window.map(b => b.high)) + Math.min(...window.map(b => b.low))) / 2;
+  return window.at(-1)!.close - (midpoint + sma(window.map(b => b.close), period)) / 2;
+}
+
+/**
+ * TTM 스퀴즈 단일 시점(`end`)의 켈트너 채널·모멘텀·스퀴즈 활성 여부를 판정한다.
+ * `shared/strategy-rules.ts`와 `shared/analyst-chart/indicators.ts`가 동일 수식을 공유한다.
+ */
+export function evaluateTtmSqueezePoint(
+  closes: readonly number[],
+  hlc: readonly { high: number; low: number; close: number }[],
+  end: number,
+  period: number,
+  bbMult: number,
+  kcMult: number,
+): TtmSqueezePoint {
+  const values = closes.slice(0, end);
+  const band = bollinger(values, period, bbMult);
+  const kcMid = ema(values, period);
+  const width = kcMult * atr(hlc.slice(0, end), period);
+  const kcUpper = kcMid + width;
+  const kcLower = kcMid - width;
+  const momentum = computeTtmSqueezeMomentum(hlc, end, period);
+  const squeezeOn = band.upper < kcUpper && band.lower > kcLower;
+  return { kcMid, kcUpper, kcLower, momentum, squeezeOn };
+}
 export function breakoutEntry(prior: readonly RuleBar[], today: RuleBar, rule: Extract<StrategyRule,{kind:'volatility_breakout'}>) {
   const prev = prior.at(-1)!;
   const range = required(prev,'high') - required(prev,'low');
@@ -149,21 +196,15 @@ export function evaluateClose(bars: readonly RuleBar[], rule: StrategyRule, hold
     }
     case 'ttm_squeeze': {
       const hlc = bars.map(toHlc);
-      const momentum = (end: number) => {
-        const window = hlc.slice(end-rule.period, end);
-        const midpoint = (Math.max(...window.map(b=>b.high)) + Math.min(...window.map(b=>b.low))) / 2;
-        return window.at(-1)!.close - (midpoint + sma(window.map(b=>b.close),rule.period)) / 2;
-      };
-      const squeeze = (end: number) => {
-        const values = closes.slice(0,end);
-        const band = bollinger(values,rule.period,rule.bbMult);
-        const mid = ema(values,rule.period), width = rule.kcMult * atr(hlc.slice(0,end),rule.period);
-        return band.upper < mid + width && band.lower > mid - width;
-      };
-      const end = bars.length, now = momentum(end), prev = momentum(end-1);
-      if (now < 0 || (now > 0 && now < prev && prev < momentum(end-2)))
+      const end = bars.length;
+      const now = computeTtmSqueezeMomentum(hlc, end, rule.period);
+      const prev = computeTtmSqueezeMomentum(hlc, end - 1, rule.period);
+      const prev2 = computeTtmSqueezeMomentum(hlc, end - 2, rule.period);
+      if (now < 0 || (now > 0 && now < prev && prev < prev2))
         return decision('sell','TTM 모멘텀 음전환 또는 2봉 연속 둔화');
-      if (now > 0 && now > prev && squeeze(end-1) && !squeeze(end))
+      const prevSq = evaluateTtmSqueezePoint(closes, hlc, end - 1, rule.period, rule.bbMult, rule.kcMult).squeezeOn;
+      const currSq = evaluateTtmSqueezePoint(closes, hlc, end, rule.period, rule.bbMult, rule.kcMult).squeezeOn;
+      if (now > 0 && now > prev && prevSq && !currSq)
         return decision('buy','켈트너-볼린저 스퀴즈 해제 및 양의 모멘텀 발산');
       break;
     }

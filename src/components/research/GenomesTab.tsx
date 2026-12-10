@@ -10,11 +10,13 @@ import type {
   AdaptiveGuardrailRule,
   GuardrailKind,
   PromotionStage,
+  RiskPolicyGenome,
   SignalSpec,
   SizingSpec,
   StrategyFamily,
   StrategyGenomeV1,
 } from '../../../shared/quant/types';
+import { StrategyAnalystVisualizer } from '../charts/StrategyAnalystVisualizer';
 import { Badge, Panel } from '../ui';
 import { saveResearchGenome, type ResearchGenomeRecord } from './research-api';
 import {
@@ -108,6 +110,49 @@ export function GenomesTab({
     () => (diffLeft && diffRight ? diffGenomes(diffLeft, diffRight) : []),
     [diffLeft, diffRight],
   );
+
+  const builderRisk = useMemo<RiskPolicyGenome>(
+    () => ({
+      unconstrained,
+      rules: unconstrained ? [] : rules,
+    }),
+    [unconstrained, rules],
+  );
+
+  const builderPreview = useMemo<{ signal: SignalSpec; warning?: string }>(() => {
+    if (family !== 'portfolio_allocation' || !('assets' in signal)) {
+      return { signal };
+    }
+    const rawCodes = codesText
+      .split(/[,\s]+/)
+      .map(s => s.trim().toUpperCase())
+      .filter(Boolean);
+    const validCodes = rawCodes.filter(c => /^[0-9A-Z]{6}$/.test(c));
+    const uniqueCodes = [...new Set(validCodes)];
+    const cleanSafe = safeAssetText.trim().toUpperCase();
+    const validSafe =
+      cleanSafe && /^[0-9A-Z]{6}$/.test(cleanSafe) && !uniqueCodes.includes(cleanSafe)
+        ? cleanSafe
+        : null;
+
+    if (uniqueCodes.length < 2 || uniqueCodes.length > 6 || validCodes.length !== rawCodes.length) {
+      return {
+        signal: {
+          ...signal,
+          assets: DEFAULT_CODES,
+          safeAsset: validSafe,
+        },
+        warning: '바스켓은 중복 없는 6자리 종목코드 2~6개가 필요합니다.',
+      };
+    }
+    return {
+      signal: {
+        ...signal,
+        assets: uniqueCodes,
+        safeAsset: validSafe,
+      },
+    };
+  }, [family, signal, codesText, safeAssetText]);
 
   function parsedCodes(): string[] {
     return codesText
@@ -713,7 +758,31 @@ export function GenomesTab({
             {builderFeedback}
           </p>
         )}
+
+        <StrategyAnalystVisualizer
+          signal={builderPreview.signal}
+          sizing={sizing}
+          risk={builderRisk}
+          preferredCode={parsedCodes()[0]}
+          paramWarning={builderPreview.warning}
+          dataTestId="genome-builder-visualizer"
+        />
       </Panel>
+
+      {selectedRecord && (
+        <Panel
+          eyebrow="GENOME ANALYST PREVIEW"
+          title={`선택 게놈 원리 도해 · ${SIGNAL_KIND_LABELS[selectedRecord.genome.signal.kind]} (${shortHash(selectedRecord.genomeId, 10)})`}
+        >
+          <StrategyAnalystVisualizer
+            signal={selectedRecord.genome.signal}
+            sizing={selectedRecord.genome.sizing}
+            risk={selectedRecord.genome.risk}
+            preferredCode={selectedRecord.genome.universe.codes[0]}
+            dataTestId="genome-selected-visualizer"
+          />
+        </Panel>
+      )}
 
       {/* 하단: 정규화 JSON 뷰어 + 2개 게놈 Diff 비교 */}
       <div className="sv2-grid-2">

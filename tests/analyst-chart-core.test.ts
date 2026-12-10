@@ -8,6 +8,8 @@ import {
   analystChartModelSchema,
   buildPaperDailyAnalystChart,
   buildPaperIntradayAnalystChart,
+  buildPortfolioAnalystChart,
+  buildStrategyAnalystChart,
   buildStrategyIndicatorSeries,
   buildVolumeLineSeries,
   computeBollingerSeries,
@@ -23,10 +25,14 @@ import {
   createPortfolioBacktestRebalanceFixture,
   createTextbookExemplarFixture,
   createTextbookFakeoutFixture,
+  getStrategyAnalystSummary,
+  multiAssetAllocationAnalystChartModelSchema,
   parseSignalBookReasons,
   resolveCalloutLayout,
   singleSymbolAnalystChartModelSchema,
 } from '../shared/analyst-chart/index.ts';
+import type { PortfolioRule } from '../shared/portfolio-rules.ts';
+import type { P1SignalSpec } from '../shared/quant/types.ts';
 import {
   atr,
   averageVolume,
@@ -40,7 +46,12 @@ import {
   sma,
 } from '../shared/indicators.ts';
 import { PORTFOLIO_CATALOG, targetWeights } from '../shared/portfolio-rules.ts';
-import { STRATEGY_CATALOG, evaluateClose } from '../shared/strategy-rules.ts';
+import {
+  STRATEGY_CATALOG,
+  computeTtmSqueezeMomentum,
+  evaluateClose,
+  evaluateTtmSqueezePoint,
+} from '../shared/strategy-rules.ts';
 import type { PaperAutopilotCandidate, PaperAutopilotPositionState } from '../shared/paper-autopilot.ts';
 import type { StoredBar } from '../shared/market-data.ts';
 import { evaluateDecorrelatedFamilies } from '../server/autopilot/signal-book.ts';
@@ -97,6 +108,11 @@ test('shared/analyst-chart는 React·DOM·lightweight-charts에 일절 의존하
       /\b(window|document|HTMLElement)\b/.test(src),
       false,
       `${file}에 DOM 전역 객체 참조가 포함되면 안 됨`,
+    );
+    assert.equal(
+      /\bMath\.random\s*\(/.test(src),
+      false,
+      `${file}에 비결정론적 Math.random() 호출이 포함되면 안 됨`,
     );
   }
 });
@@ -183,6 +199,16 @@ test('골든 패리티(<= 1e-6): 차트 지표 시계열·SignalBook 사유 파�
   const refAtr20 = atr(bars, 20);
   const refEma20 = ema(closes, 20);
   assert.ok(Math.abs(ttm.kcUpper.at(-1)!.value - (refEma20 + 1.5 * refAtr20)) <= 1e-6);
+  const refTtmMomentum = computeTtmSqueezeMomentum(bars, bars.length, 20);
+  assert.ok(Math.abs(ttm.momentum.at(-1)!.value - refTtmMomentum) <= 1e-6);
+  const expectedSqueezeTimes = bars
+    .map((b, idx) => ({ b, idx }))
+    .filter(
+      ({ idx }) =>
+        idx >= 19 && evaluateTtmSqueezePoint(closes, bars, idx + 1, 20, 2, 1.5).squeezeOn,
+    )
+    .map(({ b }) => `${b.date.slice(0, 4)}-${b.date.slice(4, 6)}-${b.date.slice(6, 8)}`);
+  assert.deepEqual(ttm.squeezeActiveTimes, expectedSqueezeTimes);
 
   const disp = computeDisparitySeries(bars, 20).at(-1)!.value;
   assert.ok(Math.abs(disp - (100 * bars.at(-1)!.close) / sma(closes, 20)) <= 1e-6);
@@ -405,4 +431,222 @@ test('buildPaperDailyAnalystChart 및 buildPaperIntradayAnalystChart는 KRX 색�
     hasError: true,
     errorMessage: 'canvas crash',
   });
+});
+
+test('20종 전수 전략(운영 단일 11종 × 3프리셋 + P1 3종 + 앙상블 1종 + 다종목 5종 × 3프리셋) 교과서 시나리오 및 v1 계약을 검증한다', () => {
+  // 1) 운영 단일 11종 × (conservative, basic, aggressive)
+  const singleKinds = Object.keys(STRATEGY_CATALOG) as Array<keyof typeof STRATEGY_CATALOG>;
+  assert.equal(singleKinds.length, 11);
+
+  for (const kind of singleKinds) {
+    for (const presetKey of ['conservative', 'basic', 'aggressive'] as const) {
+      const rule = STRATEGY_CATALOG[kind].presets[presetKey];
+      const model = buildStrategyAnalystChart({
+        signal: rule,
+        overlay:
+          kind !== 'volatility_breakout'
+            ? {
+                chandelier: { atrPeriod: 14, atrMultiplier: 2.5 },
+                volatilityParity: { volLookback: 20, targetAnnualVolPct: 20, maxAllocationPct: 80 },
+              }
+            : undefined,
+        sourceMode: 'textbook_synthetic',
+      });
+      singleSymbolAnalystChartModelSchema.parse(model);
+      const roundTrip = analystChartModelSchema.parse(JSON.parse(JSON.stringify(model)));
+      assert.deepEqual(roundTrip, model);
+      assert.equal(model.sourceMode, 'textbook_synthetic');
+      assert.ok(
+        model.markers.some(m => m.side === 'buy'),
+        `${kind}/${presetKey} 교과서 시나리오에서 실제 매수 마커가 1건 이상 생성되어야 함`,
+      );
+      assert.ok(
+        model.markers.some(m => m.side === 'sell'),
+        `${kind}/${presetKey} 교과서 시나리오에서 실제 매도 마커가 1건 이상 생성되어야 함`,
+      );
+      assert.ok(model.callouts.length >= 2);
+      assert.ok(model.briefingSteps.length >= 2);
+      const summary = getStrategyAnalystSummary(rule);
+      assert.ok(summary.buyWhen.length > 0 && summary.sellWhen.length > 0);
+    }
+  }
+
+  // 2) 연구 P1 알파 3종 + 앙상블 1종
+  const p1AndEnsemble: P1SignalSpec[] = [
+    {
+      kind: 'ts_momentum',
+      lookbackDays: 60,
+      skipDays: 5,
+      volLookback: 20,
+      targetAnnualVolPct: 18,
+      threshold: 0,
+    },
+    {
+      kind: 'zscore_reversion',
+      lookback: 20,
+      entryZ: 1.5,
+      exitZ: 0.2,
+      trendMaPeriod: 80,
+      stopZ: 3.5,
+    },
+    {
+      kind: 'ibs_reversion',
+      entryIbs: 0.2,
+      exitIbs: 0.8,
+      trendMaPeriod: 80,
+      maxHoldDays: 8,
+    },
+    {
+      kind: 'ensemble',
+      threshold: 0.35,
+      members: [
+        {
+          id: 'donchian',
+          weight: 0.5,
+          signal: { kind: 'donchian_breakout', entryLookback: 20, exitLookback: 10, volumeMultiplier: 1 },
+        },
+        {
+          id: 'ts_mom',
+          weight: 0.5,
+          signal: {
+            kind: 'ts_momentum',
+            lookbackDays: 40,
+            skipDays: 2,
+            volLookback: 20,
+            targetAnnualVolPct: 18,
+            threshold: 0,
+          },
+        },
+      ],
+    },
+  ];
+
+  for (const sig of p1AndEnsemble) {
+    const model = buildStrategyAnalystChart({
+      signal: sig,
+      risk: {
+        unconstrained: false,
+        rules: [
+          {
+            kind: 'stop_pct',
+            params: { pct: 7 },
+            provenance: { origin: 'manual_preset', failureClusterId: 'TAIL' },
+          },
+        ],
+      },
+      sizing: { kind: 'vol_target', volLookback: 20, targetAnnualVolPct: 18, maxAllocationPct: 90 },
+      sourceMode: 'textbook_synthetic',
+    });
+    singleSymbolAnalystChartModelSchema.parse(model);
+    assert.ok(
+      model.markers.some(m => m.side === 'buy'),
+      `${sig.kind} 교과서 시나리오에서 실제 매수 마커가 1건 이상 생성되어야 함`,
+    );
+    assert.ok(
+      model.markers.some(m => m.side === 'sell'),
+      `${sig.kind} 교과서 시나리오에서 실제 매도 마커가 1건 이상 생성되어야 함`,
+    );
+    assert.ok(model.priceLines.some(l => l.role === 'stop_loss'));
+  }
+
+  // 3) 다종목 자산배분 5종 × (conservative, basic, aggressive) → 비중 전환 >= 2회 검증
+  const portfolioKinds = Object.keys(PORTFOLIO_CATALOG) as Array<keyof typeof PORTFOLIO_CATALOG>;
+  assert.equal(portfolioKinds.length, 5);
+  for (const kind of portfolioKinds) {
+    for (const presetKey of ['conservative', 'basic', 'aggressive'] as const) {
+      const basePreset = PORTFOLIO_CATALOG[kind].presets[presetKey];
+      const rule = {
+        kind,
+        assets: ['069500', '143860', '091160'],
+        safeAsset: '148070',
+        ...basePreset,
+      } as PortfolioRule;
+      const model = buildPortfolioAnalystChart({
+        rule,
+        sourceMode: 'textbook_synthetic',
+      });
+      multiAssetAllocationAnalystChartModelSchema.parse(model);
+      const roundTrip = analystChartModelSchema.parse(JSON.parse(JSON.stringify(model)));
+      assert.deepEqual(roundTrip, model);
+      assert.ok(
+        model.weightSteps.length >= 2,
+        `${kind}/${presetKey} 리밸런싱 단계가 2개 이상이어야 함`,
+      );
+      let rotations = 0;
+      for (let i = 1; i < model.weightSteps.length; i++) {
+        const prev = model.weightSteps[i - 1]!;
+        const cur = model.weightSteps[i]!;
+        const changed = cur.weights.some(
+          (w, idx) => Math.abs(w.weight - (prev.weights[idx]?.weight ?? 0)) >= 0.05,
+        );
+        if (changed) rotations += 1;
+      }
+      assert.ok(
+        rotations >= 2,
+        `${kind}/${presetKey} 교과서 시나리오에서 리밸런싱 비중 전환이 2회 이상 발생해야 함 (실제 ${rotations}회)`,
+      );
+    }
+  }
+});
+
+test('실제 종목 미리보기(local_preview), 워밍업 부족 및 신호 0건 엣지 케이스가 크래시 없이 친절한 브리핑을 반환한다', () => {
+  const shortBars = makeDeterministicBars(15).map(b => ({
+    date: b.date,
+    open: b.open,
+    high: b.high,
+    low: b.low,
+    close: b.close,
+    volume: b.volume,
+  }));
+
+  // 1) 단일 전략 워밍업 부족
+  const warmupShortModel = buildStrategyAnalystChart({
+    signal: STRATEGY_CATALOG.rsi2_pullback.presets.basic,
+    sourceMode: 'local_preview',
+    code: '005930',
+    name: '삼성전자',
+    bars: shortBars,
+  });
+  singleSymbolAnalystChartModelSchema.parse(warmupShortModel);
+  assert.equal(warmupShortModel.markers.length, 0);
+  assert.ok(warmupShortModel.briefingSteps[0]!.summary.includes('부족'));
+
+  // 2) 단일 전략 신호 0건 (완만한 횡보장 + 까다로운 조건)
+  const flatBars = makeDeterministicBars(80, 50_000).map((b, idx) => ({
+    date: b.date,
+    open: 50_000 + (idx % 2 === 0 ? 50 : -50),
+    high: 50_200,
+    low: 49_800,
+    close: 50_000 + (idx % 2 === 0 ? 80 : -80),
+    volume: 500_000,
+  }));
+  const zeroSignalModel = buildStrategyAnalystChart({
+    signal: { kind: 'donchian_breakout', entryLookback: 30, exitLookback: 10, volumeMultiplier: 4.5 },
+    sourceMode: 'local_preview',
+    code: '005930',
+    name: '삼성전자',
+    bars: flatBars,
+  });
+  singleSymbolAnalystChartModelSchema.parse(zeroSignalModel);
+  assert.equal(zeroSignalModel.markers.length, 0);
+  assert.ok(zeroSignalModel.briefingSteps[0]!.summary.includes('충족되지 않았습니다'));
+
+  // 3) 다종목 local_preview 공통 거래일 정렬 및 워밍업 부족 안내
+  const shortPfModel = buildPortfolioAnalystChart({
+    rule: {
+      kind: 'dual_momentum',
+      assets: ['069500', '005930'],
+      safeAsset: null,
+      lookbackDays: 60,
+      rebalanceDays: 20,
+    },
+    sourceMode: 'local_preview',
+    barsByCode: {
+      '069500': shortBars,
+      '005930': shortBars.slice(2),
+    },
+  });
+  multiAssetAllocationAnalystChartModelSchema.parse(shortPfModel);
+  assert.equal(shortPfModel.weightSteps.length, 0);
+  assert.ok(shortPfModel.briefingSteps[0]!.summary.includes('부족'));
 });
