@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Store } from '../server/store.ts';
 import { KisClient } from '../server/kis.ts';
-import { MarketData, parseMaster } from '../server/market-data.ts';
+import { MarketData, parseMaster, VALID_KRX_SECTOR_FLAGS } from '../server/market-data.ts';
+import { instrumentSeeds } from '../shared/fixtures.ts';
 import {
   addDays,
   dailyInput,
@@ -330,5 +331,49 @@ test('standard sector tables enforce trimmed labels, market isolation, non-secto
     assert.equal(store.masterData().instruments[0].sector, '제약');
   } finally {
     store.close();
+  }
+});
+
+test('KRX theme fallback flags and seed fixtures share canonical standard sector taxonomy (#417 M2, M3)', () => {
+  const kospiStandardLabels = new Set(KOSPI_STANDARD_SECTOR_BY_CODE.values());
+  const kosdaqStandardLabels = new Set(KOSDAQ_STANDARD_SECTOR_BY_CODE.values());
+  const allStandardLabels = new Set([...kospiStandardLabels, ...kosdaqStandardLabels]);
+
+  // M2: VALID_KRX_SECTOR_FLAGS의 모든 비어 있지 않은 폴백 라벨은 표준 업종 라벨 집합의 부분집합이어야 한다.
+  const nonEmptyFallbackLabels = VALID_KRX_SECTOR_FLAGS.filter((label) => label !== '');
+  assert.equal(nonEmptyFallbackLabels.length, 11);
+  for (const label of nonEmptyFallbackLabels) {
+    assert.ok(allStandardLabels.has(label), `비표준 KRX 폴백 라벨 감지: ${label}`);
+  }
+
+  // M2: KOSPI(tail[26..39]) · KOSDAQ(tail[21..34]) 14개 슬롯 전수 폴백 매핑 및 비업종 슬롯('')/슬롯 0(저PBR) 미매핑 검증
+  for (const exchange of ['KOSPI', 'KOSDAQ'] as const) {
+    const tailLen = exchange === 'KOSPI' ? 227 : 221;
+    const lowPbrOffset = exchange === 'KOSPI' ? 25 : 20;
+    const startOffset = exchange === 'KOSPI' ? 26 : 21;
+    for (let idx = 0; idx < VALID_KRX_SECTOR_FLAGS.length; idx++) {
+      const tailChars = Array.from({ length: tailLen }, () => ' ');
+      tailChars[0] = 'S';
+      tailChars[1] = 'T';
+      for (let k = 3; k <= 10; k++) tailChars[k] = '0'; // medm/larg 모두 '0000'
+      tailChars[lowPbrOffset] = 'Y'; // 슬롯 0(저PBR)이 'Y'여도 절대 '자동차'로 분류되지 않아야 함
+      tailChars[startOffset + idx] = 'Y';
+      const code = String(900000 + idx).padEnd(9, ' ');
+      const line = `${code}KR7900000000${'FallbackSample'.padEnd(40, ' ')}${tailChars.join('')}\n`;
+      const parsed = parseMaster(Buffer.from(line, 'ascii'), exchange).rows[0]!;
+      const expected = VALID_KRX_SECTOR_FLAGS[idx] || undefined;
+      assert.equal(parsed.sector, expected, `${exchange} slot ${idx}`);
+    }
+  }
+
+  // M3: shared/fixtures.ts(instrumentSeeds)의 모든 주식 시드는 해당 시장의 공식 표준 업종 라벨과 정합해야 한다.
+  const stockSeeds = instrumentSeeds.filter((seed) => seed.market !== 'ETF');
+  assert.ok(stockSeeds.length > 0);
+  for (const seed of stockSeeds) {
+    const marketLabels = seed.market === 'KOSPI' ? kospiStandardLabels : kosdaqStandardLabels;
+    assert.ok(
+      marketLabels.has(seed.sector),
+      `시드 종목 ${seed.code}(${seed.name}, ${seed.market}) 비표준 업종 라벨 감지: ${seed.sector}`,
+    );
   }
 });

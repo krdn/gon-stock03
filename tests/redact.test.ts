@@ -4611,3 +4611,332 @@ test('#404-5 (R3 감사 보완 R2-M1·R2-m1·R2-n1·R2-n2): 다중 URL 목록 us
     assert.equal(unwrapAtDepth(outUrl, depth), 'https://openapi.example.test/uapi/check');
   }
 });
+
+test('#417-1: 평문(d0) 리터럴 \\n 뒤 값, 비인용 쉼표 구분(password: Abc=12,3xyz), 공백 분절(password: abc= defpw), 접미 패턴(acct_password=) 선형 O(N) 마스킹 및 비오탐 검증', () => {
+  const wrapAtDepth = (base: string, depth: 0 | 1 | 2 | 3): string => {
+    if (depth === 0) return base;
+    if (depth === 1) return JSON.stringify({ msg: base });
+    if (depth === 2) return JSON.stringify({ msg: JSON.stringify({ log: base }) });
+    return JSON.stringify({ outer: JSON.stringify({ msg: JSON.stringify({ log: base }) }) });
+  };
+
+  const unwrapAtDepth = (input: string, depth: 0 | 1 | 2 | 3): string => {
+    if (depth === 0) return input;
+    const p1 = JSON.parse(input) as Record<string, string>;
+    if (depth === 1) return p1.msg!;
+    if (depth === 2) return (JSON.parse(p1.msg!) as { log: string }).log;
+    const p2 = JSON.parse(p1.outer!) as { msg: string };
+    return (JSON.parse(p2.msg) as { log: string }).log;
+  };
+
+  // 1) 평문(d0) 리터럴 \n·\r\n·\t 뒤/내부 시크릿 값 및 URL 쿼리 마스킹 (실제 개행 '\n' 다음 줄 보존 대조)
+  const d0LiteralCases: Array<{
+    name: string;
+    raw: string;
+    forbidden: string[];
+    expected: string;
+  }> = [
+    {
+      name: 'd0 비인용 값 내부 리터럴 \\n·\\t·\\r\\n 꼬리 제거',
+      raw: 'appsecret=head\\nSYNTH_D0_N_TAIL appkey=head\\tSYNTH_D0_T_TAIL secret=head\\r\\nSYNTH_D0_RN_TAIL ok=1',
+      forbidden: ['SYNTH_D0_N_TAIL', 'SYNTH_D0_T_TAIL', 'SYNTH_D0_RN_TAIL'],
+      expected: 'appsecret=[REDACTED] appkey=[REDACTED] secret=[REDACTED] ok=1',
+    },
+    {
+      name: 'd0 구분자 직후 리터럴 \\n 뒤 비인용·인용 시크릿 제거',
+      raw: 'password:\\nSYNTH_D0_AFTER_NL token= \\r\\n"SYNTH_D0_QUOTED_NL" status=401',
+      forbidden: ['SYNTH_D0_AFTER_NL', 'SYNTH_D0_QUOTED_NL'],
+      expected: 'password=[REDACTED] token=[REDACTED] status=401',
+    },
+    {
+      name: 'd0 빈 민감 키 뒤 리터럴 \\n + 후속 접미 민감 키 분리 마스킹',
+      raw: 'appsecret=\\nacct_password=SYNTH_D0_NEXT_PW\\nnext_ok=1',
+      forbidden: ['SYNTH_D0_NEXT_PW'],
+      expected: 'appsecret=\\nacct_password=[REDACTED]',
+    },
+    {
+      name: 'd0 URL 쿼리스트링 내 리터럴 \\n·\\t 꼬리 제거',
+      raw: 'https://openapi.example.test/uapi/check?token=head\\nSYNTH_D0_QS_N&b=head\\tSYNTH_D0_QS_T',
+      forbidden: ['SYNTH_D0_QS_N', 'SYNTH_D0_QS_T'],
+      expected: 'https://openapi.example.test/uapi/check',
+    },
+    {
+      name: 'd0 실제 개행(\\x0a) 뒤 다음 줄 일반 텍스트 보존',
+      raw: 'acct_password=SYNTH_D0_LINE1\nnext_line=preserved',
+      forbidden: ['SYNTH_D0_LINE1'],
+      expected: 'acct_password=[REDACTED]\nnext_line=preserved',
+    },
+  ];
+
+  for (const tc of d0LiteralCases) {
+    const p1 = redactSensitive(tc.raw, [], {});
+    const p2 = redactSensitive(p1, [], {});
+    const p3 = redactSensitive(p2, [], {});
+    for (const leak of tc.forbidden) {
+      assert.equal(p1.includes(leak), false, `[d0 literal ${tc.name}] 누출 금지(${leak}): ${p1}`);
+    }
+    assert.equal(p1, tc.expected, `[d0 literal ${tc.name}] 기대 결과 불일치`);
+    assert.equal(p2, p1, `[d0 literal ${tc.name}] 2패스 멱등성 불일치`);
+    assert.equal(p3, p2, `[d0 literal ${tc.name}] 3패스 멱등성 불일치`);
+  }
+
+  // 2) 비인용 값 내 쉼표 구분(password: Abc=12,3xyz) + 공백 분절(password: abc= defpw) + 접미 패턴(acct_password=) d0~d3 전 깊이 검증
+  const crossDepthCases: Array<{
+    name: string;
+    raw: string;
+    forbidden: string[];
+    expected: string;
+  }> = [
+    {
+      name: '비인용 값 내 쉼표 구분 (password: Abc=12,3xyz)',
+      raw: 'password: Abc=12,3xyz',
+      forbidden: ['Abc', '12', '3xyz'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: '비인용 다중 쉼표·등호 혼합 시크릿 및 후속 필드 보존',
+      raw: 'login failed password: Abc=12,p4ss,w0rd,xyz9 user=alice',
+      forbidden: ['Abc', 'p4ss', 'w0rd', 'xyz9'],
+      expected: 'login failed password=[REDACTED] user=alice',
+    },
+    {
+      name: '쉼표 직후 공백 목록(, )·연속 민감 키(,acct_password=)·비민감 key=val/key:val(,user=bob,role:admin)·안전 메타데이터(,status=401) 분리 보존',
+      raw: 'appkey=SYNTH_K1, acct_password=SYNTH_PW2,token=SYNTH_T3,user=bob,role:admin,status=401',
+      forbidden: ['SYNTH_K1', 'SYNTH_PW2', 'SYNTH_T3'],
+      expected:
+        'appkey=[REDACTED], acct_password=[REDACTED],token=[REDACTED],user=bob,role:admin,status=401',
+    },
+    {
+      name: '쉼표 직후 새 비민감 key=val(password=abc,user=bob) 및 값 내부 Base64 패딩 조각(,YWJjZA== / ,YWJjZGU=) 정밀 구분',
+      raw: 'password=SYNTH_PW_A,user=bob | password: Abc=12,3xyz,user=charlie,next:1 | secret=part1,YWJjZA== | token=part1,YWJjZGU= ok=1',
+      forbidden: ['SYNTH_PW_A', 'Abc', '3xyz', 'part1', 'YWJjZA==', 'YWJjZGU='],
+      expected:
+        'password=[REDACTED],user=bob | password=[REDACTED],user=charlie,next:1 | secret=[REDACTED] | token=[REDACTED] ok=1',
+    },
+    {
+      name: '공백 분절 등호 꼬리 (password: abc= defpw)',
+      raw: 'password: abc= defpw',
+      forbidden: ['abc', 'defpw'],
+      expected: 'password=[REDACTED]',
+    },
+    {
+      name: '공백 분절 다중 연쇄·인용·쉼표 결합 (password: abc= "def,pw" / a= b= cpw) 및 후속 user=x 보존',
+      raw: 'password: abc= defpw user=x | secret= lhs= "rhs_sec" status=401 | passwd: a= b= c,9pw',
+      forbidden: ['abc', 'defpw', 'lhs', 'rhs_sec', 'c,9pw', '9pw'],
+      expected: 'password=[REDACTED] user=x | secret=[REDACTED] status=401 | passwd=[REDACTED]',
+    },
+    {
+      name: '공백 분절 뒤 메타데이터 키 모양 시크릿(password: abc= status=hunter2) Fail-Closed 및 실제 Base64 패딩 뒤 안전 메타데이터 보존',
+      raw: 'password: abc= status=hunter2 | appsecret=YWJjZA== status=401 | token=YWJjZGU= from 10.0.0.1',
+      forbidden: ['abc', 'hunter2', 'YWJjZA==', 'YWJjZGU='],
+      expected: 'password=[REDACTED] | appsecret=[REDACTED] status=401 | token=[REDACTED] from 10.0.0.1',
+    },
+    {
+      name: '평문 접미 민감 키 패턴 (acct_password= / acctPassword: / acct-password= / acct_passwd= / order_acct_pw= / dart_crtfc_key=)',
+      raw: 'acct_password=SYNTH_APW1 acctPassword: SYNTH_APW2, acct-password="SYNTH_APW3" acct_passwd=SYNTH_APW4 order_acct_pw=SYNTH_OPW5 dart_crtfc_key=SYNTH_DCK6',
+      forbidden: [
+        'SYNTH_APW1',
+        'SYNTH_APW2',
+        'SYNTH_APW3',
+        'SYNTH_APW4',
+        'SYNTH_OPW5',
+        'SYNTH_DCK6',
+      ],
+      expected:
+        'acct_password=[REDACTED] acctPassword=[REDACTED], acct-password=[REDACTED] acct_passwd=[REDACTED] order_acct_pw=[REDACTED] dart_crtfc_key=[REDACTED]',
+    },
+    {
+      name: '빈 민감 키 뒤 접미 민감 키 분리 마스킹 (appsecret= acct_password=... / appsecret= acct_password: ...)',
+      raw: 'appsecret= acct_password=SYNTH_SEP_PW1 | appkey= custom_api_key: SYNTH_SEP_KEY2 status=200',
+      forbidden: ['SYNTH_SEP_PW1', 'SYNTH_SEP_KEY2'],
+      expected: 'appsecret= acct_password=[REDACTED] | appkey= custom_api_key=[REDACTED] status=200',
+    },
+  ];
+
+  for (const tc of crossDepthCases) {
+    for (const depth of [0, 1, 2, 3] as const) {
+      const wrapped = wrapAtDepth(tc.raw, depth);
+      const p1 = redactSensitive(wrapped, [], {});
+      const p2 = redactSensitive(p1, [], {});
+      const p3 = redactSensitive(p2, [], {});
+      for (const leak of tc.forbidden) {
+        assert.equal(
+          p1.includes(leak),
+          false,
+          `[#417 ${tc.name} d=${depth}] 민감값 누출 금지(${leak}): ${p1}`,
+        );
+      }
+      assert.equal(p2, p1, `[#417 ${tc.name} d=${depth}] 2패스 멱등성 불일치`);
+      assert.equal(p3, p2, `[#417 ${tc.name} d=${depth}] 3패스 멱등성 불일치`);
+      assert.equal(
+        unwrapAtDepth(p1, depth),
+        tc.expected,
+        `[#417 ${tc.name} d=${depth}] 언래핑 결과 불일치`,
+      );
+    }
+  }
+
+  // 3) JSON / 이중 직렬화 JSON / 단일 따옴표 객체에서 접미 민감 키("acct_password", "userPassword", "order_acct_pw") 마스킹 및 비민감 키 보존
+  const jsonSuffixInput = JSON.stringify({
+    acct_password: 'SYNTH_JSON_ACCT_PW',
+    userPassword: 'SYNTH_JSON_USER_PW',
+    'acct-password': 'SYNTH_JSON_KEBAB_PW',
+    order_acct_pw: 908172,
+    nested: JSON.stringify({
+      kis_acct_password: 'SYNTH_D2_ACCT_PW',
+      dart_crtfc_key: 'SYNTH_D2_CRTFC',
+      broker_app_secret: 'SYNTH_D2_APPSEC',
+      requiresAuthorization: 'true',
+      acct_type: '01',
+      max_token: 4096,
+      primary_key: 'id_1',
+    }),
+    requiresAuthorization: 'false',
+    acct_status: 'ACTIVE',
+  });
+  const jsonSuffixOut = redactSensitive(jsonSuffixInput, [], {});
+  for (const leak of [
+    'SYNTH_JSON_ACCT_PW',
+    'SYNTH_JSON_USER_PW',
+    'SYNTH_JSON_KEBAB_PW',
+    '908172',
+    'SYNTH_D2_ACCT_PW',
+    'SYNTH_D2_CRTFC',
+    'SYNTH_D2_APPSEC',
+  ]) {
+    assert.equal(jsonSuffixOut.includes(leak), false, `JSON 접미 민감 키 누출 금지(${leak}): ${jsonSuffixOut}`);
+  }
+  const parsedOuter = JSON.parse(jsonSuffixOut) as Record<string, unknown>;
+  assert.equal(parsedOuter.acct_password, '[REDACTED]');
+  assert.equal(parsedOuter.userPassword, '[REDACTED]');
+  assert.equal(parsedOuter['acct-password'], '[REDACTED]');
+  assert.equal(parsedOuter.order_acct_pw, '[REDACTED]');
+  assert.equal(parsedOuter.requiresAuthorization, 'false');
+  assert.equal(parsedOuter.acct_status, 'ACTIVE');
+  const parsedInner = JSON.parse(String(parsedOuter.nested)) as Record<string, unknown>;
+  assert.equal(parsedInner.kis_acct_password, '[REDACTED]');
+  assert.equal(parsedInner.dart_crtfc_key, '[REDACTED]');
+  assert.equal(parsedInner.broker_app_secret, '[REDACTED]');
+  assert.equal(parsedInner.requiresAuthorization, 'true');
+  assert.equal(parsedInner.acct_type, '01');
+  assert.equal(parsedInner.max_token, 4096);
+  assert.equal(parsedInner.primary_key, 'id_1');
+
+  const singleQuoteSuffix = redactSensitive(
+    "{ 'acct_password': 'SYNTH_SQ_ACCT_PW', 'requires_authorization': 'yes' }",
+    [],
+    {},
+  );
+  assert.equal(singleQuoteSuffix.includes('SYNTH_SQ_ACCT_PW'), false);
+  assert.ok(singleQuoteSuffix.includes("'requires_authorization': 'yes'"));
+
+  // 비민감 평문 텍스트 무손상(오탐 0건) 및 R1-m1 d1/d2/d3 이스케이프 JSON 후속 키(\"next\":1) 구조 보존 확인
+  const d1EscapedNextKey = '{"msg":"password=SYNTH_INLINE_PW,\\"next\\":1"}';
+  const d1EscapedNextOut = redactSensitive(d1EscapedNextKey, [], {});
+  assert.equal(d1EscapedNextOut, '{"msg":"password=[REDACTED],\\"next\\":1"}');
+  assert.equal(
+    (JSON.parse(d1EscapedNextOut) as { msg: string }).msg,
+    'password=[REDACTED],"next":1',
+  );
+
+  const d2EscapedNextKey = JSON.stringify({
+    outer: '{"msg":"password=SYNTH_D2_PW,\\"next\\":1,\\"acct_password\\":\\"SYNTH_D2_APW\\""}',
+  });
+  const d2EscapedNextOut = redactSensitive(d2EscapedNextKey, [], {});
+  assert.equal(d2EscapedNextOut.includes('SYNTH_D2_PW'), false);
+  assert.equal(d2EscapedNextOut.includes('SYNTH_D2_APW'), false);
+  const d2ParsedInner = JSON.parse(
+    (JSON.parse(d2EscapedNextOut) as { outer: string }).outer,
+  ) as { msg: string };
+  assert.equal(
+    d2ParsedInner.msg,
+    'password=[REDACTED],"next":1,"acct_password":"[REDACTED]"',
+  );
+
+  const d1TrailingLiteralBackslashAfterComma = JSON.stringify({
+    msg: 'password=SYNTH_BS_PW,\\',
+    next: 1,
+  });
+  const d1TrailingBsOut = redactSensitive(d1TrailingLiteralBackslashAfterComma, [], {});
+  assert.equal(d1TrailingBsOut.includes('SYNTH_BS_PW'), false);
+  assert.deepEqual(JSON.parse(d1TrailingBsOut), { msg: 'password=[REDACTED]', next: 1 });
+
+  for (const safePlain of [
+    'requiresAuthorization=true requires_authorization=false max_token=512 primary_key=ord_1 sort_key=date',
+    'acct_type=01, acct_status=OK, crtfc_yn=Y, token_count=3, password_reset_required=false',
+    'path\\\\nacct_password_notice_without_kv',
+  ]) {
+    assert.equal(redactSensitive(safePlain, [], {}), safePlain, `비민감 평문 오탐 금지: ${safePlain}`);
+  }
+
+  // 4) 적대적 접미 식별자·내장 쉼표·공백 분절 등호 16→64→128KiB O(N) 선형 시간 검증 (정규식 백트래킹 0건)
+  const measureMedian5 = (fn: () => void): number => {
+    for (let i = 0; i < 3; i += 1) fn();
+    const samples: number[] = [];
+    for (let i = 0; i < 5; i += 1) {
+      const t0 = performance.now();
+      fn();
+      samples.push(performance.now() - t0);
+    }
+    samples.sort((a, b) => a - b);
+    return samples[2]!;
+  };
+
+  const MAX_LEN = 320 * 1024;
+  const linearBenches: Array<{
+    name: string;
+    build: (n: number) => string;
+    verify: (out: string) => void;
+  }> = [
+    {
+      name: '대량 접두 식별자 + acct_password= 접미 패턴 (선행 와일드카드 미사용 O(N))',
+      build: (n) =>
+        `${'a'.repeat(Math.floor(n / 2))} ${'token_'.repeat(Math.floor(n / 16))}acct_password=SYNTH_BENCH_ACCT_PW`,
+      verify: (out) => {
+        assert.equal(out.includes('SYNTH_BENCH_ACCT_PW'), false);
+        assert.ok(out.endsWith('acct_password=[REDACTED]'));
+      },
+    },
+    {
+      name: '비인용 값 내 대량 쉼표 연쇄 + 공백 분절 등호',
+      build: (n) =>
+        `password: ${'lhs= '.repeat(Math.floor(n / 20))}Abc=12,${'3xyz,p4ss,'.repeat(Math.floor(n / 20))}9SYNTH_BENCH_COMMA_TAIL ok=1`,
+      verify: (out) => {
+        assert.equal(out.includes('SYNTH_BENCH_COMMA_TAIL'), false);
+        assert.equal(out, 'password=[REDACTED] ok=1');
+      },
+    },
+    {
+      name: '쉼표 직후 대량 비민감 key=val 목록 보존 + 말미 접미 민감 키 마스킹',
+      build: (n) =>
+        `password=SYNTH_BENCH_HEAD,${'user=bob,'.repeat(Math.floor(n / 10))}acct_password=SYNTH_BENCH_TAIL`,
+      verify: (out) => {
+        assert.equal(out.includes('SYNTH_BENCH_HEAD'), false);
+        assert.equal(out.includes('SYNTH_BENCH_TAIL'), false);
+        assert.ok(out.startsWith('password=[REDACTED],user=bob,'));
+        assert.ok(out.endsWith(',acct_password=[REDACTED]'));
+      },
+    },
+  ];
+
+  for (const b of linearBenches) {
+    const s16 = b.build(16_384);
+    const s64 = b.build(65_536);
+    const s128 = b.build(131_072);
+    let out128 = '';
+    const m16 = measureMedian5(() => {
+      redactSensitive(s16, [], {}, MAX_LEN);
+    });
+    const m64 = measureMedian5(() => {
+      redactSensitive(s64, [], {}, MAX_LEN);
+    });
+    const m128 = measureMedian5(() => {
+      out128 = redactSensitive(s128, [], {}, MAX_LEN);
+    });
+    b.verify(out128);
+    assert.ok(
+      m128 < 500 && m128 < Math.max(50, m16 * 20) && m128 < Math.max(50, m64 * 5),
+      `[${b.name}] 16→64→128KiB O(N) 선형성 초과(16KiB=${m16.toFixed(2)}ms, 64KiB=${m64.toFixed(2)}ms, 128KiB=${m128.toFixed(2)}ms)`,
+    );
+  }
+});

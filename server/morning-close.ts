@@ -1,17 +1,17 @@
 import type { BrokerOrder, PaperOrder } from '../shared/model.ts';
 import { randomUUID } from 'node:crypto';
 import type { KisClient } from './kis.ts';
-import { hasConfirmedKrxSession, isKrxTradingDay } from '../shared/krx-calendar.ts';
+import { resolveConfirmedKrxHours } from '../shared/krx-calendar.ts';
 import { isKstWeekend, krxHours, type ExchangeNotice } from '../shared/trading-policy.ts';
 import type { MorningCloseWarning, MorningReport } from '../shared/morning.ts';
 import { seoulDay } from './morning.ts';
 
 /**
- * 장후 성과 계측(`POST /api/morning/close`)에 사용할 당일 공식 마감 시각(`HH:MM`)을 결정한다.
+ * 장후 성과 계측(`POST /api/morning/close`) 및 마감 경고(`GET /api/morning`)에 사용할 당일 공식 마감 시각(`HH:MM`)을 결정한다.
  * - 수동 실시간 세션 마감 시각(`realtimeClose`)이 있으면 최우선 사용한다.
- * - 상시 운영 서비스처럼 수동 실시간 세션이 없을 때(`realtimeClose === null`)는
- *   해당 일자가 검증된 KRX 거래일(`isKrxTradingDay`)이고 필수 특별 개장일 공지까지 확정된 경우(`hasConfirmedKrxSession`)에 한해
- *   `krxHours(day, notice).close` 공식 마감 시각으로 안전하게 폴백한다(주말·평일 휴장일·미확정 특수일·미검증 연도는 `null` 반환).
+ * - 상시 운영 서비스나 세션 유실로 수동 실시간 세션이 없을 때(`realtimeClose === null`)는
+ *   단일 원천 `resolveConfirmedKrxHours(day, notice)`를 통해 확정된 KRX 거래일 공식 마감 시각으로 안전하게 폴백한다
+ *   (주말·평일 휴장일·공지 미확정 특수일·미검증 연도는 `null` 반환).
  */
 export function resolveMorningCloseTime(
   day: string,
@@ -19,8 +19,7 @@ export function resolveMorningCloseTime(
   notice?: ExchangeNotice,
 ): string | null {
   if (realtimeClose) return realtimeClose;
-  if (!isKrxTradingDay(day) || !hasConfirmedKrxSession(day, notice)) return null;
-  return krxHours(day, notice).close;
+  return resolveConfirmedKrxHours(day, notice)?.close ?? null;
 }
 
 export function morningCloseWarning(

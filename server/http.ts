@@ -882,13 +882,14 @@ export function makeServer(
         const day = z.iso.date().parse(new URL(req.url!, 'http://127.0.0.1').searchParams.get('day') ?? seoulDay(now));
         const report = store.morning(account(), day);
         const close = report && store.morningClose(report.id);
+        const verifiedClose = resolveMorningCloseTime(day, realtime.morningCloseTime(day), market.noticeFor(day));
         json(res, 200, {
           run: realtime.morningRun(),
           pendingCarry: store.pendingCarry(account()),
           carry: store.carry(account(), seoulDay(now)).map((p) => ({ code: p.code, remaining: p.remaining })),
           days: store.morningDays(account()),
           close,
-          closeWarning: morningCloseWarning(report, close, now, realtime.morningCloseTime(day), !!(approval || contract), kis.configured()),
+          closeWarning: morningCloseWarning(report, close, now, verifiedClose, !!(approval || contract), kis.configured()),
           scan: scan.state,
           approval: report ? evaluateMorningApproval(report, day, now) : { allowed: false, reasons: [] },
           report: report && { ...report, watch: [] },

@@ -2,14 +2,14 @@ import type { Instrument, State } from './model.ts';
 
 const series = (base: number, phase: number) => Array.from({ length: 120 }, (_, i) => Math.round((base * (0.93 + i * 0.00055 + Math.sin(i / 6 + phase) * 0.025 + Math.sin(i * 1.7) * 0.004)) / 10) * 10);
 export const instrumentSeeds: Instrument[] = [
-  ['005930', '삼성전자', 'KOSPI', '반도체', 72800, 1.82, 12420800],
-  ['000660', 'SK하이닉스', 'KOSPI', '반도체', 192500, 2.67, 3850100],
-  ['035420', 'NAVER', 'KOSPI', '인터넷', 187200, -0.85, 980200],
-  ['005380', '현대차', 'KOSPI', '자동차', 242000, 0.62, 1288000],
+  ['005930', '삼성전자', 'KOSPI', '전기·전자', 72800, 1.82, 12420800],
+  ['000660', 'SK하이닉스', 'KOSPI', '전기·전자', 192500, 2.67, 3850100],
+  ['035420', 'NAVER', 'KOSPI', 'IT 서비스', 187200, -0.85, 980200],
+  ['005380', '현대차', 'KOSPI', '운송장비·부품', 242000, 0.62, 1288000],
   ['069500', 'KODEX 200', 'ETF', '지수', 36200, 0.94, 5208100],
   ['229200', 'KODEX 코스닥150', 'ETF', '지수', 12650, -1.17, 3802000],
-  ['035720', '카카오', 'KOSPI', '인터넷', 41600, -1.42, 2108300],
-  ['247540', '에코프로비엠', 'KOSDAQ', '이차전지', 164300, 1.23, 720500],
+  ['035720', '카카오', 'KOSPI', 'IT 서비스', 41600, -1.42, 2108300],
+  ['247540', '에코프로비엠', 'KOSDAQ', '전기·전자', 164300, 1.23, 720500],
 ].map((row, index) => ({ code: row[0] as string, name: row[1] as string, market: row[2] as Instrument['market'], sector: row[3] as string, price: row[4] as number, change: row[5] as number, volume: row[6] as number, history: series(row[4] as number, index) }));
 
 export function initialState(): State {

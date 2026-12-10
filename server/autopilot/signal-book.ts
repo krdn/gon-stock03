@@ -740,6 +740,100 @@ export function summarizeUntrustedEtfBasket(weights: ReadonlyMap<string, number>
 }
 
 /**
+ * 단일 정방향 선형 문자 스캔(`O(n)`)으로 `<...>` 태그 및 미종결 꼬리 `<...` 구간을 공백으로 치환한다(`#417`).
+ * 정규식 역추적이나 중첩 `<` 잔존 없이 모든 `<` 시작 블록을 결정론적으로 제거한다.
+ */
+function stripAngleBracketBlocksLinear(input: string): string {
+  if (!input.includes('<')) return input;
+  const out: string[] = [];
+  let inAngle = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (!inAngle) {
+      if (ch === '<') {
+        out.push(' ');
+        inAngle = true;
+      } else {
+        out.push(ch);
+      }
+    } else if (ch === '>') {
+      inAngle = false;
+    }
+  }
+  return out.join('');
+}
+
+const IPV4_DOT_TOKEN_PATTERN =
+  /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+const INTERNAL_DOMAIN_TLD_SET: ReadonlySet<string> = new Set([
+  'local',
+  'internal',
+  'corp',
+  'lan',
+  'intranet',
+  'private',
+  'arpa',
+  'svc',
+  'localhost',
+]);
+
+/**
+ * 점(`.`)으로 분절된 복합 토큰(`seg1.seg2...`, 개별 세그먼트가 24자 미만인 경우 포함)이
+ * 마스킹 대상 민감 토큰(IPv4·내부 도메인·JWT/JWS·세션키·`hex.hex`·서명 토큰·프리픽스 키 등)인지 판정한다(`#417`, `PR #418 m4`).
+ * 일반 상태·수치·버전(`HTTP 500`, `0.995`, `99.5%`, `v1.2.3`) 및 짧은 일반 속성 경로(`res.body.getReader`, `output2.0.ratio`)는 보존한다.
+ */
+function shouldRedactDotSegmentedToken(token: string): boolean {
+  const segments = token.split('.');
+  if (segments.length < 2) return false;
+  if (segments.length === 4 && IPV4_DOT_TOKEN_PATTERN.test(token)) {
+    return true;
+  }
+  if (/^v?\d+(?:\.\d+)+$/i.test(token)) return false;
+  const lastSegLower = segments.at(-1)!.toLowerCase();
+  if (
+    INTERNAL_DOMAIN_TLD_SET.has(lastSegLower) &&
+    segments.every((s) => s.length >= 1 && /^[A-Za-z0-9_-]+$/.test(s)) &&
+    /[A-Za-z]/.test(segments[0]!)
+  ) {
+    return true;
+  }
+  if (/^eyJ[A-Za-z0-9+/=_-]{3,}/.test(segments[0]!) || /[+/=]/.test(token)) {
+    return true;
+  }
+  if (token.length >= 24) {
+    return true;
+  }
+  if (
+    /(?:^|[._-])(?:sk|pk|rk|ak|tok|key|sec)[_-]/i.test(token) ||
+    /(?:^|[._-])(?:j?session(?:id)?|phpsessid|aspsessionid|connect[_-]?sid|sid|csrf|xsrf|auth|token|secret|passwd|pwd)(?:$|[._-])/i.test(
+      token,
+    )
+  ) {
+    return true;
+  }
+  if (
+    segments.every((s) => /^[0-9a-f]{4,}$/i.test(s)) &&
+    /[a-f]/i.test(token) &&
+    /\d/.test(token)
+  ) {
+    return true;
+  }
+  if (token.length >= 14) {
+    const alnumMixedSegs = segments.filter(
+      (s) => s.length >= 4 && /[A-Za-z]/.test(s) && /\d/.test(s),
+    );
+    const hasMixedCaseAndDigit = /[a-z]/.test(token) && /[A-Z]/.test(token) && /\d/.test(token);
+    const hasHexHashSeg = segments.some(
+      (s) => s.length >= 6 && /^[0-9a-f]+$/i.test(s) && /[a-f]/i.test(s) && /\d/.test(s),
+    );
+    if (alnumMixedSegs.length >= 2 && (hasMixedCaseAndDigit || hasHexHashSeg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * `kis.etfWeights(code)` 호출 예외를 민감 자격증명·URL·원시 응답 본문 노출 없이
  * 안전한 정규화 사유 코드 및 요약 문구로 변환한다(#401-2).
  */
@@ -807,24 +901,29 @@ export function summarizeEtfWeightsFailure(error: unknown): string {
     return 'request_failed(구성비 조회 예외)';
   }
 
-  // R2-Major2: 선절단이나 마스킹 마커 삽입 전에 닫힌·미종결 꼬리 JSON 객체/배열/태그/URL을 먼저 제거해
+  // R2-Major2 + #417: 선절단이나 마스킹 마커 삽입 전에 닫힌·미종결 꼬리 JSON 객체/배열/태그(단방향 선형 스캔)/URL을 먼저 제거해
   // 거대·불완전 원시 응답 조각 노출을 원천 차단하고, 최종 80자 절단은 redactSensitive에 위임해 [REDACTED] 경계를 보존한다.
   const boundedRaw = trimmedMsg.length > 16_384 ? trimmedMsg.slice(0, 16_384) : trimmedMsg;
-  const structureStripped = boundedRaw
-    .replace(/https?:\/\/\S+/gi, '[URL]')
-    .replace(/\{[\s\S]*$/g, '[RAW_BODY_OMITTED]')
-    .replace(
-      /\[\s*(?:\]|(?:\{|"|'|-?\d|true\b|false\b|null\b|\[)[\s\S]*$)/g,
-      '[RAW_BODY_OMITTED]',
-    )
-    .replace(
-      /"[^"\r\n]{1,64}"\s*:\s*(?:"[^"]*"|-?\d+(?:\.\d+)?|true\b|false\b|null\b)/g,
-      '[RAW_BODY_OMITTED]',
-    )
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/<[^>]*$/g, ' ');
+  const structureStripped = stripAngleBracketBlocksLinear(
+    boundedRaw
+      .replace(/https?:\/\/\S+/gi, '[URL]')
+      .replace(/\{[\s\S]*$/g, '[RAW_BODY_OMITTED]')
+      .replace(
+        /\[\s*(?:\]|(?:\{|"|'|-?\d|true\b|false\b|null\b|\[)[\s\S]*$)/g,
+        '[RAW_BODY_OMITTED]',
+      )
+      .replace(
+        /"[^"\r\n]{1,64}"\s*:\s*(?:"[^"]*"|-?\d+(?:\.\d+)?|true\b|false\b|null\b)/g,
+        '[RAW_BODY_OMITTED]',
+      ),
+  );
   const preRedacted = redactSensitive(structureStripped, [], process.env, MAX_REDACT_INPUT_LENGTH);
   const tokenStripped = preRedacted
+    .replace(/(?:[A-Za-z0-9+/=_-]+\.)*\[REDACTED\](?:\.[A-Za-z0-9+/=_-]+)*/g, '[REDACTED]')
+    .replace(
+      /(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]+(?:\.[A-Za-z0-9+/=_-]+)+(?![A-Za-z0-9+/=_-])/g,
+      (match) => (shouldRedactDotSegmentedToken(match) ? '[REDACTED]' : match),
+    )
     .replace(
       /(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{24,}(?![A-Za-z0-9+/=_-])/g,
       '[REDACTED]',

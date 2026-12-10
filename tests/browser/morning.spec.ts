@@ -1,4 +1,5 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
+import { snapshot } from '../snapshot';
 test('KIS 포트폴리오에서 계획 요약과 상세 근거를 따로 확인한다', async ({ page }) => {
   const report = {
     id: 'fixture',
@@ -317,16 +318,96 @@ function closeWarningFixture(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/**
+ * 10초 장전 폴링 테스트용 결정적 시계·`/api/state` 하네스를 구성한다.
+ * - 가짜 시계를 고정 시각에서 일시정지해 실측 시간 경과에 따른 타이머 드리프트를 차단한다.
+ * - 10.5초를 한 번에 건너뛰면 `LOCAL_STALE_MS(10초)` 만료로 `available`이 `false→true`로 플랩하며
+ *   진행 중 `/api/morning` 요청이 취소되거나 중복 재조회되므로, 3초 `/api/state` 하트비트를 유지하며
+ *   5초 + 5.5초 2단계로 전진시키고 응답 시퀀스 헤더로 기준 시점 이후 응답만 대기한다.
+ */
+async function setupDeterministicMorningClock(page: Page, baseEpoch = Date.UTC(2026, 10, 23, 0, 0, 0)) {
+  await page.clock.install({ time: baseEpoch - 1_000 });
+  await page.clock.pauseAt(baseEpoch);
+
+  let stateNowMs = baseEpoch;
+  let stateSeq = 0;
+  const baseState = snapshot();
+  baseState.startedAt = new Date(baseEpoch - 60_000).toISOString();
+
+  const localStatusGroup = page.getByRole('group', { name: '로컬 상태', exact: true });
+
+  await page.route('**/api/state', (route) => {
+    stateSeq += 1;
+    stateNowMs += 1;
+    const iso = new Date(stateNowMs).toISOString();
+    return route.fulfill({
+      headers: { 'x-state-seq': String(stateSeq), 'x-state-observed-at': iso },
+      json: {
+        ...baseState,
+        status: {
+          ...baseState.status,
+          observedAt: iso,
+          lastSuccessAt: iso,
+        },
+      },
+    });
+  });
+
+  async function advanceTenSecondMorningPoll(readsBefore: number) {
+    // 1단계(+5초): LOCAL_STALE_MS(10초) 도달 전에 /api/state 3초 폴링을 완료·반영해 로컬 상태 만료를 방지한다.
+    const stateSeqBeforeStep1 = stateSeq;
+    const stateRefresh1 = page.waitForResponse(
+      (res) =>
+        res.url().includes('/api/state') &&
+        res.request().method() === 'GET' &&
+        res.ok() &&
+        Number(res.headers()['x-state-seq'] ?? 0) > stateSeqBeforeStep1,
+    );
+    stateNowMs += 5_000;
+    await page.clock.fastForward(5_000);
+    const stateRes1 = await stateRefresh1;
+    const observedAt1 = stateRes1.headers()['x-state-observed-at'];
+    await expect(localStatusGroup.locator(`time[datetime="${observedAt1}"]`).first()).toBeVisible();
+
+    // 2단계(+5.5초, 누적 +10.5초): 기준 시점 이후 라우팅된 새 /api/morning 응답과 /api/state 반영을 함께 확인한다.
+    const stateSeqBeforeStep2 = stateSeq;
+    const stateRefresh2 = page.waitForResponse(
+      (res) =>
+        res.url().includes('/api/state') &&
+        res.request().method() === 'GET' &&
+        res.ok() &&
+        Number(res.headers()['x-state-seq'] ?? 0) > stateSeqBeforeStep2,
+    );
+    const morningPoll = page.waitForResponse(
+      (res) =>
+        res.url().includes('/api/morning') &&
+        res.request().method() === 'GET' &&
+        res.ok() &&
+        Number(res.headers()['x-morning-read-seq'] ?? 0) > readsBefore,
+    );
+    stateNowMs += 5_500;
+    await page.clock.fastForward(5_500);
+    const [stateRes2] = await Promise.all([stateRefresh2, morningPoll]);
+    const observedAt2 = stateRes2.headers()['x-state-observed-at'];
+    await expect(localStatusGroup.locator(`time[datetime="${observedAt2}"]`).first()).toBeVisible();
+  }
+
+  return { advanceTenSecondMorningPoll };
+}
+
 test('주말 400 차단 시 오류 원문을 10초 폴링 후에도 유지하고 새 보고서 수신 시 자동 해제한다', async ({
   page,
 }) => {
-  await page.clock.install();
+  const { advanceTenSecondMorningPoll } = await setupDeterministicMorningClock(page);
   const weekendMessage = '주말에는 장전 보고서를 생성하지 않습니다. 평일 공휴일은 현재 차단 대상이 아닙니다.';
   let morningReads = 0;
   let currentReport: ReturnType<typeof closeWarningFixture> | null = null;
   await page.route('**/api/morning', (route) => {
-    morningReads++;
-    return route.fulfill({ json: { report: currentReport, signals: [], closeWarning: null } });
+    const seq = ++morningReads;
+    return route.fulfill({
+      headers: { 'x-morning-read-seq': String(seq) },
+      json: { report: currentReport, signals: [], closeWarning: null },
+    });
   });
   await page.route('**/api/morning/generate', (route) =>
     route.fulfill({ status: 400, json: { error: weekendMessage } }),
@@ -344,24 +425,16 @@ test('주말 400 차단 시 오류 원문을 10초 폴링 후에도 유지하고
 
   // 1) 빈 상태(!r)에서 10초 폴링이 성공해도 주말 400 actionError는 유지된다.
   const readsBeforeEmptyPoll = morningReads;
-  const emptyPoll = page.waitForResponse(
-    (res) => res.url().includes('/api/morning') && res.request().method() === 'GET' && res.ok(),
-  );
-  await page.clock.fastForward(10500);
-  await emptyPoll;
-  expect(morningReads).toBeGreaterThan(readsBeforeEmptyPoll);
+  await advanceTenSecondMorningPoll(readsBeforeEmptyPoll);
+  expect(morningReads).toBe(readsBeforeEmptyPoll + 1);
   await expect(panel.getByRole('alert')).toContainText(weekendMessage);
   await expect(panel).not.toContainText('보고서 상태 미확인');
 
   // 2) 화면을 열어 둔 채 새 보고서(r)가 정상 수신되면 이전 actionError가 자동 해제된다.
   currentReport = closeWarningFixture({ id: 'fixture-next-weekday', day: '2026-11-23', approvedAt: null });
   const readsBeforeReportPoll = morningReads;
-  const reportPoll = page.waitForResponse(
-    (res) => res.url().includes('/api/morning') && res.request().method() === 'GET' && res.ok(),
-  );
-  await page.clock.fastForward(10500);
-  await reportPoll;
-  expect(morningReads).toBeGreaterThan(readsBeforeReportPoll);
+  await advanceTenSecondMorningPoll(readsBeforeReportPoll);
+  expect(morningReads).toBe(readsBeforeReportPoll + 1);
   await expect(panel.getByRole('region', { name: '서버 규칙 판단' })).toBeVisible();
   await expect(panel.getByRole('alert')).toHaveCount(0);
 });
@@ -369,15 +442,16 @@ test('주말 400 차단 시 오류 원문을 10초 폴링 후에도 유지하고
 test('MISSING_VERIFIED_SESSION 경고 시 자동 마감 호출 없이 장후 결과 확인 버튼을 비활성화한다', async ({
   page,
 }) => {
-  await page.clock.install();
+  const { advanceTenSecondMorningPoll } = await setupDeterministicMorningClock(page);
   let closeCalls = 0;
   let morningReads = 0;
   page.on('request', (req) => {
     if (req.url().includes('/api/morning/close')) closeCalls++;
   });
   await page.route('**/api/morning', (route) => {
-    morningReads++;
+    const seq = ++morningReads;
     return route.fulfill({
+      headers: { 'x-morning-read-seq': String(seq) },
       json: {
         report: closeWarningFixture(),
         close: null,
@@ -411,12 +485,8 @@ test('MISSING_VERIFIED_SESSION 경고 시 자동 마감 호출 없이 장후 결
 
   // 10초 폴링이 실제로 경과·재실행된 뒤에도 자동 마감 API 호출이 0건인지 결정론적으로 단언한다.
   const readsBeforePoll = morningReads;
-  const pollResponse = page.waitForResponse(
-    (res) => res.url().includes('/api/morning') && res.request().method() === 'GET' && res.ok(),
-  );
-  await page.clock.fastForward(10500);
-  await pollResponse;
-  expect(morningReads).toBeGreaterThan(readsBeforePoll);
+  await advanceTenSecondMorningPoll(readsBeforePoll);
+  expect(morningReads).toBe(readsBeforePoll + 1);
   await expect(closeButton).toBeDisabled();
   expect(closeCalls).toBe(0);
 });
