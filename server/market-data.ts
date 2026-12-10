@@ -41,24 +41,26 @@ export class MarketDataClosedError extends Error {
 /**
  * 표준 업종코드(`bstp_medm_div_code` · `bstp_larg_div_code`)가 `'0000'`/미매핑인 비-ETF 종목에 한해
  * 보조 폴백으로 사용하는 유효 KRX 섹터지수 플래그(`KOSPI tail[26..39]`, `KOSDAQ tail[21..34]`).
- * 구 `krx_car_yn` 자리였던 슬롯 0(`KOSPI tail[25]`, `KOSDAQ tail[20]`)은 원천 마스터에서
- * 저PBR 150개사 플래그로 전용되어 비자동차 오분류를 일으키므로 제외한다.
+ * - 표준 업종코드 매핑 종목과 KRX 플래그 폴백 종목 사이의 섹터 노출 한도·필터 버킷 분리를 방지하기 위해
+ *   모든 유효 폴백 라벨을 `idxcode.mst` 공식 표준 업종명 체계로 일원화한다(`#417 M2`).
+ * - 구 `krx_car_yn` 자리였던 슬롯 0(`KOSPI tail[25]`, `KOSDAQ tail[20]`)은 원천 마스터에서
+ *   저PBR 150개사 플래그로 전용되어 비자동차 오분류를 일으키므로 제외한다.
  */
-const VALID_KRX_SECTOR_FLAGS = [
-  '반도체',
-  '바이오',
-  '은행',
+export const VALID_KRX_SECTOR_FLAGS = [
+  '전기·전자', // krx_semi_yn (반도체 → 전기·전자)
+  '제약', // krx_bio_yn (바이오 → 제약)
+  '금융', // krx_bank_yn (은행 → 금융)
   '',
-  '에너지·화학',
-  '철강',
+  '화학', // krx_enrg_chms_yn (에너지·화학 → 화학)
+  '금속', // krx_stel_yn (철강 → 금속)
   '',
-  '미디어·통신',
-  '건설',
+  '통신', // krx_medi_cmnc_yn (미디어·통신 → 통신)
+  '건설', // krx_cnst_yn
   '',
-  '증권',
-  '선박',
-  '보험',
-  '운송',
+  '증권', // krx_scrt_yn
+  '운송장비·부품', // krx_ship_yn (선박 → 운송장비·부품)
+  '보험', // krx_insu_yn
+  '운송·창고', // krx_trnp_yn (운송 → 운송·창고)
 ] as const;
 
 /**

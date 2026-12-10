@@ -356,7 +356,7 @@ export class PaperAutopilot {
   private wsConnectStartedAtMs = -Infinity;
   private liveWsEstablishedAtMs = -Infinity;
   private wsReconnectAttempts = 0;
-  private readonly activePostCloseSyncWatchers = new Set<string>();
+  private readonly activePostCloseSyncWatchers = new Map<string, symbol>();
   private supervisorFailureCount = 0;
   private nextSupervisorRetryAtMs = -Infinity;
   private supervisorTimer?: ReturnType<typeof setInterval>;
@@ -1159,6 +1159,7 @@ export class PaperAutopilot {
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
     this.liveWsEstablishedAtMs = -Infinity;
+    this.activePostCloseSyncWatchers.clear();
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
       this.haltReason = null;
@@ -3746,6 +3747,7 @@ export class PaperAutopilot {
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
     this.liveWsEstablishedAtMs = -Infinity;
+    this.activePostCloseSyncWatchers.clear();
     if (!this.dedicatedRun) {
       this.phase = 'disarmed';
     }
@@ -6017,8 +6019,15 @@ export class PaperAutopilot {
     }
   }
 
+  /** 현재 등록된 장후 동기화 완료 대기 워처 키 개수(`disarm`·`close` 정리 검증용 읽기 전용). */
+  get activePostCloseSyncWatcherCount(): number {
+    return this.activePostCloseSyncWatchers.size;
+  }
+
   /**
    * `autopilot_daily_close.syncStatus === 'running'` 잔류 레코드를 `MarketDataSync`/`market_sync_runs` 확정 상태와 대조해 갱신한다.
+   * - 투영·쓰기 시점에는 `paperAutopilotDailyCloseSchema`(`z.strictObject`)로 계약을 검증하며,
+   *   차기 릴리스 추가 필드가 섞인 저장소 행 롤백 읽기는 `Store`의 선언 키 투영(`#417 n3`)과 정합하게 동작한다.
    */
   private reconcileDailyCloseSyncIfRunning(
     account: string,
@@ -6125,11 +6134,18 @@ export class PaperAutopilot {
     if (typeof this.sync.waitForIdle !== 'function') return;
     const watcherKey = `${account}:${day}:${syncRunId ?? 'legacy'}`;
     if (this.activePostCloseSyncWatchers.has(watcherKey)) return;
-    this.activePostCloseSyncWatchers.add(watcherKey);
+    const watcherToken = Symbol(watcherKey);
+    this.activePostCloseSyncWatchers.set(watcherKey, watcherToken);
     void this.sync
       .waitForIdle()
       .then(() => {
-        if (this.closed || !this.store.isOpen) return;
+        if (
+          this.closed ||
+          !this.store.isOpen ||
+          this.activePostCloseSyncWatchers.get(watcherKey) !== watcherToken
+        ) {
+          return;
+        }
         const latest = this.store.autopilotDailyClose(account, day);
         if (latest && latest.syncStatus === 'running') {
           this.reconcileDailyCloseSyncIfRunning(account, day, latest);
@@ -6139,7 +6155,9 @@ export class PaperAutopilot {
         // 종료·잠금 경합 시 후속 snapshot/재진입/재기동 경로에서 자가 정합화된다.
       })
       .finally(() => {
-        this.activePostCloseSyncWatchers.delete(watcherKey);
+        if (this.activePostCloseSyncWatchers.get(watcherKey) === watcherToken) {
+          this.activePostCloseSyncWatchers.delete(watcherKey);
+        }
       });
   }
 
