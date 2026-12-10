@@ -231,7 +231,7 @@ test('parseMaster maps official idxcode standard sectors, removes slot-0 low-PBR
       tailPrefix: 'ST3000000000000 NN0NNN NNYNNNNNN0NNNNNNNN0000050000000100001NNN',
     }),
     Buffer.from('\n'),
-    // 5) 표준 코드 '0000' + 슬롯 0 'Y' + 잔여 유효 KRX 섹터 플래그(tail[26]='Y' 반도체) 폴백 정상 동작
+    // 5) 표준 코드 '0000' + 슬롯 0 'Y' + 잔여 유효 KRX 섹터 플래그(tail[26]='Y' → 표준 업종 '전기·전자') 폴백 정상 동작
     buildCp949MasterRecord({
       exchange: 'KOSPI',
       code: '900140',
@@ -292,7 +292,7 @@ test('parseMaster maps official idxcode standard sectors, removes slot-0 low-PBR
       tailPrefix: 'ST3000000000000NNN NYNNNNNN0NNNNNNNN0000100000000100001NNN00NNN',
     }),
     Buffer.from('\n'),
-    // KOSDAQ 표준 코드 '0000' + 슬롯 0 'Y' + 잔여 유효 KRX 섹터 플래그(tail[22]='Y' 바이오) 폴백
+    // KOSDAQ 표준 코드 '0000' + 슬롯 0 'Y' + 잔여 유효 KRX 섹터 플래그(tail[22]='Y' → 표준 업종 '제약') 폴백
     buildCp949MasterRecord({
       exchange: 'KOSDAQ',
       code: '950130',
@@ -320,11 +320,11 @@ test('parseMaster maps official idxcode standard sectors, removes slot-0 low-PBR
   assert.equal(kosdaqByCode.get('001810')?.name, '무림SP');
   assert.equal(kosdaqByCode.get('001810')?.sector, '종이·목재');
 
-  // 슬롯 0 단독 'Y' 종목의 '자동차' 오분류 차단 및 잔여 유효 KRX 섹터 폴백 확인
+  // 슬롯 0 단독 'Y' 종목의 '자동차' 오분류 차단 및 잔여 유효 KRX 섹터 폴백 표준 업종 라벨 일원화(#417 M2) 확인
   assert.equal(kospiByCode.get('004970')?.sector, undefined);
   assert.equal(kosdaqByCode.get('031310')?.sector, undefined);
-  assert.equal(kospiByCode.get('900140')?.sector, '반도체');
-  assert.equal(kosdaqByCode.get('950130')?.sector, '바이오');
+  assert.equal(kospiByCode.get('900140')?.sector, '전기·전자');
+  assert.equal(kosdaqByCode.get('950130')?.sector, '제약');
 
   // 누락 해소 확인
   assert.equal(kospiByCode.get('005380')?.name, '현대차');

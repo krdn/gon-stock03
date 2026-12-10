@@ -13,8 +13,10 @@ import { resolveMorningCloseTime } from '../server/morning-close.ts';
 import {
   collectIndicators,
   collectNews,
+  FEED_KST_OFFSET_CLOCK_SKEW_MS,
   FRED_RESPONSE_MAX_BYTES,
   parseNews,
+  STREAM_CANCEL_TIMEOUT_MS,
 } from '../server/morning-news.ts';
 import { Store } from '../server/store.ts';
 import { extractZipEntry, ZipExtractError } from '../server/zip-extract.ts';
@@ -865,6 +867,111 @@ test('[#401-4 통합] 상시 서비스 모드(realtime 세션 null, autopilot �
       assert.match(String(holidayClose.body.error), /당일 계획과 공식 거래시간을 확인하세요/);
       assert.equal(store.morningClose(holidayReportId), null);
     }
+  } finally {
+    await srv.close();
+    store.close();
+  }
+});
+
+test('[#417-B] reader.cancel() 무한 대기 타임아웃 방어, 미세 시계 오차 허용치, GET /api/morning closeWarning 세션 유실 정합화를 검증한다', async (t) => {
+  // 1) 스트림 크기 초과 시 reader.cancel()이 영구 미해결(hung)되어도 STREAM_CANCEL_TIMEOUT_MS 내에 안전 탈출
+  assert.equal(STREAM_CANCEL_TIMEOUT_MS, 500);
+  const nowMs = Date.parse('2026-12-08T08:50:00+09:00');
+  let cancelCalled = false;
+  const hungCancelTransport = (async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(FRED_RESPONSE_MAX_BYTES + 1024));
+      },
+      cancel() {
+        cancelCalled = true;
+        return new Promise<void>(() => {
+          // 의도적 무한 대기: cancelReaderWithTimeout이 없으면 영구 블로킹됨
+        });
+      },
+    });
+    return new Response(stream, { status: 200 });
+  }) as typeof fetch;
+
+  const t0 = Date.now();
+  const indicators = await collectIndicators(nowMs, hungCancelTransport);
+  const elapsedMs = Date.now() - t0;
+  assert.equal(cancelCalled, true);
+  assert.ok(elapsedMs < 3_000, `hung reader.cancel() 타임아웃 방어 실패(elapsed=${elapsedMs}ms)`);
+  assert.equal(indicators.every((ind) => ind.latest === null), true);
+
+  // 2) shouldApplyFeedWideKstOffset 미세 시계 오차(5분) 허용치 검증
+  assert.equal(FEED_KST_OFFSET_CLOCK_SKEW_MS, 5 * 60_000);
+  const samsungFeed = { publisher: '삼성전자 뉴스룸', url: SAMSUNG_FEED, fixUtcLabeledKst: true };
+  const cutoff = Date.parse('2026-12-08T08:55:00+09:00'); // 2026-12-07T23:55:00.000Z
+
+  // (2-a) 실제 UTC로 전환된 피드에서 발행 서버 시계가 +3분 앞서 있는 경우(23:58:00 +0000):
+  //       과거 0초 임계치에서는 피드 전체에 -9h가 오적용되었으나, 5분 허용치 내에서는 오보정 0건으로 유지됨
+  const slightlyAheadTrueUtcXml = rss(
+    [
+      rssItem('시계 +3분 드리프트 최신 UTC', 'https://news.samsung.com/kr/skew-3m', 'Mon, 07 Dec 2026 23:58:00 +0000'),
+      rssItem('1시간 전 정상 UTC 기사', 'https://news.samsung.com/kr/real-utc-prev', 'Mon, 07 Dec 2026 22:55:00 +0000'),
+    ].join(''),
+  );
+  const parsedTrueUtcSkew = parseNews(slightlyAheadTrueUtcXml, samsungFeed, cutoff, cutoff);
+  assert.equal(parsedTrueUtcSkew.length, 1);
+  assert.equal(parsedTrueUtcSkew[0]!.url, 'https://news.samsung.com/kr/real-utc-prev');
+  assert.equal(parsedTrueUtcSkew[0]!.publishedAt, '2026-12-07T22:55:00.000Z');
+  assert.equal(parsedTrueUtcSkew[0]!.rawPublishedAt, undefined);
+
+  // (2-b) KST-as-UTC 피드에서 최신 기사 1건만 있고 발행 서버 시계가 +2분 앞서 있는 경우(08:57:00 +0000):
+  //       rawPublished - 9h = cutoff + 2m <= cutoff + 5m 이므로 피드 단위 KST-as-UTC 감지가 누락되지 않고,
+  //       같은 피드의 전일 심야 기사(23:10 +0000)는 정상 -9h 보정되며 미래 기사(08:57) 자체는 cutoff 가드로 제외됨
+  const kstAsUtcWith2mSkewXml = rss(
+    [
+      rssItem('KST-as-UTC +2분 드리프트', 'https://news.samsung.com/kr/kst-skew-2m', 'Tue, 08 Dec 2026 08:57:00 +0000'),
+      rssItem('전일 심야 KST-as-UTC', 'https://news.samsung.com/kr/kst-prev-night', 'Mon, 07 Dec 2026 23:10:00 +0000'),
+    ].join(''),
+  );
+  const parsedKstSkew = parseNews(kstAsUtcWith2mSkewXml, samsungFeed, cutoff, cutoff);
+  assert.equal(parsedKstSkew.length, 1);
+  assert.equal(parsedKstSkew[0]!.url, 'https://news.samsung.com/kr/kst-prev-night');
+  assert.equal(parsedKstSkew[0]!.publishedAt, '2026-12-07T14:10:00.000Z');
+  assert.equal(parsedKstSkew[0]!.rawPublishedAt, '2026-12-07T23:10:00.000Z');
+
+  // 3) 승인된 장전 보고서가 존재하는 상태에서 서버 재기동 등으로 수동 realtime 세션이 유실(morningCloseTime === null)되었을 때
+  //    GET /api/morning의 closeWarning이 POST /api/morning/close와 동일하게 공식 KRX 마감 폴백을 반영하는지 검증
+  const tradingDay = '2026-12-08';
+  const at = (day: string, hhmmss: string) => Date.parse(`${day}T${hhmmss}+09:00`);
+  let clockMs = at(tradingDay, '15:29:00');
+  const store = new Store(':memory:');
+  const kis = new KisClient({ key: 'paper-k', secret: 'paper-s', account: '50123456', product: '01' });
+  const account = kis.accountFingerprint();
+  seedMasterAndBarsForDay(store, '005930', '20261207', new Date(at(tradingDay, '08:40:00')).toISOString());
+
+  // realtime config 미주입 = 세션 유실 상태
+  const srv = await startTestServer(store, kis, undefined, { now: () => clockMs });
+  try {
+    const { buildMorning } = await import('../server/morning.ts');
+    const { disconnectedConnection } = await import('../shared/status.ts');
+    const approvedReport = buildMorning(store, disconnectedConnection(false), at(tradingDay, '08:30:00'), [], []);
+    approvedReport.cash = 3_000_000;
+    approvedReport.equity = 10_000_000;
+    store.saveMorning(account, approvedReport);
+    store.approveMorning(account, tradingDay, approvedReport.id, approvedReport.createdAt);
+
+    // 마감 전(15:29 KST)에는 closeWarning === null
+    const beforeCloseRes = await fetch(`${srv.url}/api/morning?day=${tradingDay}`);
+    assert.equal(beforeCloseRes.status, 200);
+    assert.equal(((await beforeCloseRes.json()) as { closeWarning: unknown }).closeWarning, null);
+
+    // 마감 직후(15:30 KST): realtime 세션이 유실되었더라도 확정 KRX 거래일(15:30) 폴백으로 MISSING_CLOSE(canClose: true) 표시
+    clockMs = at(tradingDay, '15:30:00');
+    const afterCloseRes = await fetch(`${srv.url}/api/morning?day=${tradingDay}`);
+    assert.equal(afterCloseRes.status, 200);
+    const afterCloseJson = (await afterCloseRes.json()) as { closeWarning: Record<string, unknown> | null };
+    assert.deepEqual(afterCloseJson.closeWarning, {
+      missing: true,
+      reason: 'missing',
+      canClose: true,
+      reasonCode: 'MISSING_CLOSE',
+      reasons: ['장후 마감 기록이 없습니다.'],
+    });
   } finally {
     await srv.close();
     store.close();
