@@ -27,8 +27,17 @@ import {
   type StrategyRule,
 } from '../../shared/strategy-rules.ts';
 import { KisFailure, type KisClient } from '../kis.ts';
+import {
+  compareQualifiedDailyRuns,
+  isQualifiedRawDailyRun,
+  normalizeCanonicalBarDate,
+  sanitizeConfirmedBars,
+  shouldReplaceConfirmedSeries,
+} from '../confirmed-bars.ts';
 import { MAX_REDACT_INPUT_LENGTH, redactSensitive } from '../redact.ts';
 import { previousKrxTradingDay, type Store } from '../store.ts';
+
+export { normalizeCanonicalBarDate };
 
 /** 위험 공시 제목 즉시 거부(veto) 정규식. */
 const RISK_DISCLOSURE_PATTERN = /거래정지|상장폐지|감사의견거절|회생절차/;
@@ -115,92 +124,6 @@ const ETF_WEIGHT_SUM_MIN = 0.995;
 const ETF_WEIGHT_SUM_MAX = 1.005;
 
 /**
- * 봉 날짜 문자열(`YYYYMMDD` 또는 `YYYY-MM-DD`)을 엄격히 검증해 실존 달력 날짜의
- * 정규 8자리(`YYYYMMDD`)로 변환한다. 비정상·허구 날짜(예: `20260230`)는 `null`을 반환한다.
- */
-export function normalizeCanonicalBarDate(raw: string): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  let iso: string;
-  let compact: string;
-  if (/^\d{8}$/.test(trimmed)) {
-    compact = trimmed;
-    iso = `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}`;
-  } else if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    iso = trimmed;
-    compact = trimmed.replaceAll('-', '');
-  } else {
-    return null;
-  }
-  const parsed = new Date(`${iso}T00:00:00Z`);
-  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== iso) {
-    return null;
-  }
-  return compact;
-}
-
-/**
- * 확정 일봉 시계열의 날짜를 canonical `YYYYMMDD`로 정규화·검증하고,
- * 기준일(`beforeDayCompact`) 이후 미래 봉 배제, 동일 날짜 완전 중복 제거,
- * 동일 날짜 상이 OHLCV 충돌 시 Fail-Closed 전체 거부(`[]`) 후 시간순 정렬한다.
- */
-function sanitizeConfirmedBars(
-  bars: readonly StoredBar[],
-  beforeDayCompact?: string,
-): { ok: true; bars: StoredBar[] } | { ok: false; conflictDate: string } {
-  const cutoff = beforeDayCompact ? normalizeCanonicalBarDate(beforeDayCompact) : null;
-  const byDate = new Map<string, StoredBar>();
-  for (const bar of bars) {
-    const canonicalDate = normalizeCanonicalBarDate(bar.date);
-    if (!canonicalDate) continue;
-    if (cutoff !== null && canonicalDate >= cutoff) continue;
-    if (
-      !Number.isFinite(bar.open) ||
-      !Number.isFinite(bar.high) ||
-      !Number.isFinite(bar.low) ||
-      !Number.isFinite(bar.close) ||
-      !Number.isFinite(bar.volume) ||
-      bar.close <= 0 ||
-      bar.high < bar.low ||
-      bar.low <= 0 ||
-      bar.volume < 0
-    ) {
-      continue;
-    }
-    const existing = byDate.get(canonicalDate);
-    if (existing) {
-      const sameOhlcv =
-        existing.open === bar.open &&
-        existing.high === bar.high &&
-        existing.low === bar.low &&
-        existing.close === bar.close &&
-        existing.volume === bar.volume;
-      if (!sameOhlcv) {
-        return { ok: false, conflictDate: canonicalDate };
-      }
-      continue;
-    }
-    byDate.set(canonicalDate, bar.date === canonicalDate ? bar : { ...bar, date: canonicalDate });
-  }
-  const sorted = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
-  return { ok: true, bars: sorted };
-}
-
-function shouldReplacePriorBars(
-  existing: readonly StoredBar[] | undefined,
-  candidate: readonly StoredBar[],
-): boolean {
-  if (candidate.length === 0) return false;
-  if (!existing || existing.length === 0) return true;
-  const existingLastDate = existing.at(-1)!.date;
-  const candidateLastDate = candidate.at(-1)!.date;
-  if (candidateLastDate !== existingLastDate) {
-    return candidateLastDate > existingLastDate;
-  }
-  return candidate.length > existing.length;
-}
-
-/**
  * 종목별 직전 거래일 확정 일봉(`bar.date < dayCompact`)을 수집한다.
  * 장 시작(09:00) 이후 중도 가동 시에도 당일 미확정 봉을 배제하고 직전 거래일 확정 일봉만 결정론적으로 사용한다.
  * 두 저장원(`morningBars`, `dailyRun`) 입구에서 날짜를 `YYYYMMDD`로 정규화·검증하고 동일 날짜 OHLCV 충돌 시 거부한다.
@@ -214,30 +137,25 @@ export function loadConfirmedPriorBars(store: Store, dayCompact: string): Map<st
   const morningBars = store.morningRecentBars(addDays(canonicalDay, -380), canonicalDay, farFutureCutoff);
   for (const [code, bars] of morningBars) {
     if (!/^\d{6}$/.test(code)) continue;
-    const sanitized = sanitizeConfirmedBars(bars, canonicalDay);
+    const sanitized = sanitizeConfirmedBars(bars, { beforeDayCompact: canonicalDay });
     if (!sanitized.ok) continue;
-    if (shouldReplacePriorBars(result.get(code), sanitized.bars)) {
+    if (shouldReplaceConfirmedSeries(result.get(code), sanitized.bars)) {
       result.set(code, sanitized.bars);
     }
   }
 
   const runs = store
     .dailyRuns()
-    .filter(
-      (r) =>
-        /^\d{6}$/.test(r.code) &&
-        r.adjustment === 'raw' &&
-        r.quality.state === 'passed' &&
-        r.coverageComplete &&
-        r.status.complete,
-    )
-    .sort((a, b) => b.to.localeCompare(a.to) || b.startedAt.localeCompare(a.startedAt));
+    .filter((r) => /^\d{6}$/.test(r.code) && isQualifiedRawDailyRun(r))
+    .sort(compareQualifiedDailyRuns);
 
   for (const run of runs) {
     const existing = result.get(run.code);
-    const sanitized = sanitizeConfirmedBars(store.dailyBars(run.id), canonicalDay);
+    const sanitized = sanitizeConfirmedBars(store.dailyBars(run.id), {
+      beforeDayCompact: canonicalDay,
+    });
     if (!sanitized.ok) continue;
-    if (shouldReplacePriorBars(existing, sanitized.bars)) {
+    if (shouldReplaceConfirmedSeries(existing, sanitized.bars)) {
       result.set(run.code, sanitized.bars);
     }
   }

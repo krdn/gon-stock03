@@ -1,0 +1,408 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  ANALYST_CHART_SCHEMA_VERSION,
+  KRX_CHART_COLORS,
+  analystChartModelSchema,
+  buildPaperDailyAnalystChart,
+  buildPaperIntradayAnalystChart,
+  buildStrategyIndicatorSeries,
+  buildVolumeLineSeries,
+  computeBollingerSeries,
+  computeDisparitySeries,
+  computeDmiSeries,
+  computeDonchianSeries,
+  computeMacdSeries,
+  computeMovingAveragePoints,
+  computeRsiSeries,
+  computeTtmSqueezeSeries,
+  createBacktestTradesFixture,
+  createMultiAssetWeightRotationFixture,
+  createPortfolioBacktestRebalanceFixture,
+  createTextbookExemplarFixture,
+  createTextbookFakeoutFixture,
+  parseSignalBookReasons,
+  resolveCalloutLayout,
+  singleSymbolAnalystChartModelSchema,
+} from '../shared/analyst-chart/index.ts';
+import {
+  atr,
+  averageVolume,
+  bollinger,
+  dmi,
+  ema,
+  macd,
+  rollingHighest,
+  rollingLowest,
+  rsi,
+  sma,
+} from '../shared/indicators.ts';
+import { PORTFOLIO_CATALOG, targetWeights } from '../shared/portfolio-rules.ts';
+import { STRATEGY_CATALOG, evaluateClose } from '../shared/strategy-rules.ts';
+import type { PaperAutopilotCandidate, PaperAutopilotPositionState } from '../shared/paper-autopilot.ts';
+import type { StoredBar } from '../shared/market-data.ts';
+import { evaluateDecorrelatedFamilies } from '../server/autopilot/signal-book.ts';
+import { ChartErrorBoundary } from '../src/components/charts/ChartErrorBoundary.tsx';
+
+function makeDeterministicBars(count: number, startClose = 70_000): StoredBar[] {
+  const bars: StoredBar[] = [];
+  const baseDate = new Date('2026-01-05T00:00:00Z');
+  let curDate = baseDate;
+  let price = startClose;
+  while (bars.length < count) {
+    const day = curDate.getUTCDay();
+    if (day !== 0 && day !== 6) {
+      const idx = bars.length;
+      const wave = Math.sin(idx * 0.27) * 900 + Math.cos(idx * 0.11) * 500;
+      const trend = idx * 45;
+      const close = Math.max(10_000, Math.round(startClose + trend + wave));
+      const open = Math.max(10_000, Math.round((price + close) / 2));
+      const high = Math.max(open, close) + 450 + (idx % 5) * 80;
+      const low = Math.max(1_000, Math.min(open, close) - 400 - (idx % 3) * 70);
+      const volume = 900_000 + ((idx * 137_000) % 1_800_000) + (idx === count - 1 ? 2_500_000 : 0);
+      const ymd = curDate.toISOString().slice(0, 10).replaceAll('-', '');
+      bars.push({
+        code: '005930',
+        adjustment: 'raw',
+        source: 'kis-rest',
+        collectedAt: '2026-12-01T09:00:00.000Z',
+        date: ymd,
+        open,
+        high,
+        low,
+        close,
+        volume,
+      });
+      price = close;
+    }
+    curDate = new Date(curDate.getTime() + 86_400_000);
+  }
+  return bars;
+}
+
+test('shared/analyst-chart는 React·DOM·lightweight-charts에 일절 의존하지 않는 순수 계층이다', () => {
+  const chartDir = path.resolve(import.meta.dirname, '../shared/analyst-chart');
+  const files = fs.readdirSync(chartDir).filter(f => f.endsWith('.ts'));
+  assert.ok(files.length >= 6);
+  for (const file of files) {
+    const src = fs.readFileSync(path.join(chartDir, file), 'utf8');
+    assert.equal(
+      /\bfrom\s+['"](react|react-dom|lightweight-charts)['"]/.test(src),
+      false,
+      `${file}에 금지된 UI/차트 라이브러리 의존성이 포함되면 안 됨`,
+    );
+    assert.equal(
+      /\b(window|document|HTMLElement)\b/.test(src),
+      false,
+      `${file}에 DOM 전역 객체 참조가 포함되면 안 됨`,
+    );
+  }
+});
+
+test('Phase 2(교과서·다종목 비중) 및 Phase 3(백테스트 타점·리밸런싱) 픽스처가 계약 v1 스키마와 JSON 직렬화 왕복을 통과한다', () => {
+  const fixtures = [
+    createTextbookExemplarFixture(),
+    createTextbookFakeoutFixture(),
+    createMultiAssetWeightRotationFixture(),
+    createBacktestTradesFixture(),
+    createPortfolioBacktestRebalanceFixture(),
+  ];
+
+  for (const fx of fixtures) {
+    assert.equal(fx.schemaVersion, ANALYST_CHART_SCHEMA_VERSION);
+    const json = JSON.stringify(fx);
+    const roundTrip = analystChartModelSchema.parse(JSON.parse(json));
+    assert.deepEqual(roundTrip, fx);
+  }
+
+  // 다종목 픽스처가 shared/portfolio-rules.ts targetWeights() 출력과 정확히 일치하는지 검증
+  const multi = createMultiAssetWeightRotationFixture();
+  assert.equal(multi.kind, 'multi_asset_allocation');
+  if (multi.kind === 'multi_asset_allocation') {
+    assert.equal(multi.weightSteps.length, 3);
+    const bondStep = multi.weightSteps[1]!;
+    const bondWeight = bondStep.weights.find(w => w.code === '148070')?.weight ?? 0;
+    assert.equal(bondWeight, 1);
+
+    const rule = {
+      kind: 'dual_momentum' as const,
+      assets: ['069500', '143860'],
+      safeAsset: '148070',
+      ...PORTFOLIO_CATALOG.dual_momentum.presets.aggressive,
+    };
+    const legs = multi.multiLegSeries.map(leg => ({
+      code: leg.code,
+      bars: leg.normalizedValues.map(p => ({ high: p.value + 1, low: p.value - 1, close: p.value })),
+    }));
+    const direct = targetWeights(legs, 21, rule);
+    assert.equal(direct.weights['148070'], bondWeight);
+  }
+});
+
+test('골든 패리티(<= 1e-6): 차트 지표 시계열·SignalBook 사유 파서 출력이 shared/indicators.ts·evaluateClose·SignalBook과 일치한다', () => {
+  const bars = makeDeterministicBars(220);
+  const closes = bars.map(b => b.close);
+  const prior = bars.slice(0, -1);
+
+  // 1) SMA / EMA / Bollinger / RSI / MACD / DMI / Donchian / TTM / Disparity / Volume 마지막 봉 패리티 <= 1e-6
+  const sma20 = computeMovingAveragePoints(bars, 20, 'sma').at(-1)!.value;
+  assert.ok(Math.abs(sma20 - sma(closes, 20)) <= 1e-6);
+
+  const ema12 = computeMovingAveragePoints(bars, 12, 'ema').at(-1)!.value;
+  assert.ok(Math.abs(ema12 - ema(closes, 12)) <= 1e-6);
+
+  const bb = computeBollingerSeries(bars, 20, 2);
+  const refBb = bollinger(closes, 20, 2);
+  assert.ok(Math.abs(bb.mid.at(-1)!.value - refBb.mid) <= 1e-6);
+  assert.ok(Math.abs(bb.upper.at(-1)!.value - refBb.upper) <= 1e-6);
+  assert.ok(Math.abs(bb.lower.at(-1)!.value - refBb.lower) <= 1e-6);
+
+  const donchian = computeDonchianSeries(bars, 20, 10);
+  const refHigh20 = rollingHighest(prior.slice(-20).map(b => b.high), 20);
+  const refLow10 = rollingLowest(prior.slice(-10).map(b => b.low), 10);
+  assert.ok(Math.abs(donchian.upper.at(-1)!.value - refHigh20) <= 1e-6);
+  assert.ok(Math.abs(donchian.lower.at(-1)!.value - refLow10) <= 1e-6);
+
+  const rsi14 = computeRsiSeries(bars, 14).at(-1)!.value;
+  assert.ok(Math.abs(rsi14 - rsi(closes, 14)) <= 1e-6);
+
+  const m = computeMacdSeries(bars, 12, 26, 9);
+  const refMacd = macd(closes, 12, 26, 9);
+  assert.ok(Math.abs(m.macdLine.at(-1)!.value - refMacd.value) <= 1e-6);
+  assert.ok(Math.abs(m.histogram.at(-1)!.value - refMacd.hist) <= 1e-6);
+
+  const d = computeDmiSeries(bars, 14);
+  const refDmi = dmi(bars, 14);
+  assert.ok(Math.abs(d.plusDI.at(-1)!.value - refDmi.plusDI) <= 1e-6);
+  assert.ok(Math.abs(d.minusDI.at(-1)!.value - refDmi.minusDI) <= 1e-6);
+  assert.ok(Math.abs(d.adx.at(-1)!.value - refDmi.adx) <= 1e-6);
+
+  const ttm = computeTtmSqueezeSeries(bars, 20, 2, 1.5);
+  const refAtr20 = atr(bars, 20);
+  const refEma20 = ema(closes, 20);
+  assert.ok(Math.abs(ttm.kcUpper.at(-1)!.value - (refEma20 + 1.5 * refAtr20)) <= 1e-6);
+
+  const disp = computeDisparitySeries(bars, 20).at(-1)!.value;
+  assert.ok(Math.abs(disp - (100 * bars.at(-1)!.close) / sma(closes, 20)) <= 1e-6);
+
+  const vol = buildVolumeLineSeries(bars, true);
+  const avgVolSeries = vol.find(s => s.id === 'volume-avg20')!;
+  const refAvgVol20 = averageVolume(prior.slice(-20).map(b => b.volume), 20);
+  assert.ok(Math.abs(avgVolSeries.points.at(-1)!.value - refAvgVol20) <= 1e-6);
+
+  // 2) SignalBook 11종 사유 태그 파싱 및 evaluateDecorrelatedFamilies 패리티 검증
+  const sbEval = evaluateDecorrelatedFamilies(bars);
+  assert.ok(Math.abs(sbEval.prev20High - Math.max(refHigh20, bars.at(-1)!.close)) <= 1e-6);
+  assert.ok(Math.abs(sbEval.relativeVolume - bars.at(-1)!.volume / refAvgVol20) <= 1e-6);
+
+  const allRuleReasons = [
+    '[돌파:donchian_breakout] 직전 채널 상단 돌파와 거래량 증가',
+    '[수축:bollinger_squeeze] 볼린저 스퀴즈 수축 후 상단 돌파와 거래량 증가',
+    '[추세:ma_crossover] 단기선이 장기선을 상향 돌파하고 진입 조건 충족',
+    '[추세:macd_momentum] MACD 히스토그램 상향 돌파',
+    '[추세:adx_dmi_trend] +DI 우위 및 ADX 추세 강도 충족',
+    '[수축:ttm_squeeze] 켈트너-볼린저 스퀴즈 해제 및 양의 모멘텀 발산',
+    '[회귀:rsi2_pullback] 장기 상승 추세에서 단기 과매도',
+    '[회귀:bollinger_percent_b] 볼린저 하단 과매도 반등 및 RSI 기준 충족',
+    '[회귀:disparity_reversion] 과대 이격 괴리 후 하단 반등 마감',
+    '[돌파:morning_20d] 20일 신고가 및 평균 거래량 상회',
+    '[돌파:low_volume_pullback] 상승 추세 중 거래량 고갈 눌림목 후 고가 돌파 반전',
+  ];
+  const parsed = parseSignalBookReasons(allRuleReasons);
+  assert.equal(parsed.length, 11);
+  assert.deepEqual(
+    parsed.map(p => p.strategyKey),
+    [
+      'donchian_breakout',
+      'bollinger_squeeze',
+      'ma_crossover',
+      'macd_momentum',
+      'adx_dmi_trend',
+      'ttm_squeeze',
+      'rsi2_pullback',
+      'bollinger_percent_b',
+      'disparity_reversion',
+      'morning_20d',
+      'low_volume_pullback',
+    ],
+  );
+
+  // 각 개별 사유가 전략 지표선 및 evaluateClose와 일치하는지 확인
+  const donchianEval = evaluateClose(bars, STRATEGY_CATALOG.donchian_breakout.presets.basic);
+  assert.ok(['buy', 'sell', 'hold'].includes(donchianEval.signal));
+  const builtDonchian = buildStrategyIndicatorSeries(bars, parseSignalBookReasons([allRuleReasons[0]!]));
+  const upperLine = builtDonchian.priceSeries.find(s => s.id === 'donchian-upper-20')!;
+  assert.ok(Math.abs(upperLine.points.at(-1)!.value - refHigh20) <= 1e-6);
+
+  const builtMacd = buildStrategyIndicatorSeries(bars, parseSignalBookReasons([allRuleReasons[3]!]));
+  assert.equal(builtMacd.oscillatorSeries[0]?.pane, 'oscillator');
+  assert.ok(Math.abs(builtMacd.oscillatorSeries[1]!.points.at(-1)!.value - refMacd.value) <= 1e-6);
+});
+
+test('resolveCalloutLayout: 화면 밖 좌표는 미렌더(visible=false) 처리하고 겹치는 말풍선은 결정론적으로 겹침을 해소한다', () => {
+  const layout = resolveCalloutLayout(
+    [
+      { id: 'c1', step: 1, x: 200, y: 120, width: 112, height: 28, anchor: 'above' },
+      { id: 'c2', step: 2, x: 205, y: 122, width: 112, height: 28, anchor: 'above' },
+      { id: 'c3', step: 3, x: 210, y: 118, width: 112, height: 28, anchor: 'below' },
+      { id: 'c-null', step: 4, x: null, y: 120, width: 112, height: 28, anchor: 'above' },
+      { id: 'c-out', step: 5, x: 750, y: 120, width: 112, height: 28, anchor: 'above' },
+    ],
+    { plotWidth: 640, plotHeight: 300, gap: 6 },
+  );
+
+  assert.equal(layout.length, 5);
+  assert.equal(layout[0]!.visible, true);
+  assert.equal(layout[1]!.visible, true);
+  assert.equal(layout[2]!.visible, true);
+  assert.equal(layout[3]!.visible, false);
+  assert.equal(layout[4]!.visible, false);
+
+  // 가시 말풍선 간 AABB 겹침 0건 확인
+  const visible = layout.filter(item => item.visible);
+  for (let i = 0; i < visible.length; i++) {
+    const a = visible[i]!;
+    assert.ok(a.left >= 0 && a.left + a.width <= 640);
+    assert.ok(a.top >= 0 && a.top + a.height <= 300);
+    for (let j = i + 1; j < visible.length; j++) {
+      const b = visible[j]!;
+      const overlapX = Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left);
+      const overlapY = Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top);
+      assert.ok(overlapX <= 0 || overlapY <= 0, `${a.id}와 ${b.id}가 겹치면 안 됨`);
+    }
+  }
+
+  // 플롯 크기 0 이하 시 전체 미렌더
+  const zeroPlot = resolveCalloutLayout(
+    [{ id: 'c1', step: 1, x: 10, y: 10, width: 100, height: 28, anchor: 'above' }],
+    { plotWidth: 0, plotHeight: 300 },
+  );
+  assert.equal(zeroPlot[0]!.visible, false);
+});
+
+test('buildPaperDailyAnalystChart 및 buildPaperIntradayAnalystChart는 KRX 색상, 손절 거리 정합, 일봉/분봉 분리 계약을 지킨다', () => {
+  const bars = makeDeterministicBars(80, 72_000);
+  const cand: PaperAutopilotCandidate = {
+    code: '005930',
+    name: '삼성전자',
+    kind: 'stock',
+    heldQty: 10,
+    asOfDate: bars.at(-1)!.date,
+    lastClose: bars.at(-1)!.close,
+    entryTriggerPrice: 75_500,
+    breakoutOnly: true,
+    stopPrice: 70_000,
+    takeProfitPrice: 84_000,
+    chandelierStop: 72_500,
+    atrValue: 1_200,
+    relativeVolume: 1.9,
+    votes: { trend: 1, squeeze: 1, meanReversion: 0, breakout: 1, studio: 1, totalScore: 4 },
+    studioEvidence: null,
+    vetoed: false,
+    vetoReasons: [],
+    allocatedBudget: 1_000_000,
+    exposureRoom: 2_000_000,
+    subscribed: true,
+    sources: ['holding', 'morning'],
+    reasons: ['[돌파:donchian_breakout] 직전 채널 상단 돌파', '[추세:macd_momentum] MACD 히스토그램 상향 돌파'],
+  };
+  const pos: PaperAutopilotPositionState = {
+    code: '005930',
+    name: '삼성전자',
+    kind: 'stock',
+    qty: 10,
+    sellableQty: 10,
+    averagePrice: 73_000,
+    currentPrice: 76_000,
+    highestPrice: 77_000,
+    atrValue: 1_200,
+    stopLossPrice: 70_000,
+    chandelierStopPrice: 72_500,
+    effectiveStopPrice: 72_500,
+    takeProfitPrice: 84_000,
+    distanceToStopPct: ((76_000 - 72_500) / 72_500) * 100,
+    entryDay: `${bars.at(-5)!.date.slice(0, 4)}-${bars.at(-5)!.date.slice(4, 6)}-${bars.at(-5)!.date.slice(6, 8)}`,
+    carriedOver: true,
+    managedByAutopilot: true,
+    updatedAt: '2026-12-03T01:00:00.000Z',
+  };
+
+  const dailyModel = buildPaperDailyAnalystChart({
+    code: '005930',
+    name: '삼성전자',
+    bars,
+    fills: [
+      {
+        tradeDate: bars.at(-5)!.date,
+        side: 'buy',
+        price: 73_000,
+        qty: 10,
+        strategyId: 'donchian_breakout',
+        signalSource: 'autopilot',
+        observedAt: '2026-12-01T09:15:00.000+09:00',
+      },
+    ],
+    candidate: cand,
+    position: pos,
+  });
+
+  singleSymbolAnalystChartModelSchema.parse(dailyModel);
+  assert.equal(dailyModel.markers[0]!.color, KRX_CHART_COLORS.up);
+  assert.ok(dailyModel.lineSeries.some(s => s.pane === 'price'));
+  assert.ok(dailyModel.lineSeries.some(s => s.pane === 'volume'));
+  assert.ok(dailyModel.lineSeries.some(s => s.pane === 'oscillator'));
+  assert.ok(Math.abs(dailyModel.positionDiagnosis.distanceToStopPct! - pos.distanceToStopPct!) <= 1e-6);
+
+  const intradayModel = buildPaperIntradayAnalystChart({
+    code: '005930',
+    name: '삼성전자',
+    intraday: {
+      code: '005930',
+      sessionDate: '20261210',
+      clampedHour: '103000',
+      observedAt: '2026-12-10T01:30:00.000Z',
+      bars: [
+        { date: '20261210', time: '090500', open: 75_000, high: 75_500, low: 74_800, close: 75_300, volume: 120_000 },
+        { date: '20261210', time: '091000', open: 75_300, high: 76_100, low: 75_200, close: 76_000, volume: 180_000 },
+      ],
+    },
+    fills: [
+      {
+        tradeDate: '20261210',
+        side: 'sell',
+        price: 76_000,
+        qty: 3,
+        strategyId: 'take_profit_exit',
+        signalSource: 'autopilot',
+        observedAt: '2026-12-10T09:10:15.000+09:00',
+      },
+      {
+        tradeDate: '20261201',
+        side: 'buy',
+        price: 70_000,
+        qty: 10,
+        strategyId: null,
+        signalSource: null,
+        observedAt: '2026-12-01T09:05:00.000+09:00',
+      },
+    ],
+    candidate: cand,
+    position: pos,
+  });
+
+  singleSymbolAnalystChartModelSchema.parse(intradayModel);
+  assert.equal(intradayModel.timeframe, 'intraday');
+  // 분봉에서는 일봉 지표선(price/oscillator pane) 제외, volume pane만 유지
+  assert.equal(intradayModel.lineSeries.some(s => s.pane === 'price' || s.pane === 'oscillator'), false);
+  // 당일 체결 마커만 포함(과거 20261201 제외), 매도 파랑색
+  assert.equal(intradayModel.markers.length, 1);
+  assert.equal(intradayModel.markers[0]!.color, KRX_CHART_COLORS.down);
+
+  // ChartErrorBoundary 격리 폴백 상태 검증
+  assert.deepEqual(ChartErrorBoundary.getDerivedStateFromError(new Error('canvas crash')), {
+    hasError: true,
+    errorMessage: 'canvas crash',
+  });
+});

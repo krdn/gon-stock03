@@ -52,6 +52,8 @@ import {
   type CockpitTone,
   type PolicyFormDraft,
 } from './paper-autopilot-helpers';
+import { ChartErrorBoundary } from './charts/ChartErrorBoundary';
+import { PaperAnalystChartSection } from './charts/PaperAnalystChartSection';
 
 type CockpitTabId = 'candidates' | 'positions' | 'logs';
 
@@ -104,6 +106,7 @@ export function PaperAutopilotCockpit({
 
   const idPrefix = useId();
   const [activeTab, setActiveTab] = useState<CockpitTabId>('candidates');
+  const [manualChartCode, setManualChartCode] = useState<string | null>(null);
   const [arming, setArming] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [disarming, setDisarming] = useState(false);
@@ -366,6 +369,21 @@ export function PaperAutopilotCockpit({
   const candidates = autopilot.signalBook?.candidates ?? [];
   const positions = autopilot.positions;
   const dailyClose = autopilot.dailyClose;
+
+  const availableChartCodes = new Set<string>([
+    ...positions.map(p => p.code),
+    ...candidates.map(c => c.code),
+  ]);
+  const defaultChartCode = positions[0]?.code ?? candidates[0]?.code ?? null;
+  const selectedChartCode =
+    manualChartCode && availableChartCodes.has(manualChartCode)
+      ? manualChartCode
+      : defaultChartCode;
+  const selectedChartName =
+    selectedChartCode !== null
+      ? (positions.find(p => p.code === selectedChartCode)?.name ??
+          candidates.find(c => c.code === selectedChartCode)?.name)
+      : undefined;
 
   const sessionTone: CockpitTone =
     !autopilot.session.hasKisCredentials
@@ -1190,6 +1208,16 @@ export function PaperAutopilotCockpit({
         </li>
       </ol>
 
+      {/* 2-b. 애널리스트 통합 차트 패널 (독립 ErrorBoundary 격리 · 일봉 기본 · 온디맨드 분봉) */}
+      <ChartErrorBoundary resetKey={selectedChartCode} symbolLabel={selectedChartName}>
+        <PaperAnalystChartSection
+          selectedCode={selectedChartCode}
+          signalBook={autopilot.signalBook}
+          positions={positions}
+          policy={autopilot.policy}
+        />
+      </ChartErrorBoundary>
+
       {/* 3. 기회 큐 · 자율 방어 포지션 · 판단 로그/장후 마감 탭 패널 */}
       <div className="ap-tabs-section">
         <div className="ap-tablist" role="tablist" aria-label="자율 모의매매 상세 관제 탭">
@@ -1290,8 +1318,29 @@ export function PaperAutopilotCockpit({
                           { label: '돌파', ...formatVoteChip(cand.votes.breakout) },
                           { label: '스튜디오', ...formatVoteChip(cand.votes.studio) },
                         ];
+                        const isSelected = selectedChartCode === cand.code;
                         return (
-                          <tr key={cand.code} className={cand.vetoed ? 'is-vetoed' : undefined}>
+                          <tr
+                            key={cand.code}
+                            tabIndex={0}
+                            aria-current={isSelected ? 'true' : undefined}
+                            data-selected-symbol={isSelected ? 'true' : 'false'}
+                            data-symbol-code={cand.code}
+                            className={[
+                              cand.vetoed ? 'is-vetoed' : '',
+                              'ap-row-selectable',
+                              isSelected ? 'ap-row-selected' : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                            onClick={() => setManualChartCode(cand.code)}
+                            onKeyDown={event => {
+                              if (event.key === 'Enter' || event.key === ' ') {
+                                event.preventDefault();
+                                setManualChartCode(cand.code);
+                              }
+                            }}
+                          >
                             <td data-label="종목 · 출처">
                               <div className="ap-cell-stack">
                                 <div className="ap-stock-title">
@@ -1428,8 +1477,28 @@ export function PaperAutopilotCockpit({
                         pos.chandelierStopPrice !== null && pos.chandelierStopPrice >= pos.stopLossPrice;
                       const hasCurrentPrice = pos.currentPrice !== null;
                       const distTone = hasCurrentPrice ? getStopDistanceTone(pos.distanceToStopPct) : 'neutral';
+                      const isSelected = selectedChartCode === pos.code;
                       return (
-                        <tr key={pos.code}>
+                        <tr
+                          key={pos.code}
+                          tabIndex={0}
+                          aria-current={isSelected ? 'true' : undefined}
+                          data-selected-symbol={isSelected ? 'true' : 'false'}
+                          data-symbol-code={pos.code}
+                          className={[
+                            'ap-row-selectable',
+                            isSelected ? 'ap-row-selected' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ')}
+                          onClick={() => setManualChartCode(pos.code)}
+                          onKeyDown={event => {
+                            if (event.key === 'Enter' || event.key === ' ') {
+                              event.preventDefault();
+                              setManualChartCode(pos.code);
+                            }
+                          }}
+                        >
                           <td data-label="종목 · 이월">
                             <div className="ap-cell-stack">
                               <div className="ap-stock-title">
