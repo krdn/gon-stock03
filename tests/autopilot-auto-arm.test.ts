@@ -1405,6 +1405,7 @@ test('10. deploy/systemd/gon-stock03-auto-arm.{service,timer} 및 운영 문서 
 
   // Service 필수 지시자
   assert.match(serviceRaw, /^Type=oneshot$/m);
+  assert.match(serviceRaw, /^TimeoutStartSec=240$/m);
   assert.match(serviceRaw, /^PrivateTmp=no$/m);
   assert.match(serviceRaw, /^WorkingDirectory=%h\/srv\/gon-stock03$/m);
   assert.match(serviceRaw, /^UMask=0077$/m);
@@ -1486,5 +1487,167 @@ test('10. deploy/systemd/gon-stock03-auto-arm.{service,timer} 및 운영 문서 
   } finally {
     holder.kill('SIGKILL');
     rmSync(lockRoot, { recursive: true, force: true });
+  }
+});
+
+test('11. [Opus 5.5 감사 L1·L3] POST /api/autopilot/arm 타임아웃 시 사후 1회 상태 대조 및 ARM_OUTCOME_UNKNOWN(exit 1 유지), 그리고 paperRisk.unresolvedCount·executionBuyHalt 누락 시 INVALID_STATE_PAYLOAD Fail-Closed 차단', async () => {
+  const baseValidState = () => ({
+    revision: 12,
+    risk: { halted: false },
+    connection: {
+      configured: true,
+      mode: 'paper',
+      connected: true,
+      authentication: { phase: 'ready' },
+    },
+    paperRisk: { unresolvedCount: 0 },
+    executionBuyHalt: { locked: false },
+    autopilot: {
+      revision: 4,
+      armed: false,
+      phase: 'disarmed',
+      protectiveOnlyLatch: false,
+      calendarFresh: true,
+      policy: { executionMode: 'live_paper' },
+      effectiveLimits: { ledgerBuyAllowed: true },
+      events: [],
+      signalBook: { subscribedCodes: ['005930'], candidates: [{ code: '005930' }] },
+      message: '대기',
+    },
+  });
+
+  // [L3-1] paperRisk 누락 또는 unresolvedCount 누락 시 ?? 0으로 통과시키지 않고 INVALID_STATE_PAYLOAD로 즉시 차단(exit 1, 추가 POST 0건)
+  for (const mutateMissing of [
+    (s: Record<string, unknown>) => {
+      delete s.paperRisk;
+    },
+    (s: Record<string, unknown>) => {
+      s.paperRisk = {};
+    },
+    (s: Record<string, unknown>) => {
+      delete s.executionBuyHalt;
+    },
+    (s: Record<string, unknown>) => {
+      s.executionBuyHalt = {};
+    },
+  ]) {
+    const calls: string[] = [];
+    const res = await runPreOpenAutoArm({
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        calls.push(`${init?.method ?? 'GET'} ${url.pathname}`);
+        const payload = baseValidState() as unknown as Record<string, unknown>;
+        mutateMissing(payload);
+        return Response.json(payload);
+      },
+    });
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.status, 'PRECHECK_FAILED');
+    assert.equal(res.reasonCode, 'INVALID_STATE_PAYLOAD');
+    assert.deepEqual(calls, ['GET /api/state'], '필수 안전 필드 누락 시 POST 요청이 0건이어야 한다');
+  }
+
+  // [L1-1] POST /api/autopilot/arm TimeoutError 발생 -> GET /api/state 1회 사후 조회에서 실제 무장(armed=true)이 관측되어도 안전 방향 exit 1 및 ARM_OUTCOME_UNKNOWN으로 구분 기록
+  {
+    const calls: string[] = [];
+    let armTimedOut = false;
+    const res = await runPreOpenAutoArm({
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? 'GET';
+        calls.push(`${method} ${url.pathname}`);
+
+        if (method === 'GET' && url.pathname === '/api/state') {
+          const snap = baseValidState();
+          if (armTimedOut) {
+            snap.autopilot.armed = true;
+            snap.autopilot.phase = 'pre_open_ready';
+          }
+          return Response.json(snap);
+        }
+        if (method === 'POST' && url.pathname === '/api/kis/check') {
+          return Response.json({
+            connection: {
+              configured: true,
+              mode: 'paper',
+              connected: true,
+              authentication: { phase: 'ready' },
+            },
+          });
+        }
+        if (method === 'POST' && url.pathname === '/api/autopilot/arm') {
+          armTimedOut = true;
+          const timeoutErr = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+          throw timeoutErr;
+        }
+        throw new Error(`Unexpected: ${method} ${url.pathname}`);
+      },
+    });
+
+    assert.equal(res.exitCode, 1, '클라이언트 arm 타임아웃 시 항상 안전 방향 exit 1을 유지해야 한다');
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'ARM_OUTCOME_UNKNOWN');
+    assert.equal(res.armed, true, '사후 1회 상태 대조로 실제 무장 여부가 기록되어야 한다');
+    assert.equal(res.phase, 'pre_open_ready');
+    assert.equal(res.armAttempts, 1, '타임아웃 발생 시 arm 재전송을 수행하면 안 된다');
+    assert.deepEqual(calls, [
+      'GET /api/state',
+      'POST /api/kis/check',
+      'GET /api/state',
+      'POST /api/autopilot/arm',
+      'GET /api/state',
+    ]);
+  }
+
+  // [L1-2] POST /api/autopilot/arm AbortError 발생 후 사후 GET /api/state마저 실패하거나 미확정(arming)인 경우에도 ARM_OUTCOME_UNKNOWN(exit 1)으로 명확히 구분 기록
+  for (const probeOutcome of ['still_arming', 'probe_timeout'] as const) {
+    let armAborted = false;
+    const res = await runPreOpenAutoArm({
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      fetch: async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && url.pathname === '/api/state') {
+          if (armAborted) {
+            if (probeOutcome === 'probe_timeout') {
+              throw new DOMException('Probe timed out', 'TimeoutError');
+            }
+            const snap = baseValidState();
+            snap.autopilot.armed = false;
+            snap.autopilot.phase = 'arming';
+            return Response.json(snap);
+          }
+          return Response.json(baseValidState());
+        }
+        if (method === 'POST' && url.pathname === '/api/kis/check') {
+          return Response.json({
+            connection: {
+              configured: true,
+              mode: 'paper',
+              connected: true,
+              authentication: { phase: 'ready' },
+            },
+          });
+        }
+        if (method === 'POST' && url.pathname === '/api/autopilot/arm') {
+          armAborted = true;
+          throw new DOMException('The operation was aborted', 'AbortError');
+        }
+        throw new Error('Unexpected');
+      },
+    });
+
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'ARM_OUTCOME_UNKNOWN');
+    assert.equal(res.armAttempts, 1);
+    if (probeOutcome === 'still_arming') {
+      assert.equal(res.armed, false);
+      assert.equal(res.phase, 'arming');
+    } else {
+      assert.equal(res.armed, null);
+    }
   }
 });

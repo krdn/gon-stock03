@@ -36,6 +36,7 @@ const KST_OFFSET_MS = 9 * 3_600_000;
 export type PreOpenAutoArmStatus =
   | 'ARMED_READY'
   | 'ARMED_DEGRADED'
+  | 'ARM_OUTCOME_UNKNOWN'
   | 'SKIPPED_NON_TRADING_DAY'
   | 'CALENDAR_STALE'
   | 'OUTSIDE_PRE_OPEN_WINDOW'
@@ -289,7 +290,18 @@ function validatePrecheckState(state: StateApiPayload | null): PrecheckValidatio
       detail: '전역 긴급정지(risk.halted)가 활성화되어 있어 자동 무장을 차단했습니다.',
     };
   }
-  if (state.executionBuyHalt?.locked === true) {
+  if (
+    !state.executionBuyHalt ||
+    typeof state.executionBuyHalt !== 'object' ||
+    typeof state.executionBuyHalt.locked !== 'boolean'
+  ) {
+    return {
+      ok: false,
+      reasonCode: 'INVALID_STATE_PAYLOAD',
+      detail: '/api/state 응답에 유효한 executionBuyHalt.locked 불리언 필드가 누락되어 Fail-Closed 차단합니다.',
+    };
+  }
+  if (state.executionBuyHalt.locked === true) {
     return {
       ok: false,
       reasonCode: 'EXECUTION_BUY_HALT_LOCKED',
@@ -303,8 +315,20 @@ function validatePrecheckState(state: StateApiPayload | null): PrecheckValidatio
       detail: '서버 자율 운용 달력 신선도(autopilot.calendarFresh)가 유효하지 않습니다.',
     };
   }
-  const rawUnresolved = state.paperRisk?.unresolvedCount ?? 0;
-  if (typeof rawUnresolved !== 'number' || !Number.isInteger(rawUnresolved) || rawUnresolved !== 0) {
+  if (
+    !state.paperRisk ||
+    typeof state.paperRisk !== 'object' ||
+    typeof state.paperRisk.unresolvedCount !== 'number' ||
+    !Number.isInteger(state.paperRisk.unresolvedCount) ||
+    state.paperRisk.unresolvedCount < 0
+  ) {
+    return {
+      ok: false,
+      reasonCode: 'INVALID_STATE_PAYLOAD',
+      detail: '/api/state 응답에 유효한 paperRisk.unresolvedCount 정수 필드가 누락되어 Fail-Closed 차단합니다.',
+    };
+  }
+  if (state.paperRisk.unresolvedCount !== 0) {
     return {
       ok: false,
       reasonCode: 'UNRESOLVED_PAPER_ORDERS',
@@ -351,6 +375,26 @@ function detectBaselineUnverified(autopilot: NonNullable<StateApiPayload['autopi
         return true;
       }
     }
+  }
+  return false;
+}
+
+function isTimeoutOrAbortError(err: unknown): boolean {
+  const matchesSingle = (candidate: unknown): boolean => {
+    if (!candidate || typeof candidate !== 'object') return false;
+    const name = (candidate as { name?: unknown }).name;
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+    const code = (candidate as { code?: unknown }).code;
+    return (
+      code === 'ABORT_ERR' ||
+      code === 'ETIMEDOUT' ||
+      code === 'UND_ERR_HEADERS_TIMEOUT' ||
+      code === 'UND_ERR_BODY_TIMEOUT'
+    );
+  };
+  if (matchesSingle(err)) return true;
+  if (err && typeof err === 'object' && 'cause' in err) {
+    return matchesSingle((err as { cause?: unknown }).cause);
   }
   return false;
 }
@@ -737,12 +781,117 @@ export async function runPreOpenAutoArm(
 
       latestRevision = preArmCheck.revision;
       armAttempts += 1;
-      const armRes = await requestJson('POST', '/api/autopilot/arm', armTimeoutMs, {
-        expectedRevision: latestRevision,
-        requirePaperAccount: true,
-        expectedExecutionMode: 'live_paper',
-        requirePreOpenWindow: true,
-      });
+      let armRes: { status: number; data: unknown };
+      try {
+        armRes = await requestJson('POST', '/api/autopilot/arm', armTimeoutMs, {
+          expectedRevision: latestRevision,
+          requirePaperAccount: true,
+          expectedExecutionMode: 'live_paper',
+          requirePreOpenWindow: true,
+        });
+      } catch (armErr) {
+        if (!isTimeoutOrAbortError(armErr)) {
+          throw armErr;
+        }
+        // [L1] POST /api/autopilot/arm 타임아웃/중단 시 무장 재시도 없이 GET /api/state 1회 사후 대조 후
+        //      ARM_OUTCOME_UNKNOWN으로 명확히 구분 기록하고 안전 방향(exit 1)을 유지한다.
+        const timeoutClock = formatKstClock(readNowMs()) ?? initialClock;
+        try {
+          const probeRes = await requestJson('GET', '/api/state', stateTimeoutMs);
+          if (probeRes.status === 200 && probeRes.data && typeof probeRes.data === 'object') {
+            const probeState = probeRes.data as StateApiPayload;
+            const probeAp = probeState.autopilot;
+            const probeRevision =
+              typeof probeAp?.revision === 'number' && Number.isInteger(probeAp.revision)
+                ? probeAp.revision
+                : latestRevision;
+            const probePhase = typeof probeAp?.phase === 'string' ? probeAp.phase : null;
+            const probeArmed = typeof probeAp?.armed === 'boolean' ? probeAp.armed : null;
+            const probeProtective = probeAp
+              ? Boolean(probeAp.protectiveOnlyLatch) || probeAp.phase === 'protective_only'
+              : null;
+            const probeLedgerBuy =
+              typeof probeAp?.effectiveLimits?.ledgerBuyAllowed === 'boolean'
+                ? probeAp.effectiveLimits.ledgerBuyAllowed
+                : null;
+            const probeBaselineUnverified = probeAp ? detectBaselineUnverified(probeAp) : null;
+            const probeSubscribed = Array.isArray(probeAp?.signalBook?.subscribedCodes)
+              ? probeAp.signalBook.subscribedCodes.length
+              : null;
+            const probeCandidates = Array.isArray(probeAp?.signalBook?.candidates)
+              ? probeAp.signalBook.candidates.length
+              : null;
+
+            const probeDegradedReasons: string[] = [];
+            if (probeArmed === true) {
+              if (probeProtective) probeDegradedReasons.push('PROTECTIVE_ONLY_LATCH');
+              if (probeLedgerBuy !== true) probeDegradedReasons.push('LEDGER_BUY_DISALLOWED');
+              if (probeBaselineUnverified) probeDegradedReasons.push('BASELINE_UNVERIFIED');
+              if (probeState.executionBuyHalt?.locked === true) {
+                probeDegradedReasons.push('EXECUTION_BUY_HALT_LOCKED');
+              }
+              if (probeAp?.lossLatch?.locked === true) {
+                probeDegradedReasons.push('LOSS_LATCH_LOCKED');
+              }
+              if (probeAp?.wsMode === 'defense_only_rest') {
+                probeDegradedReasons.push('DEFENSE_ONLY_REST');
+              }
+            }
+
+            return finalize({
+              event: 'pre_open_auto_arm',
+              ok: false,
+              exitCode: 1,
+              status: 'ARM_OUTCOME_UNKNOWN',
+              day: timeoutClock.day,
+              kstTime: timeoutClock.kstTime,
+              httpRequests,
+              armAttempts,
+              revision: probeRevision,
+              phase: probePhase,
+              armed: probeArmed,
+              ledgerBuyAllowed: probeLedgerBuy,
+              protectiveOnlyLatch: probeProtective,
+              baselineUnverified: probeBaselineUnverified,
+              subscribedCount: probeSubscribed,
+              candidateCount: probeCandidates,
+              reasonCode:
+                probeArmed === true ? 'ARM_TIMEOUT_OBSERVED_ARMED' : 'ARM_TIMEOUT_OUTCOME_UNKNOWN',
+              ...(probeDegradedReasons.length > 0
+                ? { degradedReasons: probeDegradedReasons }
+                : {}),
+              detail:
+                probeArmed === true
+                  ? 'POST /api/autopilot/arm 클라이언트 타임아웃 후 사후 1회 상태 대조에서 서버 무장(armed=true)이 관측되었으나 응답 타임아웃 이상이 발생하여 안전 방향(ARM_OUTCOME_UNKNOWN, exit 1)으로 보고합니다.'
+                  : 'POST /api/autopilot/arm 클라이언트 타임아웃 후 사후 1회 상태 대조에서도 무장 완료가 확정되지 않아 ARM_OUTCOME_UNKNOWN(exit 1)으로 보고합니다.',
+            });
+          }
+        } catch {
+          // 사후 상태 대조마저 타임아웃/통신 실패한 경우 아래 미확정(armed: null) 분기로 안전 종료
+        }
+
+        return finalize({
+          event: 'pre_open_auto_arm',
+          ok: false,
+          exitCode: 1,
+          status: 'ARM_OUTCOME_UNKNOWN',
+          day: timeoutClock.day,
+          kstTime: timeoutClock.kstTime,
+          httpRequests,
+          armAttempts,
+          revision: latestRevision,
+          phase: null,
+          armed: null,
+          ledgerBuyAllowed: null,
+          protectiveOnlyLatch: null,
+          baselineUnverified: null,
+          subscribedCount: null,
+          candidateCount: null,
+          reasonCode: 'ARM_OUTCOME_UNKNOWN',
+          detail:
+            'POST /api/autopilot/arm 클라이언트 타임아웃 후 사후 GET /api/state 대조까지 실패하여 무장 결과를 확정할 수 없습니다(ARM_OUTCOME_UNKNOWN, exit 1).',
+        });
+      }
 
       if (armRes.status === 200) {
         armedHttpOk = true;
@@ -856,12 +1005,43 @@ export async function runPreOpenAutoArm(
       : null;
 
     if (
+      !postState.executionBuyHalt ||
+      typeof postState.executionBuyHalt !== 'object' ||
+      typeof postState.executionBuyHalt.locked !== 'boolean' ||
+      !postState.paperRisk ||
+      typeof postState.paperRisk !== 'object' ||
+      typeof postState.paperRisk.unresolvedCount !== 'number' ||
+      !Number.isInteger(postState.paperRisk.unresolvedCount) ||
+      postState.paperRisk.unresolvedCount < 0
+    ) {
+      return finalize({
+        event: 'pre_open_auto_arm',
+        ok: false,
+        exitCode: 1,
+        status: 'POST_ARM_VERIFICATION_FAILED',
+        day: initialClock.day,
+        kstTime: initialClock.kstTime,
+        httpRequests,
+        armAttempts,
+        revision: postRevision,
+        phase: postPhase,
+        armed: true,
+        ledgerBuyAllowed,
+        protectiveOnlyLatch: protectiveOnly,
+        baselineUnverified,
+        subscribedCount,
+        candidateCount,
+        reasonCode: 'INVALID_STATE_PAYLOAD',
+        detail: '무장 직후 사후 /api/state 응답에 필수 안전 필드(paperRisk.unresolvedCount·executionBuyHalt.locked)가 누락되어 차단합니다.',
+      });
+    }
+
+    if (
       postState.connection?.mode !== 'paper' ||
       postAp.policy?.executionMode !== 'live_paper' ||
       postState.risk?.halted === true ||
       postAp.calendarFresh !== true ||
-      (typeof postState.paperRisk?.unresolvedCount === 'number' &&
-        postState.paperRisk.unresolvedCount !== 0)
+      postState.paperRisk.unresolvedCount !== 0
     ) {
       return finalize({
         event: 'pre_open_auto_arm',

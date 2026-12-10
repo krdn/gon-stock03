@@ -16,6 +16,7 @@ After=gon-stock03.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=240
 WorkingDirectory=%h/srv/gon-stock03
 
 UMask=0077
