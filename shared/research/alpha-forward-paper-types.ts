@@ -252,6 +252,8 @@ export type ForwardPaperErrorCode =
   | 'CONFIG_FREEZE_MISMATCH'
   | 'HASH_TAMPER_DETECTED'
   | 'TRUNCATED_TAIL_DETECTED'
+  | 'LEDGER_FILE_OVERSIZED_OR_INVALID'
+  | 'ORPHAN_PAYLOAD_MISMATCH'
   | 'OUT_OF_ORDER_EVAL_DATE'
   | 'CORP_ACTION_PENDING'
   | 'ENGINE_INVARIANT_BUG_OR_TAMPER'
@@ -473,11 +475,40 @@ export interface ForwardShareScheduleAuxEvent {
   readonly supersedesEventId?: string | null;
 }
 
+export type ForwardHoldClearanceEventType =
+  | 'no_corporate_action_verified'
+  | 'data_anomaly_cleared';
+
+/**
+ * r1: 실제 기업행위가 없는 원시 시세 오탐·일시 데이터 이상으로 동결된 종목을
+ * 감사 추적 기록(대상 `detectedDate`, 사유 `reason`, 승인자 `approvedBy` 필수)과 함께 해제하는 verified 보조 이벤트.
+ */
+export interface ForwardHoldClearanceAuxEvent {
+  readonly eventId: string;
+  readonly code: string;
+  readonly eventType: ForwardHoldClearanceEventType;
+  readonly announceDate: string; // 'YYYY-MM-DD'
+  readonly exDate: string; // 'YYYY-MM-DD'
+  /** 해제할 보류 상태의 최초 감지일 ('YYYY-MM-DD', 필수). */
+  readonly detectedDate: string;
+  /** 실제 기업행위가 없음을 확인한 감사 사유 (비어 있지 않은 문자열 필수). */
+  readonly reason: string;
+  /** 보류 해제를 확인·승인한 담당자 식별자 (비어 있지 않은 문자열 필수). */
+  readonly approvedBy: string;
+  readonly verified: boolean;
+  readonly sourceKind: CorporateActionSourceKind;
+  readonly sourceUrl: string;
+  readonly sourceDocSha256: string;
+  readonly ruleVersion: string;
+  readonly supersedesEventId?: string | null;
+}
+
 export type ForwardPaperAuxEvent =
   | ForwardEtfDistributionAuxEvent
   | ForwardDelistingAuxEvent
   | ForwardMergerTermsAuxEvent
-  | ForwardShareScheduleAuxEvent;
+  | ForwardShareScheduleAuxEvent
+  | ForwardHoldClearanceAuxEvent;
 
 /** C1 미검증 기업행위 보류 사유 상세. */
 export interface UnverifiedCorporateActionSuspect {
@@ -732,6 +763,12 @@ export interface CorpActionAppliedPayload {
   readonly ratioDen: number;
   readonly effectiveBasePriceWon: number | null;
   readonly listingDate: string | null;
+  /** r1: 오탐 보류 감사 해제(`no_corporate_action_verified` / `data_anomaly_cleared`) 시 봉인되는 승인·사유 메타데이터. */
+  readonly clearanceAudit?: {
+    readonly detectedDate: string;
+    readonly approvedBy: string;
+    readonly reason: string;
+  };
   readonly affectedLedgers: readonly {
     readonly portfolioId: ForwardActualPortfolioId;
     readonly slippageBps: ForwardSlippageBps;
@@ -848,15 +885,6 @@ export interface PausedOpsInspectionPayload {
   readonly missedSealCount: number;
   readonly consecutiveWitnessMissing: number;
   readonly detail: string;
-}
-
-/** B-2: 마감 초과 후 사후 verified 기업행위 큐레이션 완료 전까지 원장에 영속 봉인되는 종목별 매매 차단·종가 동결 상태. */
-export interface PendingCorporateActionHold {
-  readonly code: string;
-  readonly detectedDate: string; // 'YYYY-MM-DD'
-  readonly frozenRawClose: number;
-  readonly trigger: UnverifiedCorporateActionSuspect['trigger'];
-  readonly reason: string;
 }
 
 export interface HaltedKillSwitchPayload {

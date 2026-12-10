@@ -30,7 +30,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { test } from 'node:test';
 import { parseAst } from 'vite';
 import { PROMOTION_STAGES } from '../shared/quant/types.ts';
@@ -1225,9 +1225,12 @@ function checkResearchServerModuleSource(
     const candidatePath = resolve(dirname(filePath), entry.specifier);
     const inResearchDir = isPathInsideDir(candidatePath, RESEARCH_SERVER_DIR);
     const inQuantDir = isPathInsideDir(candidatePath, QUANT_DIR);
-    if (!inResearchDir && !inQuantDir) {
+    const inForwardPaperCore =
+      isPathInsideDir(candidatePath, resolve(REPO_ROOT, 'shared', 'research')) &&
+      /^alpha-forward-paper-[a-z0-9-]+\.ts$/.test(basename(candidatePath));
+    if (!inResearchDir && !inQuantDir && !inForwardPaperCore) {
       violations.push(
-        `${relFile}: server/research 및 shared/quant 외부 경로를 참조할 수 없습니다('${entry.specifier}' -> ${relative(REPO_ROOT, candidatePath)}).`,
+        `${relFile}: server/research, shared/quant 및 shared/research/alpha-forward-paper-*.ts 외부 경로를 참조할 수 없습니다('${entry.specifier}' -> ${relative(REPO_ROOT, candidatePath)}).`,
       );
       continue;
     }

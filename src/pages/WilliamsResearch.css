@@ -55,10 +55,10 @@
   text-transform: uppercase;
 }
 
-/* 상단 연구 모드 전환 탭 (① 기본 무조건 돌파 분석 / ② 장전 사전정보 조건부 알파 실험실) */
+/* 상단 연구 모드 전환 탭 (① 기본 무조건 돌파 분석 / ② 장전 사전정보 조건부 알파 실험실 / 모의 전진 검증) */
 .wr-mode-switcher {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   background: #f3f7f9;
   border: 1px solid var(--line);

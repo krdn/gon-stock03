@@ -677,7 +677,9 @@ test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+
   const modeTablist = page.getByRole('tablist', { name: '리서치 실험 모드 선택' });
   const basicTab = modeTablist.getByRole('tab', { name: /① 기본 무조건 돌파 분석/ });
   const exAnteTab = modeTablist.getByRole('tab', { name: /② 장전 사전정보 조건부 알파 실험실/ });
-  const assertAllModeTabAriaControlsValid = async (expectedActiveId: 'basic' | 'exante') => {
+  const assertAllModeTabAriaControlsValid = async (
+    expectedActiveId: 'basic' | 'exante' | 'forward-paper',
+  ) => {
     const controlsCheck = await modeTablist.evaluate(tablistEl => {
       const tabEls = Array.from(tablistEl.querySelectorAll<HTMLElement>('[role="tab"]'));
       return tabEls.map(tabEl => {
@@ -696,7 +698,7 @@ test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+
       });
     });
 
-    expect(controlsCheck).toHaveLength(2);
+    expect(controlsCheck).toHaveLength(3);
     for (const item of controlsCheck) {
       expect(item.controlsId).toBeTruthy();
       expect(item.targetExists).toBe(true);

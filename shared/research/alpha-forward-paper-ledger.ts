@@ -16,6 +16,7 @@ import {
   constants as fsConstants,
   existsSync,
   fchmodSync,
+  fstatSync,
   fsyncSync,
   ftruncateSync,
   lstatSync,
@@ -23,13 +24,15 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { compareAsciiLex } from '../quant/corporate-actions.ts';
 import {
@@ -55,6 +58,16 @@ import {
 export const FORWARD_CHAIN_FILENAME = 'alpha-ab-v1-chain.jsonl';
 export const FORWARD_BAR_SNAPSHOTS_FILENAME = 'alpha-ab-v1-bar-snapshots.jsonl';
 export const FORWARD_SQLITE_FILENAME = 'alpha-ab-v1.sqlite';
+
+/** M-2: 콜드 패스 읽기 전용 조회 시 정본 체인 파일 최대 허용 크기 (32 MiB). */
+export const MAX_FORWARD_CHAIN_READ_BYTES = 32 * 1024 * 1024;
+/** M-2: 읽기 전용 JSONL 말단 절단 검사 시 단일 미완결 줄 최대 역방향 스캔 상한 (4 MiB). */
+export const MAX_FORWARD_TAIL_SCAN_BYTES = 4 * 1024 * 1024;
+const TAIL_SCAN_CHUNK_BYTES = 64 * 1024;
+const SAFE_RDONLY_OPEN_FLAGS =
+  fsConstants.O_RDONLY |
+  (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0) |
+  (typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0);
 
 export interface ForwardLedgerPaths {
   readonly ledgerDir: string;
@@ -139,8 +152,16 @@ function isPathInsideOrEqual(targetPath: string, baseDir: string): boolean {
 }
 
 function assertNotSymlinkIfExists(targetPath: string, label: string): void {
-  if (!existsSync(targetPath)) return;
-  const st = lstatSync(targetPath);
+  let st;
+  try {
+    st = lstatSync(targetPath);
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return;
+    }
+    throw err;
+  }
   if (st.isSymbolicLink()) {
     throw new ForwardPaperError(
       'UNSAFE_LEDGER_PATH',
@@ -150,8 +171,162 @@ function assertNotSymlinkIfExists(targetPath: string, label: string): void {
 }
 
 /**
+ * m-2: 루트부터 대상 경로까지 존재하는 모든 상위 조상 디렉터리 세그먼트를 순회하며
+ * 끊어진 링크를 포함한 심볼릭 링크 우회를 lstatSync로 차단한다.
+ */
+function assertNoSymlinkAlongAncestors(targetPath: string, label: string): void {
+  const abs = resolve(targetPath);
+  const root = parse(abs).root;
+  const rel = relative(root, abs);
+  const segments = rel === '' ? [] : rel.split(/[\\/]+/).filter((seg) => seg.length > 0);
+  let current = root;
+  assertNotSymlinkIfExists(current, label);
+  for (const seg of segments) {
+    current = join(current, seg);
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        break;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      throw new ForwardPaperError(
+        'UNSAFE_LEDGER_PATH',
+        `${label} 상위 또는 대상 경로('${current}')에 심볼릭 링크는 허용되지 않습니다.`,
+      );
+    }
+  }
+}
+
+/**
+ * m-2: 아직 생성되지 않은 하위 세그먼트가 있어도 가장 가까운 기존 상위 디렉터리의 realpathSync를 해석해
+ * 실제 물리 경로 기준 보호 경로 침범 여부를 교차 대조한다.
+ */
+function resolveCanonicalTargetPath(absTarget: string): string {
+  let cursor = resolve(absTarget);
+  const trailing: string[] = [];
+  while (true) {
+    try {
+      const realBase = realpathSync(cursor);
+      return trailing.length === 0 ? realBase : resolve(realBase, ...trailing.reverse());
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code !== 'ENOENT') {
+        throw new ForwardPaperError(
+          'UNSAFE_LEDGER_PATH',
+          `원장 경로('${absTarget}')의 실경로 검증에 실패했습니다.`,
+        );
+      }
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        return resolve(absTarget);
+      }
+      trailing.push(relative(parent, cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/**
+ * 호스트 기본 모의 전진 검증 원장 디렉터리 경로(`~/.local/share/gon-stock03/paper-forward`)를 반환한다.
+ * - 폴더나 파일을 생성하지 않는 순수 경로 계산 함수다.
+ */
+export function resolveDefaultForwardPaperLedgerDir(): string {
+  return resolve(homedir(), '.local', 'share', 'gon-stock03', 'paper-forward');
+}
+
+/**
+ * 원장 디렉터리에 정본 체인(1바이트 이상), 스냅샷, 특수 파일, 또는 절단 꼬리 검역 파일이 존재하는지 완전 읽기 전용으로 확인한다.
+ * - 디렉터리·파일을 단 1건도 생성하지 않는다.
+ */
+export function hasForwardPaperLedgerArtifactsReadOnly(ledgerDir: string): boolean {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
+  if (!existsSync(paths.ledgerDir)) {
+    return false;
+  }
+  const hasFileOrSpecialArtifact = (p: string): boolean => {
+    try {
+      const st = lstatSync(p);
+      if (st.isSymbolicLink()) {
+        throw new ForwardPaperError(
+          'UNSAFE_LEDGER_PATH',
+          `원장 파일 경로('${p}')에 심볼릭 링크는 허용되지 않습니다.`,
+        );
+      }
+      return !st.isFile() || st.size > 0;
+    } catch (err) {
+      if (err instanceof ForwardPaperError) throw err;
+      const code = (err as { code?: string })?.code;
+      if (code === 'ENOENT') return false;
+      throw err;
+    }
+  };
+  if (hasFileOrSpecialArtifact(paths.chainPath)) {
+    return true;
+  }
+  if (hasFileOrSpecialArtifact(paths.barSnapshotsPath)) {
+    return true;
+  }
+  return listCorruptTailFiles(paths.ledgerDir).length > 0;
+}
+
+/**
+ * r2 & n-1: SETTLEMENT_SEALED 이전 미완결 사전 레코드의 고유 대조 키와 전체 정규화 payload 해시를 산출한다.
+ */
+export function computePreSettlementOrphanIdentity(rec: {
+  readonly recordType: string;
+  readonly payload: unknown;
+}): { readonly orphanKey: string; readonly normalizedPayloadSha256: string } | null {
+  if (rec.recordType === 'MISSED_SEAL_HOLD') {
+    const p = rec.payload as ForwardChainPayloadByType['MISSED_SEAL_HOLD'];
+    return {
+      orphanKey: `MISSED_SEAL_HOLD:${p.missedTargetExecDate}`,
+      normalizedPayloadSha256: canonicalJsonSha256({
+        recordType: 'MISSED_SEAL_HOLD',
+        payload: p,
+      }),
+    };
+  }
+  if (rec.recordType === 'CORP_ACTION_APPLIED') {
+    const p = rec.payload as ForwardChainPayloadByType['CORP_ACTION_APPLIED'];
+    return {
+      orphanKey: `CORP_ACTION_APPLIED:${p.execDate}:${p.eventId}`,
+      normalizedPayloadSha256: canonicalJsonSha256({
+        recordType: 'CORP_ACTION_APPLIED',
+        payload: p,
+      }),
+    };
+  }
+  if (rec.recordType === 'DIVIDEND_ACCRUED') {
+    const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_ACCRUED'];
+    return {
+      orphanKey: `DIVIDEND_ACCRUED:${p.exDate}:${p.eventId}`,
+      normalizedPayloadSha256: canonicalJsonSha256({
+        recordType: 'DIVIDEND_ACCRUED',
+        payload: p,
+      }),
+    };
+  }
+  if (rec.recordType === 'DIVIDEND_PAID') {
+    const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_PAID'];
+    return {
+      orphanKey: `DIVIDEND_PAID:${p.payExecDate}:${p.eventId}:${p.code}`,
+      normalizedPayloadSha256: canonicalJsonSha256({
+        recordType: 'DIVIDEND_PAID',
+        payload: p,
+      }),
+    };
+  }
+  return null;
+}
+
+/**
  * 전진 검증 원장 디렉터리가 상시 운영 원장(`~/.local/share/gon-stock03/data`) 및 KIS 락 파일과
- * 완전히 격리되어 있고 심볼릭 링크가 아닌지 검증한 뒤 표준 파일 경로 묶음을 반환한다.
+ * 완전히 격리되어 있고 상위 조상까지 심볼릭 링크가 아닌지 검증한 뒤 표준 파일 경로 묶음을 반환한다.
  */
 export function resolveSafeForwardLedgerPaths(
   ledgerDir: string,
@@ -161,10 +336,16 @@ export function resolveSafeForwardLedgerPaths(
     throw new ForwardPaperError('UNSAFE_LEDGER_PATH', '유효한 원장 디렉터리 경로가 필요합니다.');
   }
   const absDir = resolve(ledgerDir.trim());
+  assertNoSymlinkAlongAncestors(absDir, '원장 디렉터리');
+
   const protectedLiveDataDir = resolve(homedir(), '.local', 'share', 'gon-stock03', 'data');
+  const canonicalAbsDir = resolveCanonicalTargetPath(absDir);
+  const canonicalProtectedLiveDir = resolveCanonicalTargetPath(protectedLiveDataDir);
   if (
     isPathInsideOrEqual(absDir, protectedLiveDataDir) ||
-    isPathInsideOrEqual(protectedLiveDataDir, absDir)
+    isPathInsideOrEqual(protectedLiveDataDir, absDir) ||
+    isPathInsideOrEqual(canonicalAbsDir, canonicalProtectedLiveDir) ||
+    isPathInsideOrEqual(canonicalProtectedLiveDir, canonicalAbsDir)
   ) {
     throw new ForwardPaperError(
       'UNSAFE_LEDGER_PATH',
@@ -172,13 +353,12 @@ export function resolveSafeForwardLedgerPaths(
     );
   }
 
-  assertNotSymlinkIfExists(absDir, '원장 디렉터리');
   if (options?.ensureDir) {
     if (!existsSync(absDir)) {
       mkdirSync(absDir, { recursive: true, mode: 0o700 });
     }
     chmodSync(absDir, 0o700);
-    assertNotSymlinkIfExists(absDir, '원장 디렉터리');
+    assertNoSymlinkAlongAncestors(absDir, '원장 디렉터리');
   }
 
   const chainPath = join(absDir, FORWARD_CHAIN_FILENAME);
@@ -279,6 +459,200 @@ export function appendForwardBarSnapshotRecord(
 }
 
 /**
+ * M-2: O_RDONLY | O_NOFOLLOW | O_NONBLOCK 단일 fd로 일반 파일 여부와 inode 일치를 검증해 연다.
+ * - 심볼릭 링크는 UNSAFE_LEDGER_PATH로, FIFO·소켓·디바이스·디렉터리 등 비일반 파일은 LEDGER_FILE_OVERSIZED_OR_INVALID로 즉시 차단한다.
+ */
+function openVerifiedRegularReadFd(
+  filePath: string,
+  label: string,
+): { readonly fd: number; readonly size: number } | null {
+  let lst;
+  try {
+    lst = lstatSync(filePath);
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'ENOENT') return null;
+    throw err;
+  }
+  if (lst.isSymbolicLink()) {
+    throw new ForwardPaperError(
+      'UNSAFE_LEDGER_PATH',
+      `${label} 경로('${filePath}')에 심볼릭 링크는 허용되지 않습니다.`,
+    );
+  }
+  if (!lst.isFile()) {
+    throw new ForwardPaperError(
+      'LEDGER_FILE_OVERSIZED_OR_INVALID',
+      `${label} 경로가 일반 파일이 아닙니다(FIFO·디바이스·디렉터리 차단).`,
+    );
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(filePath, SAFE_RDONLY_OPEN_FLAGS);
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'ENOENT') return null;
+    if (code === 'ELOOP') {
+      throw new ForwardPaperError(
+        'UNSAFE_LEDGER_PATH',
+        `${label} 경로에 심볼릭 링크가 감지되어 열기가 차단되었습니다.`,
+      );
+    }
+    throw new ForwardPaperError(
+      'LEDGER_FILE_OVERSIZED_OR_INVALID',
+      `${label} 읽기 전용 파일 열기에 실패했습니다(${code ?? 'OPEN_FAILED'}).`,
+    );
+  }
+
+  const fst = fstatSync(fd);
+  if (!fst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino) {
+    closeSync(fd);
+    throw new ForwardPaperError(
+      'LEDGER_FILE_OVERSIZED_OR_INVALID',
+      `${label} 파일 디스크립터 일반 파일·inode 검증에 실패했습니다.`,
+    );
+  }
+  return { fd, size: fst.size };
+}
+
+/**
+ * M-2: 최대 허용 바이트 상한(maxBytes)을 강제하며 단일 fd에서 일반 파일 전체를 정확히 1회 읽는다.
+ */
+function readBoundedRegularFileBuffer(
+  filePath: string,
+  maxBytes: number,
+  label: string,
+): Buffer | null {
+  const opened = openVerifiedRegularReadFd(filePath, label);
+  if (opened === null) return null;
+  try {
+    if (opened.size > maxBytes) {
+      throw new ForwardPaperError(
+        'LEDGER_FILE_OVERSIZED_OR_INVALID',
+        `${label} 크기(${opened.size}B)가 허용 상한(${maxBytes}B)을 초과했습니다.`,
+      );
+    }
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    const chunkBuf = Buffer.allocUnsafe(
+      Math.min(64 * 1024, Math.max(1024, opened.size + 1)),
+    );
+    while (true) {
+      const remainingAllowance = maxBytes + 1 - totalRead;
+      if (remainingAllowance <= 0) {
+        throw new ForwardPaperError(
+          'LEDGER_FILE_OVERSIZED_OR_INVALID',
+          `${label} 읽기 도중 허용 상한(${maxBytes}B)을 초과했습니다.`,
+        );
+      }
+      const toRead = Math.min(chunkBuf.length, remainingAllowance);
+      const bytesRead = readSync(opened.fd, chunkBuf, 0, toRead, totalRead);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+      if (totalRead > maxBytes) {
+        throw new ForwardPaperError(
+          'LEDGER_FILE_OVERSIZED_OR_INVALID',
+          `${label} 크기(${totalRead}B 이상)가 허용 상한(${maxBytes}B)을 초과했습니다.`,
+        );
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    return chunks.length === 0
+      ? Buffer.alloc(0)
+      : chunks.length === 1
+        ? chunks[0]!
+        : Buffer.concat(chunks, totalRead);
+  } finally {
+    closeSync(opened.fd);
+  }
+}
+
+/**
+ * M-2: 읽기 전용 JSONL 말단 절단 검사기.
+ * - 파일 전체를 메모리에 올리지 않고 끝 1바이트(0x0a)를 먼저 확인해 정상 파일은 1바이트 읽기로 즉시 종료한다.
+ * - 말단이 0x0a가 아닌 절단 상태일 때만 64 KiB 청크 단위로 역방향 스캔(최대 4 MiB)하여 미완결 꼬리 해시를 계산한다.
+ */
+function inspectJsonlTailReadOnly(filePath: string, label: string): TailRecoveryResult {
+  const opened = openVerifiedRegularReadFd(filePath, label);
+  if (opened === null) {
+    return { recovered: false, quarantinedBytes: 0, quarantinePath: null };
+  }
+  try {
+    const size = fstatSync(opened.fd).size;
+    if (size === 0) {
+      return { recovered: false, quarantinedBytes: 0, quarantinePath: null };
+    }
+    const lastByte = Buffer.allocUnsafe(1);
+    const r = readSync(opened.fd, lastByte, 0, 1, size - 1);
+    if (r === 1 && lastByte[0] === 0x0a) {
+      return { recovered: false, quarantinedBytes: 0, quarantinePath: null };
+    }
+
+    let cursor = size;
+    let scanned = 0;
+    let foundNewline = false;
+    const tailChunks: Buffer[] = [];
+    while (cursor > 0 && scanned < MAX_FORWARD_TAIL_SCAN_BYTES) {
+      const step = Math.min(
+        TAIL_SCAN_CHUNK_BYTES,
+        cursor,
+        MAX_FORWARD_TAIL_SCAN_BYTES - scanned,
+      );
+      const start = cursor - step;
+      const chunk = Buffer.allocUnsafe(step);
+      const n = readSync(opened.fd, chunk, 0, step, start);
+      if (n <= 0) break;
+      const slice = n === step ? chunk : chunk.subarray(0, n);
+      const nlIdx = slice.lastIndexOf(0x0a);
+      if (nlIdx >= 0) {
+        tailChunks.unshift(Buffer.from(slice.subarray(nlIdx + 1)));
+        foundNewline = true;
+        break;
+      }
+      tailChunks.unshift(Buffer.from(slice));
+      cursor = start;
+      scanned += n;
+    }
+
+    if (!foundNewline && cursor > 0) {
+      throw new ForwardPaperError(
+        'LEDGER_FILE_OVERSIZED_OR_INVALID',
+        `${label} 말단 미완결 줄이 최대 스캔 상한(${MAX_FORWARD_TAIL_SCAN_BYTES}B)을 초과했습니다.`,
+      );
+    }
+
+    const corruptTail = Buffer.concat(tailChunks);
+    const sha12 = createHash('sha256').update(corruptTail).digest('hex').slice(0, 12);
+    return {
+      recovered: true,
+      quarantinedBytes: corruptTail.length,
+      quarantinePath: `${filePath}.corrupt-tail.${sha12}`,
+    };
+  } finally {
+    closeSync(opened.fd);
+  }
+}
+
+function computeTailRecoveryFromBuffer(
+  filePath: string,
+  buf: Buffer | null,
+): TailRecoveryResult {
+  if (!buf || buf.length === 0 || buf[buf.length - 1] === 0x0a) {
+    return { recovered: false, quarantinedBytes: 0, quarantinePath: null };
+  }
+  const lastNewlineIdx = buf.lastIndexOf(0x0a);
+  const validPrefixLen = lastNewlineIdx >= 0 ? lastNewlineIdx + 1 : 0;
+  const corruptTail = buf.subarray(validPrefixLen);
+  const sha12 = createHash('sha256').update(corruptTail).digest('hex').slice(0, 12);
+  return {
+    recovered: true,
+    quarantinedBytes: corruptTail.length,
+    quarantinePath: `${filePath}.corrupt-tail.${sha12}`,
+  };
+}
+
+/**
  * 비정상 종료로 인해 JSONL 파일의 마지막 줄이 개행(`\n`, `0x0a`) 이전에 절단된 경우,
  * 미완결 꼬리 바이트를 `.corrupt-tail.<sha12>` 검역 파일로 분리 보존하고 마지막 완결 개행 지점으로 복구한다.
  * - 주의: 이미 `\n`으로 끝난 완결 줄의 손상·변조는 절대 절단 복구하지 않으며 해시 검증기가 `HASH_TAMPER_DETECTED`로 잡는다.
@@ -287,6 +661,9 @@ export function recoverTruncatedJsonlTail(
   filePath: string,
   options?: { dryRunReadOnly?: boolean },
 ): TailRecoveryResult {
+  if (options?.dryRunReadOnly) {
+    return inspectJsonlTailReadOnly(filePath, 'JSONL 말단 읽기 전용 검사');
+  }
   if (!existsSync(filePath)) {
     return { recovered: false, quarantinedBytes: 0, quarantinePath: null };
   }
@@ -301,14 +678,6 @@ export function recoverTruncatedJsonlTail(
   const corruptTail = buf.subarray(validPrefixLen);
   const sha12 = createHash('sha256').update(corruptTail).digest('hex').slice(0, 12);
   const quarantinePath = `${filePath}.corrupt-tail.${sha12}`;
-
-  if (options?.dryRunReadOnly) {
-    return {
-      recovered: true,
-      quarantinedBytes: corruptTail.length,
-      quarantinePath,
-    };
-  }
 
   assertNotSymlinkIfExists(quarantinePath, '절단 꼬리 검역 파일');
   writeFileSync(quarantinePath, corruptTail, { mode: 0o600 });
@@ -512,13 +881,18 @@ export function reconstructForwardChainState(
         }
         pendingCorporateActionHolds = nextHolds;
 
-        for (const eid of stagedPreSettlementEventIds) {
-          committedAppliedEventIds.add(eid);
+        // r2: SETTLEMENT_SEALED에 확정 봉인된 appliedCorporateActionEventIds만을 정본으로 채택하여,
+        // 크래시 후 대체(superseded)되거나 실제 정산에 미반영된 고아 레코드 eventId 오염을 차단한다.
+        if (Array.isArray(p.appliedCorporateActionEventIds)) {
+          for (const eid of p.appliedCorporateActionEventIds) {
+            committedAppliedEventIds.add(eid);
+          }
+        } else {
+          for (const eid of stagedPreSettlementEventIds) {
+            committedAppliedEventIds.add(eid);
+          }
         }
         stagedPreSettlementEventIds.clear();
-        for (const eid of p.appliedCorporateActionEventIds ?? []) {
-          committedAppliedEventIds.add(eid);
-        }
         trailingPreSettlementRecords.length = 0;
 
         if (
@@ -657,37 +1031,95 @@ export function verifyForwardPaperChain(
   options?: {
     expectedConfigFreezeSha256?: string;
     quarantineTruncatedTail?: boolean;
+    maxChainReadBytes?: number;
   },
 ): ForwardChainVerificationReport {
   const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
   const quarantine = options?.quarantineTruncatedTail ?? false;
-
-  const chainTailRecovery = recoverTruncatedJsonlTail(paths.chainPath, {
-    dryRunReadOnly: !quarantine,
-  });
-  const snapshotTailRecovery = recoverTruncatedJsonlTail(paths.barSnapshotsPath, {
-    dryRunReadOnly: !quarantine,
-  });
+  const maxChainReadBytes =
+    typeof options?.maxChainReadBytes === 'number' &&
+    Number.isFinite(options.maxChainReadBytes) &&
+    options.maxChainReadBytes > 0
+      ? Math.trunc(options.maxChainReadBytes)
+      : MAX_FORWARD_CHAIN_READ_BYTES;
   const corruptTailFiles = listCorruptTailFiles(paths.ledgerDir);
+  const emptyTailRecovery: TailRecoveryResult = {
+    recovered: false,
+    quarantinedBytes: 0,
+    quarantinePath: null,
+  };
 
-  if (!quarantine && (chainTailRecovery.recovered || snapshotTailRecovery.recovered)) {
-    return {
-      valid: false,
-      errorCode: 'TRUNCATED_TAIL_DETECTED',
-      tamperedSeq: null,
-      detail: `정본 JSONL 말단에 개행(\\n) 이전 절단된 미완결 바이트(chain=${chainTailRecovery.quarantinedBytes}B, snapshots=${snapshotTailRecovery.quarantinedBytes}B)가 존재합니다. 읽기 전용 검증에서는 정본을 수정하지 않으므로 명시적 복구(recover-tail) 후 재검증하세요.`,
-      recordCount: 0,
-      headSha256: null,
-      configFreezeSha256: null,
-      chainTailRecovery,
-      snapshotTailRecovery,
-      corruptTailFiles,
-      state: null,
-      records: [],
-    };
+  let chainTailRecovery: TailRecoveryResult = emptyTailRecovery;
+  let snapshotTailRecovery: TailRecoveryResult = emptyTailRecovery;
+  let chainBuffer: Buffer | null = null;
+
+  if (!quarantine) {
+    try {
+      // M-2: 스냅샷은 끝 1바이트(절단 시 최대 64 KiB 역방향 청크)만 읽고, 정본 체인은 상한 검증과 함께 단 1회만 읽는다.
+      snapshotTailRecovery = inspectJsonlTailReadOnly(
+        paths.barSnapshotsPath,
+        '일봉 스냅샷 JSONL',
+      );
+      chainBuffer = readBoundedRegularFileBuffer(
+        paths.chainPath,
+        maxChainReadBytes,
+        '정본 체인 JSONL',
+      );
+      chainTailRecovery = computeTailRecoveryFromBuffer(paths.chainPath, chainBuffer);
+    } catch (err) {
+      if (
+        err instanceof ForwardPaperError &&
+        err.code === 'LEDGER_FILE_OVERSIZED_OR_INVALID'
+      ) {
+        return {
+          valid: false,
+          errorCode: 'LEDGER_FILE_OVERSIZED_OR_INVALID',
+          tamperedSeq: null,
+          detail: err.message,
+          recordCount: 0,
+          headSha256: null,
+          configFreezeSha256: null,
+          chainTailRecovery,
+          snapshotTailRecovery,
+          corruptTailFiles,
+          state: null,
+          records: [],
+        };
+      }
+      throw err;
+    }
+
+    if (chainTailRecovery.recovered || snapshotTailRecovery.recovered) {
+      return {
+        valid: false,
+        errorCode: 'TRUNCATED_TAIL_DETECTED',
+        tamperedSeq: null,
+        detail: `정본 JSONL 말단에 개행(\\n) 이전 절단된 미완결 바이트(chain=${chainTailRecovery.quarantinedBytes}B, snapshots=${snapshotTailRecovery.quarantinedBytes}B)가 존재합니다. 읽기 전용 검증에서는 정본을 수정하지 않으므로 명시적 복구(recover-tail) 후 재검증하세요.`,
+        recordCount: 0,
+        headSha256: null,
+        configFreezeSha256: null,
+        chainTailRecovery,
+        snapshotTailRecovery,
+        corruptTailFiles,
+        state: null,
+        records: [],
+      };
+    }
+  } else {
+    chainTailRecovery = recoverTruncatedJsonlTail(paths.chainPath, {
+      dryRunReadOnly: false,
+    });
+    snapshotTailRecovery = recoverTruncatedJsonlTail(paths.barSnapshotsPath, {
+      dryRunReadOnly: false,
+    });
+    chainBuffer = readBoundedRegularFileBuffer(
+      paths.chainPath,
+      maxChainReadBytes,
+      '정본 체인 JSONL',
+    );
   }
 
-  if (!existsSync(paths.chainPath)) {
+  if (chainBuffer === null) {
     return {
       valid: true,
       errorCode: null,
@@ -704,7 +1136,7 @@ export function verifyForwardPaperChain(
     };
   }
 
-  const rawContent = readFileSync(paths.chainPath, 'utf8');
+  const rawContent = chainBuffer.toString('utf8');
 
   if (rawContent.length === 0) {
     return {

@@ -49,6 +49,8 @@ import {
   type AtomicAblationCasResult,
 } from './research-store.ts';
 import { readLocalRsiRuns } from './rsi-runs-reader.ts';
+import { ForwardPaperError } from '../../shared/research/alpha-forward-paper-types.ts';
+import { readAlphaForwardPaperDashboardView } from '../../shared/research/alpha-forward-paper-view.ts';
 import {
   ALLOWED_PROMOTION_STAGES,
   ARENA_SESSION_STATES,
@@ -141,6 +143,7 @@ export interface ResearchMountOptions {
   now?: () => number;
   iterationDelayMs?: number;
   rsiDir?: string;
+  forwardPaperDir?: string;
   seedsDir?: string;
   nodeEnv?: string;
   projectRoot?: string;
@@ -763,6 +766,41 @@ export function createResearchMount(
               '해당 게놈의 Ablation 결과가 아직 산출되지 않았습니다. POST /api/research/ablation/:genomeId로 계산을 시작하세요.',
           });
           return;
+        }
+
+        // 0-d. GET /api/research/alpha-forward-paper (콜드 스타트 순수 읽기 전용 — ensureService 이전 처리)
+        // research.sqlite 미생성, KIS·WebSocket 무접촉, 미초기화 폴더 디스크 쓰기 0건을 보장하며 비-GET 쓰기 메서드를 405로 차단한다.
+        if (
+          (segments.length === 1 && segments[0] === 'alpha-forward-paper') ||
+          (segments.length === 2 &&
+            segments[0] === 'forward-paper' &&
+            segments[1] === 'alpha-ab-v1')
+        ) {
+          if (closing) {
+            throw new ResearchHttpError(503, 'SERVICE_CLOSING', '서버가 종료 중입니다.');
+          }
+          if (method !== 'GET') {
+            sendJson(res, 405, {
+              code: 'METHOD_NOT_ALLOWED',
+              error: '모의 전진 검증 조회 API는 읽기 전용(GET)만 허용합니다.',
+            });
+            return;
+          }
+          parseStrictQuery(rawUrl, new Set());
+          try {
+            const view = readAlphaForwardPaperDashboardView(mergedOptions.forwardPaperDir);
+            sendJson(res, 200, view);
+            return;
+          } catch (fpErr) {
+            if (fpErr instanceof ForwardPaperError && fpErr.code === 'UNSAFE_LEDGER_PATH') {
+              throw new ResearchHttpError(
+                400,
+                'UNSAFE_LEDGER_PATH',
+                '안전하지 않은 모의 전진 검증 원장 경로가 거부되었습니다.',
+              );
+            }
+            throw fpErr;
+          }
         }
 
         if (method === 'POST') {
