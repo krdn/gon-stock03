@@ -848,8 +848,12 @@ test('#434-3: onNotice에서 reconcilePromise가 undefined 또는 reject를 반�
     await h.autopilot.flushQueue();
     assert.equal(h.store.autopilotPositions(h.kis.accountFingerprint())[0]?.qty, 3);
 
-    // 1차 autoReconcile만 일시 실패시켜 reconcilePromise가 undefined를 반환하더라도 onNotice 폴백 refresh가 최신 포지션(1주 잔량)을 동기화해야 한다.
+    // 1차 autoReconcile이 비동기 지연 중 실패하여 reconcilePromise가 지연 후 undefined로 결정되더라도 onNotice 폴백 refresh가 최신 포지션(1주 잔량)을 동기화해야 한다.
     let failOnce = true;
+    let releaseDelayedCcldFail!: () => void;
+    const delayedCcldFailGate = new Promise<void>((resolve) => {
+      releaseDelayedCcldFail = resolve;
+    });
     h.mockState.positions = [
       {
         pdno: '000660',
@@ -860,10 +864,11 @@ test('#434-3: onNotice에서 reconcilePromise가 undefined 또는 reject를 반�
         prpr: '90000',
       },
     ];
-    h.mockState.beforeEndpoint = (pathname) => {
+    h.mockState.beforeEndpoint = async (pathname) => {
       if (pathname.endsWith('/inquire-daily-ccld') && failOnce) {
         failOnce = false;
-        throw new Error('transient ccld failure on autoReconcile');
+        await delayedCcldFailGate;
+        throw new Error('transient async delayed ccld failure on autoReconcile');
       }
     };
 
@@ -872,6 +877,14 @@ test('#434-3: onNotice에서 reconcilePromise가 undefined 또는 reject를 반�
         makeKisNoticeRow(25, { orderNo: '0000008001', symbol: '000660', noticeKind: '2' }),
       ]),
     );
+    // onNotice 큐 태스크가 이미 시작되어 미결 reconcilePromise를 실제로 await하고 있는 상태에서 지연 실패 해제
+    await flushMicrotasks(15);
+    assert.equal(
+      h.store.autopilotPositions(h.kis.accountFingerprint())[0]?.qty,
+      3,
+      '지연 대조 완료 전에는 아직 이전 포지션(3주) 상태여야 한다',
+    );
+    releaseDelayedCcldFail();
     await flushMicrotasks(60);
     await h.autopilot.flushQueue();
 
@@ -879,10 +892,36 @@ test('#434-3: onNotice에서 reconcilePromise가 undefined 또는 reject를 반�
     assert.equal(
       h.store.autopilotPositions(h.kis.accountFingerprint())[0]?.qty,
       1,
-      'autoReconcile 실패(undefined) 시 onNotice 폴백 refresh로 포지션 수량이 최신(1주)으로 갱신되어야 한다',
+      '비동기 지연 후 autoReconcile 실패(undefined) 시 onNotice 폴백 refresh로 포지션 수량이 최신(1주)으로 갱신되어야 한다',
     );
 
-    // reconcilePromise가 명시적으로 reject된 경우에도 미처리 거부 없이 paper.refresh(true) + syncPositionsFromConnection 폴백 수행
+    // reconcilePromise가 큐 진입 후 비동기 지연 끝에 undefined로 resolve되거나 reject되는 두 경로 모두 폴백 refresh가 실행되어야 한다(m2 보강)
+    h.mockState.beforeEndpoint = null;
+    h.mockState.positions = [
+      {
+        pdno: '000660',
+        prdt_name: 'SK하이닉스',
+        hldg_qty: '4',
+        ord_psbl_qty: '4',
+        pchs_avg_pric: '90000',
+        prpr: '90000',
+      },
+    ];
+    let resolveDelayedUndefined!: (val: undefined) => void;
+    const delayedUndefinedPromise = new Promise<undefined>((resolve) => {
+      resolveDelayedUndefined = resolve;
+    });
+    h.getCapturedHooks()?.onNotice?.(delayedUndefinedPromise);
+    await flushMicrotasks(10);
+    resolveDelayedUndefined(undefined);
+    await flushMicrotasks(40);
+    await h.autopilot.flushQueue();
+    assert.equal(
+      h.store.autopilotPositions(h.kis.accountFingerprint())[0]?.qty,
+      4,
+      '비동기 지연 후 undefined 반환 시에도 onNotice 폴백 refresh로 포지션 수량이 최신(4주)으로 동기화되어야 한다',
+    );
+
     h.mockState.positions = [
       {
         pdno: '000660',
@@ -893,13 +932,19 @@ test('#434-3: onNotice에서 reconcilePromise가 undefined 또는 reject를 반�
         prpr: '90000',
       },
     ];
-    h.getCapturedHooks()?.onNotice?.(Promise.reject(new Error('synthetic reconcile rejection')));
+    let rejectDelayedPromise!: (err: Error) => void;
+    const delayedRejectPromise = new Promise<undefined>((_, reject) => {
+      rejectDelayedPromise = reject;
+    });
+    h.getCapturedHooks()?.onNotice?.(delayedRejectPromise);
+    await flushMicrotasks(10);
+    rejectDelayedPromise(new Error('delayed synthetic reconcile rejection'));
     await flushMicrotasks(40);
     await h.autopilot.flushQueue();
     assert.equal(
       h.store.autopilotPositions(h.kis.accountFingerprint())[0]?.qty,
       2,
-      'reconcilePromise reject 시에도 onNotice 폴백 refresh로 포지션 수량이 최신(2주)으로 동기화되어야 한다',
+      '비동기 지연 후 reject 시에도 미처리 거부 없이 onNotice 폴백 refresh로 포지션 수량이 최신(2주)으로 동기화되어야 한다',
     );
   } finally {
     await h.cleanup();
@@ -1396,5 +1441,287 @@ test('#434-6: 자율 운용 live_ws 중 다건(count=2) H0STCNI9 부분 손상 �
     }
   } finally {
     await h.cleanup();
+  }
+});
+
+function makeSqliteBusyError(): Error {
+  return Object.assign(new Error('database is locked'), {
+    code: 'ERR_SQLITE_ERROR',
+    errcode: 5,
+    errstr: 'database is locked',
+  });
+}
+
+function seedActiveKisStrategyForPause(store: Store, code = '000660'): void {
+  store.update((s) => {
+    s.strategies.push({
+      id: `kis-m1-${randomUUID().slice(0, 8)}`,
+      name: 'M1 잠금 격리 검증 전략',
+      code,
+      fast: 2,
+      slow: 3,
+      qty: 1,
+      active: true,
+      lastTick: -1,
+      lastSignal: 'hold',
+      environment: 'kis-paper',
+      revision: 1,
+      run: 1,
+    });
+  });
+}
+
+test('#434-7: [R2 M1 회귀] 구독 ACK 및 체결통보(H0STCNI9) 경로에서 REST 대조 실패/unknown 주문/3회 상한 소진과 pauseStrategies SQLITE_BUSY가 동시에 발생해도 unhandledRejection 0건·ordersAllowed=false·morningArmed=false·DEFENSE_ONLY 전이를 보장한다', async (t) => {
+  const unhandledRejections: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandledRejections.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => {
+    process.off('unhandledRejection', onUnhandled);
+  });
+
+  // 1) Autopilot 구독 ACK 경로(void this.autoReconcile()): REST 실패 + pauseStrategies SQLITE_BUSY 동시 발생
+  {
+    const h = createIssue434Harness({
+      t,
+      initialNowMs: Date.parse('2026-12-10T10:10:00+09:00'),
+      sessionDate: '2026-12-10',
+    });
+    try {
+      seedMasterAndHistory(
+        h.store,
+        [{ code: '000660', name: 'SK하이닉스', sector: '반도체' }],
+        '20261210',
+      );
+      seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-10', 10_000_000);
+      await h.autopilot.arm({});
+      const subscribedCodes = h.autopilot.snapshot().signalBook!.subscribedCodes;
+      const ws = h.sockets[0]!;
+      ws.emit('open');
+
+      seedActiveKisStrategyForPause(h.store);
+      let throwBusyOnUpdate = false;
+      const origUpdate = h.store.update.bind(h.store);
+      t.mock.method(h.store, 'update', ((fn: Parameters<Store['update']>[0]) => {
+        if (throwBusyOnUpdate) {
+          throw makeSqliteBusyError();
+        }
+        return origUpdate(fn);
+      }) as Store['update']);
+
+      h.mockState.beforeEndpoint = (pathname) => {
+        if (pathname.endsWith('/inquire-daily-ccld')) {
+          throwBusyOnUpdate = true;
+          throw new Error('simulated REST error during ACK autoReconcile');
+        }
+      };
+
+      ws.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+      await flushMicrotasks(50);
+      throwBusyOnUpdate = false;
+      await h.autopilot.flushQueue();
+
+      assert.equal(unhandledRejections.length, 0, 'ACK 경로에서 미처리 Promise 거부 0건이어야 한다');
+      assert.equal(h.realtime.status().ordersAllowed, false);
+      assert.equal(
+        h.autopilot.snapshot().wsMode,
+        'defense_only_rest',
+        'pauseStrategies SQLITE_BUSY 발생 시에도 onReconcileFailed -> DEFENSE_ONLY 전이가 생략되면 안 된다',
+      );
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 2) Autopilot 체결통보(H0STCNI9) 경로: REST 실패 및 3회 상한 소진 각각에서 pauseStrategies SQLITE_BUSY 동시 발생
+  for (const mode of ['rest_error', 'exhaust_3_attempts'] as const) {
+    const h = createIssue434Harness({
+      t,
+      initialNowMs: Date.parse('2026-12-10T10:20:00+09:00'),
+      sessionDate: '2026-12-10',
+    });
+    try {
+      seedMasterAndHistory(
+        h.store,
+        [{ code: '000660', name: 'SK하이닉스', sector: '반도체' }],
+        '20261210',
+      );
+      seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-10', 10_000_000);
+      await h.autopilot.arm({});
+      const subscribedCodes = h.autopilot.snapshot().signalBook!.subscribedCodes;
+      const ws = h.sockets[0]!;
+      ws.emit('open');
+      ws.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+      await flushMicrotasks(30);
+      await h.autopilot.flushQueue();
+      ws.frame(buildWsPriceFrame('000660', 90_000, 10_000, '102000', '20261210'));
+      assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+      assert.equal(h.realtime.status().ordersAllowed, true);
+
+      seedActiveKisStrategyForPause(h.store);
+      let throwBusyOnPause = false;
+      const origUpdate = h.store.update.bind(h.store);
+      t.mock.method(h.store, 'update', ((fn: Parameters<Store['update']>[0]) => {
+        if (throwBusyOnPause) {
+          throw makeSqliteBusyError();
+        }
+        return origUpdate(fn);
+      }) as Store['update']);
+
+      let injected = 0;
+      h.mockState.beforeEndpoint = (pathname) => {
+        if (!pathname.endsWith('/inquire-daily-ccld') || !h.realtime.isAutoReconciling()) return;
+        if (mode === 'rest_error') {
+          throwBusyOnPause = true;
+          throw new Error('simulated REST error during notice autoReconcile');
+        }
+        if (injected < 3) {
+          injected += 1;
+          ws.frame(
+            buildEncryptedNoticeFrame([
+              makeKisNoticeRow(25, {
+                orderNo: String(9100 + injected).padStart(10, '0'),
+                symbol: '000660',
+                noticeKind: '2',
+              }),
+            ]),
+          );
+          if (injected === 3) {
+            // 3회 상한 소진 직후 runLoop Fail-Closed 블록의 pauseStrategies()에서 SQLITE_BUSY 유발
+            throwBusyOnPause = true;
+          }
+        }
+      };
+
+      ws.frame(
+        buildEncryptedNoticeFrame([
+          makeKisNoticeRow(25, { orderNo: '0000009100', symbol: '000660', noticeKind: '1' }),
+        ]),
+      );
+      await flushMicrotasks(70);
+      throwBusyOnPause = false;
+      h.mockState.beforeEndpoint = null;
+      await h.autopilot.flushQueue();
+
+      assert.equal(
+        unhandledRejections.length,
+        0,
+        `체결통보(${mode}) 경로에서 미처리 Promise 거부 0건이어야 한다`,
+      );
+      assert.equal(h.realtime.status().ordersAllowed, false);
+      assert.equal(
+        h.autopilot.snapshot().wsMode,
+        'defense_only_rest',
+        `체결통보(${mode}) + SQLITE_BUSY 시에도 DEFENSE_ONLY 전이가 보장되어야 한다`,
+      );
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // 3) Morning(장전 운용) 구독 ACK(unknown 주문) 및 체결통보(REST 실패) 경로: onNotice 소비자 없이도 unhandledRejection 0건 및 morningArmed=false 보장
+  for (const morningPath of ['ack_unknown_order', 'notice_rest_error'] as const) {
+    const h = createIssue434Harness({
+      t,
+      initialNowMs: Date.parse('2026-12-10T09:15:00+09:00'),
+      sessionDate: '2026-12-10',
+    });
+    try {
+      h.realtime.setSession(
+        {
+          approvalKey: `${FIXTURE_SECRETS.approvalPrefix}_MORNING`,
+          htsId: FIXTURE_SECRETS.htsId,
+          session: { date: '2026-12-10', open: '09:00', close: '15:30', verified: true },
+        },
+        'morning',
+      );
+      seedActiveKisStrategyForPause(h.store);
+      let throwBusyOnPause = false;
+      const origUpdate = h.store.update.bind(h.store);
+      t.mock.method(h.store, 'update', ((fn: Parameters<Store['update']>[0]) => {
+        if (throwBusyOnPause) {
+          throw makeSqliteBusyError();
+        }
+        return origUpdate(fn);
+      }) as Store['update']);
+
+      if (morningPath === 'ack_unknown_order') {
+        h.store.savePaper({
+          requestId: randomUUID(),
+          code: '000660',
+          side: 'buy',
+          price: 90_000,
+          qty: 1,
+          status: 'unknown',
+          tradeDate: '20261210',
+          createdAt: new Date(h.now()).toISOString(),
+          filled: 0,
+          remaining: 1,
+          message: 'morning unknown order',
+        });
+        h.mockState.beforeEndpoint = (pathname) => {
+          if (pathname.endsWith('/inquire-daily-ccld')) {
+            throwBusyOnPause = true;
+          }
+        };
+        h.realtime.armMorning(['000660'], null);
+        assert.equal(h.realtime.morningRun().armed, true);
+        const ws = h.sockets[0]!;
+        ws.emit('open');
+        ws.acknowledgeAll(['000660'], FIXTURE_SECRETS.htsId);
+        await flushMicrotasks(50);
+        throwBusyOnPause = false;
+
+        assert.equal(
+          unhandledRejections.length,
+          0,
+          'Morning ACK + unknown 주문 + SQLITE_BUSY 경로에서 unhandledRejection 0건이어야 한다',
+        );
+        assert.equal(h.realtime.status().ordersAllowed, false);
+        assert.equal(
+          h.realtime.morningRun().armed,
+          false,
+          'pauseStrategies SQLITE_BUSY 발생 시에도 morningArmed=false Fail-Closed 전이가 완료되어야 한다',
+        );
+      } else {
+        h.realtime.armMorning(['000660'], null);
+        const ws = h.sockets[0]!;
+        ws.emit('open');
+        ws.acknowledgeAll(['000660'], FIXTURE_SECRETS.htsId);
+        await flushMicrotasks(40);
+        ws.frame(buildWsPriceFrame('000660', 90_000, 10_000, '091500', '20261210'));
+        assert.equal(h.realtime.morningRun().armed, true);
+        assert.equal(h.realtime.status().ordersAllowed, true);
+
+        h.mockState.beforeEndpoint = (pathname) => {
+          if (pathname.endsWith('/inquire-daily-ccld')) {
+            throwBusyOnPause = true;
+            throw new Error('simulated morning notice REST error');
+          }
+        };
+        ws.frame(
+          buildEncryptedNoticeFrame([
+            makeKisNoticeRow(25, { orderNo: '0000009500', symbol: '000660', noticeKind: '1' }),
+          ]),
+        );
+        await flushMicrotasks(50);
+        throwBusyOnPause = false;
+
+        assert.equal(
+          unhandledRejections.length,
+          0,
+          'Morning 체결통보 + REST 실패 + SQLITE_BUSY 경로에서 unhandledRejection 0건이어야 한다',
+        );
+        assert.equal(h.realtime.status().ordersAllowed, false);
+        assert.equal(
+          h.realtime.morningRun().armed,
+          false,
+          'Morning 체결통보 대조 실패 + SQLITE_BUSY 시에도 morningArmed=false 전이가 보장되어야 한다',
+        );
+      }
+    } finally {
+      await h.cleanup();
+    }
   }
 });

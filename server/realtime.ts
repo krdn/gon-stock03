@@ -281,9 +281,39 @@ export class Realtime {
     }
     this.autoReconciling = true;
     const runLoop = async (): Promise<RealtimeRefreshResult | undefined> => {
+      const applyFailClosed = (attemptedGen: number): undefined => {
+        this.state.ordersAllowed = false;
+        if (
+          this.generation === attemptedGen &&
+          (this.reconciledRevision === this.revision || this.state.phase === 'ready')
+        ) {
+          this.invalidate('REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요');
+        }
+        if (isMorning || this.morningArmed) {
+          this.morningArmed = false;
+        }
+        if (this.generation === attemptedGen) {
+          try {
+            this.pauseStrategies();
+          } catch {
+            /* SQLITE_BUSY 등 저장소 예외 시에도 인메모리 주문 차단 및 onReconcileFailed 전이를 보장한다. */
+          }
+        }
+        if (this.owner === 'autopilot') {
+          try {
+            this.autopilotHooks?.onReconcileFailed?.();
+          } catch {
+            /* 콜백 예외가 미처리 Promise 거부로 전파되지 않도록 격리한다. */
+          }
+        }
+        return undefined;
+      };
+
+      let latestAttemptedGen = this.generation;
       try {
         for (let attempt = 1; attempt <= MAX_AUTO_RECONCILE_ATTEMPTS; attempt++) {
           const attemptedGen = this.generation;
+          latestAttemptedGen = attemptedGen;
           const attemptedNoticeRev = this.noticeRevision;
           const res = await this.reconcileInternal();
           const sameActiveSocket =
@@ -312,19 +342,11 @@ export class Realtime {
             continue;
           }
 
-          if (this.generation === attemptedGen && this.reconciledRevision === this.revision) {
-            this.invalidate('REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요');
-            this.pauseStrategies();
-          }
-          if (isMorning) {
-            this.morningArmed = false;
-          }
-          if (this.owner === 'autopilot') {
-            this.autopilotHooks?.onReconcileFailed?.();
-          }
-          return undefined;
+          return applyFailClosed(attemptedGen);
         }
-        return undefined;
+        return applyFailClosed(latestAttemptedGen);
+      } catch {
+        return applyFailClosed(latestAttemptedGen);
       } finally {
         this.autoReconciling = false;
         this.autoReconcilePromise = null;
@@ -830,8 +852,11 @@ export class Realtime {
     this.store.update(state => record(state, title, message, level, { environment: 'kis-paper', target: 'paper' }));
   }
   private invalidate(message: string) {
-    this.revision++; this.state.reconciledAt = null;
-    this.state.phase = 'reconciling'; this.state.message = message;
+    this.revision++;
+    this.state.reconciledAt = null;
+    this.state.ordersAllowed = false;
+    this.state.phase = 'reconciling';
+    this.state.message = message;
   }
   start(code: string, portfolio=false) {
     if (this.isAutopilotActive()) throw new Error('자율 모의매매가 실시간 세션을 사용 중입니다. 먼저 자율 운용을 해제하세요.');
@@ -1341,7 +1366,11 @@ export class Realtime {
       if (result.orders.some((o) => ['unknown', 'sending'].includes(o.status))) {
         if (revision === this.revision) {
           this.invalidate('REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요');
-          this.pauseStrategies();
+          try {
+            this.pauseStrategies();
+          } catch {
+            /* SQLITE_BUSY 등 저장소 예외 시에도 인메모리 주문 차단(invalidate)은 유지된다. */
+          }
         }
         return {
           ok: false,
@@ -1369,7 +1398,11 @@ export class Realtime {
     } catch {
       if (generation === this.generation && revision === this.revision) {
         this.invalidate('REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요');
-        this.pauseStrategies();
+        try {
+          this.pauseStrategies();
+        } catch {
+          /* SQLITE_BUSY 등 저장소 예외 시에도 인메모리 주문 차단(invalidate)은 유지된다. */
+        }
       }
       return {
         ok: false,
