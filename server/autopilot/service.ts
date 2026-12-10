@@ -361,6 +361,8 @@ export class PaperAutopilot {
   private supervisorFailureCount = 0;
   private nextSupervisorRetryAtMs = -Infinity;
   private supervisorTimer?: ReturnType<typeof setInterval>;
+  private wsReconnectTimer?: ReturnType<typeof setTimeout>;
+  private pendingReconnect = false;
   private pendingPersistenceTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
   private supervisorRunning = false;
@@ -481,6 +483,7 @@ export class PaperAutopilot {
       },
       onReady: () => {
         if (!this.armed || this.realtime.socketOwner() !== 'autopilot') return;
+        this.clearWsReconnectTimer();
         this.wsMode = 'live_ws';
         // Sticky Mode Latch: protectiveOnlyLatch가 활성화된 동안에는 WS 복구(onReady)가 절대 일반 매수 가능 상태(live_ws)로 캡을 덮어쓰지 못한다.
         this.phase = this.protectiveOnlyLatch ? 'protective_only' : 'live_ws';
@@ -499,14 +502,20 @@ export class PaperAutopilot {
             : '신선한 WS 시세 기반 자율 감시를 활성화했습니다.',
         );
       },
-      onNotice: () => {
+      onNotice: (reconcilePromise) => {
         if (!this.armed) return;
         const expectedGen = this.armGeneration;
         void this.queue
           .enqueue(1, async () => {
             if (!this.armed || expectedGen !== this.armGeneration) return;
-            const refreshed = await this.paper.refresh(true);
+            let refreshed = reconcilePromise
+              ? await reconcilePromise.catch(() => undefined)
+              : undefined;
             if (!this.armed || expectedGen !== this.armGeneration) return;
+            if (!refreshed) {
+              refreshed = await this.paper.refresh(true);
+              if (!this.armed || expectedGen !== this.armGeneration) return;
+            }
             this.syncPositionsFromConnection(refreshed.connection, seoulDay(this.now()), {
               brokerOrders: refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders,
               rangeMeta: refreshed.autopilotRangeMeta,
@@ -1227,15 +1236,69 @@ export class PaperAutopilot {
     this.recordEvent('warning', 'ws_mode', context, `${detail} · ${Math.round(backoffMs / 1_000)}초 백오프 후 재시도합니다.`);
   }
 
+  private clearWsReconnectTimer(): void {
+    if (this.wsReconnectTimer !== undefined) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = undefined;
+    }
+    this.pendingReconnect = false;
+  }
+
+  /**
+   * `DEFENSE_ONLY` 진입 시 계산된 백오프 시각(`backoffMs`)에 정확히 수퍼바이저 재연결 평가를 깨우는 단일 타이머를 예약한다.
+   * 기존 2초 `supervisorTimer` 주기 위상 대기를 제거하되, 수퍼바이저 실행 중 발화하면 `pendingReconnect` 1회 플래그로 위임한다.
+   */
+  private scheduleWsReconnectTimer(backoffMs: number): void {
+    this.clearWsReconnectTimer();
+    if (this.closed || !this.armed || this.phase === 'halted') return;
+    const nowMs = this.now();
+    const day = seoulDay(nowMs);
+    if (!this.isWithinRegularSession(day, nowMs)) return;
+    const expectedArmGen = this.armGeneration;
+    const delayMs = Math.max(0, Number.isFinite(backoffMs) ? Math.trunc(backoffMs) : 0);
+    this.wsReconnectTimer = setTimeout(() => {
+      this.wsReconnectTimer = undefined;
+      if (
+        this.closed ||
+        !this.armed ||
+        this.phase === 'halted' ||
+        this.armGeneration !== expectedArmGen
+      ) {
+        return;
+      }
+      const fireNowMs = this.now();
+      const fireDay = seoulDay(fireNowMs);
+      if (!this.isWithinRegularSession(fireDay, fireNowMs)) {
+        return;
+      }
+      if (this.supervisorRunning) {
+        this.pendingReconnect = true;
+        return;
+      }
+      void this.runSupervisorTick().catch((err) => {
+        this.handleSupervisorError(err);
+      });
+    }, delayMs);
+    this.wsReconnectTimer.unref();
+  }
+
+  hasActiveWsReconnectTimer(): boolean {
+    return this.wsReconnectTimer !== undefined;
+  }
+
   private stopSupervisorTimer(): void {
     if (this.supervisorTimer) {
       clearInterval(this.supervisorTimer);
       this.supervisorTimer = undefined;
     }
+    this.clearWsReconnectTimer();
   }
 
   private startSupervisorTimer(): void {
-    this.stopSupervisorTimer();
+    if (this.supervisorTimer) {
+      clearInterval(this.supervisorTimer);
+      this.supervisorTimer = undefined;
+    }
     this.supervisorTimer = setInterval(() => {
       try {
         void this.runSupervisorTick().catch((err) => {
@@ -4000,6 +4063,14 @@ export class PaperAutopilot {
       backoffMs = Math.max(expBackoffMs, approvalCooldownMs);
     }
     this.nextWsReconnectAtMs = nowMs + backoffMs;
+    const isBenignSkip =
+      reason === 'KIS_HTS_ID 미주입으로 WebSocket 연결 생략' ||
+      reason === '실시간 구독 대상 종목 없음';
+    if (isBenignSkip) {
+      this.clearWsReconnectTimer();
+    } else {
+      this.scheduleWsReconnectTimer(backoffMs);
+    }
     if (changed) {
       this.recordEvent(
         'warning',
@@ -4009,9 +4080,6 @@ export class PaperAutopilot {
           : 'DEFENSE_ONLY 방어 모드 전환',
         `${reason} · 신규 매수를 0건으로 차단하고 보유 종목 보호매도 감시만 유지합니다.`,
       );
-      const isBenignSkip =
-        reason === 'KIS_HTS_ID 미주입으로 WebSocket 연결 생략' ||
-        reason === '실시간 구독 대상 종목 없음';
       if (!isBenignSkip) {
         this.notifier?.notifyP0({
           eventType: 'feed_degraded',
@@ -4067,6 +4135,7 @@ export class PaperAutopilot {
         'autopilot',
         expectedGen,
       );
+      this.clearWsReconnectTimer();
       this.wsMode = 'connecting';
       this.wsConnectStartedAtMs = this.now();
       this.realtime.startAutopilot(codes, expectedGen);
@@ -4126,6 +4195,7 @@ export class PaperAutopilot {
       this.realtime.stopAutopilot(expectedGen);
     }
     this.realtime.reserveAutopilot(expectedGen);
+    this.clearWsReconnectTimer();
     this.wsReconnectAttempts = 0;
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
@@ -4479,6 +4549,7 @@ export class PaperAutopilot {
       });
 
       if (afterCloseBuffer(postRollDayCompact, postRollNowMs, this.effectiveNoticeFor(postRollDay))) {
+        this.clearWsReconnectTimer();
         if (this.realtime.socketOwner() === 'autopilot') {
           this.realtime.stopAutopilot();
         }
@@ -4577,6 +4648,32 @@ export class PaperAutopilot {
       this.handleSupervisorError(err);
     } finally {
       this.supervisorRunning = false;
+      if (this.pendingReconnect) {
+        this.pendingReconnect = false;
+        if (
+          !this.closed &&
+          this.armed &&
+          this.phase !== 'halted' &&
+          expectedGen === this.armGeneration &&
+          this.wsMode === 'defense_only_rest'
+        ) {
+          queueMicrotask(() => {
+            if (
+              this.closed ||
+              !this.armed ||
+              this.phase === 'halted' ||
+              expectedGen !== this.armGeneration ||
+              this.wsMode !== 'defense_only_rest' ||
+              this.supervisorRunning
+            ) {
+              return;
+            }
+            void this.runSupervisorTick().catch((err) => {
+              this.handleSupervisorError(err);
+            });
+          });
+        }
+      }
     }
   }
 
@@ -5567,6 +5664,7 @@ export class PaperAutopilot {
   ): Promise<void> {
     if (!this.armed || expectedGen !== this.armGeneration || this.store.read().risk.halted) return;
     if (this.protectiveOnlyLatch && intent !== 'protective_exit') return;
+    if (intent !== 'protective_exit' && this.wsMode !== 'live_ws') return;
     if (!this.isWithinRegularSession(day, this.now()) || seoulDay(this.now()) !== day) return;
     if (this.store.hasAutopilotClaim(signalKey)) return;
 
@@ -5650,11 +5748,13 @@ export class PaperAutopilot {
         !this.isSameDayQuoteMonotonicallyStale(currentPos, prefetchedQuote, day);
       const usablePrefetched = prefetchedStillCurrent ? prefetchedQuote : undefined;
       const quote = usablePrefetched ?? (await this.kis.quote(code, 'identified'));
+      if (intent !== 'protective_exit' && this.wsMode !== 'live_ws') return;
       const orderbook =
         intent === 'protective_exit'
           ? this.kis.peekFreshOrderbook(code, 2_000)
           : await this.kis.orderbook(code, true);
       if (!this.armed || expectedGen !== this.armGeneration) return;
+      if (intent !== 'protective_exit' && this.wsMode !== 'live_ws') return;
 
       // R7 Blocker 2 + Major 3 + R8 Blocker 2 (ontime-recovery & dispatch-recovery):
       // 발주 직전 최신 DB 포지션 존재·세대·단조 순번(priceObsSeq)·유효 손절선 재대조 및 새 REST 응답 실제 가격 직접 검증
