@@ -387,6 +387,35 @@
   font-variant-numeric: tabular-nums;
 }
 
+.ap-stage-policy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: auto;
+  align-self: flex-start;
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 1px solid #c5ddd6;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--teal);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ap-stage-policy-btn:hover,
+.ap-stage-policy-btn:focus-visible {
+  background: #eaf5f1;
+  border-color: var(--teal);
+  outline: 2px solid transparent;
+}
+
+.ap-stage-policy-btn:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+}
+
 /* WAI-ARIA 탭 패널 */
 .ap-tabs-section {
   display: grid;
@@ -800,6 +829,12 @@
   display: none;
 }
 
+.ap-policy-summary:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: 2px;
+  border-radius: 7px;
+}
+
 .ap-policy-summary-left {
   display: inline-flex;
   align-items: center;
@@ -1035,6 +1070,14 @@
     min-height: 44px;
     min-width: 44px;
     padding: 6px 8px;
+  }
+  .ap-stage-policy-btn {
+    width: 100%;
+    min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
+    padding: 8px 12px;
+    font-size: 12px;
   }
   .ap-policy-actions {
     width: 100%;

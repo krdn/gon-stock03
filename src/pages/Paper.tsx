@@ -1,5 +1,10 @@
 import './paper.css';
 import { PaperAutopilotCockpit } from '../components/PaperAutopilotCockpit';
+import {
+  AUTOPILOT_POLICY_ANCHOR_ID,
+  readAutopilotSnapshot,
+  summarizeAutopilotLimits,
+} from '../components/paper-autopilot-helpers';
 import { PaperCancellationPanel } from '../components/PaperCancellation';
 import { PaperHelpPanel } from '../components/PaperHelpPanel';
 import { RealtimeStatus } from '../components/RealtimeStatus';
@@ -725,6 +730,10 @@ function PaperForm() {
   }
 
   function jumpToSection(id: string) {
+    if (id === AUTOPILOT_POLICY_ANCHOR_ID) {
+      setPolicyOpenNonce(count => count + 1);
+      return;
+    }
     if (id === 'paper-backup' && backupDetailsRef.current) {
       backupDetailsRef.current.open = true;
     }
@@ -736,6 +745,7 @@ function PaperForm() {
   }
 
   const [cockpitJumpNonce, setCockpitJumpNonce] = useState(0);
+  const [policyOpenNonce, setPolicyOpenNonce] = useState(0);
 
   async function jumpToUnresolvedFromCockpit() {
     await loadLedger();
@@ -918,6 +928,8 @@ function PaperForm() {
       sub: `구독 ${realtime.code ?? '없음'} · ${realtime.required ? 'REST 대조·시세 확인 필요' : '수동 REST 검증 적용'}`,
     };
   })();
+
+  const autopilotSummary = summarizeAutopilotLimits(readAutopilotSnapshot(state));
 
   const limitHud = !available
     ? { tone: 'neutral', value: '미확인', sub: '한도·1회 승인 상태 확인 전' }
@@ -1146,6 +1158,18 @@ function PaperForm() {
               한도 관리 ↗
             </Link>
           </p>
+          {available && autopilotSummary && (
+            <p className="paper-hud-sub paper-hud-autopilot" data-testid="paper-hud-autopilot-limit">
+              <span>{autopilotSummary.hudOrderLimitText}</span>{' '}
+              <a
+                className="text-link paper-hud-link"
+                href={`#${AUTOPILOT_POLICY_ANCHOR_ID}`}
+                onClick={event => handleQuickNavClick(event, AUTOPILOT_POLICY_ANCHOR_ID)}
+              >
+                정책 설정 ↗
+              </a>
+            </p>
+          )}
         </article>
       </section>
 
@@ -1153,6 +1177,7 @@ function PaperForm() {
         onJumpToSection={jumpToSection}
         onJumpToUnresolved={jumpToUnresolvedFromCockpit}
         unresolvedOrderCount={unresolvedCount}
+        policyOpenNonce={policyOpenNonce}
       />
 
       <div id="paper-entry" className="paper-entry paper-anchor" tabIndex={-1}>

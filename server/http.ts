@@ -50,6 +50,15 @@ import type { PromotedStudioCandidateInput } from './autopilot/signal-book.ts';
 import { P0AlertNotifier } from './notifier.ts';
 import { MacroQueryValidationError } from '../shared/macro-history.ts';
 import { MacroHistoryService } from './macro-history.ts';
+import {
+  evaluateEtfSnapshotFreshness,
+  normalizeEtfAsOfDate,
+} from '../shared/etf-pdf.ts';
+import {
+  EtfPdfSyncHttpError,
+  EtfPdfSyncService,
+  validateAndDeduplicateExplicitEtfCodes,
+} from './etf-pdf-sync.ts';
 
 const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
   missing: 'KIS 모의 설정 미주입',
@@ -265,6 +274,7 @@ export function makeServer(
   researchOptions?: ResearchMountOptions,
   alertNotifier?: P0AlertNotifier,
   macroHistoryService?: MacroHistoryService,
+  etfPdfSyncService?: EtfPdfSyncService,
 ) {
   const paper = new PaperBroker(store, kis, approval, contract, checkInstrument);
   let research: ResearchMountHandle;
@@ -293,6 +303,18 @@ export function makeServer(
   paper.setEnvExchangeNotice(market.envNotice);
   const morningNow = realtimeOptions?.now ?? (() => Date.now());
   const macroHistory = macroHistoryService ?? new MacroHistoryService({ now: morningNow });
+  const etfPdfSync =
+    etfPdfSyncService ??
+    new EtfPdfSyncService({
+      store,
+      now: morningNow,
+      getHeldCodes: () =>
+        kis
+          .connection()
+          .balance?.positions.filter((p) => p.qty > 0)
+          .map((p) => p.code) ?? [],
+      getAccountFingerprint: () => (kis.configured() ? kis.accountFingerprint() : 'unconfigured'),
+    });
   const startupDay = seoulDay(morningNow());
   const startupNotice = paper.isDedicatedRun()
     ? (paper.effectiveNoticeFor(startupDay) ?? paper.pinnedRunNotice())
@@ -324,7 +346,24 @@ export function makeServer(
     });
   });
   const scan = new MorningScan(store, kis, market);
-  const sync = new MarketDataSync(store,kis,market,()=>scan.state.running);
+  const sync = new MarketDataSync(
+    store,
+    kis,
+    market,
+    () => scan.state.running,
+    async (ctx) => {
+      await etfPdfSync.sync(
+        {
+          targetDate: ctx.targetDate,
+          trigger: ctx.trigger === 'post_close' ? 'post_close' : 'manual',
+        },
+        {
+          syncRunId: ctx.runId,
+          onConcurrent: 'join',
+        },
+      );
+    },
+  );
   const readPromotedStudioCandidates = (): PromotedStudioCandidateInput[] => {
     try {
       let targetResearchPath: string | null = null;
@@ -615,7 +654,7 @@ export function makeServer(
           monitored.add(p.code);
           return true;
         });
-        await applyExposure(report, store, kis);
+        await applyExposure(report, store, kis, morningNow());
         report.createdAt = new Date(morningNow()).toISOString();
       }
       if (process.env.STOCK_MORNING_ANALYST_MODEL && morningNow() < opening) {
@@ -844,13 +883,14 @@ export function makeServer(
         const day = z.iso.date().parse(new URL(req.url!, 'http://127.0.0.1').searchParams.get('day') ?? seoulDay(now));
         const report = store.morning(account(), day);
         const close = report && store.morningClose(report.id);
+        const verifiedClose = resolveMorningCloseTime(day, realtime.morningCloseTime(day), market.noticeFor(day));
         json(res, 200, {
           run: realtime.morningRun(),
           pendingCarry: store.pendingCarry(account()),
           carry: store.carry(account(), seoulDay(now)).map((p) => ({ code: p.code, remaining: p.remaining })),
           days: store.morningDays(account()),
           close,
-          closeWarning: morningCloseWarning(report, close, now, realtime.morningCloseTime(day), !!(approval || contract), kis.configured()),
+          closeWarning: morningCloseWarning(report, close, now, verifiedClose, !!(approval || contract), kis.configured()),
           scan: scan.state,
           approval: report ? evaluateMorningApproval(report, day, now) : { allowed: false, reasons: [] },
           report: report && { ...report, watch: [] },
@@ -949,6 +989,136 @@ export function makeServer(
         }
         return;
       }
+      if (path === '/api/data/etf-pdf') {
+        if (req.method !== 'GET') {
+          json(res, 405, { error: '허용하지 않는 요청 방식입니다.' });
+          return;
+        }
+        try {
+          const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
+          const rawSearch = parsedUrl.search.startsWith('?') ? parsedUrl.search.slice(1) : '';
+          if (rawSearch.length > 0 && rawSearch.split('&').some((seg) => seg.length === 0)) {
+            throw new EtfPdfSyncHttpError(400, 'INVALID_QUERY', '조회 쿼리 형식을 확인하세요.');
+          }
+          const allowedKeys = new Set(['codes', 'code', 'refDay', 'includeConstituents']);
+          for (const key of parsedUrl.searchParams.keys()) {
+            if (!allowedKeys.has(key)) {
+              throw new EtfPdfSyncHttpError(
+                400,
+                'UNKNOWN_QUERY_PARAM',
+                '허용되지 않는 조회 쿼리 항목입니다.',
+              );
+            }
+          }
+          const rawCodeInputs: string[] = [];
+          for (const c of parsedUrl.searchParams.getAll('code')) rawCodeInputs.push(c);
+          for (const csv of parsedUrl.searchParams.getAll('codes')) {
+            for (const part of csv.split(',')) {
+              if (part.trim() === '') {
+                throw new EtfPdfSyncHttpError(
+                  400,
+                  'INVALID_ETF_CODE',
+                  '종목코드 목록에 빈 항목이 포함되어 있습니다.',
+                );
+              }
+              rawCodeInputs.push(part);
+            }
+          }
+          const explicitCodes =
+            rawCodeInputs.length > 0
+              ? validateAndDeduplicateExplicitEtfCodes(rawCodeInputs)
+              : undefined;
+
+          const nowMs = morningNow();
+          const rawRefDay = parsedUrl.searchParams.get('refDay');
+          const refDay =
+            rawRefDay !== null
+              ? normalizeEtfAsOfDate(rawRefDay)
+              : seoulDay(nowMs).replaceAll('-', '');
+          if (!refDay) {
+            throw new EtfPdfSyncHttpError(
+              400,
+              'INVALID_REF_DAY',
+              'refDay는 실존하는 YYYYMMDD 날짜여야 합니다.',
+            );
+          }
+
+          const rawInclude = parsedUrl.searchParams.get('includeConstituents');
+          let includeConstituents = false;
+          if (rawInclude !== null) {
+            if (rawInclude === '1' || rawInclude === 'true') includeConstituents = true;
+            else if (rawInclude === '0' || rawInclude === 'false') includeConstituents = false;
+            else {
+              throw new EtfPdfSyncHttpError(
+                400,
+                'INVALID_INCLUDE_CONSTITUENTS',
+                'includeConstituents는 true/false 또는 1/0이어야 합니다.',
+              );
+            }
+          }
+
+          if (includeConstituents && explicitCodes === undefined) {
+            throw new EtfPdfSyncHttpError(
+              400,
+              'CODES_REQUIRED_FOR_CONSTITUENTS',
+              'includeConstituents=true 조회 시 codes(또는 code) 파라미터로 대상 종목(최대 50개)을 명시하세요.',
+            );
+          }
+
+          const summaries = store.listEtfSnapshotSummaries(explicitCodes);
+          const snapshots = summaries.map((item) => {
+            const freshness = item.latestVerified
+              ? evaluateEtfSnapshotFreshness(
+                  {
+                    asOfDate: item.latestVerified.asOfDate,
+                    fetchedAt: item.latestVerified.fetchedAt,
+                  },
+                  { refDay, nowMs },
+                )
+              : null;
+            const constituents =
+              includeConstituents && item.latestVerified
+                ? store.getEtfConstituents(item.latestVerified.id)
+                : undefined;
+            return {
+              etfCode: item.etfCode,
+              latestVerified: item.latestVerified,
+              freshness,
+              ...(constituents !== undefined ? { constituents } : {}),
+              latestRejected: item.latestRejected,
+            };
+          });
+
+          const redactFn = (text: string) => kis.redactSensitive(text);
+          const safePayload = redactSensitiveValue(
+            {
+              ok: true,
+              refDay,
+              sync: etfPdfSync.status(),
+              snapshots,
+              serverNow: new Date(nowMs).toISOString(),
+            },
+            [],
+            process.env,
+            redactFn,
+          );
+          json(res, 200, safePayload);
+        } catch (etfErr) {
+          if (etfErr instanceof EtfPdfSyncHttpError) {
+            json(res, etfErr.status, {
+              code: etfErr.reasonCode,
+              reasonCode: etfErr.reasonCode,
+              error: kis.redactSensitive(etfErr.message),
+            });
+            return;
+          }
+          json(res, 500, {
+            code: 'ETF_PDF_QUERY_FAILED',
+            error: 'ETF 구성종목 스냅샷을 조회하지 못했습니다.',
+          });
+        }
+        return;
+      }
       if (path === '/api/backtest/experiments' && req.method === 'GET') { json(res, 200, { experiments: store.experiments() }); return; }
       if (path.startsWith('/api/backtest/experiments/') && req.method === 'GET') {
         const experiment = store.experiment(idInput.parse({ id: path.slice('/api/backtest/experiments/'.length) }).id);
@@ -962,6 +1132,25 @@ export function makeServer(
           if (approval || contract) { json(res,409,{reasonCode:'DEDICATED_RUN_ACTIVE',error:'전용 실행 중에는 동기화할 수 없습니다.',scopeNotice}); return; }
           const result = sync.start(input);
           json(res,result.code,result.body); return;
+        }
+        if (path === '/api/data/etf-pdf/sync') {
+          if (shuttingDown) {
+            json(res, 503, {
+              code: 'SERVER_SHUTTING_DOWN',
+              reasonCode: 'SERVER_SHUTTING_DOWN',
+              error: '서버가 종료 중이라 ETF 구성종목 동기화를 시작할 수 없습니다.',
+            });
+            return;
+          }
+          const summary = await etfPdfSync.sync(input, { onConcurrent: 'reject_409' });
+          const safeSummary = redactSensitiveValue(
+            summary,
+            [],
+            process.env,
+            (text) => kis.redactSensitive(text),
+          );
+          json(res, 200, safeSummary);
+          return;
         }
         if (sync.running && ['/api/morning/scan','/api/data/master/refresh','/api/data/daily/step'].includes(path)) {
           json(res,409,{reasonCode:'COLLECTION_ACTIVE',error:'장후 시세 동기화가 진행 중입니다.',scopeNotice}); return;
@@ -1395,6 +1584,34 @@ export function makeServer(
         });
         return;
       }
+      if (error instanceof EtfPdfSyncHttpError) {
+        json(res, error.status, {
+          code: error.reasonCode,
+          reasonCode: error.reasonCode,
+          error: kis.redactSensitive(error.message),
+        });
+        return;
+      }
+      if (path.startsWith('/api/data/etf-pdf')) {
+        const isBodyParseErr =
+          error instanceof Error &&
+          (error.message === '입력 크기 제한을 초과했습니다.' ||
+            error.message === '올바른 JSON 입력이 필요합니다.');
+        if (isBodyParseErr) {
+          json(res, 400, {
+            code: 'INVALID_JSON_BODY',
+            reasonCode: 'INVALID_JSON_BODY',
+            error: error.message,
+          });
+          return;
+        }
+        json(res, 500, {
+          code: 'ETF_PDF_SYNC_INTERNAL_ERROR',
+          reasonCode: 'ETF_PDF_SYNC_INTERNAL_ERROR',
+          error: 'ETF 구성종목 동기화 처리 중 내부 오류가 발생했습니다.',
+        });
+        return;
+      }
       if (path.startsWith('/api/autopilot') && error instanceof Error && 'code' in error && error.code === 'ERR_SQLITE_ERROR') {
         json(res, 500, { error: storageErrorMessage });
         return;
@@ -1623,6 +1840,13 @@ export function makeServer(
       } catch (err) {
         errors.push(
           `macroHistory.close failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      try {
+        etfPdfSync.close();
+      } catch (err) {
+        errors.push(
+          `etfPdfSync.close failed: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
       try {
