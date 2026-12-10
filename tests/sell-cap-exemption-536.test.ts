@@ -765,7 +765,64 @@ test('PaperBroker.submit 불변식: qty >= 2 매도, buy(1주 포함), risk.halt
       ...extra,
     });
 
-    // 1) side === 'sell' && qty >= 2 지정가 한도 초과 여전히 거부
+    // 1) side === 'sell' && qty === 1 이더라도 singleShareLiquidationOverride 미지정(undefined) 또는 false이면 한도 초과 거부(명시적 opt-in 필수)
+    await assert.rejects(
+      () =>
+        h.paper.submit(
+          {
+            requestId: randomUUID(),
+            code: '000660',
+            side: 'sell',
+            qty: 1,
+            price: 1_272_000,
+          },
+          () => {},
+          undefined,
+          undefined,
+          makeCtx('rule_exit', 'reject-qty1-without-override-limit'),
+        ),
+      (err: unknown) => err instanceof KisNotSent && /1회 주문 한도를 초과/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        h.paper.submit(
+          {
+            requestId: randomUUID(),
+            code: '000660',
+            side: 'sell',
+            qty: 1,
+            price: 0,
+            orderType: 'market',
+          },
+          () => {},
+          undefined,
+          undefined,
+          makeCtx('protective_exit', 'reject-qty1-without-override-market'),
+        ),
+      (err: unknown) =>
+        err instanceof KisNotSent && /시장가 상한가가 승인 금액을 초과/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        h.paper.submit(
+          {
+            requestId: randomUUID(),
+            code: '000660',
+            side: 'sell',
+            qty: 1,
+            price: 1_272_000,
+          },
+          () => {},
+          undefined,
+          undefined,
+          makeCtx('take_profit_exit', 'reject-qty1-override-false', {
+            singleShareLiquidationOverride: false,
+          }),
+        ),
+      (err: unknown) => err instanceof KisNotSent && /1회 주문 한도를 초과/.test(err.message),
+    );
+
+    // 1-a) side === 'sell' && qty >= 2 지정가 한도 초과 여전히 거부
     await assert.rejects(
       () =>
         h.paper.submit(

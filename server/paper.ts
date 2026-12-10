@@ -1080,7 +1080,8 @@ export interface AutopilotSubmitContext {
   readonly baselineSellFills?: Readonly<Record<string, number>>;
   /**
    * 1주 단가가 `effectiveMaxOrder`를 초과하여 분할 매도가 불가능한 보유 포지션 청산 매도(`side === 'sell' && qty === 1`)에 한해
-   * 1회 주문 상한 교착 해소를 요청하는 명시적 플래그. 매수·다수량 주문에는 절대 허용되지 않으며 런타임에서 이중 검증된다.
+   * 1회 주문 상한 교착 해소를 요청하는 명시적 opt-in 플래그(`=== true`일 때만 허용, `undefined` 또는 `false`면 한도 초과 거부).
+   * 매수·다수량·비청산 주문에는 절대 허용되지 않으며 런타임에서 이중 검증된다.
    */
   readonly singleShareLiquidationOverride?: boolean;
   readonly exchangeNotice?: ExchangeNotice;
@@ -3736,7 +3737,7 @@ export class PaperBroker {
           this.contract ||
           strategy ||
           morning ||
-          autopilot.singleShareLiquidationOverride === false ||
+          autopilot.singleShareLiquidationOverride !== true ||
           input.side !== 'sell' ||
           input.qty !== 1 ||
           !isAutopilotExitIntent(autopilot.intent) ||

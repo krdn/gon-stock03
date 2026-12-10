@@ -619,7 +619,8 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
   const minSlippagePrice = stepDownKrxTicks(check.bid1.price, policy.maxSlippageTicks, kind);
   const minAllowedBidPrice = Math.max(quote.lower, minSlippagePrice);
   const eligibleBids = orderbook.bids.filter((l) => l.price >= minAllowedBidPrice && l.qty > 0);
-  if (eligibleBids.length === 0) {
+  const displayedBidQty = eligibleBids.reduce((sum, l) => sum + l.qty, 0);
+  if (eligibleBids.length === 0 || displayedBidQty < 1) {
     return {
       ok: false,
       reasonCode: 'NO_ELIGIBLE_BID_DEPTH',
@@ -627,15 +628,14 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
     };
   }
 
-  const displayedBidQty = eligibleBids.reduce((sum, l) => sum + l.qty, 0);
   const maxByOrderCap = Math.floor(effectiveMaxOrder / check.bid1.price);
   const singleShareCapExempt = maxByOrderCap < 1;
   const targetQty = singleShareCapExempt ? 1 : Math.min(sellableQty, displayedBidQty, maxByOrderCap);
-  if (targetQty < 1 || displayedBidQty < targetQty) {
+  if (!Number.isSafeInteger(targetQty) || targetQty < 1) {
     return {
       ok: false,
-      reasonCode: 'NO_ELIGIBLE_BID_DEPTH',
-      reason: '허용 슬리피지 이내 유효 매수 호가가 없습니다.',
+      reasonCode: 'INVALID_TARGET_QTY',
+      reason: '산출된 청산 주문 수량이 1주 미만이어서 자율 매도를 보류합니다.',
     };
   }
 
