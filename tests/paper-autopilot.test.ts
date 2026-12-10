@@ -2086,10 +2086,10 @@ test('정책 CAS 충돌(409) · 장전 pre_open_ready→개장 자동 연결→c
 // 12. ExecutionPlanner 보호매도 지정가 폴백 및 autopilot_events 200건 상한 절삭 검증
 // ============================================================================
 
-test('planAutopilotSellOrder 극단 단가 폴백 및 autopilot_events 최대 200건 상한 절삭 보장', (t) => {
+test('planAutopilotSellOrder 극단 단가 1주 시장가 청산 예외 및 autopilot_events 최대 200건 상한 절삭 보장', (t) => {
   const nowMs = Date.parse('2026-12-03T12:00:00+09:00');
   syncTestDateClock(t, nowMs);
-  // 1주 상한가(1,300,000원)가 1회 한도(1,000,000원)를 초과하더라도 전역 한도를 넓히지 않고 현재가(1,000,000원) 1주 지정가로 안전 폴백
+  // 1주 상한가(1,300,000원)가 1회 한도(1,000,000원)를 초과하는 고가주는 무호가 지정가 폴백 거부 위험 없이 정확히 1주씩 시장가 청산 허용
   const extremeSell = planAutopilotSellOrder({
     code: '005930',
     kind: 'stock',
@@ -2113,8 +2113,11 @@ test('planAutopilotSellOrder 극단 단가 폴백 및 autopilot_events 최대 20
   assert.equal(extremeSell.ok, true);
   if (extremeSell.ok) {
     assert.equal(extremeSell.order.qty, 1);
-    assert.equal(extremeSell.order.price, 1_000_000);
+    assert.equal('orderType' in extremeSell.order ? extremeSell.order.orderType : undefined, 'market');
+    assert.equal(extremeSell.order.price, 0);
     assert.equal(extremeSell.tranche, true);
+    assert.equal(extremeSell.singleShareLiquidationOverride, true);
+    assert.ok(extremeSell.reason.includes('1주 보유 청산 예외 적용 (단가 > 1회 주문 한도)'));
   }
 
   // autopilot_events 220건 추가 시 최신 200건만 유지되는지 검증

@@ -12,6 +12,10 @@ import {
 
 export const MAX_ORDERBOOK_AGE_MS = 2_000;
 
+/** 1주 단가가 1회 주문 한도를 초과하는 보유 포지션 청산 매도(`qty === 1`)에 기록하는 고정 감사 사유. */
+export const SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE =
+  '1주 보유 청산 예외 적용 (단가 > 1회 주문 한도)';
+
 /**
  * 고정 구분자(`\x1f`)로 결합한 결정론적 `signal_key` 해시를 생성한다.
  */
@@ -217,6 +221,8 @@ export type PlannedExecutionResult =
       bestMidPrice?: number;
       tranche: boolean;
       remainingAfterOrder: number;
+      /** 1주 단가가 `effectiveMaxOrder`를 초과하여 1주 보유 청산 전용 상한 예외가 적용되었는지 여부(매수는 항상 미적용). */
+      singleShareLiquidationOverride?: boolean;
       reason: string;
     }
   | {
@@ -503,6 +509,13 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
   }
 
   const effectiveMaxOrder = Math.min(policy.maxOrderAmount, risk.maxOrder);
+  if (!Number.isFinite(effectiveMaxOrder) || effectiveMaxOrder <= 0) {
+    return {
+      ok: false,
+      reasonCode: 'INVALID_MAX_ORDER',
+      reason: '1회 주문 한도가 유효하지 않아 자율 매도를 보류합니다.',
+    };
+  }
 
   // 1) 보호 매도(손절 · ATR 추적손절): 시장가(orderType: 'market', price: 0) 기본 + 한도 초과 시 분할 청산(Tranche Sell)
   if (intent === 'protective_exit') {
@@ -562,32 +575,28 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       };
     }
 
-    // 1주 상한가 평가액이 effectiveMaxOrder를 초과하는 극단 케이스에서도 전역 한도를 넓히지 않고 현재가/매수1호가 기준 1주 지정가가 한도 이내면 허용
-    const fallbackPrice = quote.price;
-    const tick = krxTickSize(fallbackPrice, kind);
-    if (fallbackPrice <= effectiveMaxOrder && fallbackPrice % tick === 0) {
-      return {
-        ok: true,
-        order: {
-          code,
-          side: 'sell',
-          qty: 1,
-          price: fallbackPrice,
-          requestId: randomUUID(),
-        },
-        valuationPrice: fallbackPrice,
-        ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
-        ...(validProtectiveMidPrice !== undefined ? { bestMidPrice: validProtectiveMidPrice } : {}),
-        tranche: sellableQty > 1,
-        remainingAfterOrder: sellableQty - 1,
-        reason: `보호매도 지정가 1주 분할 청산(${fallbackPrice}원 · 상한가 1회 한도 초과 폴백)`,
-      };
-    }
-
+    // 1주 상한가 평가액이 effectiveMaxOrder를 초과하여 분할 매도가 불가능한 고가주는
+    // 지정가 호가 게이트(bid1 < quote.price / 스프레드 확대)로 손절이 불발되지 않도록 정확히 1주씩 시장가 청산을 허용한다.
+    const tranche = sellableQty > 1;
     return {
-      ok: false,
-      reasonCode: 'SINGLE_SHARE_EXCEEDS_MAX_ORDER',
-      reason: '1주 평가금액이 1회 주문 한도를 초과하여 전역 한도 확장 없이 보호매도를 보류합니다.',
+      ok: true,
+      order: {
+        code,
+        side: 'sell',
+        qty: 1,
+        price: 0,
+        orderType: 'market',
+        requestId: randomUUID(),
+      },
+      valuationPrice,
+      ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
+      ...(validProtectiveMidPrice !== undefined ? { bestMidPrice: validProtectiveMidPrice } : {}),
+      tranche,
+      remainingAfterOrder: sellableQty - 1,
+      singleShareLiquidationOverride: true,
+      reason: tranche
+        ? `보호매도 시장가 분할 청산(1/${sellableQty}주 · 상한가 평가 ${valuationPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`
+        : `보호매도 시장가 전량 청산(1주 · 상한가 평가 ${valuationPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`,
     };
   }
 
@@ -620,15 +629,16 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
 
   const displayedBidQty = eligibleBids.reduce((sum, l) => sum + l.qty, 0);
   const maxByOrderCap = Math.floor(effectiveMaxOrder / check.bid1.price);
-  if (maxByOrderCap < 1) {
+  const singleShareCapExempt = maxByOrderCap < 1;
+  const targetQty = singleShareCapExempt ? 1 : Math.min(sellableQty, displayedBidQty, maxByOrderCap);
+  if (targetQty < 1 || displayedBidQty < targetQty) {
     return {
       ok: false,
-      reasonCode: 'SINGLE_SHARE_EXCEEDS_MAX_ORDER',
-      reason: '매수1호가 1주 금액이 1회 주문 한도를 초과합니다.',
+      reasonCode: 'NO_ELIGIBLE_BID_DEPTH',
+      reason: '허용 슬리피지 이내 유효 매수 호가가 없습니다.',
     };
   }
 
-  const targetQty = Math.min(sellableQty, displayedBidQty, maxByOrderCap);
   let cumQty = 0;
   let limitPrice = eligibleBids[0].price;
   for (const level of eligibleBids) {
@@ -653,8 +663,13 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       : {}),
     tranche,
     remainingAfterOrder: sellableQty - targetQty,
-    reason: tranche
-      ? `즉시체결 지정가 분할 매도(${targetQty}/${sellableQty}주 @ ${limitPrice}원)`
-      : `즉시체결 지정가 전량 매도(${targetQty}주 @ ${limitPrice}원)`,
+    ...(singleShareCapExempt ? { singleShareLiquidationOverride: true } : {}),
+    reason: singleShareCapExempt
+      ? tranche
+        ? `즉시체결 지정가 분할 매도(1/${sellableQty}주 @ ${limitPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`
+        : `즉시체결 지정가 전량 매도(1주 @ ${limitPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`
+      : tranche
+        ? `즉시체결 지정가 분할 매도(${targetQty}/${sellableQty}주 @ ${limitPrice}원)`
+        : `즉시체결 지정가 전량 매도(${targetQty}주 @ ${limitPrice}원)`,
   };
 }
