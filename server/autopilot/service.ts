@@ -37,6 +37,7 @@ import {
 import { afterCloseBuffer, type ExchangeNotice } from '../../shared/trading-policy.ts';
 import {
   KisNotSent,
+  assertPaperKisRestEndpoint,
   resolveEffectiveExchangeNotice,
   type KisClient,
 } from '../kis.ts';
@@ -2793,15 +2794,57 @@ export class PaperAutopilot {
     day: string,
     policy: PaperAutopilotPolicy,
     nowIso: string,
-  ): boolean {
+  ): PaperAutopilotSignalBook | null {
     const existing = this.store.autopilotSignalBook(account, day);
-    if (!existing) return false;
+    if (!existing) return null;
     const nextBook = reclampSignalBook(
       existing.book,
       this.buildReclampOptions(account, day, existing.book, policy),
     );
     this.store.saveAutopilotSignalBook(account, day, existing.inputsHash, nextBook, nowIso);
-    return true;
+    return nextBook;
+  }
+
+  /**
+   * 장중 `live_ws`/`connecting` 상태에서 `reclampSignalBook`으로 `subscribedCodes` 집합(최대 18종목)이
+   * 실제 변경된 경우에만 최소 침습으로 WS 재구독을 트리거한다.
+   * 동일 구독 집합 내 순서 변경만 발생한 경우에는 기존 소켓과 신선 틱 상태를 그대로 보존한다.
+   */
+  private resubscribeWsIfSubscribedSetChanged(
+    day: string,
+    nextSubscribedCodes: readonly string[],
+  ): void {
+    if (
+      this.dedicatedRun ||
+      !this.armed ||
+      this.protectiveOnlyLatch ||
+      this.phase === 'halted' ||
+      (this.wsMode !== 'live_ws' && this.wsMode !== 'connecting')
+    ) {
+      return;
+    }
+    const nowMs = this.now();
+    if (seoulDay(nowMs) !== day || !this.isWithinRegularSession(day, nowMs)) {
+      return;
+    }
+    if (!this.realtime.configuredHtsId()) {
+      return;
+    }
+    const currentSet = new Set(this.realtime.autopilotSubscribedCodes());
+    const nextUnique = [...new Set(nextSubscribedCodes)].slice(0, 18);
+    if (
+      currentSet.size === nextUnique.length &&
+      nextUnique.every((code) => currentSet.has(code))
+    ) {
+      return;
+    }
+    const expectedGen = this.armGeneration;
+    if (nextUnique.length === 0 && currentSet.size > 0) {
+      this.realtime.stopAutopilot(expectedGen);
+    }
+    void this.tryEstablishWsOrFallback(day, nextUnique, expectedGen).catch((err) => {
+      this.handleSupervisorError(err, 'SignalBook 재클램프 WS 재구독 예외');
+    });
   }
 
   /**
@@ -2867,6 +2910,10 @@ export class PaperAutopilot {
       const sameBudgetAsExisting =
         latestExisting !== null &&
         latestExisting.inputsHash === bookToSave.inputsHash &&
+        latestExisting.book.subscribedCodes.length === bookToSave.subscribedCodes.length &&
+        latestExisting.book.subscribedCodes.every(
+          (code, idx) => code === bookToSave.subscribedCodes[idx],
+        ) &&
         latestExisting.book.candidates.length === bookToSave.candidates.length &&
         latestExisting.book.candidates.every(
           (c, idx) =>
@@ -2935,7 +2982,7 @@ export class PaperAutopilot {
         cfg.policy,
         new Date(this.now()).toISOString(),
       );
-      // R4-m2: 실제 영속 저장이 성공(`saved === true`)한 경우에만 반영 세대를 갱신한다.
+      // R4-m2: 실제 영속 저장이 성공(`saved !== null`)한 경우에만 반영 세대를 갱신한다.
       if (!saved) {
         return false;
       }
@@ -2944,6 +2991,7 @@ export class PaperAutopilot {
         this.appliedRiskRevision = postObs.observedRev;
         this.appliedRiskSig = postObs.sig;
         this.pendingRiskReclampReason = null;
+        this.resubscribeWsIfSubscribedSetChanged(day, saved.subscribedCodes);
         return true;
       }
       return false;
@@ -2974,13 +3022,14 @@ export class PaperAutopilot {
         const cfg = this.store.autopilotConfig();
         const account = this.accountKey();
         const nowMs = this.now();
+        const day = seoulDay(nowMs);
         const saved = this.reclampSignalBookForPolicy(
           account,
-          seoulDay(nowMs),
+          day,
           cfg.policy,
           new Date(nowMs).toISOString(),
         );
-        // R4-m2: 당일 SignalBook이 아직 없어 저장 0회(`saved === false`)면 반영 세대를 갱신하지 않고 pending 유지
+        // R4-m2: 당일 SignalBook이 아직 없어 저장 0회(`saved === null`)면 반영 세대를 갱신하지 않고 pending 유지
         if (!saved) {
           this.pendingRiskReclampReason = '당일 SignalBook 미생성 상태로 위험 한도 영속 반영 대기 중';
           return;
@@ -2990,6 +3039,7 @@ export class PaperAutopilot {
           this.appliedRiskRevision = targetRev;
           this.appliedRiskSig = targetSig;
           this.pendingRiskReclampReason = null;
+          this.resubscribeWsIfSubscribedSetChanged(day, saved.subscribedCodes);
           return;
         }
       } catch (err) {
@@ -3075,6 +3125,9 @@ export class PaperAutopilot {
             this.appliedRiskSig = postPolicyObs.sig;
             this.pendingRiskReclampReason = null;
           }
+          if (saved) {
+            this.resubscribeWsIfSubscribedSetChanged(day, saved.subscribedCodes);
+          }
         } catch (reclampErr) {
           ++this.observedRiskRevision;
           this.pendingRiskReclampReason =
@@ -3123,6 +3176,83 @@ export class PaperAutopilot {
       this.tryFlushPendingPersistence();
       const cfg = this.store.autopilotConfig();
       this.lastKnownConfig = { revision: cfg.revision, policy: cfg.policy };
+
+      if (parsed.requirePaperAccount === true) {
+        const kisConn = this.kis.connection();
+        const rawRestOrigin =
+          typeof this.kis.restBaseOrigin === 'function'
+            ? this.kis.restBaseOrigin()
+            : (this.kis as unknown as { baseOrigin?: unknown }).baseOrigin;
+        let validPaperRestEndpoint = false;
+        if (typeof rawRestOrigin === 'string' && rawRestOrigin.length > 0) {
+          try {
+            assertPaperKisRestEndpoint(rawRestOrigin);
+            validPaperRestEndpoint = true;
+          } catch {
+            validPaperRestEndpoint = false;
+          }
+        }
+        if (
+          !this.kis.configured() ||
+          !kisConn.configured ||
+          (kisConn.mode as string) !== 'paper' ||
+          !validPaperRestEndpoint
+        ) {
+          throw new AutopilotHttpError(
+            409,
+            'PAPER_ONLY_GUARD_FAILED',
+            'KIS 모의(VTS) 계좌 및 REST 엔드포인트 이중 검증에 실패하여 자율 운용 가동을 차단했습니다.',
+          );
+        }
+      }
+
+      if (
+        parsed.expectedExecutionMode !== undefined &&
+        cfg.policy.executionMode !== parsed.expectedExecutionMode
+      ) {
+        throw new AutopilotHttpError(
+          409,
+          'EXECUTION_MODE_MISMATCH',
+          `자율 운용 실행 모드(${cfg.policy.executionMode})가 요청한 기대 모드(${parsed.expectedExecutionMode})와 일치하지 않습니다.`,
+          {
+            currentExecutionMode: cfg.policy.executionMode,
+            expectedExecutionMode: parsed.expectedExecutionMode,
+          },
+        );
+      }
+
+      if (parsed.requirePreOpenWindow === true) {
+        const guardNowMs = this.now();
+        if (!Number.isFinite(guardNowMs)) {
+          throw new AutopilotHttpError(
+            409,
+            'PRE_OPEN_WINDOW_EXPIRED',
+            '유효한 서버 시각을 확인할 수 없어 장전 자동 무장을 차단했습니다.',
+          );
+        }
+        const guardDay = seoulDay(guardNowMs);
+        const preOpenCal = checkCalendarFreshness(guardDay);
+        const confirmedHours = resolveConfirmedKrxHours(
+          guardDay,
+          this.effectiveNoticeFor(guardDay),
+        );
+        const preOpenWindowStartMs = Date.parse(`${guardDay}T08:35:00+09:00`);
+        if (
+          !preOpenCal.fresh ||
+          !isKrxTradingDay(guardDay) ||
+          confirmedHours === null ||
+          !Number.isFinite(preOpenWindowStartMs) ||
+          guardNowMs < preOpenWindowStartMs ||
+          this.isPostOpenCutoff(guardDay, guardNowMs)
+        ) {
+          throw new AutopilotHttpError(
+            409,
+            'PRE_OPEN_WINDOW_EXPIRED',
+            'KRX 거래일 장전 자동 무장 허용 시간대(08:35~개장 직전)가 아니거나 거래일 달력이 유효하지 않아 가동을 차단했습니다.',
+          );
+        }
+      }
+
       if (parsed.expectedRevision !== undefined && parsed.expectedRevision !== cfg.revision) {
         throw new AutopilotHttpError(
           409,

@@ -264,6 +264,23 @@ export function prepareIsolatedDevEnvironment(options: {
   const accountLeaseDir = join(isolatedRuntimeRoot, 'account-leases');
   const kisIpcDir = join(isolatedRuntimeRoot, 'kis-ipc');
   const defaultIsolatedDataDir = join(isolatedRuntimeRoot, 'data');
+  const defaultIsolatedForwardPaperDir = join(isolatedRuntimeRoot, 'paper-forward');
+  const explicitForwardPaperRaw = options.env.GON_ALPHA_FORWARD_PAPER_DIR?.trim();
+  const effectiveForwardPaperDir = explicitForwardPaperRaw
+    ? resolve(cwd, explicitForwardPaperRaw)
+    : defaultIsolatedForwardPaperDir;
+
+  if (explicitForwardPaperRaw) {
+    const canonicalFpDir = resolveCanonicalPhysicalPath(effectiveForwardPaperDir);
+    for (const protectedDir of protectedDirs) {
+      if (isSameOrInsidePath(canonicalFpDir, protectedDir)) {
+        throw new Error(
+          `격리 개발 모드에서는 보호된 운영 데이터·백업 경로(${protectedDir})를 GON_ALPHA_FORWARD_PAPER_DIR(${effectiveForwardPaperDir})로 사용할 수 없습니다.`,
+        );
+      }
+    }
+  }
+
   const hasExplicitDb = explicitCandidates.length > 0 || options.env.STOCK_DB?.trim() === ':memory:';
 
   if (options.ensureDirectories !== false) {
@@ -299,6 +316,7 @@ export function prepareIsolatedDevEnvironment(options: {
     STOCK_API_PROXY_TARGET: proxyTarget,
     STOCK_ACCOUNT_LEASE_DIR: accountLeaseDir,
     GON_STOCK_KIS_IPC_DIR: kisIpcDir,
+    GON_ALPHA_FORWARD_PAPER_DIR: effectiveForwardPaperDir,
     ...(hasExplicitDb ? {} : { STOCK_DATA_DIR: defaultIsolatedDataDir }),
   };
   delete serverEnv.STOCK_COMPAT_PORT;

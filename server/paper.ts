@@ -64,6 +64,7 @@ import {
 } from './kis.ts';
 import {
   MAX_ORDERBOOK_AGE_MS,
+  MAX_SELL_QUOTE_AGE_MS,
   SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE,
   validateOrderbookForExecution,
 } from './autopilot/execution-planner.ts';
@@ -3837,6 +3838,8 @@ export class PaperBroker {
           throw new PaperLocalRejectedError('매도 가능 수량이 없습니다.');
       }
       if (autopilot) {
+        const maxInitialQuoteAgeMs = input.side === 'sell' ? MAX_SELL_QUOTE_AGE_MS : 5_000;
+        const initialQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
         if (
           quote.liquidation !== false ||
           !Number.isSafeInteger(quote.tickSize) ||
@@ -3844,7 +3847,9 @@ export class PaperBroker {
           quote.lower <= 0 ||
           quote.price < quote.lower ||
           quote.price > quote.upper ||
-          this.kis.currentTimeMs() - Date.parse(quote.receivedAt) > 5_000
+          !Number.isFinite(initialQuoteAgeMs) ||
+          initialQuoteAgeMs < -500 ||
+          initialQuoteAgeMs > maxInitialQuoteAgeMs
         ) {
           throw new KisNotSent('자율 운용 종목의 실시간 거래·호가 상태를 확인할 수 없습니다.');
         }
@@ -4007,7 +4012,12 @@ export class PaperBroker {
       if (autopilot && (input.side === 'buy' || !market)) {
         checkAutopilotPre('pre');
         runSignalCheck(undefined, 'pre', quote);
-        if (this.kis.currentTimeMs() - Date.parse(quote.receivedAt) > MAX_ORDERBOOK_AGE_MS) {
+        const preBookQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
+        if (
+          !Number.isFinite(preBookQuoteAgeMs) ||
+          preBookQuoteAgeMs < -500 ||
+          preBookQuoteAgeMs > MAX_ORDERBOOK_AGE_MS
+        ) {
           quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
           runSignalCheck(undefined, 'after_quote', quote);
         }
@@ -4019,6 +4029,7 @@ export class PaperBroker {
           policy: autopilot.policy,
           nowMs: this.kis.currentTimeMs(),
           side: input.side,
+          ...(input.side === 'sell' ? { maxQuoteAgeMs: MAX_SELL_QUOTE_AGE_MS } : {}),
         });
         if (!freshBookCheck.ok) {
           throw new KisNotSent(freshBookCheck.reason);

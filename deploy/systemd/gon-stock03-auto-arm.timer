@@ -1,0 +1,18 @@
+# ~/.config/systemd/user/gon-stock03-auto-arm.timer
+# 평일 장전(08:40 KST) KIS 모의 전용 결정론적 자동 무장 타이머 (비루트 systemd --user · TIER_2 Opt-In)
+#
+# 핵심 불변식:
+# - Persistent=false 필수: 호스트 정전·재부팅 지연 시 정규장 개장(09:00 KST) 이후 지연 추격 실행을 원천 차단합니다.
+# - 타이머 활성화(systemctl --user enable --now gon-stock03-auto-arm.timer)는 소유자 TIER_2 Hard Gate 승인 후 수동 실행합니다.
+
+[Unit]
+Description=Weekday Pre-Open Paper Autopilot Auto-Arm Timer for GON Stock03 (08:40 KST)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:40:00 Asia/Seoul
+Persistent=false
+AccuracySec=5s
+Unit=gon-stock03-auto-arm.service
+
+[Install]
+WantedBy=timers.target
