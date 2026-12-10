@@ -59,6 +59,14 @@ import {
   EtfPdfSyncService,
   validateAndDeduplicateExplicitEtfCodes,
 } from './etf-pdf-sync.ts';
+import {
+  ChartQueryValidationError,
+  getChartSymbolPayload,
+  getChartSymbolsPayload,
+  parseChartSymbolQuery,
+  parseChartSymbolsQuery,
+  type ActiveChartAccountScope,
+} from './chart-data.ts';
 
 const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
   missing: 'KIS 모의 설정 미주입',
@@ -1116,6 +1124,74 @@ export function makeServer(
             code: 'ETF_PDF_QUERY_FAILED',
             error: 'ETF 구성종목 스냅샷을 조회하지 못했습니다.',
           });
+        }
+        return;
+      }
+      if (path === '/api/chart/symbol') {
+        if (req.method !== 'GET') {
+          json(res, 405, { error: '허용하지 않는 요청 방식입니다.' });
+          return;
+        }
+        try {
+          const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
+          const { code, limit } = parseChartSymbolQuery(parsedUrl);
+          const apSnap = autopilot.snapshot();
+          const activeAccount: ActiveChartAccountScope = {
+            configured: kis.configured(),
+            mode: kis.connection().mode,
+            accountFingerprint: kis.configured() ? kis.accountFingerprint() : null,
+          };
+          const chartPayload = getChartSymbolPayload({
+            store,
+            code,
+            limit,
+            activeAccount,
+            signalBook: apSnap.signalBook,
+            positions: apSnap.positions,
+            nowMs: morningNow(),
+            exchangeNotice: paper.timingPolicy?.exchangeNotice,
+          });
+          json(res, 200, chartPayload);
+        } catch (chartErr) {
+          if (chartErr instanceof ChartQueryValidationError) {
+            json(res, 400, { error: chartErr.message, code: chartErr.code });
+            return;
+          }
+          if (chartErr instanceof Error && 'code' in chartErr && chartErr.code === 'ERR_SQLITE_ERROR') {
+            json(res, 500, { error: storageErrorMessage });
+            return;
+          }
+          json(res, 500, { error: '차트 일봉 데이터를 조회하지 못했습니다.' });
+        }
+        return;
+      }
+      if (path === '/api/chart/symbols') {
+        if (req.method !== 'GET') {
+          json(res, 405, { error: '허용하지 않는 요청 방식입니다.' });
+          return;
+        }
+        try {
+          const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
+          parseChartSymbolsQuery(parsedUrl);
+          const apSnap = autopilot.snapshot();
+          const symbolsPayload = getChartSymbolsPayload({
+            store,
+            signalBook: apSnap.signalBook,
+            positions: apSnap.positions,
+            nowMs: morningNow(),
+            exchangeNotice: paper.timingPolicy?.exchangeNotice,
+          });
+          json(res, 200, symbolsPayload);
+        } catch (chartErr) {
+          if (chartErr instanceof ChartQueryValidationError) {
+            json(res, 400, { error: chartErr.message, code: chartErr.code });
+            return;
+          }
+          if (chartErr instanceof Error && 'code' in chartErr && chartErr.code === 'ERR_SQLITE_ERROR') {
+            json(res, 500, { error: storageErrorMessage });
+            return;
+          }
+          json(res, 500, { error: '차트 종목 목록을 조회하지 못했습니다.' });
         }
         return;
       }

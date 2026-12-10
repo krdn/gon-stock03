@@ -1150,3 +1150,86 @@
     width: 100%;
   }
 }
+
+/* 애널리스트 차트 패널 연동 행 선택 & 초기 셸 스타일 */
+.ap-row-selectable {
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.ap-row-selectable:hover {
+  background: #f4faf8;
+}
+
+.ap-row-selectable:focus-visible {
+  outline: 2px solid var(--teal);
+  outline-offset: -2px;
+}
+
+.ap-row-selected {
+  background: #eef8f5 !important;
+  box-shadow: inset 3px 0 0 var(--teal);
+}
+
+.ac-section-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid #d5e3e0;
+  border-radius: 10px;
+  background: #fbfdfc;
+  min-width: 0;
+}
+
+.ac-section-empty {
+  display: grid;
+  gap: 4px;
+  padding: 16px;
+  border: 1px dashed #cbd8df;
+  border-radius: 8px;
+  background: #f8fbfc;
+  color: #415966;
+  font-size: 13px;
+}
+
+.ac-section-empty strong {
+  color: #162a34;
+  font-size: 14px;
+}
+
+.ac-error-boundary {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid #e7b7bc;
+  border-left: 3px solid #a9353c;
+  border-radius: 8px;
+  background: #fff6f7;
+  color: #7d1f28;
+}
+
+.ac-error-boundary-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.ac-error-boundary-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ac-loading-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 200px;
+  padding: 16px;
+  border: 1px dashed #cbd8df;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #4f6470;
+  font-size: 13px;
+}
