@@ -1,4 +1,17 @@
 import { addDays, type DailyRun, type MasterInstrument, type MasterSnapshot, type MasterState, type RemovedInstrument, type StoredBar, type SyncRun } from '../shared/market-data.ts';
+import {
+  ETF_PDF_MAX_SYNC_CODES,
+  ETF_SYMBOL_CODE_REGEX,
+  KODEX_FID_REGEX,
+  TIGER_KR7_ISIN_REGEX,
+  normalizeEtfAsOfDate,
+  verifyEtfBasketInvariants,
+  type EtfPdfAdapterSourceKind,
+  type EtfPdfSnapshotStatus,
+  type EtfPdfSourceKind,
+  type VerifiedEtfConstituent,
+} from '../shared/etf-pdf.ts';
+import { redactSensitive } from './redact.ts';
 import { checkCalendarFreshness, isKrxTradingDay, isoDay } from '../shared/krx-calendar.ts';
 import { AFTER_OPEN_BLOCK_REASON, type MorningReport } from '../shared/morning.ts';
 import {
@@ -29,7 +42,7 @@ import type { PaperKrxSession } from './paper.ts';
 import type { PlanKind, PlanRecord } from '../shared/trading-plan.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { displayOrders } from './order-history.ts';
-import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { initialState } from '../shared/fixtures.ts';
 import type {
@@ -270,6 +283,77 @@ export interface PositionOwnerReanchorEntry {
     readonly total: number;
   };
 }
+
+/** SQLite `etf_constituent_snapshots` 메타데이터 DTO (#415). */
+export interface StoredEtfConstituentSnapshotMeta {
+  readonly id: number;
+  readonly etfCode: string;
+  readonly asOfDate: string;
+  readonly sourceKind: EtfPdfSourceKind;
+  readonly status: EtfPdfSnapshotStatus;
+  readonly constituentCount: number;
+  readonly excludedZeroRowCount: number;
+  readonly equityWeight: number;
+  readonly cashWeight: number;
+  readonly nonEquityWeight: number;
+  readonly totalEvalAmount: number | null;
+  readonly reportedRatioSum: number | null;
+  readonly payloadSha256: string;
+  readonly rejectReason: string | null;
+  readonly syncRunId: string | null;
+  readonly fetchedAt: string;
+}
+
+/** 구성종목 배열까지 포함한 SQLite `verified` ETF 스냅샷 DTO (#415). */
+export interface StoredEtfConstituentSnapshot extends StoredEtfConstituentSnapshotMeta {
+  readonly constituents: readonly VerifiedEtfConstituent[];
+}
+
+/** SQLite `etf_source_mappings` 원천 식별자(`fId` / `ISIN`) 매핑 DTO (#415). */
+export interface StoredEtfSourceMapping {
+  readonly etfCode: string;
+  readonly sourceKind: EtfPdfAdapterSourceKind;
+  readonly externalId: string;
+  readonly isin: string | null;
+  readonly etfName: string | null;
+  readonly verifiedAt: string;
+  readonly updatedAt: string;
+}
+
+/** `Store.saveEtfConstituentSnapshot` 원자 적재 입력 DTO (#415). */
+export type SaveEtfConstituentSnapshotInput =
+  | {
+      readonly status: 'verified';
+      readonly etfCode: string;
+      readonly asOfDate: string;
+      readonly sourceKind: EtfPdfSourceKind;
+      readonly constituents: readonly VerifiedEtfConstituent[];
+      readonly excludedZeroRowCount?: number;
+      readonly equityWeight: number;
+      readonly cashWeight: number;
+      readonly nonEquityWeight: number;
+      readonly totalEvalAmount?: number | null;
+      readonly reportedRatioSum?: number | null;
+      readonly payloadSha256: string;
+      readonly syncRunId?: string | null;
+      readonly fetchedAt: string;
+    }
+  | {
+      readonly status: 'rejected';
+      readonly etfCode: string;
+      readonly asOfDate: string;
+      readonly sourceKind: EtfPdfSourceKind;
+      readonly excludedZeroRowCount?: number;
+      readonly equityWeight?: number;
+      readonly cashWeight?: number;
+      readonly nonEquityWeight?: number;
+      readonly totalEvalAmount?: number | null;
+      readonly reportedRatioSum?: number | null;
+      readonly payloadSha256: string;
+      readonly rejectReason: string;
+      readonly syncRunId?: string | null;
+      readonly fetchedAt: string;
+    };
 
 interface PositionOwnerSyncCursorSnapshot {
   readonly sellFills: Record<string, number>;
@@ -585,7 +669,55 @@ export class Store {
         restarted_at TEXT NOT NULL,
         session_id TEXT
       );
-      CREATE INDEX IF NOT EXISTS idx_process_restart_log_ms ON process_restart_log(restarted_at_ms DESC);`);
+      CREATE INDEX IF NOT EXISTS idx_process_restart_log_ms ON process_restart_log(restarted_at_ms DESC);
+      CREATE TABLE IF NOT EXISTS etf_constituent_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        etf_code TEXT NOT NULL,
+        as_of_date TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('kodex_api', 'tiger_ajax', 'kis_api')),
+        status TEXT NOT NULL CHECK(status IN ('verified', 'rejected')),
+        constituent_count INTEGER NOT NULL CHECK(constituent_count >= 0),
+        excluded_zero_row_count INTEGER NOT NULL DEFAULT 0 CHECK(excluded_zero_row_count >= 0),
+        equity_weight REAL NOT NULL DEFAULT 0,
+        cash_weight REAL NOT NULL DEFAULT 0,
+        non_equity_weight REAL NOT NULL DEFAULT 0,
+        total_eval_amount REAL,
+        reported_ratio_sum REAL,
+        payload_sha256 TEXT NOT NULL,
+        reject_reason TEXT,
+        sync_run_id TEXT,
+        fetched_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_etf_snapshots_verified_unique
+        ON etf_constituent_snapshots(etf_code, as_of_date, source_kind)
+        WHERE status = 'verified';
+      CREATE INDEX IF NOT EXISTS idx_etf_snapshots_lookup
+        ON etf_constituent_snapshots(etf_code, status, as_of_date DESC, fetched_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_etf_snapshots_prune
+        ON etf_constituent_snapshots(etf_code, source_kind, status, as_of_date DESC, fetched_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS etf_constituents (
+        snapshot_id INTEGER NOT NULL,
+        constituent_code TEXT NOT NULL,
+        constituent_name TEXT NOT NULL,
+        weight REAL NOT NULL CHECK(weight > 0 AND weight <= 1),
+        shares REAL,
+        eval_amount REAL,
+        reported_ratio REAL,
+        PRIMARY KEY(snapshot_id, constituent_code),
+        FOREIGN KEY(snapshot_id) REFERENCES etf_constituent_snapshots(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_etf_constituents_code
+        ON etf_constituents(constituent_code);
+      CREATE TABLE IF NOT EXISTS etf_source_mappings (
+        etf_code TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('kodex_api', 'tiger_ajax')),
+        external_id TEXT NOT NULL,
+        isin TEXT,
+        etf_name TEXT,
+        verified_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(etf_code, source_kind)
+      );`);
     this.backfillLegacyContradictionGuardAccounts();
     this.migrateLegacyPositionOwners();
     this.accountLease = new AccountLeaseManager(path, startup?.leaseOptions);
@@ -7561,6 +7693,589 @@ export class Store {
     };
 
     return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
+  private mapEtfSnapshotMetaRow(row: Record<string, unknown>): StoredEtfConstituentSnapshotMeta {
+    return {
+      id: Number(row.id),
+      etfCode: String(row.etf_code),
+      asOfDate: String(row.as_of_date),
+      sourceKind: String(row.source_kind) as EtfPdfSourceKind,
+      status: String(row.status) as EtfPdfSnapshotStatus,
+      constituentCount: Number(row.constituent_count),
+      excludedZeroRowCount: Number(row.excluded_zero_row_count ?? 0),
+      equityWeight: Number(row.equity_weight),
+      cashWeight: Number(row.cash_weight),
+      nonEquityWeight: Number(row.non_equity_weight),
+      totalEvalAmount:
+        row.total_eval_amount === null || row.total_eval_amount === undefined
+          ? null
+          : Number(row.total_eval_amount),
+      reportedRatioSum:
+        row.reported_ratio_sum === null || row.reported_ratio_sum === undefined
+          ? null
+          : Number(row.reported_ratio_sum),
+      payloadSha256: String(row.payload_sha256),
+      rejectReason:
+        row.reject_reason === null || row.reject_reason === undefined
+          ? null
+          : String(row.reject_reason),
+      syncRunId:
+        row.sync_run_id === null || row.sync_run_id === undefined ? null : String(row.sync_run_id),
+      fetchedAt: String(row.fetched_at),
+    };
+  }
+
+  /**
+   * `PRAGMA foreign_keys` 설정값에 의존하지 않고 항상
+   * ① `etf_constituents` 자식 `DELETE` → ② `etf_constituent_snapshots` 부모 `DELETE` 순서로 삭제한다.
+   */
+  private deleteEtfSnapshotsByIdsInTx(ids: readonly number[]): void {
+    if (ids.length === 0) return;
+    const deleteChildren = this.db.prepare('DELETE FROM etf_constituents WHERE snapshot_id = ?');
+    const deleteParent = this.db.prepare('DELETE FROM etf_constituent_snapshots WHERE id = ?');
+    for (const id of ids) {
+      deleteChildren.run(id);
+      deleteParent.run(id);
+    }
+  }
+
+  private selectLatestVerifiedEtfSnapshotRow(
+    etfCode: string,
+  ): Record<string, unknown> | undefined {
+    return this.db
+      .prepare(
+        `SELECT *
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ? AND status = 'verified'
+         ORDER BY
+           as_of_date DESC,
+           CASE source_kind
+             WHEN 'kodex_api' THEN 0
+             WHEN 'tiger_ajax' THEN 0
+             WHEN 'kis_api' THEN 1
+             ELSE 2
+           END ASC,
+           fetched_at DESC,
+           id DESC
+         LIMIT 1`,
+      )
+      .get(etfCode) as Record<string, unknown> | undefined;
+  }
+
+  /**
+   * `(etf_code, source_kind)` 단위로 `verified` 최대 10건 · `rejected` 최대 5건을 보존하고 초과분을 정리한다.
+   * 현재 결정론적 최신 선택되는 `verified` 스냅샷(`selectedId`)은 어떠한 경우에도 삭제하지 않는다.
+   */
+  private pruneEtfSnapshotsInTx(
+    etfCode: string,
+    sourceKind: EtfPdfSourceKind,
+  ): { deletedVerified: number; deletedRejected: number } {
+    const selectedRow = this.selectLatestVerifiedEtfSnapshotRow(etfCode);
+    const selectedId = selectedRow ? Number(selectedRow.id) : null;
+
+    const verifiedRows = this.db
+      .prepare(
+        `SELECT id
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ? AND source_kind = ? AND status = 'verified'
+         ORDER BY as_of_date DESC, fetched_at DESC, id DESC`,
+      )
+      .all(etfCode, sourceKind) as Array<{ id: number | bigint }>;
+
+    const keptVerifiedIds = new Set<number>();
+    if (selectedId !== null && verifiedRows.some((r) => Number(r.id) === selectedId)) {
+      keptVerifiedIds.add(selectedId);
+    }
+    for (const row of verifiedRows) {
+      if (keptVerifiedIds.size >= 10) break;
+      keptVerifiedIds.add(Number(row.id));
+    }
+    const verifiedIdsToDelete = verifiedRows
+      .map((r) => Number(r.id))
+      .filter((id) => !keptVerifiedIds.has(id));
+
+    const rejectedRows = this.db
+      .prepare(
+        `SELECT id
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ? AND source_kind = ? AND status = 'rejected'
+         ORDER BY fetched_at DESC, id DESC`,
+      )
+      .all(etfCode, sourceKind) as Array<{ id: number | bigint }>;
+
+    const rejectedIdsToDelete = rejectedRows.slice(5).map((r) => Number(r.id));
+
+    this.deleteEtfSnapshotsByIdsInTx(verifiedIdsToDelete);
+    this.deleteEtfSnapshotsByIdsInTx(rejectedIdsToDelete);
+
+    return {
+      deletedVerified: verifiedIdsToDelete.length,
+      deletedRejected: rejectedIdsToDelete.length,
+    };
+  }
+
+  /**
+   * 외부 HTTP·파싱·검증이 완료된 단일 ETF 구성종목 스냅샷을 짧은 독립 `BEGIN IMMEDIATE`로 원자 적재한다.
+   * - `status = 'rejected'` 기록 시 직전 `verified` 스냅샷은 절대 삭제·훼손하지 않는다.
+   * - 동일 `(etf_code, as_of_date, source_kind)` `verified` 재적재 시 `payload_sha256`이 같으면
+   *   `etf_constituents` 재기록 없이 `fetched_at`·`sync_run_id`만 원자 갱신한다.
+   */
+  saveEtfConstituentSnapshot(input: SaveEtfConstituentSnapshotInput): {
+    action: 'inserted' | 'refreshed_unchanged' | 'replaced_verified' | 'recorded_rejected';
+    snapshot: StoredEtfConstituentSnapshotMeta;
+  } {
+    if (!ETF_SYMBOL_CODE_REGEX.test(input.etfCode)) {
+      throw new Error('유효하지 않은 ETF 종목코드입니다.');
+    }
+    const normalizedAsOf = normalizeEtfAsOfDate(input.asOfDate);
+    if (!normalizedAsOf) {
+      throw new Error('유효하지 않은 ETF 스냅샷 기준일(as_of_date)입니다.');
+    }
+    if (!/^[0-9a-f]{64}$/.test(input.payloadSha256)) {
+      throw new Error('유효하지 않은 ETF 스냅샷 payload_sha256입니다.');
+    }
+    const parsedFetchedAtMs = Date.parse(input.fetchedAt);
+    if (!Number.isFinite(parsedFetchedAtMs)) {
+      throw new Error('유효하지 않은 ETF 스냅샷 수집 시각(fetched_at)입니다.');
+    }
+    const canonicalFetchedAt = new Date(parsedFetchedAtMs).toISOString();
+
+    if (input.status === 'verified') {
+      const check = verifyEtfBasketInvariants({
+        constituents: input.constituents,
+        equityWeight: input.equityWeight,
+        cashWeight: input.cashWeight,
+        nonEquityWeight: input.nonEquityWeight,
+      });
+      if (!check.ok) {
+        throw new Error(`검증 미통과 ETF 바스켓은 verified로 저장할 수 없습니다(${check.reasonCode}).`);
+      }
+    }
+
+    const runBody = (): {
+      action: 'inserted' | 'refreshed_unchanged' | 'replaced_verified' | 'recorded_rejected';
+      snapshot: StoredEtfConstituentSnapshotMeta;
+    } => {
+      if (input.status === 'rejected') {
+        const safeReason = redactSensitive(input.rejectReason.trim() || 'REJECTED', [], process.env, 160);
+        const res = this.db
+          .prepare(
+            `INSERT INTO etf_constituent_snapshots (
+               etf_code, as_of_date, source_kind, status,
+               constituent_count, excluded_zero_row_count,
+               equity_weight, cash_weight, non_equity_weight,
+               total_eval_amount, reported_ratio_sum,
+               payload_sha256, reject_reason, sync_run_id, fetched_at
+             ) VALUES (?, ?, ?, 'rejected', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.etfCode,
+            normalizedAsOf,
+            input.sourceKind,
+            Math.max(0, Math.trunc(input.excludedZeroRowCount ?? 0)),
+            Number.isFinite(input.equityWeight ?? 0) ? (input.equityWeight ?? 0) : 0,
+            Number.isFinite(input.cashWeight ?? 0) ? (input.cashWeight ?? 0) : 0,
+            Number.isFinite(input.nonEquityWeight ?? 0) ? (input.nonEquityWeight ?? 0) : 0,
+            input.totalEvalAmount ?? null,
+            input.reportedRatioSum ?? null,
+            input.payloadSha256,
+            safeReason,
+            input.syncRunId ?? null,
+            canonicalFetchedAt,
+          );
+        const insertedId = Number(res.lastInsertRowid);
+        const row = this.db
+          .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
+          .get(insertedId) as Record<string, unknown>;
+        const snapshotMeta = this.mapEtfSnapshotMetaRow(row);
+        this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
+        return {
+          action: 'recorded_rejected',
+          snapshot: snapshotMeta,
+        };
+      }
+
+      const existing = this.db
+        .prepare(
+          `SELECT id, payload_sha256
+           FROM etf_constituent_snapshots
+           WHERE etf_code = ? AND as_of_date = ? AND source_kind = ? AND status = 'verified'`,
+        )
+        .get(input.etfCode, normalizedAsOf, input.sourceKind) as
+        | { id: number | bigint; payload_sha256: string }
+        | undefined;
+
+      if (existing && String(existing.payload_sha256) === input.payloadSha256) {
+        const existingId = Number(existing.id);
+        this.db
+          .prepare(
+            `UPDATE etf_constituent_snapshots
+             SET fetched_at = ?, sync_run_id = COALESCE(?, sync_run_id)
+             WHERE id = ?`,
+          )
+          .run(canonicalFetchedAt, input.syncRunId ?? null, existingId);
+        const updatedRow = this.db
+          .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
+          .get(existingId) as Record<string, unknown>;
+        const snapshotMeta = this.mapEtfSnapshotMetaRow(updatedRow);
+        this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
+        return {
+          action: 'refreshed_unchanged',
+          snapshot: snapshotMeta,
+        };
+      }
+
+      let action: 'inserted' | 'replaced_verified' = 'inserted';
+      if (existing) {
+        this.deleteEtfSnapshotsByIdsInTx([Number(existing.id)]);
+        action = 'replaced_verified';
+      }
+
+      const res = this.db
+        .prepare(
+          `INSERT INTO etf_constituent_snapshots (
+             etf_code, as_of_date, source_kind, status,
+             constituent_count, excluded_zero_row_count,
+             equity_weight, cash_weight, non_equity_weight,
+             total_eval_amount, reported_ratio_sum,
+             payload_sha256, reject_reason, sync_run_id, fetched_at
+           ) VALUES (?, ?, ?, 'verified', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        )
+        .run(
+          input.etfCode,
+          normalizedAsOf,
+          input.sourceKind,
+          input.constituents.length,
+          Math.max(0, Math.trunc(input.excludedZeroRowCount ?? 0)),
+          input.equityWeight,
+          input.cashWeight,
+          input.nonEquityWeight,
+          input.totalEvalAmount ?? null,
+          input.reportedRatioSum ?? null,
+          input.payloadSha256,
+          input.syncRunId ?? null,
+          canonicalFetchedAt,
+        );
+      const snapshotId = Number(res.lastInsertRowid);
+      const insertConstituent = this.db.prepare(
+        `INSERT INTO etf_constituents (
+           snapshot_id, constituent_code, constituent_name, weight, shares, eval_amount, reported_ratio
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const c of input.constituents) {
+        insertConstituent.run(
+          snapshotId,
+          c.code,
+          c.name,
+          c.weight,
+          c.shares,
+          c.evalAmount,
+          c.reportedRatio,
+        );
+      }
+
+      const row = this.db
+        .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
+        .get(snapshotId) as Record<string, unknown>;
+      const snapshotMeta = this.mapEtfSnapshotMetaRow(row);
+      this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
+      return {
+        action,
+        snapshot: snapshotMeta,
+      };
+    };
+
+    return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
+  /** `(etf_code, source_kind)` 단위로 `verified 10`·`rejected 5` 보관 상한을 수동 강제한다. */
+  pruneEtfSnapshots(
+    etfCode: string,
+    sourceKind: EtfPdfSourceKind,
+  ): { deletedVerified: number; deletedRejected: number } {
+    return this.db.isTransaction
+      ? this.pruneEtfSnapshotsInTx(etfCode, sourceKind)
+      : this.runInImmediateTx(() => this.pruneEtfSnapshotsInTx(etfCode, sourceKind));
+  }
+
+  /** 지정 스냅샷 ID의 구성종목 목록을 코드 오름차순으로 동기 조회한다. */
+  getEtfConstituents(snapshotId: number): VerifiedEtfConstituent[] {
+    const rows = this.db
+      .prepare(
+        `SELECT constituent_code, constituent_name, weight, shares, eval_amount, reported_ratio
+         FROM etf_constituents
+         WHERE snapshot_id = ?
+         ORDER BY constituent_code ASC`,
+      )
+      .all(snapshotId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      code: String(r.constituent_code),
+      name: String(r.constituent_name),
+      weight: Number(r.weight),
+      shares: r.shares === null || r.shares === undefined ? null : Number(r.shares),
+      evalAmount:
+        r.eval_amount === null || r.eval_amount === undefined ? null : Number(r.eval_amount),
+      reportedRatio:
+        r.reported_ratio === null || r.reported_ratio === undefined
+          ? null
+          : Number(r.reported_ratio),
+    }));
+  }
+
+  /**
+   * 지정 ETF의 결정론적 최신 `verified` 스냅샷(`as_of_date DESC` → 공식 원천 우선 → `fetched_at DESC` → `id DESC`)과
+   * 전체 구성종목을 동기 조회한다.
+   */
+  getLatestVerifiedEtfSnapshot(etfCode: string): StoredEtfConstituentSnapshot | null {
+    if (!ETF_SYMBOL_CODE_REGEX.test(etfCode)) return null;
+    const row = this.selectLatestVerifiedEtfSnapshotRow(etfCode);
+    if (!row) return null;
+    const meta = this.mapEtfSnapshotMetaRow(row);
+    return {
+      ...meta,
+      constituents: this.getEtfConstituents(meta.id),
+    };
+  }
+
+  /** 지정 ETF의 최신 `rejected` 스냅샷 메타데이터를 동기 조회한다. */
+  getLatestRejectedEtfSnapshotMeta(etfCode: string): StoredEtfConstituentSnapshotMeta | null {
+    if (!ETF_SYMBOL_CODE_REGEX.test(etfCode)) return null;
+    const row = this.db
+      .prepare(
+        `SELECT *
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ? AND status = 'rejected'
+         ORDER BY fetched_at DESC, id DESC
+         LIMIT 1`,
+      )
+      .get(etfCode) as Record<string, unknown> | undefined;
+    return row ? this.mapEtfSnapshotMetaRow(row) : null;
+  }
+
+  /**
+   * 지정 `verified` 스냅샷보다 `as_of_date`가 더 최신이거나, 동일 `as_of_date`에서 더 뒤에 적재된
+   * 모든 `rejected` 스냅샷 메타데이터를 최신순으로 동기 조회한다(내용 검증 거부에 의한 과거 `verified` 무효화 판정용).
+   */
+  listEtfRejectedSnapshotsNewerThan(params: {
+    readonly etfCode: string;
+    readonly asOfDate: string;
+    readonly fetchedAt: string;
+    readonly id: number;
+  }): StoredEtfConstituentSnapshotMeta[] {
+    if (!ETF_SYMBOL_CODE_REGEX.test(params.etfCode)) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT *
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ?
+           AND status = 'rejected'
+           AND (
+             as_of_date > ?
+             OR (
+               as_of_date = ?
+               AND (
+                 fetched_at > ?
+                 OR (fetched_at = ? AND id > ?)
+               )
+             )
+           )
+         ORDER BY as_of_date DESC, fetched_at DESC, id DESC`,
+      )
+      .all(
+        params.etfCode,
+        params.asOfDate,
+        params.asOfDate,
+        params.fetchedAt,
+        params.fetchedAt,
+        params.id,
+      ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapEtfSnapshotMetaRow(r));
+  }
+
+  /**
+   * 저장된 ETF별 최신 `verified`·`rejected` 스냅샷 요약을 조회한다 (`GET /api/data/etf-pdf`용).
+   * - `codes`가 명시되면(`[]` 포함) 해당 코드만 조회하고, 생략(`undefined`) 시 `defaultLimit`(기본 `50`)까지만 조회한다.
+   */
+  listEtfSnapshotSummaries(
+    codes?: readonly string[],
+    defaultLimit = ETF_PDF_MAX_SYNC_CODES,
+  ): Array<{
+    etfCode: string;
+    latestVerified: StoredEtfConstituentSnapshotMeta | null;
+    latestRejected: StoredEtfConstituentSnapshotMeta | null;
+  }> {
+    let targetCodes: string[];
+    if (codes !== undefined) {
+      targetCodes = [...new Set(codes.filter((c) => ETF_SYMBOL_CODE_REGEX.test(c)))];
+    } else {
+      const safeLimit = Math.max(1, Math.min(500, Math.trunc(defaultLimit)));
+      const rows = this.db
+        .prepare(
+          'SELECT DISTINCT etf_code FROM etf_constituent_snapshots ORDER BY etf_code ASC LIMIT ?',
+        )
+        .all(safeLimit) as Array<{ etf_code: string }>;
+      targetCodes = rows.map((r) => String(r.etf_code));
+    }
+    return targetCodes.map((etfCode) => {
+      const vRow = this.selectLatestVerifiedEtfSnapshotRow(etfCode);
+      return {
+        etfCode,
+        latestVerified: vRow ? this.mapEtfSnapshotMetaRow(vRow) : null,
+        latestRejected: this.getLatestRejectedEtfSnapshotMeta(etfCode),
+      };
+    });
+  }
+
+  /** 부모 스냅샷이 없는 고아 `etf_constituents` 행 수를 반환한다(불변식 검증용 · 항상 `0`). */
+  countOrphanEtfConstituents(): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM etf_constituents c
+         WHERE NOT EXISTS (
+           SELECT 1 FROM etf_constituent_snapshots s WHERE s.id = c.snapshot_id
+         )`,
+      )
+      .get() as { cnt?: number | bigint } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  /** 원천 식별자(`fId` / `ISIN`) 캐시 매핑을 조회한다. */
+  getEtfSourceMapping(
+    etfCode: string,
+    sourceKind: EtfPdfAdapterSourceKind,
+  ): StoredEtfSourceMapping | null {
+    if (!ETF_SYMBOL_CODE_REGEX.test(etfCode)) return null;
+    const row = this.db
+      .prepare('SELECT * FROM etf_source_mappings WHERE etf_code = ? AND source_kind = ?')
+      .get(etfCode, sourceKind) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      etfCode: String(row.etf_code),
+      sourceKind: String(row.source_kind) as EtfPdfAdapterSourceKind,
+      externalId: String(row.external_id),
+      isin: row.isin === null || row.isin === undefined ? null : String(row.isin),
+      etfName: row.etf_name === null || row.etf_name === undefined ? null : String(row.etf_name),
+      verifiedAt: String(row.verified_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  /** 원천 식별자(`fId` / `ISIN`) 캐시 매핑을 검증 후 원자 업서트한다. */
+  saveEtfSourceMapping(input: {
+    etfCode: string;
+    sourceKind: EtfPdfAdapterSourceKind;
+    externalId: string;
+    isin?: string | null;
+    etfName?: string | null;
+    nowIso: string;
+  }): StoredEtfSourceMapping {
+    if (!ETF_SYMBOL_CODE_REGEX.test(input.etfCode)) {
+      throw new Error('유효하지 않은 ETF 종목코드입니다.');
+    }
+    if (input.sourceKind === 'kodex_api' && !KODEX_FID_REGEX.test(input.externalId)) {
+      throw new Error('유효하지 않은 KODEX fId 형식입니다.');
+    }
+    if (input.sourceKind === 'tiger_ajax' && !TIGER_KR7_ISIN_REGEX.test(input.externalId)) {
+      throw new Error('유효하지 않은 TIGER KR7 ISIN 형식입니다.');
+    }
+    const runBody = (): StoredEtfSourceMapping => {
+      this.db
+        .prepare(
+          `INSERT INTO etf_source_mappings (
+             etf_code, source_kind, external_id, isin, etf_name, verified_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(etf_code, source_kind) DO UPDATE SET
+             external_id = excluded.external_id,
+             isin = excluded.isin,
+             etf_name = excluded.etf_name,
+             verified_at = excluded.verified_at,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.etfCode,
+          input.sourceKind,
+          input.externalId,
+          input.isin ?? null,
+          input.etfName ?? null,
+          input.nowIso,
+          input.nowIso,
+        );
+      return this.getEtfSourceMapping(input.etfCode, input.sourceKind)!;
+    };
+    return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
+  /** 원천 매핑이 무효(`404` 또는 결속 불일치)일 때 캐시 행을 즉시 삭제한다. */
+  deleteEtfSourceMapping(etfCode: string, sourceKind: EtfPdfAdapterSourceKind): boolean {
+    const runBody = (): boolean => {
+      const res = this.db
+        .prepare('DELETE FROM etf_source_mappings WHERE etf_code = ? AND source_kind = ?')
+        .run(etfCode, sourceKind);
+      return Number(res.changes ?? 0) > 0;
+    };
+    return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
+  /**
+   * `--dry-run` 전용 비변이 메모리 스냅샷 로더:
+   * - 대상 DB 파일이 존재하지 않으면 디스크에 빈 파일·디렉터리·WAL/SHM을 일절 생성하지 않고 순수 `:memory:` `Store`를 반환한다.
+   * - 대상 DB 파일이 존재하면 `SQLITE_OPEN_READONLY`로만 열어 DDL·재시작 상태 변이 없이 자동 수집 대상 선정에 필요한 읽기 전용 테이블만 `:memory:`로 복제한다.
+   */
+  static openInMemoryDryRunSnapshot(sourceDbPath: string): Store {
+    const memStore = new Store(':memory:');
+    if (sourceDbPath === ':memory:' || !existsSync(sourceDbPath)) {
+      return memStore;
+    }
+    const roDb = new DatabaseSync(sourceDbPath, { open: true, readOnly: true });
+    try {
+      const tablesToMirror = [
+        'workspace',
+        'market_master',
+        'market_instruments',
+        'market_removed',
+        'morning_reports',
+        'morning_carry',
+      ] as const;
+      for (const tbl of tablesToMirror) {
+        const hasTable = roDb
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get(tbl);
+        if (!hasTable) continue;
+        const srcCols = new Set(
+          (roDb.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name?: unknown }>).map((c) =>
+            String(c.name),
+          ),
+        );
+        const dstCols = (
+          memStore.db.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name?: unknown }>
+        )
+          .map((c) => String(c.name))
+          .filter((name) => srcCols.has(name));
+        if (dstCols.length === 0) continue;
+        const colCsv = dstCols.join(', ');
+        const placeholders = dstCols.map(() => '?').join(', ');
+        const rows = roDb.prepare(`SELECT ${colCsv} FROM ${tbl}`).all() as Array<
+          Record<string, unknown>
+        >;
+        memStore.db.exec(`DELETE FROM ${tbl}`);
+        const ins = memStore.db.prepare(
+          `INSERT INTO ${tbl} (${colCsv}) VALUES (${placeholders})`,
+        );
+        for (const r of rows) {
+          const vals = dstCols.map((col) => {
+            const v = r[col];
+            return v === undefined ? null : (v as string | number | bigint | Uint8Array | null);
+          });
+          ins.run(...vals);
+        }
+      }
+      memStore.workspaceCache = null;
+      return memStore;
+    } finally {
+      roDb.close();
+    }
   }
 
   private readDataVersion(): number {
