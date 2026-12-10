@@ -1,6 +1,6 @@
 import './PaperAutopilotCockpit.css';
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -28,6 +28,7 @@ import {
   AUTOPILOT_EVENT_KIND_LABELS,
   AUTOPILOT_HALT_GUIDANCE,
   AUTOPILOT_PHASE_META,
+  AUTOPILOT_POLICY_ANCHOR_ID,
   AUTOPILOT_SOCKET_OWNER_LABELS,
   AUTOPILOT_SOURCE_LABELS,
   AUTOPILOT_WS_MODE_META,
@@ -43,6 +44,7 @@ import {
   formatAutopilotActionError,
   formatVoteChip,
   getStopDistanceTone,
+  isAutopilotPolicyHash,
   mergeUserChangesOntoLatestPolicy,
   policyToFormDraft,
   readAutopilotSnapshot,
@@ -72,6 +74,8 @@ interface PaperAutopilotCockpitProps {
   onJumpToUnresolved?: () => void | Promise<void>;
   /** 로컬 원장에서 현재 관측된 미확정(`sending`/`unknown`) 주문 건수. */
   unresolvedOrderCount?: number;
+  /** 외부(상단 HUD 등)에서 운용 정책 설정 자동 펼침·이동을 요청할 때 증가하는 시퀀스 값. */
+  policyOpenNonce?: number;
 }
 
 const MAX_VISIBLE_EVENTS = 20;
@@ -88,9 +92,15 @@ export function PaperAutopilotCockpit({
   onJumpToSection,
   onJumpToUnresolved,
   unresolvedOrderCount = 0,
+  policyOpenNonce = 0,
 }: PaperAutopilotCockpitProps) {
   const { state, connection, act, busy, available, paperRisk, refresh, syncStateAfterAction } = useWorkbench();
   const autopilot = readAutopilotSnapshot(state);
+  const hasAutopilot = Boolean(autopilot);
+  const location = useLocation();
+  const policyDetailsRef = useRef<HTMLDetailsElement>(null);
+  const policySummaryRef = useRef<HTMLElement>(null);
+  const handledPolicyHashKeyRef = useRef<string | null>(null);
 
   const idPrefix = useId();
   const [activeTab, setActiveTab] = useState<CockpitTabId>('candidates');
@@ -208,6 +218,52 @@ export function PaperAutopilotCockpit({
         : { kind: 'danger', action: 'disarm', text: DISARM_UNVERIFIED_MESSAGE },
     );
   }, [pendingDisarmSuccess, available, autopilot?.armed]);
+
+  /** 운용 정책 `<details>`를 펼치고 부드럽게 스크롤 이동한 뒤 접근성 포커스를 이동한다(수동 토글 동작 100% 보존). */
+  const openAndFocusPolicyDetails = useCallback(() => {
+    const details = policyDetailsRef.current;
+    if (!details) return;
+    details.open = true;
+    const prefersReducedMotion =
+      typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    details.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'start' });
+    const focusTarget = policySummaryRef.current ?? details;
+    focusTarget.focus({ preventScroll: true });
+  }, []);
+
+  // URL 해시 `#paper-autopilot-policy` 진입 시 자동 펼침(폴링 갱신 시 수동으로 닫은 `<details>`를 강제로 다시 열지 않음).
+  useEffect(() => {
+    if (!hasAutopilot) return;
+    const currentHash = location.hash || (typeof window !== 'undefined' ? window.location.hash : '');
+    if (!isAutopilotPolicyHash(currentHash)) {
+      handledPolicyHashKeyRef.current = null;
+      return;
+    }
+    const entryKey = `${location.key}:${currentHash}`;
+    if (handledPolicyHashKeyRef.current === entryKey) return;
+    handledPolicyHashKeyRef.current = entryKey;
+    openAndFocusPolicyDetails();
+  }, [hasAutopilot, location.key, location.hash, openAndFocusPolicyDetails]);
+
+  // 브라우저 `hashchange` 이벤트로 `#paper-autopilot-policy`로 전환 시 자동 펼침·스크롤·포커스.
+  useEffect(() => {
+    if (!hasAutopilot) return;
+    function handleHashChange() {
+      if (isAutopilotPolicyHash(window.location.hash)) {
+        openAndFocusPolicyDetails();
+      }
+    }
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, [hasAutopilot, openAndFocusPolicyDetails]);
+
+  // `/paper` 상단 HUD `정책 설정 ↗` 링크 등 외부 요청 시 자동 펼침·스크롤·포커스.
+  useEffect(() => {
+    if (!hasAutopilot || policyOpenNonce <= 0) return;
+    openAndFocusPolicyDetails();
+  }, [hasAutopilot, policyOpenNonce, openAndFocusPolicyDetails]);
 
   function handleHashLinkClick(
     event: MouseEvent<HTMLAnchorElement>,
@@ -1075,6 +1131,14 @@ export function PaperAutopilotCockpit({
               {autopilot.effectiveLimits.ledgerOrderCount}/{AUTOPILOT_LEDGER_HARD_CAP})
             </li>
           </ul>
+          <button
+            type="button"
+            className="ap-stage-policy-btn"
+            onClick={openAndFocusPolicyDetails}
+          >
+            <SlidersHorizontal size={12} aria-hidden="true" />
+            정책 설정 열기
+          </button>
         </li>
 
         <li className={`ap-stage tone-${executionTone}`}>
@@ -1571,8 +1635,12 @@ export function PaperAutopilotCockpit({
       </div>
 
       {/* 4. 기본 접힘 운용 정책 설정 폼 (CAS expectedRevision + 충돌 병합 + 저장 중 잠금) */}
-      <details className="ap-policy-details">
-        <summary className="ap-policy-summary">
+      <details
+        id={AUTOPILOT_POLICY_ANCHOR_ID}
+        ref={policyDetailsRef}
+        className="ap-policy-details paper-anchor"
+      >
+        <summary ref={policySummaryRef} className="ap-policy-summary">
           <span className="ap-policy-summary-left">
             <SlidersHorizontal size={15} aria-hidden="true" />
             <span>운용 정책 설정</span>

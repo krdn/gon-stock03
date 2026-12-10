@@ -62,7 +62,11 @@ import {
   koreaDate,
   resolveEffectiveExchangeNotice,
 } from './kis.ts';
-import { MAX_ORDERBOOK_AGE_MS, validateOrderbookForExecution } from './autopilot/execution-planner.ts';
+import {
+  MAX_ORDERBOOK_AGE_MS,
+  SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE,
+  validateOrderbookForExecution,
+} from './autopilot/execution-planner.ts';
 import {
   AccountLeaseBusyError,
   AccountLeaseConflictError,
@@ -1074,6 +1078,12 @@ export interface AutopilotSubmitContext {
   readonly expectedPolicyRevision: number;
   readonly managedSellCap?: number;
   readonly baselineSellFills?: Readonly<Record<string, number>>;
+  /**
+   * 1주 단가가 `effectiveMaxOrder`를 초과하여 분할 매도가 불가능한 보유 포지션 청산 매도(`side === 'sell' && qty === 1`)에 한해
+   * 1회 주문 상한 교착 해소를 요청하는 명시적 opt-in 플래그(`=== true`일 때만 허용, `undefined` 또는 `false`면 한도 초과 거부).
+   * 매수·다수량·비청산 주문에는 절대 허용되지 않으며 런타임에서 이중 검증된다.
+   */
+  readonly singleShareLiquidationOverride?: boolean;
   readonly exchangeNotice?: ExchangeNotice;
   readonly bestAsk1?: number;
   readonly bestBid1?: number;
@@ -3314,6 +3324,10 @@ export class PaperBroker {
           throw err;
         }
       };
+      const isAutopilotExitIntent = (
+        intent: PaperAutopilotOrderIntent,
+      ): intent is Exclude<PaperAutopilotOrderIntent, 'entry'> =>
+        intent === 'protective_exit' || intent === 'take_profit_exit' || intent === 'rule_exit';
       const checkAutopilotPre = (stage: 'pre' | 'reserve' | 'dispatch' = 'pre') => {
         if (!autopilot) return;
         if (autopilot.capability !== AUTOPILOT_SUBMIT_CAPABILITY) {
@@ -3360,8 +3374,14 @@ export class PaperBroker {
         if (input.side === 'buy' && autopilot.intent !== 'entry') {
           throw new KisNotSent('자율 모의매매 매수 의도 계약이 일치하지 않습니다.');
         }
-        if (input.side === 'sell' && autopilot.intent === 'entry') {
+        if (input.side === 'sell' && !isAutopilotExitIntent(autopilot.intent)) {
           throw new KisNotSent('자율 모의매매 매도 의도 계약이 일치하지 않습니다.');
+        }
+        if (
+          autopilot.singleShareLiquidationOverride === true &&
+          (input.side !== 'sell' || input.qty !== 1 || !isAutopilotExitIntent(autopilot.intent))
+        ) {
+          throw new KisNotSent('1주 보유 청산 한도 예외 계약이 주문 조건과 일치하지 않습니다.');
         }
         if (
           input.side === 'sell' &&
@@ -3648,13 +3668,128 @@ export class PaperBroker {
         if (autopilot) throw new KisNotSent('신규 주문 정지 상태입니다.');
         throw new PaperLocalRejectedError('신규 주문 정지 상태입니다.');
       }
+      const computeAutopilotRemainingManagedSellCap = (): number => {
+        if (!autopilot) return 0;
+        const holdingForCap = balance.positions.find((p) => p.code === input.code);
+        const reservedForCap = brokerOrders
+          .filter((o) => o.code === input.code && o.side === 'sell' && !o.cancelled)
+          .reduce((a, o) => a + o.remaining, 0);
+        const allLocalForSell = this.store.paperOrdersAll();
+        const openExtSellQty = computeOpenExternalSellQty(input.code, brokerOrders, allLocalForSell);
+        const openLocalSellQty = computeOpenLocalSellQty(input.code, brokerOrders, allLocalForSell);
+        const brokerHeldQty = holdingForCap?.qty ?? 0;
+        const rawBrokerSellableQty =
+          holdingForCap?.sellable !== undefined
+            ? holdingForCap.sellable
+            : Math.max(0, brokerHeldQty - reservedForCap);
+        const symbolOwners = this.store.symbolPositionOwners(autopilot.account, input.code);
+        const refreshedPos = this.store
+          .autopilotPositions(autopilot.account)
+          .find((p) => p.code === input.code);
+        const effectiveOwnerQty = refreshedPos
+          ? refreshedPos.managedByAutopilot
+            ? Math.min(
+                symbolOwners.hasRows
+                  ? symbolOwners.autopilot
+                  : (refreshedPos.managedQty ?? refreshedPos.qty),
+                Math.max(0, refreshedPos.managedQty ?? refreshedPos.qty),
+              )
+            : 0
+          : symbolOwners.hasRows
+            ? symbolOwners.autopilot
+            : (autopilot.managedSellCap ?? brokerHeldQty);
+        const protectiveFormulaCap = Math.max(
+          0,
+          computeAutopilotProtectiveSellQty({
+            autopilotOwnerQty: effectiveOwnerQty,
+            brokerHeldQty,
+            openExternalSellQty: openExtSellQty,
+            brokerSellableQty: rawBrokerSellableQty,
+          }) - openLocalSellQty,
+        );
+        let deltaManagedCap: number | undefined;
+        if (autopilot.managedSellCap !== undefined) {
+          const newlyFilledSellQty = this.store.computeIncrementalSellFilledQty(
+            autopilot.account,
+            input.code,
+            autopilot.baselineSellFills ?? {},
+            brokerOrders,
+          );
+          const deltaOwnerQty = Math.max(0, autopilot.managedSellCap - newlyFilledSellQty);
+          deltaManagedCap = Math.max(
+            0,
+            computeAutopilotProtectiveSellQty({
+              autopilotOwnerQty: deltaOwnerQty,
+              brokerHeldQty,
+              openExternalSellQty: openExtSellQty,
+              brokerSellableQty: rawBrokerSellableQty,
+            }) - openLocalSellQty,
+          );
+        }
+        return deltaManagedCap !== undefined
+          ? Math.min(protectiveFormulaCap, deltaManagedCap)
+          : protectiveFormulaCap;
+      };
+      const canExemptSingleShareExitCap = (unitValuationPrice: number, cap: number): boolean => {
+        if (
+          !autopilot ||
+          this.approval ||
+          this.contract ||
+          strategy ||
+          morning ||
+          autopilot.singleShareLiquidationOverride !== true ||
+          input.side !== 'sell' ||
+          input.qty !== 1 ||
+          !isAutopilotExitIntent(autopilot.intent) ||
+          risk.halted ||
+          !Number.isSafeInteger(unitValuationPrice) ||
+          unitValuationPrice <= 0 ||
+          !Number.isFinite(cap) ||
+          cap <= 0 ||
+          unitValuationPrice <= cap
+        ) {
+          return false;
+        }
+        const pos = balance.positions.find((p) => p.code === input.code);
+        if (!pos || pos.qty < 1) return false;
+        const openReservedSell = brokerOrders
+          .filter((o) => o.code === input.code && o.side === 'sell' && !o.cancelled)
+          .reduce((sum, o) => sum + o.remaining, 0);
+        const availableSellable =
+          pos.sellable !== undefined
+            ? Math.min(pos.sellable, pos.qty - openReservedSell)
+            : pos.qty - openReservedSell;
+        if (availableSellable < 1) return false;
+        return computeAutopilotRemainingManagedSellCap() >= 1;
+      };
+      let singleShareCapExemptionApplied = false;
       let valuationPrice = market ? quote.upper : input.price;
       const effectiveMarketCap = autopilot
         ? Math.min(autopilot.policy.maxOrderAmount, risk.maxOrder)
         : (this.contract?.maxOrderAmount ?? this.approval?.maxAmount ?? 100000);
-      if (market && (!Number.isSafeInteger(valuationPrice) || valuationPrice < quote.price || valuationPrice <= 0 || valuationPrice * input.qty > effectiveMarketCap)) {
-        if (autopilot) throw new KisNotSent('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
-        throw new PaperLocalRejectedError('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+      if (market) {
+        const marketValuationInvalid =
+          !Number.isSafeInteger(valuationPrice) ||
+          valuationPrice < quote.price ||
+          valuationPrice <= 0;
+        const marketOrderAmount = valuationPrice * input.qty;
+        const marketExceedsCap =
+          !Number.isSafeInteger(marketOrderAmount) || marketOrderAmount > effectiveMarketCap;
+        if (marketValuationInvalid) {
+          if (autopilot) throw new KisNotSent('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+          throw new PaperLocalRejectedError('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+        }
+        if (marketExceedsCap) {
+          if (
+            Number.isSafeInteger(marketOrderAmount) &&
+            canExemptSingleShareExitCap(valuationPrice, effectiveMarketCap)
+          ) {
+            singleShareCapExemptionApplied = true;
+          } else {
+            if (autopilot) throw new KisNotSent('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+            throw new PaperLocalRejectedError('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+          }
+        }
       }
       const value = balance.totalEquity;
       const todayCompact = autopilot ? this.kis.currentKstDate() : koreaDate();
@@ -3777,8 +3912,15 @@ export class PaperBroker {
       const effectiveMaxOrder = autopilot ? Math.min(autopilot.policy.maxOrderAmount, risk.maxOrder) : risk.maxOrder;
       if (this.approval && input.side === 'buy' && balance.cash - amount < (policy?.cashReserve ?? 1)) throw new PaperLocalRejectedError('승인 조건의 현금 여유가 부족합니다.');
       if (!Number.isSafeInteger(amount) || amount > effectiveMaxOrder) {
-        if (autopilot) throw new KisNotSent('1회 주문 한도를 초과했습니다.');
-        throw new PaperLocalRejectedError('1회 주문 한도를 초과했습니다.');
+        if (
+          Number.isSafeInteger(amount) &&
+          canExemptSingleShareExitCap(valuationPrice, effectiveMaxOrder)
+        ) {
+          singleShareCapExemptionApplied = true;
+        } else {
+          if (autopilot) throw new KisNotSent('1회 주문 한도를 초과했습니다.');
+          throw new PaperLocalRejectedError('1회 주문 한도를 초과했습니다.');
+        }
       }
       if (market && this.contract) rethrowPreDispatchDomainError(() => this.store.checkStrategyAmount(this.contract!, amount));
       const holding = balance.positions.find(p => p.code === input.code);
@@ -3854,58 +3996,7 @@ export class PaperBroker {
           throw new PaperLocalRejectedError('KIS 매도 가능 보유 수량이 부족합니다.');
         }
         if (autopilot) {
-          const allLocalForSell = this.store.paperOrdersAll();
-          const openExtSellQty = computeOpenExternalSellQty(input.code, brokerOrders, allLocalForSell);
-          const openLocalSellQty = computeOpenLocalSellQty(input.code, brokerOrders, allLocalForSell);
-          const brokerHeldQty = holding?.qty ?? 0;
-          const rawBrokerSellableQty =
-            holding?.sellable !== undefined
-              ? holding.sellable
-              : Math.max(0, brokerHeldQty - reserved);
-          const symbolOwners = this.store.symbolPositionOwners(autopilot.account, input.code);
-          const refreshedPos = this.store.autopilotPositions(autopilot.account).find(p => p.code === input.code);
-          const effectiveOwnerQty = refreshedPos
-            ? refreshedPos.managedByAutopilot
-              ? Math.min(
-                  symbolOwners.hasRows ? symbolOwners.autopilot : (refreshedPos.managedQty ?? refreshedPos.qty),
-                  Math.max(0, refreshedPos.managedQty ?? refreshedPos.qty),
-                )
-              : 0
-            : symbolOwners.hasRows
-              ? symbolOwners.autopilot
-              : (autopilot.managedSellCap ?? brokerHeldQty);
-          const protectiveFormulaCap = Math.max(
-            0,
-            computeAutopilotProtectiveSellQty({
-              autopilotOwnerQty: effectiveOwnerQty,
-              brokerHeldQty,
-              openExternalSellQty: openExtSellQty,
-              brokerSellableQty: rawBrokerSellableQty,
-            }) - openLocalSellQty,
-          );
-          let deltaManagedCap: number | undefined;
-          if (autopilot.managedSellCap !== undefined) {
-            const newlyFilledSellQty = this.store.computeIncrementalSellFilledQty(
-              autopilot.account,
-              input.code,
-              autopilot.baselineSellFills ?? {},
-              brokerOrders,
-            );
-            const deltaOwnerQty = Math.max(0, autopilot.managedSellCap - newlyFilledSellQty);
-            deltaManagedCap = Math.max(
-              0,
-              computeAutopilotProtectiveSellQty({
-                autopilotOwnerQty: deltaOwnerQty,
-                brokerHeldQty,
-                openExternalSellQty: openExtSellQty,
-                brokerSellableQty: rawBrokerSellableQty,
-              }) - openLocalSellQty,
-            );
-          }
-          const remainingManagedCap =
-            deltaManagedCap !== undefined
-              ? Math.min(protectiveFormulaCap, deltaManagedCap)
-              : protectiveFormulaCap;
+          const remainingManagedCap = computeAutopilotRemainingManagedSellCap();
           if (remainingManagedCap <= 0 || input.qty > remainingManagedCap) {
             throw new KisNotSent(
               `최신 대조 결과 자율 관리 가능 수량(${Math.max(0, remainingManagedCap)}주)이 주문 수량(${input.qty}주)보다 적어 매도를 차단했습니다.`,
@@ -3935,7 +4026,14 @@ export class PaperBroker {
         valuationPrice = market ? quote.upper : input.price;
         amount = valuationPrice * input.qty;
         if (!Number.isSafeInteger(amount) || amount > effectiveMaxOrder) {
-          throw new KisNotSent('재검증된 1회 주문 한도를 초과하여 자율 주문을 보류합니다.');
+          if (
+            Number.isSafeInteger(amount) &&
+            canExemptSingleShareExitCap(valuationPrice, effectiveMaxOrder)
+          ) {
+            singleShareCapExemptionApplied = true;
+          } else {
+            throw new KisNotSent('재검증된 1회 주문 한도를 초과하여 자율 주문을 보류합니다.');
+          }
         }
         if (input.side === 'buy') {
           if (!market) {
@@ -4127,7 +4225,9 @@ export class PaperBroker {
         status: 'sending',
         filled: 0,
         remaining: input.qty,
-        message: 'KIS 모의 전송 중',
+        message: singleShareCapExemptionApplied
+          ? `KIS 모의 전송 중 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE}`
+          : 'KIS 모의 전송 중',
       };
       if (!this.contract) runSignalCheck(this.kis.minimumRequestWaitMs(), 'pre_reserve', quote);
       if (this.approval && !claimed) {
@@ -4301,7 +4401,12 @@ export class PaperBroker {
             },
             isProtectiveExit ? { priority: 'P0' } : undefined,
           );
-          Object.assign(local, receipt, { status: 'accepted', message: 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.' });
+          Object.assign(local, receipt, {
+            status: 'accepted',
+            message: singleShareCapExemptionApplied
+              ? `KIS 모의 주문 접수 (${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE}). 체결은 조회·대조로 확인하세요.`
+              : 'KIS 모의 주문 접수. 체결은 조회·대조로 확인하세요.',
+          });
         } finally {
           if (inflightDispatchStarted && leaseGuard) {
             this.store.accountLease.endInflightOrderDispatch(
