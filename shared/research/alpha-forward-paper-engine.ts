@@ -82,6 +82,7 @@ import {
   type ForwardSymbolBarBundle,
   type ForwardTradeDeferReason,
   type ForwardTradeRecord,
+  type ForwardWitnessChannelKind,
   type FrozenAlphaForwardPaperConfig,
   type IntentPortfolioTargets,
   type IntentSealedPayload,
@@ -4824,6 +4825,8 @@ export function stepForwardPaperDay(
 export interface CatchUpForwardPaperParams
   extends Omit<StepForwardPaperDayParams, 'evalDate' | 'skipIntentSeal'> {
   readonly targetEvalDate: string;
+  /** S3-m2: 아침 복구 슬롯에서 수집 완료 시점이 이미 targetExecDate 08:00 KST 봉인 마감을 넘겼을 때 당일 사후 INTENT 봉인을 생략해 익일 MISSED_SEAL_HOLD로 전환한다. */
+  readonly skipFinalIntentSeal?: boolean;
 }
 
 export interface CatchUpForwardPaperResult {
@@ -4881,6 +4884,7 @@ export function catchUpForwardPaperThroughDate(
     const single = stepForwardPaperDay({
       ...params,
       evalDate: targetIso,
+      skipIntentSeal: params.skipFinalIntentSeal === true,
     });
     return {
       targetEvalDate: targetIso,
@@ -4909,6 +4913,7 @@ export function catchUpForwardPaperThroughDate(
     const single = stepForwardPaperDay({
       ...params,
       evalDate: targetIso,
+      skipIntentSeal: params.skipFinalIntentSeal === true,
     });
     return {
       targetEvalDate: targetIso,
@@ -4926,13 +4931,15 @@ export function catchUpForwardPaperThroughDate(
     const daySymbols = isIntermediateMissedDay
       ? sliceSymbolMapStrictlyUpToYmd(params.symbolsByCode, toCompactYmd(dayIso))
       : params.symbolsByCode;
+    const shouldSkipIntent =
+      isIntermediateMissedDay || params.skipFinalIntentSeal === true;
 
     const stepRes = stepForwardPaperDay({
       ...params,
       evalDate: dayIso,
       symbolsByCode: daySymbols,
-      skipIntentSeal: isIntermediateMissedDay,
-      witnessOutcome: isIntermediateMissedDay ? undefined : params.witnessOutcome,
+      skipIntentSeal: shouldSkipIntent,
+      witnessOutcome: shouldSkipIntent ? undefined : params.witnessOutcome,
     });
     steps.push(stepRes);
     if (isIntermediateMissedDay) {
@@ -4965,7 +4972,12 @@ export function recordForwardWitnessResult(params: {
   readonly recordedAtIso: string;
   readonly intentSeq?: number;
   readonly outcome:
-    | { readonly status: 'anchored'; readonly witnessReceiptId: string }
+    | {
+        readonly status: 'anchored';
+        readonly witnessReceiptId: string;
+        readonly witnessKind?: ForwardWitnessChannelKind;
+        readonly lateReanchored?: boolean;
+      }
     | { readonly status: 'missing'; readonly failureReason: string };
 }): {
   readonly consecutiveWitnessMissing: number;
@@ -4999,6 +5011,12 @@ export function recordForwardWitnessResult(params: {
   let prevSha = state.headSha256;
 
   if (params.outcome.status === 'anchored') {
+    const effectiveKind: ForwardWitnessChannelKind =
+      params.outcome.witnessKind ??
+      (params.outcome.witnessReceiptId.startsWith('local-')
+        ? 'local_only'
+        : 'external');
+    const isLate = params.outcome.lateReanchored === true;
     const rec = buildSignedChainRecord({
       seq: nextSeq,
       runId: state.runId,
@@ -5013,10 +5031,16 @@ export function recordForwardWitnessResult(params: {
         targetExecDate: targetIntentRec.payload.targetExecDate,
         witnessReceiptId: params.outcome.witnessReceiptId,
         anchoredAtIso: params.recordedAtIso,
+        witnessKind: effectiveKind,
+        ...(isLate ? { lateReanchored: true } : {}),
       },
     });
     appendForwardChainRecord(paths, rec);
-    return { consecutiveWitnessMissing: 0, pausedByWitnessOutage: false };
+    return {
+      consecutiveWitnessMissing:
+        effectiveKind === 'local_only' ? state.consecutiveWitnessMissing : 0,
+      pausedByWitnessOutage: false,
+    };
   }
 
   const nextConsecutive = state.consecutiveWitnessMissing + 1;

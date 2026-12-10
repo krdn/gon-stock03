@@ -51,15 +51,28 @@ import {
   type ForwardSymbolBarBundle,
   type SettlementSealedPayload,
 } from '../shared/research/alpha-forward-paper-types.ts';
+import {
+  ForwardLedgerWriterBusyError,
+  runForwardPaperCli,
+} from '../scripts/alpha-forward-paper-cli.ts';
 import { createReadOnlyCollectorTransport } from '../scripts/collect-alpha-2024-2026-cache.ts';
+import { prepareIsolatedDevEnvironment } from '../scripts/dev.ts';
 import {
   acquireExclusiveKisFlock,
+  acquireNonBlockingLedgerWriterFlockSync,
   assertAllowedGithubWitnessEndpoint,
   createWitnessTransport,
+  parseAlphaForwardPaperDailyCliArgs,
+  resolveForwardGitCommitSha,
   runAlphaForwardPaperDailyBatch,
   type KisCredentials,
   type WitnessTransport,
 } from '../scripts/run-alpha-forward-paper-daily.ts';
+import {
+  clearAlphaForwardPaperViewCache,
+  getAlphaForwardPaperViewCacheStats,
+  readAlphaForwardPaperDashboardView,
+} from '../shared/research/alpha-forward-paper-view.ts';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 
@@ -334,20 +347,23 @@ test('1. [M1 · m5] 시각·달력 Fail-Closed 가드: 주말·공휴일 무호�
       },
     };
 
-    // (1-a) 주말(토요일) 및 공휴일(2026-12-25 성탄절) 실행 시 KIS 호출 0건, 잠금 0건, exitCode 0
+    // (1-a) 주말(토·일요일) 및 공휴일(2026-12-25 성탄절, 2026-01-02 직전 거래일 없음) 실행 시 KIS 호출 0건, 잠금 0건, exitCode 0
     for (const nonTradingNow of [
       '2026-12-12T18:15:00+09:00', // 토요일
+      '2026-12-13T18:15:00+09:00', // 일요일
       '2026-12-25T18:15:00+09:00', // 성탄절 평일 휴장일
-      '2026-12-26T07:10:00+09:00', // 성탄절 익일 토요일 07:10 보조 슬롯
+      '2026-01-02T07:10:00+09:00', // 2026년 첫 개장일 아침(직전 2026 거래일 없음)
     ]) {
       const res = await runAlphaForwardPaperDailyBatch(
         {
           mode: 'run',
           ledgerDir,
           kisLockFile: lockFile,
-          nowKstIso: nonTradingNow,
         },
-        baseDeps,
+        {
+          ...baseDeps,
+          nowKstFn: () => nonTradingNow,
+        },
       );
       assert.equal(res.code, 'SKIPPED_NON_TRADING_DAY');
       assert.equal(res.exitCode, 0);
@@ -367,9 +383,11 @@ test('1. [M1 · m5] 시각·달력 Fail-Closed 가드: 주말·공휴일 무호�
           mode: 'run',
           ledgerDir,
           kisLockFile: lockFile,
-          nowKstIso: preCloseNow,
         },
-        baseDeps,
+        {
+          ...baseDeps,
+          nowKstFn: () => preCloseNow,
+        },
       );
       assert.equal(res.code, 'PRE_CLOSE_SETTLEMENT_FORBIDDEN');
       assert.equal(res.exitCode, 1);
@@ -389,9 +407,11 @@ test('1. [M1 · m5] 시각·달력 Fail-Closed 가드: 주말·공휴일 무호�
           mode: 'run',
           ledgerDir,
           kisLockFile: lockFile,
-          nowKstIso: unverifiedNow,
         },
-        baseDeps,
+        {
+          ...baseDeps,
+          nowKstFn: () => unverifiedNow,
+        },
       );
       assert.equal(res.code, 'UNVERIFIED_KRX_SESSION_HOURS');
       assert.equal(res.exitCode, 1);
@@ -410,29 +430,35 @@ test('1. [M1 · m5] 시각·달력 Fail-Closed 가드: 주말·공휴일 무호�
         t0Date: '2026-12-09',
         ledgerDir,
         kisLockFile: lockFile,
-        nowKstIso: '2026-12-09T18:15:00+09:00',
         configInput: MINI_TEST_CONFIG,
         witnessMode: 'local-only',
       },
-      baseDeps,
+      {
+        ...baseDeps,
+        nowKstFn: () => '2026-12-09T18:15:00+09:00',
+      },
     );
     assert.equal(bootRes.code, 'BOOTSTRAPPED_AND_SEALED');
     assert.equal(bootRes.exitCode, 0);
     assert.equal(bootRes.lockAcquisitionCount, 1);
+    assert.equal(bootRes.witnessStatus, 'local_only');
 
     const runRes = await runAlphaForwardPaperDailyBatch(
       {
         mode: 'run',
         ledgerDir,
         kisLockFile: lockFile,
-        nowKstIso: '2026-12-10T18:15:00+09:00',
         witnessMode: 'local-only',
       },
-      baseDeps,
+      {
+        ...baseDeps,
+        nowKstFn: () => '2026-12-10T18:15:00+09:00',
+      },
     );
     assert.equal(runRes.code, 'SETTLED_AND_SEALED');
     assert.equal(runRes.exitCode, 0);
     assert.equal(runRes.lockAcquisitionCount, 1);
+    assert.equal(runRes.witnessStatus, 'local_only');
     assert.ok(runRes.kisTotalHttpCalls > 0);
 
     const callsBeforeRetrySlots = mockKis.requestsLog.length;
@@ -448,10 +474,12 @@ test('1. [M1 · m5] 시각·달력 Fail-Closed 가드: 주말·공휴일 무호�
           mode: 'run',
           ledgerDir,
           kisLockFile: lockFile,
-          nowKstIso: auxSlotIso,
           witnessMode: 'local-only',
         },
-        baseDeps,
+        {
+          ...baseDeps,
+          nowKstFn: () => auxSlotIso,
+        },
       );
       assert.equal(noopRes.code, 'IDEMPOTENT_NOOP');
       assert.equal(noopRes.exitCode, 0);
@@ -485,10 +513,10 @@ test('2. [M2] 실제 자식 프로세스 flock 경합 시 동일 inode 공유, �
         t0Date: '2026-12-09',
         ledgerDir,
         kisLockFile: tempLockPath,
-        nowKstIso: '2026-12-09T18:20:00+09:00',
         configInput: MINI_TEST_CONFIG,
       },
       {
+        nowKstFn: () => '2026-12-09T18:20:00+09:00',
         resolveKisCredentials: async () => TEST_FAKE_CREDS,
         baseKisTransport: mockKis.baseTransport,
         kisSpacingMs: 0,
@@ -548,9 +576,9 @@ test('2. [M2] 실제 자식 프로세스 flock 경합 시 동일 inode 공유, �
           ledgerDir,
           kisLockFile: tempLockPath,
           lockTimeoutMs: 180,
-          nowKstIso: '2026-12-10T18:15:00+09:00',
         },
         {
+          nowKstFn: () => '2026-12-10T18:15:00+09:00',
           resolveKisCredentials: async () => TEST_FAKE_CREDS,
           baseKisTransport: mockKis.baseTransport,
           kisSpacingMs: 0,
@@ -597,9 +625,9 @@ test('2. [M2] 실제 자식 프로세스 flock 경합 시 동일 inode 공유, �
         ledgerDir,
         kisLockFile: tempLockPath,
         lockTimeoutMs: 1000,
-        nowKstIso: '2026-12-10T19:30:00+09:00',
       },
       {
+        nowKstFn: () => '2026-12-10T19:30:00+09:00',
         resolveKisCredentials: async () => TEST_FAKE_CREDS,
         baseKisTransport: mockKis.baseTransport,
         witnessTransport: witnessProbeTransport,
@@ -742,9 +770,9 @@ test('3. [B3 · m3 · n1] createReadOnlyCollectorTransport 주문 차단, 150종
         ledgerDir,
         kisLockFile: lockFile,
         pensionWhitelistFile: badWlPath,
-        nowKstIso: '2026-12-08T18:20:00+09:00',
       },
       {
+        nowKstFn: () => '2026-12-08T18:20:00+09:00',
         resolveKisCredentials: async () => TEST_FAKE_CREDS,
         baseKisTransport: mock150.baseTransport,
         kisSpacingMs: 0,
@@ -765,17 +793,19 @@ test('3. [B3 · m3 · n1] createReadOnlyCollectorTransport 주문 차단, 150종
         ledgerDir,
         kisLockFile: lockFile,
         pensionWhitelistFile: goodWlPath,
-        nowKstIso: '2026-12-08T18:20:00+09:00',
       },
       {
+        nowKstFn: () => '2026-12-08T18:20:00+09:00',
         resolveKisCredentials: async () => TEST_FAKE_CREDS,
         baseKisTransport: mock150.baseTransport,
         kisSpacingMs: 0,
+        kisLockChunkYieldMs: 0,
         minWarmupBars: 260,
         fullLookbackCalendarDays: 420,
       },
     );
     assert.equal(boot150.code, 'BOOTSTRAPPED_AND_SEALED');
+    assert.equal(boot150.lockAcquisitionCount, 15); // S3-m3: 150종목 / 10종목 청크 = 15회 분할 잠금·즉시 해제
 
     // 정확히 150종(40 보통주 + 110 ETF) 모두에 대해 FID_ORG_ADJ_PRC="1"(raw) 및 "0"(adjusted)이 조회되었는지 확인
     const expected150Set = new Set([
@@ -799,12 +829,13 @@ test('3. [B3 · m3 · n1] createReadOnlyCollectorTransport 주문 차단, 150종
         mode: 'run',
         ledgerDir,
         kisLockFile: lockFile,
-        nowKstIso: '2026-12-09T18:20:00+09:00',
       },
       {
+        nowKstFn: () => '2026-12-09T18:20:00+09:00',
         resolveKisCredentials: async () => TEST_FAKE_CREDS,
         baseKisTransport: mock150.baseTransport,
         kisSpacingMs: 0,
+        kisLockChunkYieldMs: 0,
         minWarmupBars: 260,
         fullLookbackCalendarDays: 420,
       },
@@ -935,12 +966,13 @@ test('3. [B3 · m3 · n1] createReadOnlyCollectorTransport 주문 차단, 150종
         ledgerDir,
         kisLockFile: lockFile,
         corporateActionsSqlitePath: caDbPath,
-        nowKstIso: '2026-12-10T18:20:00+09:00',
       },
       {
+        nowKstFn: () => '2026-12-10T18:20:00+09:00',
         resolveKisCredentials: async () => TEST_FAKE_CREDS,
         baseKisTransport: mock150.baseTransport,
         kisSpacingMs: 0,
+        kisLockChunkYieldMs: 0,
         minWarmupBars: 260,
         fullLookbackCalendarDays: 420,
       },
@@ -1119,13 +1151,15 @@ test('4. [M3 · n3] 외부 증인 단일 엔드포인트·무비밀 페이로드
         ...commonOpts,
         mode: 'bootstrap',
         t0Date: evalSeq[0],
-        nowKstIso: `${evalSeq[0]}T18:15:00+09:00`,
         configInput: MINI_TEST_CONFIG,
       },
-      deps,
+      {
+        ...deps,
+        nowKstFn: () => `${evalSeq[0]}T18:15:00+09:00`,
+      },
     );
     assert.equal(boot.code, 'BOOTSTRAPPED_AND_SEALED');
-    assert.equal(boot.witnessStatus, 'anchored');
+    assert.equal(boot.witnessStatus, 'external_anchored');
     assert.equal(postedBodies.length, 1);
 
     // 게시된 JSON 다이제스트가 정확히 허용된 8개 키만 포함하는지 검증
@@ -1152,9 +1186,11 @@ test('4. [M3 · n3] 외부 증인 단일 엔드포인트·무비밀 페이로드
       {
         ...commonOpts,
         mode: 'run',
-        nowKstIso: `${evalSeq[1]}T18:15:00+09:00`,
       },
-      deps,
+      {
+        ...deps,
+        nowKstFn: () => `${evalSeq[1]}T18:15:00+09:00`,
+      },
     );
     assert.equal(t1Initial.code, 'SETTLED_AND_SEALED');
     assert.equal(t1Initial.witnessStatus, 'retry_deferred');
@@ -1165,14 +1201,16 @@ test('4. [M3 · n3] 외부 증인 단일 엔드포인트·무비밀 페이로드
       {
         ...commonOpts,
         mode: 'run',
-        nowKstIso: `${evalSeq[1]}T19:30:00+09:00`,
       },
-      deps,
+      {
+        ...deps,
+        nowKstFn: () => `${evalSeq[1]}T19:30:00+09:00`,
+      },
     );
     assert.equal(t1Retry1930.code, 'WITNESS_RETRY_ANCHORED');
     assert.equal(t1Retry1930.kisTotalHttpCalls, 0);
     assert.equal(t1Retry1930.lockAcquisitionCount, 0);
-    assert.equal(t1Retry1930.witnessStatus, 'anchored');
+    assert.equal(t1Retry1930.witnessStatus, 'external_anchored');
     assert.equal(t1Retry1930.consecutiveWitnessMissing, 0);
 
     // witness-receipts.jsonl -> verifyWitnessReceiptsAgainstChain 통과 증명
@@ -1206,9 +1244,11 @@ test('4. [M3 · n3] 외부 증인 단일 엔드포인트·무비밀 페이로드
       {
         ...commonOpts,
         mode: 'run',
-        nowKstIso: `${evalSeq[2]}T18:15:00+09:00`,
       },
-      deps,
+      {
+        ...deps,
+        nowKstFn: () => `${evalSeq[2]}T18:15:00+09:00`,
+      },
     );
     assert.equal(failDay1.code, 'SETTLED_AND_SEALED');
     assert.equal(failDay1.witnessStatus, 'retry_deferred');
@@ -1218,9 +1258,11 @@ test('4. [M3 · n3] 외부 증인 단일 엔드포인트·무비밀 페이로드
       {
         ...commonOpts,
         mode: 'run',
-        nowKstIso: `${evalSeq[3]}T18:15:00+09:00`,
       },
-      deps,
+      {
+        ...deps,
+        nowKstFn: () => `${evalSeq[3]}T18:15:00+09:00`,
+      },
     );
     assert.equal(failDay2.code, 'SETTLED_AND_SEALED');
     assert.equal(failDay2.consecutiveWitnessMissing, 1);
@@ -1231,9 +1273,11 @@ test('4. [M3 · n3] 외부 증인 단일 엔드포인트·무비밀 페이로드
       {
         ...commonOpts,
         mode: 'run',
-        nowKstIso: `${evalSeq[4]}T18:15:00+09:00`,
       },
-      deps,
+      {
+        ...deps,
+        nowKstFn: () => `${evalSeq[4]}T18:15:00+09:00`,
+      },
     );
     assert.equal(failDay3.code, 'SETTLED_AND_SEALED');
     assert.equal(failDay3.consecutiveWitnessMissing, 2);
@@ -1244,9 +1288,11 @@ test('4. [M3 · n3] 외부 증인 단일 엔드포인트·무비밀 페이로드
       {
         ...commonOpts,
         mode: 'run',
-        nowKstIso: `${evalSeq[5]}T18:15:00+09:00`,
       },
-      deps,
+      {
+        ...deps,
+        nowKstFn: () => `${evalSeq[5]}T18:15:00+09:00`,
+      },
     );
     assert.equal(pausedDay4.code, 'PAUSED_WITNESS_OUTAGE');
     assert.equal(pausedDay4.exitCode, 1);
@@ -1255,17 +1301,20 @@ test('4. [M3 · n3] 외부 증인 단일 엔드포인트·무비밀 페이로드
     assert.equal(pausedDay4.kisTotalHttpCalls, 0);
     assert.equal(pausedDay4.lockAcquisitionCount, 0);
 
-    // (4-e) 증인 채널 복구 후 명시적 --retry-witness 실행 시 미앵커 다이제스트 게시로 paused_witness_outage가 active로 정상 해제됨을 증명
+    // (4-e) 증인 채널 복구 후 명시적 --retry-witness 실행 시 미앵커 다이제스트 게시(lateReanchored=true)로 paused_witness_outage가 active로 정상 해제됨을 증명
     witnessShouldFail = false;
     const unpauseRes = await runAlphaForwardPaperDailyBatch(
       {
         ...commonOpts,
         mode: 'retry-witness',
-        nowKstIso: `${evalSeq[5]}T18:30:00+09:00`,
       },
-      deps,
+      {
+        ...deps,
+        nowKstFn: () => `${evalSeq[5]}T18:30:00+09:00`,
+      },
     );
     assert.equal(unpauseRes.code, 'WITNESS_RETRY_ANCHORED');
+    assert.equal(unpauseRes.witnessStatus, 'external_late_reanchored');
     assert.equal(unpauseRes.kisTotalHttpCalls, 0);
     assert.equal(unpauseRes.lockAcquisitionCount, 0);
     assert.equal(unpauseRes.consecutiveWitnessMissing, 0);
@@ -1525,4 +1574,672 @@ test('5. [r2-n1 회귀] 정기 리밸런싱 신호일(d5, stepIndex=5)과 1:50 �
       );
     });
   }
+});
+
+// ============================================================================
+// 6. R2 수리 회귀 [S3-MJ1 · S3-m1 · S3-m2 · S3-m3]
+// ============================================================================
+
+test('6. [R2: S3-MJ1 · S3-m1 · S3-m2 · S3-m3] --now-kst CLI 즉시 거부, 평일 공휴일 다음 날 07:10 직전 KRX 거래일 복구, 시세 수집 중 08:00/08:30 마감 경과 실시간 재측정(MISSED_SEAL_HOLD 전환) 및 청크 단위 flock 양보 검증', async () => {
+  // (6-a) [S3-MJ1] 운영 CLI --now-kst 플래그 완전 제거 검증
+  assert.throws(
+    () => parseAlphaForwardPaperDailyCliArgs(['--run', '--now-kst', '2026-12-10T18:20:00+09:00']),
+    /알 수 없는 CLI 인자입니다: --now-kst/,
+  );
+  assert.throws(
+    () => parseAlphaForwardPaperDailyCliArgs(['--bootstrap', '--t0', '2026-12-09', '--now-kst']),
+    /알 수 없는 CLI 인자입니다: --now-kst/,
+  );
+
+  // (6-b) [S3-m1] 평일 공휴일(2026-05-05 화요일 어린이날) 다음 날 수요일(2026-05-06) 07:10 보조 슬롯 실행 시
+  //       단순 전일(05-05 휴장일) 스킵이 아니라 직전 KRX 개장 거래일(2026-05-04 월요일) 미정산 복구 및 미게시 증인 재전송 수행!
+  await withTempDir('afp-r2-s3m1-', async (tmp) => {
+    const ledgerDir = join(tmp, 'ledger');
+    const lockFile = join(tmp, 'kis.lock');
+    const tradingDates = krxHistoricalTradingDates('2025-07-01', '2026-05-20');
+    const mockKis = createDeterministicMockKisBaseTransport({
+      tradingDatesYmd: tradingDates,
+      symbolConfigs: {},
+    });
+
+    // T_0 = 2026-04-30(목) 부트스트랩 (다음 거래일 = 2026-05-04 월요일, 05-01 근로자의날 휴장)
+    const bootRes = await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'bootstrap',
+        t0Date: '2026-04-30',
+        ledgerDir,
+        kisLockFile: lockFile,
+        configInput: MINI_TEST_CONFIG,
+      },
+      {
+        nowKstFn: () => '2026-04-30T18:20:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        kisSpacingMs: 0,
+        minWarmupBars: 140,
+        fullLookbackCalendarDays: 260,
+      },
+    );
+    assert.equal(bootRes.code, 'BOOTSTRAPPED_AND_SEALED');
+
+    // 2026-05-04(월) 저녁 장애 및 2026-05-05(화 어린이날 휴장) 경과 후,
+    // 2026-05-06(수) 07:10 아침 슬롯에서 직전 거래일(2026-05-04) 정산 복구 + 1차 증인 장애 후 07:20 재전송 복구 검증!
+    let failWitnessOnce = true;
+    const customWitness: WitnessTransport = {
+      mode: 'custom',
+      async publish(payload) {
+        if (failWitnessOnce) {
+          failWitnessOnce = false;
+          throw new Error('TEMPORARY_WITNESS_502');
+        }
+        return {
+          witnessReceiptId: `ext-post-holiday-${payload.stepIndex}`,
+          publishedAtIso: '2026-05-06T07:20:03+09:00',
+          targetUrl: 'https://api.github.com/repos/krdn/gon-stock03/issues/517/comments',
+        };
+      },
+    };
+
+    const wed0710Recover = await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'run',
+        ledgerDir,
+        kisLockFile: lockFile,
+      },
+      {
+        nowKstFn: () => '2026-05-06T07:10:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        witnessTransport: customWitness,
+        kisSpacingMs: 0,
+        minWarmupBars: 140,
+        fullLookbackCalendarDays: 260,
+      },
+    );
+    assert.equal(wed0710Recover.code, 'SETTLED_AND_SEALED');
+    assert.equal(wed0710Recover.evalDate, '2026-05-04');
+    assert.equal(wed0710Recover.witnessStatus, 'retry_deferred');
+
+    // 같은 수요일 08:10(08:00..08:30 증인 전용 창)에도 직전 거래일(2026-05-04) 미게시 증인 다이제스트를 KIS 호출 0건으로 복구!
+    const wed0810WitnessRetry = await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'run',
+        ledgerDir,
+        kisLockFile: lockFile,
+      },
+      {
+        nowKstFn: () => '2026-05-06T08:10:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        witnessTransport: customWitness,
+        kisSpacingMs: 0,
+      },
+    );
+    assert.equal(wed0810WitnessRetry.code, 'WITNESS_RETRY_ANCHORED');
+    assert.equal(wed0810WitnessRetry.evalDate, '2026-05-04');
+    assert.equal(wed0810WitnessRetry.kisTotalHttpCalls, 0);
+    assert.equal(wed0810WitnessRetry.witnessStatus, 'external_anchored');
+  });
+
+  // (6-c) [S3-m2 · S3-m3] 시세 수집 도중 08:00 KST 마감 경과 시 사후 주문서 봉인 생략(SETTLED_SEAL_SKIPPED_DEADLINE -> 익일 MISSED_SEAL_HOLD),
+  //       08:30 KST 증인 마감 실시간 재측정, 및 청크 간 외부 프로세스의 동일 kis.lock 즉시 획득 증명
+  await withTempDir('afp-r2-s3m2-m3-', async (tmp) => {
+    const ledgerDir = join(tmp, 'ledger');
+    const lockFile = join(tmp, 'kis-chunk.lock');
+    const tradingDates = krxTradingDates('2026-01-02', '2026-12-30');
+    const mockKis = createDeterministicMockKisBaseTransport({
+      tradingDatesYmd: tradingDates,
+      symbolConfigs: {},
+    });
+
+    // T_0 = 2026-12-08 18:15 부트스트랩
+    await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'bootstrap',
+        t0Date: '2026-12-08',
+        ledgerDir,
+        kisLockFile: lockFile,
+        configInput: MINI_TEST_CONFIG,
+      },
+      {
+        nowKstFn: () => '2026-12-08T18:15:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        kisSpacingMs: 0,
+        minWarmupBars: 140,
+        fullLookbackCalendarDays: 260,
+      },
+    );
+
+    // T_1(2026-12-09) 저녁 미실행 후 2026-12-10 07:58 KST에 아침 복구 진입 ->
+    // 4종목을 2종목씩 2청크(kisLockChunkSize=2)로 나누고, 청크 0 완료 직후(양보 구간):
+    //   ① 외부 호출자가 동일 lockFile 커널 flock을 대기 없이 즉시 획득·해제할 수 있음을 검증(S3-m3)
+    //   ② 시계가 08:04 KST(>= 08:00 봉인 마감)로 진행됨을 시뮬레이션(S3-m2)
+    let simulatedClockIso = '2026-12-10T07:58:00+09:00';
+    let interChunkProbeInode: number | null = null;
+
+    const lateMorningRecover = await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'run',
+        ledgerDir,
+        kisLockFile: lockFile,
+      },
+      {
+        nowKstFn: () => simulatedClockIso,
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        kisSpacingMs: 0,
+        kisLockChunkSize: 2, // 4종목 / 2 = 2청크
+        kisLockChunkYieldMs: 0,
+        onBetweenKisLockChunks: async (chunkIdx) => {
+          if (chunkIdx === 0) {
+            // 청크 0의 flock이 이미 해제된 상태이므로 외부 작업(prod:ctl 등)이 즉시 동일 잠금을 획득 가능해야 함!
+            const externalHandle = await acquireExclusiveKisFlock({
+              lockPath: lockFile,
+              timeoutMs: 80,
+            });
+            interChunkProbeInode = externalHandle.ino;
+            await externalHandle.release();
+            // 수집 도중 08:00 KST 마감 경과 시뮬레이션
+            simulatedClockIso = '2026-12-10T08:04:00+09:00';
+          }
+        },
+        minWarmupBars: 140,
+        fullLookbackCalendarDays: 260,
+      },
+    );
+
+    assert.equal(lateMorningRecover.code, 'SETTLED_SEAL_SKIPPED_DEADLINE');
+    assert.equal(lateMorningRecover.ok, true);
+    assert.equal(lateMorningRecover.evalDate, '2026-12-09');
+    assert.equal(lateMorningRecover.sealDeadlineExceeded, true);
+    assert.equal(lateMorningRecover.recordedAtKstIso, '2026-12-10T08:04:00+09:00');
+    assert.equal(lateMorningRecover.lockAcquisitionCount, 2);
+    assert.equal(interChunkProbeInode, lateMorningRecover.lastLockedInode?.ino);
+
+    // 체인에 2026-12-09 SETTLEMENT_SEALED는 실제 완료 시각(08:04:00)으로 기록되고, 2026-12-10 대상 사후 INTENT_SEALED는 위조되지 않아야 함!
+    const chainAfterMorning = verifyForwardPaperChain(ledgerDir);
+    assert.equal(chainAfterMorning.valid, true);
+    const dec09Settle = chainAfterMorning.records.find(
+      (r) =>
+        r.recordType === 'SETTLEMENT_SEALED' &&
+        (r.payload as SettlementSealedPayload).execDate === '2026-12-09',
+    );
+    assert.ok(dec09Settle);
+    assert.equal(dec09Settle.recordedAtIso, '2026-12-10T08:04:00+09:00');
+    assert.equal(
+      chainAfterMorning.records.some(
+        (r) =>
+          r.recordType === 'INTENT_SEALED' &&
+          (r.payload as { signalDate: string }).signalDate === '2026-12-09',
+      ),
+      false,
+      '08:00 KST 경과 후에는 사후 INTENT_SEALED가 생성되어서는 안 됩니다.',
+    );
+
+    // 이어서 2026-12-10 18:15 KST 본 정산 시 사후 봉인이 없었으므로 MISSED_SEAL_HOLD(missedSealCount=1)로 투명 정산됨을 증명!
+    // 또한 정산·봉인 기록 직후 증인 게시 시점에 익일 08:31 KST가 되어 있으면 실시간 시계 재검증으로 missing_expired 기록됨을 함께 확인
+    const chainFilePath = join(ledgerDir, 'alpha-ab-v1-chain.jsonl');
+    const dec10Evening = await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'run',
+        ledgerDir,
+        kisLockFile: lockFile,
+      },
+      {
+        nowKstFn: () => {
+          const rawChain = existsSync(chainFilePath)
+            ? readFileSync(chainFilePath, 'utf8')
+            : '';
+          return rawChain.includes('"execDate":"2026-12-10"')
+            ? '2026-12-11T08:31:00+09:00'
+            : '2026-12-10T18:15:00+09:00';
+        },
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        witnessTransport: {
+          mode: 'custom',
+          async publish() {
+            throw new Error('08:30 마감 초과 시 외부 증인 publish가 호출되어서는 안 됩니다.');
+          },
+        },
+        kisSpacingMs: 0,
+        minWarmupBars: 140,
+        fullLookbackCalendarDays: 260,
+      },
+    );
+    assert.equal(dec10Evening.code, 'SETTLED_AND_SEALED');
+    assert.equal(dec10Evening.witnessStatus, 'missing_expired');
+    assert.equal(dec10Evening.consecutiveWitnessMissing, 1);
+
+    const chainAfterDec10 = verifyForwardPaperChain(ledgerDir);
+    assert.equal(chainAfterDec10.valid, true);
+    assert.equal(chainAfterDec10.state?.missedSealCount, 1);
+    assert.ok(
+      chainAfterDec10.records.some((r) => r.recordType === 'MISSED_SEAL_HOLD'),
+      '08:00 봉인 생략 다음 거래일에는 MISSED_SEAL_HOLD가 기록되어야 합니다.',
+    );
+  });
+});
+
+// ============================================================================
+// 7. R2 수리 회귀 [S3-m4 · S3-m5 · S3-n1]
+// ============================================================================
+
+test('7. [R2: S3-m4 · S3-m5 · S3-n1] local-only 증인 vs 외부 증인·지연 재고정(lateReanchored) 뷰 구분, paper-forward/.writer.lock 동시 기록 차단(LEDGER_WRITER_BUSY) 및 무-.git 배포본 gitCommitSha 해석 검증', async () => {
+  // (7-a) [S3-n1] .git 없는 배포 디렉터리에서 GON_GIT_COMMIT_SHA -> release-manifest.json -> .release-meta.json -> git -> unknown 우선순위 검증
+  await withTempDir('afp-r2-s3n1-', async (tmp) => {
+    const releaseDir = join(tmp, 'active-release');
+    mkdirSync(releaseDir, { recursive: true });
+
+    const envSha = '1111111111111111111111111111111111111111';
+    const manifestSha = '2222222222222222222222222222222222222222';
+    const prodCtlMetaSha = '3333333333333333333333333333333333333333';
+    const gitFallbackSha = '4444444444444444444444444444444444444444';
+
+    // 아무것도 없고 git도 실패하면 'unknown'
+    assert.equal(
+      resolveForwardGitCommitSha({
+        env: {},
+        releaseDirs: [releaseDir],
+        runGitRevParse: () => null,
+      }),
+      'unknown',
+    );
+
+    // git 폴백
+    assert.equal(
+      resolveForwardGitCommitSha({
+        env: {},
+        releaseDirs: [releaseDir],
+        runGitRevParse: () => gitFallbackSha.toUpperCase(),
+      }),
+      gitFallbackSha,
+    );
+
+    // prod-ctl.ts 호환 .release-meta.json 우선
+    writeFileSync(
+      join(releaseDir, '.release-meta.json'),
+      JSON.stringify({ sha: prodCtlMetaSha }),
+      'utf8',
+    );
+    assert.equal(
+      resolveForwardGitCommitSha({
+        env: {},
+        releaseDirs: [releaseDir],
+        runGitRevParse: () => gitFallbackSha,
+      }),
+      prodCtlMetaSha,
+    );
+
+    // release-manifest.json 우선
+    writeFileSync(
+      join(releaseDir, 'release-manifest.json'),
+      JSON.stringify({ gitCommitSha: manifestSha }),
+      'utf8',
+    );
+    assert.equal(
+      resolveForwardGitCommitSha({
+        env: {},
+        releaseDirs: [releaseDir],
+        runGitRevParse: () => gitFallbackSha,
+      }),
+      manifestSha,
+    );
+
+    // GON_GIT_COMMIT_SHA 환경변수 최우선
+    assert.equal(
+      resolveForwardGitCommitSha({
+        env: { GON_GIT_COMMIT_SHA: envSha },
+        releaseDirs: [releaseDir],
+        runGitRevParse: () => gitFallbackSha,
+      }),
+      envSha,
+    );
+  });
+
+  // (7-b) [S3-m4 & S3-m5] local-only vs 외부 증인 / lateReanchored 상태·대시보드 뷰 구분 및 .writer.lock 동시 기록 차단
+  await withTempDir('afp-r2-s3m4-m5-', async (tmp) => {
+    clearAlphaForwardPaperViewCache();
+    const ledgerDir = join(tmp, 'paper-forward');
+    const lockFile = join(tmp, 'kis.lock');
+    const tradingDates = krxTradingDates('2026-01-02', '2026-12-30');
+    const mockKis = createDeterministicMockKisBaseTransport({
+      tradingDatesYmd: tradingDates,
+      symbolConfigs: {},
+    });
+
+    // 1) local-only 부트스트랩 시 뷰에서 '로컬 전용 기록(외부 증인 미연결)'로 구분 표시되어야 함
+    const localBoot = await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'bootstrap',
+        t0Date: '2026-12-03',
+        ledgerDir,
+        kisLockFile: lockFile,
+        configInput: MINI_TEST_CONFIG,
+        witnessMode: 'local-only',
+      },
+      {
+        nowKstFn: () => '2026-12-03T18:15:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        kisSpacingMs: 0,
+        minWarmupBars: 140,
+        fullLookbackCalendarDays: 260,
+      },
+    );
+    assert.equal(localBoot.witnessStatus, 'local_only');
+
+    const localView = readAlphaForwardPaperDashboardView(ledgerDir);
+    assert.equal(localView.initialized, true);
+    assert.equal(localView.progress.latestWitnessStatus, 'local_only');
+    assert.equal(
+      localView.progress.latestWitnessStatusLabel,
+      '로컬 전용 기록(외부 증인 미연결)',
+    );
+    assert.equal(localView.progress.latestWitnessLateReanchored, false);
+    const localWitnessTimeline = localView.recentTimeline.find(
+      (item) => item.recordType === 'WITNESS_ANCHORED',
+    );
+    assert.ok(localWitnessTimeline?.summary.includes('로컬 전용 기록(외부 증인 미연결'));
+
+    // 2) [S3-m5] 별도 자식 프로세스가 paper-forward/.writer.lock에 배타 flock을 보유한 동안
+    //    --run / --retry-witness / CLI recover-tail 실행 시 모두 KIS 호출 0건 · 원장 무변경 LEDGER_WRITER_BUSY로 안전 차단됨을 증명!
+    const writerLockFile = join(ledgerDir, '.writer.lock');
+    const writerHolderScript = `
+      const { openSync, constants } = require('node:fs');
+      const { spawnSync } = require('node:child_process');
+      const fd = openSync(process.argv[1], constants.O_CREAT | constants.O_RDONLY, 0o600);
+      const r = spawnSync('/usr/bin/flock', ['-x', '-n', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
+      if (r.status !== 0) process.exit(2);
+      process.stdout.write('WRITER_LOCKED\\n');
+      process.stdin.resume();
+      process.stdin.on('data', () => process.exit(0));
+    `;
+    const writerChild = spawn(process.execPath, ['-e', writerHolderScript, writerLockFile], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    await new Promise<void>((resolveReady, rejectReady) => {
+      let buf = '';
+      writerChild.stdout.setEncoding('utf8');
+      writerChild.stdout.on('data', (chunk: string) => {
+        buf += chunk;
+        if (buf.includes('WRITER_LOCKED')) resolveReady();
+      });
+      writerChild.once('error', rejectReady);
+    });
+
+    const digestWhileLocked = snapshotTreeDigest(ledgerDir);
+    const kisCallsBeforeBusy = mockKis.requestsLog.length;
+    try {
+      const busyRun = await runAlphaForwardPaperDailyBatch(
+        {
+          mode: 'run',
+          ledgerDir,
+          kisLockFile: lockFile,
+          witnessMode: 'local-only',
+        },
+        {
+          nowKstFn: () => '2026-12-04T18:15:00+09:00',
+          resolveKisCredentials: async () => TEST_FAKE_CREDS,
+          baseKisTransport: mockKis.baseTransport,
+          kisSpacingMs: 0,
+        },
+      );
+      assert.equal(busyRun.code, 'LEDGER_WRITER_BUSY');
+      assert.equal(busyRun.exitCode, 1);
+      assert.equal(busyRun.kisTotalHttpCalls, 0);
+
+      const busyWitness = await runAlphaForwardPaperDailyBatch(
+        {
+          mode: 'retry-witness',
+          ledgerDir,
+          kisLockFile: lockFile,
+          witnessMode: 'local-only',
+        },
+        {
+          nowKstFn: () => '2026-12-04T19:30:00+09:00',
+          resolveKisCredentials: async () => TEST_FAKE_CREDS,
+          baseKisTransport: mockKis.baseTransport,
+          kisSpacingMs: 0,
+        },
+      );
+      assert.equal(busyWitness.code, 'LEDGER_WRITER_BUSY');
+      assert.equal(busyWitness.exitCode, 1);
+
+      assert.throws(
+        () => runForwardPaperCli(['recover-tail', '--ledger-dir', ledgerDir, '--json'], () => {}),
+        (err: unknown) =>
+          err instanceof ForwardLedgerWriterBusyError && err.code === 'LEDGER_WRITER_BUSY',
+      );
+      assert.throws(
+        () => acquireNonBlockingLedgerWriterFlockSync(ledgerDir),
+        (err: unknown) => err instanceof ForwardLedgerWriterBusyError,
+      );
+
+      assert.equal(mockKis.requestsLog.length, kisCallsBeforeBusy);
+      assert.equal(snapshotTreeDigest(ledgerDir), digestWhileLocked);
+    } finally {
+      writerChild.stdin.write('release\n');
+      await new Promise<void>((r) => writerChild.once('exit', () => r()));
+    }
+
+    // 3) [S3-m4 심화] 외부 증인 3연속 마감 초과로 paused_witness_outage가 된 뒤:
+    //    - local-only --retry-witness로는 절대 보류가 해제되지 않아야 함!
+    //    - 실제 외부 증인(custom/GitHub)으로 마감 후 --retry-witness 성공 시에만 해제되며 lateReanchored=true가 영수증·원장·뷰에 투명 표기되어야 함!
+    const failingExternalWitness: WitnessTransport = {
+      mode: 'custom',
+      async publish() {
+        throw new Error('EXT_DOWN');
+      },
+    };
+    for (const dayIso of ['2026-12-04', '2026-12-07', '2026-12-08']) {
+      await runAlphaForwardPaperDailyBatch(
+        { mode: 'run', ledgerDir, kisLockFile: lockFile },
+        {
+          nowKstFn: () => `${dayIso}T18:15:00+09:00`,
+          resolveKisCredentials: async () => TEST_FAKE_CREDS,
+          baseKisTransport: mockKis.baseTransport,
+          witnessTransport: failingExternalWitness,
+          kisSpacingMs: 0,
+          minWarmupBars: 140,
+          fullLookbackCalendarDays: 260,
+        },
+      );
+    }
+    const pausedRes = await runAlphaForwardPaperDailyBatch(
+      { mode: 'run', ledgerDir, kisLockFile: lockFile },
+      {
+        nowKstFn: () => '2026-12-09T18:15:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        witnessTransport: failingExternalWitness,
+        kisSpacingMs: 0,
+      },
+    );
+    assert.equal(pausedRes.code, 'PAUSED_WITNESS_OUTAGE');
+    assert.equal(pausedRes.lifecycleStatus, 'paused_witness_outage');
+
+    // local-only로 우회 해제 시도 -> 거부(PAUSED_WITNESS_OUTAGE 유지)
+    const localBypassAttempt = await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'retry-witness',
+        ledgerDir,
+        kisLockFile: lockFile,
+        witnessMode: 'local-only',
+      },
+      {
+        nowKstFn: () => '2026-12-09T18:20:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+      },
+    );
+    assert.equal(localBypassAttempt.code, 'PAUSED_WITNESS_OUTAGE');
+    assert.equal(localBypassAttempt.lifecycleStatus, 'paused_witness_outage');
+
+    // 실제 외부 증인 게시 성공(마감 2026-12-09 08:30 이후인 18:25 재고정 -> lateReanchored: true)
+    const lateExternalUnpause = await runAlphaForwardPaperDailyBatch(
+      { mode: 'retry-witness', ledgerDir, kisLockFile: lockFile },
+      {
+        nowKstFn: () => '2026-12-09T18:25:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        witnessTransport: {
+          mode: 'custom',
+          async publish(payload) {
+            return {
+              witnessReceiptId: `gh-late-${payload.stepIndex}`,
+              publishedAtIso: '2026-12-09T18:25:01+09:00',
+              targetUrl: 'https://api.github.com/repos/krdn/gon-stock03/issues/517/comments',
+            };
+          },
+        },
+      },
+    );
+    assert.equal(lateExternalUnpause.code, 'WITNESS_RETRY_ANCHORED');
+    assert.equal(lateExternalUnpause.witnessStatus, 'external_late_reanchored');
+    assert.equal(lateExternalUnpause.lifecycleStatus, 'active');
+
+    const receipts = readForwardWitnessReceipts(ledgerDir);
+    const lastReceipt = receipts[receipts.length - 1]!;
+    assert.equal(lastReceipt.witnessKind, 'external');
+    assert.equal(lastReceipt.lateReanchored, true);
+
+    const lateView = readAlphaForwardPaperDashboardView(ledgerDir);
+    assert.equal(lateView.initialized, true);
+    assert.equal(lateView.progress.latestWitnessStatus, 'external_late_reanchored');
+    assert.equal(lateView.progress.latestWitnessLateReanchored, true);
+    assert.equal(
+      lateView.progress.latestWitnessStatusLabel,
+      '외부 증인 지연 재고정(마감 초과)',
+    );
+    const lateTimeline = lateView.recentTimeline.find(
+      (item) => item.recordType === 'WITNESS_ANCHORED',
+    );
+    assert.ok(lateTimeline?.summary.includes('마감 후 지연 재고정'));
+  });
+});
+
+// ============================================================================
+// 8. R2 수리 회귀 [S2-m1 · S2-n1]
+// ============================================================================
+
+test('8. [R2: S2-m1 · S2-n1] scripts/dev.ts 격리 개발 서버 GON_ALPHA_FORWARD_PAPER_DIR 기본 격리 주입·보호 경로 차단 및 readAlphaForwardPaperDashboardView (dev, ino, size, mtimeMs) 캐시 히트/무효화 검증', async () => {
+  await withTempDir('afp-r2-s2m1-n1-', async (tmp) => {
+    // (8-a) [S2-m1] dev:isolated 환경에서 GON_ALPHA_FORWARD_PAPER_DIR 미지정 시 <cwd>/.local/isolated-runtime/paper-forward 기본 주입
+    const fakeHome = join(tmp, 'fake-home');
+    mkdirSync(join(fakeHome, '.local', 'share', 'gon-stock03', 'data'), { recursive: true });
+
+    const defaultPlan = prepareIsolatedDevEnvironment({
+      env: { HOME: fakeHome },
+      cwd: tmp,
+      ensureDirectories: false,
+    });
+    assert.equal(
+      defaultPlan.serverEnv.GON_ALPHA_FORWARD_PAPER_DIR,
+      join(tmp, '.local', 'isolated-runtime', 'paper-forward'),
+    );
+
+    // 안전한 커스텀 격리 경로 명시 시 보존
+    const customDir = join(tmp, 'custom-paper-forward');
+    const customPlan = prepareIsolatedDevEnvironment({
+      env: { HOME: fakeHome, GON_ALPHA_FORWARD_PAPER_DIR: customDir },
+      cwd: tmp,
+      ensureDirectories: false,
+    });
+    assert.equal(customPlan.serverEnv.GON_ALPHA_FORWARD_PAPER_DIR, customDir);
+
+    // 보호된 라이브 운영 원장 하위 경로 지정 시 즉시 차단
+    assert.throws(
+      () =>
+        prepareIsolatedDevEnvironment({
+          env: {
+            HOME: fakeHome,
+            GON_ALPHA_FORWARD_PAPER_DIR: join(
+              fakeHome,
+              '.local',
+              'share',
+              'gon-stock03',
+              'data',
+              'paper-forward',
+            ),
+          },
+          cwd: tmp,
+          ensureDirectories: false,
+        }),
+      /보호된 운영 데이터·백업 경로.*GON_ALPHA_FORWARD_PAPER_DIR/,
+    );
+
+    // (8-b) [S2-n1] readAlphaForwardPaperDashboardView (dev, ino, size, mtimeMs) 경량 메모이제이션 히트 및 원장 변경 시 즉시 캐시 무효화 검증
+    clearAlphaForwardPaperViewCache();
+    const ledgerDir = join(tmp, 'cached-view-ledger');
+    const lockFile = join(tmp, 'kis.lock');
+    const tradingDates = krxTradingDates('2026-01-02', '2026-12-30');
+    const mockKis = createDeterministicMockKisBaseTransport({
+      tradingDatesYmd: tradingDates,
+      symbolConfigs: {},
+    });
+
+    await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'bootstrap',
+        t0Date: '2026-12-08',
+        ledgerDir,
+        kisLockFile: lockFile,
+        configInput: MINI_TEST_CONFIG,
+        witnessMode: 'local-only',
+      },
+      {
+        nowKstFn: () => '2026-12-08T18:15:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        kisSpacingMs: 0,
+        minWarmupBars: 140,
+        fullLookbackCalendarDays: 260,
+      },
+    );
+
+    clearAlphaForwardPaperViewCache();
+    const firstRead = readAlphaForwardPaperDashboardView(ledgerDir);
+    assert.equal(firstRead.initialized, true);
+    const statsAfterFirst = getAlphaForwardPaperViewCacheStats();
+    assert.equal(statsAfterFirst.misses, 1);
+    assert.equal(statsAfterFirst.hits, 0);
+    assert.equal(firstRead.progress.settledTradingDays, 0);
+
+    // 파일 불변 상태에서 반복 GET 폴링 시 동일 참조 캐시 히트
+    const secondRead = readAlphaForwardPaperDashboardView(ledgerDir);
+    const thirdRead = readAlphaForwardPaperDashboardView(ledgerDir);
+    const statsAfterPolling = getAlphaForwardPaperViewCacheStats();
+    assert.equal(statsAfterPolling.misses, 1);
+    assert.equal(statsAfterPolling.hits, 2);
+    assert.equal(secondRead, firstRead);
+    assert.equal(thirdRead, firstRead);
+
+    // T_1 정산으로 chain.jsonl 및 bar-snapshots.jsonl 갱신 시 즉시 캐시 미스(무효화) 및 최신 상태 반영
+    await runAlphaForwardPaperDailyBatch(
+      {
+        mode: 'run',
+        ledgerDir,
+        kisLockFile: lockFile,
+        witnessMode: 'local-only',
+      },
+      {
+        nowKstFn: () => '2026-12-09T18:15:00+09:00',
+        resolveKisCredentials: async () => TEST_FAKE_CREDS,
+        baseKisTransport: mockKis.baseTransport,
+        kisSpacingMs: 0,
+        minWarmupBars: 140,
+        fullLookbackCalendarDays: 260,
+      },
+    );
+
+    const readAfterStep = readAlphaForwardPaperDashboardView(ledgerDir);
+    assert.equal(readAfterStep.initialized, true);
+    const statsAfterStep = getAlphaForwardPaperViewCacheStats();
+    assert.equal(statsAfterStep.misses, 2);
+    assert.equal(statsAfterStep.hits, 2);
+    assert.equal(readAfterStep.progress.settledTradingDays, 1);
+    assert.notEqual(readAfterStep, firstRead);
+  });
 });

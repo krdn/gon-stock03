@@ -64,6 +64,7 @@ import {
   type ForwardPaperAuxEvent,
   type ForwardPortfolioLedgerState,
   type ForwardRunLifecycleStatus,
+  type ForwardWitnessChannelKind,
   type FrozenAlphaForwardPaperConfig,
   type IntentSealedPayload,
   type PendingCorporateActionHold,
@@ -74,6 +75,7 @@ export const FORWARD_BAR_SNAPSHOTS_FILENAME = 'alpha-ab-v1-bar-snapshots.jsonl';
 export const FORWARD_SQLITE_FILENAME = 'alpha-ab-v1.sqlite';
 export const FORWARD_WITNESS_RECEIPTS_FILENAME = 'witness-receipts.jsonl';
 export const FORWARD_AUX_EVENTS_FILENAME = 'aux-events.jsonl';
+export const FORWARD_WRITER_LOCK_FILENAME = '.writer.lock';
 export const FORWARD_DUAL_BARS_SUBDIR = 'dual-bars';
 export const FORWARD_BACKUPS_SUBDIR = 'backups';
 export const DEFAULT_FORWARD_BACKUP_RETENTION_COUNT = 60;
@@ -95,6 +97,7 @@ export interface ForwardLedgerPaths {
   readonly sqlitePath: string;
   readonly witnessReceiptsPath: string;
   readonly auxEventsPath: string;
+  readonly writerLockPath: string;
   readonly dualBarsDir: string;
   readonly defaultBackupsDir: string;
 }
@@ -105,6 +108,18 @@ export interface TailRecoveryResult {
   readonly quarantinePath: string | null;
 }
 
+export type ReconstructedIntentWitnessStatus =
+  | 'external_anchored'
+  | 'external_late_reanchored'
+  | 'local_only'
+  | 'missing';
+
+export interface ReconstructedIntentWitnessInfo {
+  readonly status: ReconstructedIntentWitnessStatus;
+  readonly receiptId: string | null;
+  readonly witnessKind: ForwardWitnessChannelKind | null;
+  readonly lateReanchored: boolean;
+}
 export interface ReconstructedForwardChainState {
   readonly runId: string;
   readonly startedDate: string;
@@ -134,10 +149,7 @@ export interface ReconstructedForwardChainState {
   readonly uncommittedPreSettlementRecords: readonly ForwardChainRecord[];
   readonly orphanPreSettlementWarnings: readonly string[];
   readonly latestGateSummary: ForwardGateEvaluationSummary | null;
-  readonly witnessByIntentSeq: ReadonlyMap<
-    number,
-    { readonly status: 'anchored' | 'missing'; readonly receiptId: string | null }
-  >;
+  readonly witnessByIntentSeq: ReadonlyMap<number, ReconstructedIntentWitnessInfo>;
 }
 
 export interface ForwardChainVerificationReport {
@@ -260,6 +272,89 @@ function resolveCanonicalTargetPath(absTarget: string): string {
  */
 export function resolveDefaultForwardPaperLedgerDir(): string {
   return resolve(homedir(), '.local', 'share', 'gon-stock03', 'paper-forward');
+}
+
+export interface ForwardLedgerFileStatStamp {
+  readonly dev: number;
+  readonly ino: number;
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+export interface ForwardLedgerStatSignature {
+  readonly ledgerDir: string;
+  readonly cacheKey: string | null;
+  readonly chainStat: ForwardLedgerFileStatStamp | null;
+  readonly snapshotStat: ForwardLedgerFileStatStamp | null;
+}
+
+/**
+ * S2-n1: 대시보드 뷰 경량 메모이제이션을 위해 정본 체인·일봉 스냅샷 파일의 `(dev, ino, size, mtimeMs)`(+ 나노초 `mtimeNs/ctimeNs`)와
+ * 절단 꼬리 검역 파일 목록으로 구성된 읽기 전용 메타데이터 서명을 산출한다.
+ * - 심볼릭 링크·보호 경로 위반(`UNSAFE_LEDGER_PATH`)은 즉시 예외를 던지며, 특수 파일(FIFO)·과대 파일(`LEDGER_FILE_OVERSIZED_OR_INVALID`)은
+ *   `cacheKey: null`(캐시 우회)을 반환해 `verifyForwardPaperChain`의 무블로킹 무결성 경보 경로가 그대로 동작하게 한다.
+ */
+export function readForwardPaperLedgerStatSignatureReadOnly(
+  ledgerDir: string,
+): ForwardLedgerStatSignature {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
+  if (!existsSync(paths.ledgerDir)) {
+    return {
+      ledgerDir: paths.ledgerDir,
+      cacheKey: `${paths.ledgerDir}::ABSENT`,
+      chainStat: null,
+      snapshotStat: null,
+    };
+  }
+
+  const probeRegularStat = (
+    filePath: string,
+    label: string,
+  ): { readonly stamp: ForwardLedgerFileStatStamp; readonly nsToken: string } | null => {
+    const opened = openVerifiedRegularReadFd(filePath, label);
+    if (opened === null) return null;
+    try {
+      const stNum = fstatSync(opened.fd);
+      const stBig = fstatSync(opened.fd, { bigint: true });
+      const stamp: ForwardLedgerFileStatStamp = {
+        dev: Number(stNum.dev),
+        ino: Number(stNum.ino),
+        size: Number(stNum.size),
+        mtimeMs: Number(stNum.mtimeMs),
+      };
+      const nsToken = `${stBig.dev.toString()}:${stBig.ino.toString()}:${stBig.size.toString()}:${stNum.mtimeMs}:${stBig.mtimeNs.toString()}:${stBig.ctimeNs.toString()}`;
+      return { stamp, nsToken };
+    } finally {
+      closeSync(opened.fd);
+    }
+  };
+
+  try {
+    const chainProbe = probeRegularStat(paths.chainPath, '정본 체인 JSONL');
+    const snapProbe = probeRegularStat(paths.barSnapshotsPath, '일봉 스냅샷 JSONL');
+    const tails = listCorruptTailFiles(paths.ledgerDir);
+    const cacheKey = `${paths.ledgerDir}::C[${chainProbe?.nsToken ?? 'NONE'}]::S[${snapProbe?.nsToken ?? 'NONE'}]::T[${tails.join(',')}]`;
+
+    return {
+      ledgerDir: paths.ledgerDir,
+      cacheKey,
+      chainStat: chainProbe?.stamp ?? null,
+      snapshotStat: snapProbe?.stamp ?? null,
+    };
+  } catch (err) {
+    if (
+      err instanceof ForwardPaperError &&
+      err.code === 'LEDGER_FILE_OVERSIZED_OR_INVALID'
+    ) {
+      return {
+        ledgerDir: paths.ledgerDir,
+        cacheKey: null,
+        chainStat: null,
+        snapshotStat: null,
+      };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -404,6 +499,7 @@ export function resolveSafeForwardLedgerPaths(
   const sqlitePath = join(absDir, FORWARD_SQLITE_FILENAME);
   const witnessReceiptsPath = join(absDir, FORWARD_WITNESS_RECEIPTS_FILENAME);
   const auxEventsPath = join(absDir, FORWARD_AUX_EVENTS_FILENAME);
+  const writerLockPath = join(absDir, FORWARD_WRITER_LOCK_FILENAME);
   const dualBarsDir = join(absDir, FORWARD_DUAL_BARS_SUBDIR);
   const defaultBackupsDir = join(absDir, FORWARD_BACKUPS_SUBDIR);
 
@@ -412,6 +508,7 @@ export function resolveSafeForwardLedgerPaths(
   assertNotSymlinkIfExists(sqlitePath, '파생 SQLite 뷰');
   assertNotSymlinkIfExists(witnessReceiptsPath, '외부 증인 영수증 JSONL');
   assertNotSymlinkIfExists(auxEventsPath, '보조 기업행위 JSONL');
+  assertNotSymlinkIfExists(writerLockPath, '원장 단일 기록자 잠금');
   assertNotSymlinkIfExists(dualBarsDir, '이중 일봉 캐시 디렉터리');
   assertNotSymlinkIfExists(defaultBackupsDir, '전용 백업 디렉터리');
 
@@ -422,6 +519,7 @@ export function resolveSafeForwardLedgerPaths(
     sqlitePath,
     witnessReceiptsPath,
     auxEventsPath,
+    writerLockPath,
     dualBarsDir,
     defaultBackupsDir,
   };
@@ -888,10 +986,7 @@ export function reconstructForwardChainState(
   const stagedPreSettlementEventIds = new Set<string>();
   const trailingPreSettlementRecords: ForwardChainRecord[] = [];
   let latestGateSummary: ForwardGateEvaluationSummary | null = null;
-  const witnessByIntentSeq = new Map<
-    number,
-    { readonly status: 'anchored' | 'missing'; readonly receiptId: string | null }
-  >();
+  const witnessByIntentSeq = new Map<number, ReconstructedIntentWitnessInfo>();
 
   for (const rec of records) {
     switch (rec.recordType) {
@@ -971,14 +1066,29 @@ export function reconstructForwardChainState(
       }
       case 'WITNESS_ANCHORED': {
         const p = rec.payload as ForwardChainPayloadByType['WITNESS_ANCHORED'];
-        consecutiveWitnessMissing = 0;
-        witnessByIntentSeq.set(p.intentSeq, {
-          status: 'anchored',
-          receiptId: p.witnessReceiptId,
-        });
-        if (status === 'paused_witness_outage') {
-          status = 'active';
-          haltReason = null;
+        const kind: ForwardWitnessChannelKind =
+          p.witnessKind ??
+          (p.witnessReceiptId.startsWith('local-') ? 'local_only' : 'external');
+        const isLate = p.lateReanchored === true;
+        if (kind === 'local_only') {
+          witnessByIntentSeq.set(p.intentSeq, {
+            status: 'local_only',
+            receiptId: p.witnessReceiptId,
+            witnessKind: 'local_only',
+            lateReanchored: false,
+          });
+        } else {
+          consecutiveWitnessMissing = 0;
+          witnessByIntentSeq.set(p.intentSeq, {
+            status: isLate ? 'external_late_reanchored' : 'external_anchored',
+            receiptId: p.witnessReceiptId,
+            witnessKind: 'external',
+            lateReanchored: isLate,
+          });
+          if (status === 'paused_witness_outage') {
+            status = 'active';
+            haltReason = null;
+          }
         }
         break;
       }
@@ -989,6 +1099,8 @@ export function reconstructForwardChainState(
         witnessByIntentSeq.set(p.intentSeq, {
           status: 'missing',
           receiptId: null,
+          witnessKind: null,
+          lateReanchored: false,
         });
         break;
       }
@@ -1832,11 +1944,13 @@ export interface PersistedWitnessReceiptLine extends ExternalWitnessReceiptRecor
   readonly signalDate: string;
   readonly targetExecDate: string;
   readonly digest: ForwardWitnessDigestPayload;
+  readonly witnessKind?: ForwardWitnessChannelKind;
+  readonly lateReanchored?: boolean;
   readonly lineSha256: string;
 }
 
 /**
- * 반환된 외부 증인 영수증을 `witness-receipts.jsonl`에 append-only(`O_APPEND` + `fsync`)로 기록한다.
+ * 반환된 외부(또는 로컬 전용) 증인 영수증을 `witness-receipts.jsonl`에 append-only(`O_APPEND` + `fsync`)로 기록한다.
  */
 export function appendForwardWitnessReceipt(
   ledgerDir: string,
@@ -1852,6 +1966,10 @@ export function appendForwardWitnessReceipt(
     signalDate: entry.signalDate,
     targetExecDate: entry.targetExecDate,
     digest: entry.digest,
+    ...(entry.witnessKind !== undefined ? { witnessKind: entry.witnessKind } : {}),
+    ...(entry.lateReanchored !== undefined
+      ? { lateReanchored: entry.lateReanchored }
+      : {}),
   };
   const lineSha256 = canonicalJsonSha256(unsigned);
   const signed: PersistedWitnessReceiptLine = Object.freeze({
@@ -1939,6 +2057,10 @@ export function readForwardWitnessReceipts(
       signalDate: rec.signalDate,
       targetExecDate: rec.targetExecDate,
       digest: rec.digest,
+      ...(rec.witnessKind !== undefined ? { witnessKind: rec.witnessKind } : {}),
+      ...(rec.lateReanchored !== undefined
+        ? { lateReanchored: rec.lateReanchored }
+        : {}),
     });
     if (rec.lineSha256 !== expectedLineSha) {
       throw new ForwardPaperError(

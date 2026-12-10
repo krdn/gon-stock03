@@ -555,6 +555,19 @@ export function AlphaForwardPaperPanel({ isActive = true }: { readonly isActive?
             {topStatusPill && (
               <span className={topStatusPill.className}>{topStatusPill.label}</span>
             )}
+            {data && data.initialized && (
+              <span
+                className={
+                  data.progress.latestWitnessStatus === 'external_anchored'
+                    ? 'afp-pill afp-pill-ok'
+                    : data.progress.latestWitnessStatus === 'local_only'
+                      ? 'afp-pill afp-pill-neutral'
+                      : 'afp-pill afp-pill-warn'
+                }
+              >
+                {data.progress.latestWitnessStatusLabel}
+              </span>
+            )}
             {data && (
               <span className="afp-pill afp-code-mono">
                 동결 해시 {data.frozenRules.configFreezeSha256.slice(0, 12)}

@@ -57,6 +57,7 @@ export const NEXT_DAY_WITNESS_DEADLINE_KST_MINUTES = 8 * 60 + 30;
 export type ForwardBatchOutcomeCode =
   | 'BOOTSTRAPPED_AND_SEALED'
   | 'SETTLED_AND_SEALED'
+  | 'SETTLED_SEAL_SKIPPED_DEADLINE'
   | 'SETTLED_AND_HALTED'
   | 'SETTLED_AND_PAUSED'
   | 'COMPLETED_244D'
@@ -69,6 +70,7 @@ export type ForwardBatchOutcomeCode =
   | 'UNVERIFIED_KRX_SESSION_HOURS'
   | 'PRE_CLOSE_SETTLEMENT_FORBIDDEN'
   | 'KIS_LOCK_TIMEOUT_RETRY_LATER'
+  | 'LEDGER_WRITER_BUSY'
   | 'PAUSED_WITNESS_OUTAGE'
   | 'RUN_NOT_BOOTSTRAPPED'
   | 'ALREADY_BOOTSTRAPPED'
@@ -232,6 +234,53 @@ function isDateWithinVerifiedKrxCalendar(isoDate: string): boolean {
 }
 
 /**
+ * S3-m1: 지정 기준일(`todayKst`)보다 엄격히 앞선 직전 KRX 개장 거래일(`YYYY-MM-DD`)을 조회한다.
+ * - 평일 공휴일·연휴·주말을 모두 건너뛰어 실제 직전 거래일을 반환한다.
+ */
+export function resolvePreviousKrxTradingDate(todayKst: string): string | null {
+  const normToday = normalizeStrictIsoDate(todayKst, 'todayKst');
+  const todayYmd = isoToCompactYmd(normToday);
+  const prevCalYmd = addDays(todayYmd, -1);
+  const lookbackStartYmd = addDays(todayYmd, -40);
+  const clampedStartYmd =
+    compareAsciiLex(lookbackStartYmd, '20260101') < 0 ? '20260101' : lookbackStartYmd;
+  if (compareAsciiLex(clampedStartYmd, prevCalYmd) > 0) {
+    return null;
+  }
+  const dates = krxTradingDates(clampedStartYmd, prevCalYmd);
+  if (dates.length === 0) return null;
+  return normalizeStrictIsoDate(dates[dates.length - 1]!, 'prevKrxTradingDate');
+}
+
+/**
+ * 지정 평가일(`evalDate`) 직후의 다음 KRX 개장 거래일(`targetExecDate`, `YYYY-MM-DD`)을 조회한다.
+ */
+export function resolveNextKrxTradingDateAfter(evalDate: string): string | null {
+  const normEval = normalizeStrictIsoDate(evalDate, 'evalDate');
+  const nextProbeFrom = addDays(isoToCompactYmd(normEval), 1);
+  const futureDates = krxTradingDates(nextProbeFrom, CALENDAR_VERIFIED_THROUGH);
+  if (futureDates.length === 0) return null;
+  return normalizeStrictIsoDate(futureDates[0]!, 'nextKrxTradingDate');
+}
+
+/**
+ * S3-m2: 평가일(`evalDate`)의 익일 주문서 봉인 마감(`targetExecDate 08:00 KST`) 경과 여부를 실시간 시각으로 판정한다.
+ */
+export function hasSettlementSealDeadlineExpired(params: {
+  readonly evalDate: string;
+  readonly todayKst: string;
+  readonly nowKstMinutes: number;
+}): boolean {
+  const nextTradingDate = resolveNextKrxTradingDateAfter(params.evalDate);
+  if (!nextTradingDate) return true;
+  const todayIso = normalizeStrictIsoDate(params.todayKst, 'todayKst');
+  const cmp = compareAsciiLex(todayIso, nextTradingDate);
+  if (cmp > 0) return true;
+  if (cmp < 0) return false;
+  return params.nowKstMinutes >= NEXT_DAY_SETTLEMENT_RECOVERY_DEADLINE_KST_MINUTES;
+}
+
+/**
  * `M1` & `m5`: 장후 배치 실행 전 KRX 달력·특수 세션 시간·18:15 KST 확정 시각을 검증하는 Fail-Closed 가드.
  * - 주말·공휴일: `SKIPPED_NON_TRADING_DAY` (`exitCode = 0`)
  * - `CALENDAR_VERIFIED_THROUGH` 초과 / 미검증 연도 / 미공지 특수 세션일(`2027-01-04`, `2027-11-18` 등):
@@ -292,9 +341,22 @@ export function evaluateForwardPaperBatchTimeGuard(params: {
     nowMin >= 7 * 60 &&
     nowMin <= NEXT_DAY_WITNESS_DEADLINE_KST_MINUTES
   ) {
-    // 익일 아침 보조 타이머 슬롯(Tue..Sat 07:10 KST, 마감 08:30 KST)은 전일(직전 달력일) 거래일 정산/증인 복구를 대상으로 한다.
-    const prevYmd = addDays(isoToCompactYmd(todayKst), -1);
-    evalDate = normalizeStrictIsoDate(prevYmd, 'morningSlotPrevDate');
+    // S3-m1: 익일 아침 보조 타이머 슬롯(07:00..08:30 KST)은 단순 직전 달력일이 아닌 직전 KRX 개장 거래일(T)을 대상으로 한다.
+    const prevTradingIso = resolvePreviousKrxTradingDate(todayKst);
+    if (prevTradingIso === null) {
+      return {
+        allowed: false,
+        code: 'SKIPPED_NON_TRADING_DAY',
+        exitCode: 0,
+        evalDate: todayKst,
+        confirmedHours: null,
+        minPostCloseKstMinutes: null,
+        allowSettlementCollection: false,
+        allowWitnessRetry: false,
+        detail: `기준일(${todayKst}) 이전에 검증된 직전 KRX 거래일이 없어 스킵합니다.`,
+      };
+    }
+    evalDate = prevTradingIso;
     if (!isDateWithinVerifiedKrxCalendar(evalDate)) {
       return {
         allowed: false,
@@ -305,7 +367,7 @@ export function evaluateForwardPaperBatchTimeGuard(params: {
         minPostCloseKstMinutes: null,
         allowSettlementCollection: false,
         allowWitnessRetry: false,
-        detail: `보조 슬롯 전일(${evalDate})이 검증된 KRX 달력 기한(${CALENDAR_VERIFIED_THROUGH}) 밖이어서 Fail-Closed 중단합니다.`,
+        detail: `보조 슬롯 직전 거래일(${evalDate})이 검증된 KRX 달력 기한(${CALENDAR_VERIFIED_THROUGH}) 밖이어서 Fail-Closed 중단합니다.`,
       };
     }
   } else {

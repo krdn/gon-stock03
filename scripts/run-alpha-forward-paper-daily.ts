@@ -1,17 +1,18 @@
 /**
- * Alpha AB v1 사전 등록형 모의 전진 검증(Slice 3) — 평일 18:15 KST 장후 읽기 전용 이중 시세(raw + adjusted) 수집 ·
+ * Alpha AB v1 사전 등록형 모의 전진 검증(Slice 3 R2) — 평일 18:15 KST 장후 읽기 전용 이중 시세(raw + adjusted) 수집 ·
  * 정산·봉인 · 단일 엔드포인트 외부 타임스탬프 증인 게시 · 60거래일 전용 롤링 백업 배치 오케스트레이터.
  *
  * 절대 운영 안전 불변식:
- * 1. 시간·달력 Fail-Closed 가드(`evaluateForwardPaperBatchTimeGuard`):
+ * 1. 시간·달력 Fail-Closed 가드(`evaluateForwardPaperBatchTimeGuard`, `S3-MJ1` · `S3-m1` · `S3-m2`):
+ *    - 운영 CLI에서 임의 시각 주입 플래그(`--now-kst`)를 원천 제공하지 않으며, 오직 실시간 시스템 시계만 사용한다(단위 테스트는 프로그래밍 `deps.nowKstFn` 전용).
  *    - 주말·공휴일: KIS 호출·잠금 0건 `SKIPPED_NON_TRADING_DAY` (`exit 0`)
+ *    - 익일 아침(`07:00..08:30 KST`) 보조 슬롯: 평일 공휴일·주말을 건너뛴 직전 KRX 개장 거래일(`resolvePreviousKrxTradingDate`) 대상 복구
  *    - 미공지 특수 세션일·달력 기한 초과: KIS·원장 접촉 전 `UNVERIFIED_KRX_SESSION_HOURS` (`exit 1`)
  *    - 당일 `max(18:15 KST, confirmedClose + 10분)` 이전 및 장중: `PRE_CLOSE_SETTLEMENT_FORBIDDEN` (`exit 1`)
- *    - 당일 기정산 완료 후 보조 슬롯(19:30 / 21:00 / 익일 07:10): KIS 호출·잠금 0건 `IDEMPOTENT_NOOP`
- *      (단, 미게시 외부 증인 다이제스트가 남아 있고 마감 `T+1 08:30 KST` 이전이면 증인 재전송만 수행)
- * 2. 잠금 및 읽기 전용 방화벽(`M2` & `B3`):
- *    - 오직 KIS 이중 시세(`FID_ORG_ADJ_PRC="1"` 원시 + `"0"` 수정) 수집 구간에서만 `flock`(기본 `/tmp/gon-stock03-kis.lock`,
- *      최대 60초 대기, 경합 타임아웃 시 원장 무오염 `KIS_LOCK_TIMEOUT_RETRY_LATER`)을 획득하고 수집 직후 즉시 해제한다.
+ *    - 시세 수집 완료 직후·증인 게시 직전·백업 시점마다 시계를 실시간 재측정하여 아침 복구 중 `08:00 KST` 경과 시 사후 주문서 봉인을 차단(익일 `MISSED_SEAL_HOLD` 전환)하고 `08:30 KST` 경과 시 증인 마감을 엄격 판정한다.
+ * 2. 잠금 규율(`M2` · `S3-m3` · `S3-m5`) 및 읽기 전용 방화벽(`B3`):
+ *    - 원장 변경 진입 시 `paper-forward/.writer.lock` 비차단 배타 `flock -n`을 먼저 획득해 다중 기록자 체인 분기를 원천 차단한다(`LEDGER_WRITER_BUSY`).
+ *    - KIS 시세 수집은 기본 10종목 청크 단위로 `/tmp/gon-stock03-kis.lock`을 획득·조회·즉시 해제·양보하여 장시간 독점(`prod:ctl` 기아)을 방지한다.
  *    - 모든 KIS 호출은 `createReadOnlyCollectorTransport` 방화벽을 통과해야 하며 주문·정정·취소·잔고 경로는 즉시 차단된다.
  * 3. 상시 운영(`4303`/`4304`), 격리 개발(`4323`/`4324`), 라이브 원장(`~/.local/share/gon-stock03/data`) 접근 `0건`.
  */
@@ -46,6 +47,7 @@ import {
   buildSanitizedWitnessDigestPayload,
   evaluateForwardPaperBatchTimeGuard,
   evaluateIncrementalDualSeriesMerge,
+  hasSettlementSealDeadlineExpired,
   hasWitnessDeadlineExpired,
   isoToCompactYmd,
   parseAndValidatePensionWhitelistText,
@@ -82,18 +84,33 @@ import {
   type AlphaForwardPaperConfigInput,
   type ForwardChainRecord,
   type ForwardSymbolBarBundle,
+  type ForwardWitnessChannelKind,
   type FrozenAlphaForwardPaperConfig,
   type SettlementSealedPayload,
 } from '../shared/research/alpha-forward-paper-types.ts';
+import {
+  ForwardLedgerWriterBusyError,
+  acquireNonBlockingLedgerWriterFlockSync,
+  type AcquiredLedgerWriterFlock,
+} from './alpha-forward-paper-cli.ts';
 import {
   createReadOnlyCollectorTransport,
   resolveReadOnlyKisCredentials,
 } from './collect-alpha-2024-2026-cache.ts';
 
+export {
+  ForwardLedgerWriterBusyError,
+  acquireNonBlockingLedgerWriterFlockSync,
+  type AcquiredLedgerWriterFlock,
+};
+
 export const DEFAULT_KIS_FLOCK_PATH = '/tmp/gon-stock03-kis.lock';
 export const DEFAULT_KIS_FLOCK_TIMEOUT_MS = 60_000;
+/** S3-m3: KIS 잠금 연속 점유를 ~20-30초 이내로 제한하기 위한 기본 청크 크기(10종목 ≈ 증분 20호출 × 1.1초 ≈ 22초). */
+export const DEFAULT_KIS_LOCK_SYMBOL_CHUNK_SIZE = 10;
 const PENDING_WITNESS_STATE_FILENAME = 'pending-witness-state.json';
 const FLOCK_CONFLICT_EXIT_CODE = 75;
+const SCRIPT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export type WitnessAdapterMode =
   | 'disabled'
@@ -125,7 +142,7 @@ export class ForwardDailyBatchError extends Error {
 }
 
 // ============================================================================
-// KST 현재 시각 포매터 및 Git 커밋 SHA 조회기
+// KST 현재 시각 포매터 및 배포본 호환 Git 커밋 SHA 조회기 (`S3-n1`)
 // ============================================================================
 
 /** 시스템 시계를 `Asia/Seoul` 타임존 기준 ISO 문자열(`YYYY-MM-DDTHH:MM:SS+09:00`)로 변환한다. */
@@ -145,16 +162,73 @@ export function formatSystemNowAsKstIso(nowDate: Date = new Date()): string {
   return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}+09:00`;
 }
 
-function defaultResolveGitCommitSha(): string {
-  try {
-    const out = execFileSync('git', ['rev-parse', 'HEAD'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    return /^[0-9a-f]{7,40}$/i.test(out) ? out.toLowerCase() : 'unknown';
-  } catch {
-    return 'unknown';
+const VALID_HEX_COMMIT_RE = /^[0-9a-f]{7,40}$/i;
+const RELEASE_MANIFEST_FILENAMES: readonly string[] = Object.freeze([
+  'release-manifest.json',
+  '.release-meta.json',
+]);
+
+/**
+ * S3-n1: `.git` 디렉터리가 없는 운영 배포 사본(`~/srv/gon-stock03/active`)에서도 정확한 커밋 해시를 복원한다.
+ * 우선순위: `GON_GIT_COMMIT_SHA` 환경변수 → 배포 디렉터리 `release-manifest.json` / `.release-meta.json` → `git rev-parse HEAD` → `'unknown'`.
+ */
+export function resolveForwardGitCommitSha(options?: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly releaseDirs?: readonly string[];
+  readonly runGitRevParse?: (cwd: string) => string | null;
+}): string {
+  const env = options?.env ?? process.env;
+  const fromEnv = env.GON_GIT_COMMIT_SHA?.trim() ?? '';
+  if (VALID_HEX_COMMIT_RE.test(fromEnv)) {
+    return fromEnv.toLowerCase();
   }
+
+  const candidateDirs = options?.releaseDirs ?? [process.cwd(), SCRIPT_REPO_ROOT];
+  for (const rawDir of candidateDirs) {
+    const dir = resolve(rawDir);
+    for (const manifestName of RELEASE_MANIFEST_FILENAMES) {
+      const manifestPath = join(dir, manifestName);
+      if (!existsSync(manifestPath)) continue;
+      try {
+        const st = lstatSync(manifestPath);
+        if (st.isSymbolicLink() || !st.isFile() || st.size > 256 * 1024) continue;
+        const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<
+          string,
+          unknown
+        >;
+        for (const key of ['gitCommitSha', 'commitSha', 'sha', 'commit']) {
+          const val = typeof parsed[key] === 'string' ? parsed[key].trim() : '';
+          if (VALID_HEX_COMMIT_RE.test(val)) {
+            return val.toLowerCase();
+          }
+        }
+      } catch {
+        // ignore malformed manifest and continue fallback chain
+      }
+    }
+  }
+
+  const gitRunner =
+    options?.runGitRevParse ??
+    ((cwd: string): string | null => {
+      try {
+        return execFileSync('git', ['rev-parse', 'HEAD'], {
+          cwd,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+      } catch {
+        return null;
+      }
+    });
+
+  for (const rawDir of candidateDirs) {
+    const out = gitRunner(resolve(rawDir));
+    if (out && VALID_HEX_COMMIT_RE.test(out)) {
+      return out.toLowerCase();
+    }
+  }
+  return 'unknown';
 }
 
 // ============================================================================
@@ -196,7 +270,7 @@ export interface AcquiredKisFlockHandle {
 }
 
 /**
- * KIS 시세 수집 구간에서만 배타적 커널 `flock(2)` 잠금을 획득하고 동일 `(dev, ino)` 핸들을 반환한다.
+ * KIS 시세 수집 청크 구간에서만 배타적 커널 `flock(2)` 잠금을 획득하고 동일 `(dev, ino)` 핸들을 반환한다.
  * - 심볼릭 링크·비일반 파일·타 UID 소유 파일을 즉시 거부한다.
  * - `timeoutMs` 내 잠금 획득 실패 시 원장을 건드리지 않고 `KIS_LOCK_TIMEOUT_RETRY_LATER` 예외를 던진다.
  */
@@ -507,7 +581,7 @@ export function createWitnessTransport(params: {
 }
 
 // ============================================================================
-// B3: 읽기 전용 KIS 이중 시세(`raw` + `adjusted`) 수집 및 260봉 재동기화기
+// B3 & S3-m3: 청크 분할 KIS `flock` 양보형 읽기 전용 이중 시세(`raw` + `adjusted`) 수집기
 // ============================================================================
 
 export interface KisCredentials {
@@ -523,6 +597,13 @@ export interface DualBarCollectionReport {
   readonly incrementalCodes: readonly string[];
   readonly fullFetchedCodes: readonly string[];
   readonly httpCallCounts: Readonly<Record<string, number>>;
+  readonly lockAcquisitionCount: number;
+  readonly lastLockedInode: { readonly dev: number; readonly ino: number } | null;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 async function fetchKisSeriesWindow(params: {
@@ -577,8 +658,8 @@ async function fetchKisSeriesWindow(params: {
 /**
  * `createReadOnlyCollectorTransport` 가드를 통과한 읽기 전용 시세 조회만으로
  * 동결 유니버스 전 종목의 원시(`raw`, `FID_ORG_ADJ_PRC="1"`) + 수정(`adjusted`, `FID_ORG_ADJ_PRC="0"`) 일봉을 수집한다.
- * - 기존 캐시가 충분하면 증분 수집 후 중첩 수정주가·계수 변동 여부를 검사하고,
- *   분할·수정주가 재조정이 감지된 종목은 즉시 260봉 이상 전체 창을 재동기화한다.
+ * - S3-m3: `acquireChunkLock` 전달 시 기본 10종목 청크마다 `flock`을 획득 → 조회 → 즉시 해제하고 청크 사이에 양보하여
+ *   150종 전체 수집 중에도 `/tmp/gon-stock03-kis.lock` 연속 독점을 ~20-30초 단위로 제한한다.
  */
 export async function collectDualUniverseBarsReadOnly(params: {
   readonly ledgerDir: string;
@@ -591,13 +672,24 @@ export async function collectDualUniverseBarsReadOnly(params: {
   readonly fullLookbackCalendarDays?: number;
   readonly incrementalOverlapCalendarDays?: number;
   readonly nowMs?: () => number;
+  readonly acquireChunkLock?: () => Promise<AcquiredKisFlockHandle>;
+  readonly symbolChunkSize?: number;
+  readonly chunkYieldMs?: number;
+  readonly onBetweenChunks?: (completedChunkIndex: number) => Promise<void> | void;
 }): Promise<DualBarCollectionReport> {
   const evalYmd = isoToCompactYmd(params.evalDate);
+  const spacingMs = params.kisSpacingMs ?? 1100;
   const minWarmupBars = params.minWarmupBars ?? DEFAULT_FORWARD_DUAL_WARMUP_BARS;
   const fullLookbackCalendarDays =
     params.fullLookbackCalendarDays ?? DEFAULT_FULL_RESYNC_CALENDAR_DAYS;
   const incrementalOverlapCalendarDays =
     params.incrementalOverlapCalendarDays ?? DEFAULT_INCREMENTAL_OVERLAP_CALENDAR_DAYS;
+  const chunkSize = Math.max(
+    1,
+    Math.trunc(params.symbolChunkSize ?? DEFAULT_KIS_LOCK_SYMBOL_CHUNK_SIZE),
+  );
+  const chunkYieldMs =
+    params.chunkYieldMs !== undefined ? Math.max(0, params.chunkYieldMs) : spacingMs > 0 ? 50 : 0;
 
   const roFirewall = createReadOnlyCollectorTransport(params.baseKisTransport ?? fetch);
   const kis = new KisClient(
@@ -608,7 +700,7 @@ export async function collectDualUniverseBarsReadOnly(params: {
       product: params.credentials.product,
     },
     roFirewall.transport,
-    params.kisSpacingMs ?? 1100,
+    spacingMs,
     PAPER_KIS_REST_ORIGIN,
     params.nowMs ?? Date.now,
   );
@@ -617,112 +709,146 @@ export async function collectDualUniverseBarsReadOnly(params: {
   const resyncedCodes: string[] = [];
   const incrementalCodes: string[] = [];
   const fullFetchedCodes: string[] = [];
+  let lockAcquisitionCount = 0;
+  let lastLockedInode: { readonly dev: number; readonly ino: number } | null = null;
+
+  const chunks: ForwardCollectorSymbolSpec[][] = [];
+  for (let i = 0; i < params.universeSpecs.length; i += chunkSize) {
+    chunks.push(params.universeSpecs.slice(i, i + chunkSize));
+  }
 
   try {
-    for (const spec of params.universeSpecs) {
-      const cached = readDualSymbolBarCache(params.ledgerDir, spec.code);
-      const plan = planDualSeriesFetchWindow({
-        evalYmd,
-        cachedRawBars: cached?.rawBars ?? null,
-        cachedAdjustedBars: cached?.adjustedBars ?? null,
-        minWarmupBars,
-        fullLookbackCalendarDays,
-        incrementalOverlapCalendarDays,
-      });
-
-      let finalRawBars: ResearchDailyBar[];
-      let finalAdjustedBars: ResearchDailyBar[];
-
-      if (plan.mode === 'incremental' && cached) {
-        const incRaw = await fetchKisSeriesWindow({
-          kis,
-          tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
-          code: spec.code,
-          fromYmd: plan.fromYmd,
-          toYmd: plan.toYmd,
-          adjustment: 'raw',
-        });
-        const incAdj = await fetchKisSeriesWindow({
-          kis,
-          tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
-          code: spec.code,
-          fromYmd: plan.fromYmd,
-          toYmd: plan.toYmd,
-          adjustment: 'adjusted',
-        });
-
-        const mergeCheck = evaluateIncrementalDualSeriesMerge({
-          evalYmd,
-          cachedRawBars: cached.rawBars,
-          cachedAdjustedBars: cached.adjustedBars,
-          incrementalRawBars: incRaw,
-          incrementalAdjustedBars: incAdj,
-        });
-
-        if (mergeCheck.needsFullResync) {
-          resyncedCodes.push(spec.code);
-          const fullFromYmd = addDays(evalYmd, -fullLookbackCalendarDays);
-          finalRawBars = await fetchKisSeriesWindow({
-            kis,
-            tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
-            code: spec.code,
-            fromYmd: fullFromYmd,
-            toYmd: evalYmd,
-            adjustment: 'raw',
-          });
-          finalAdjustedBars = await fetchKisSeriesWindow({
-            kis,
-            tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
-            code: spec.code,
-            fromYmd: fullFromYmd,
-            toYmd: evalYmd,
-            adjustment: 'adjusted',
-          });
-        } else {
-          incrementalCodes.push(spec.code);
-          finalRawBars = [...mergeCheck.mergedRawBars];
-          finalAdjustedBars = [...mergeCheck.mergedAdjustedBars];
-        }
-      } else {
-        fullFetchedCodes.push(spec.code);
-        finalRawBars = await fetchKisSeriesWindow({
-          kis,
-          tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
-          code: spec.code,
-          fromYmd: plan.fromYmd,
-          toYmd: plan.toYmd,
-          adjustment: 'raw',
-        });
-        finalAdjustedBars = await fetchKisSeriesWindow({
-          kis,
-          tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
-          code: spec.code,
-          fromYmd: plan.fromYmd,
-          toYmd: plan.toYmd,
-          adjustment: 'adjusted',
-        });
+    for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
+      const chunkSpecs = chunks[chunkIdx]!;
+      const lockHandle = params.acquireChunkLock
+        ? await params.acquireChunkLock()
+        : null;
+      if (lockHandle) {
+        lockAcquisitionCount += 1;
+        lastLockedInode = { dev: lockHandle.dev, ino: lockHandle.ino };
       }
 
-      const rawUpToEval = finalRawBars.filter((b) => b.date <= evalYmd);
-      const adjUpToEval = finalAdjustedBars.filter((b) => b.date <= evalYmd);
+      try {
+        for (const spec of chunkSpecs) {
+          const cached = readDualSymbolBarCache(params.ledgerDir, spec.code);
+          const plan = planDualSeriesFetchWindow({
+            evalYmd,
+            cachedRawBars: cached?.rawBars ?? null,
+            cachedAdjustedBars: cached?.adjustedBars ?? null,
+            minWarmupBars,
+            fullLookbackCalendarDays,
+            incrementalOverlapCalendarDays,
+          });
 
-      writeDualSymbolBarCacheAtomic(params.ledgerDir, {
-        schemaVersion: 1,
-        code: spec.code,
-        name: spec.name,
-        instrumentKind: spec.instrumentKind,
-        updatedAsOfDate: params.evalDate,
-        rawBars: rawUpToEval,
-        adjustedBars: adjUpToEval,
-      });
+          let finalRawBars: ResearchDailyBar[];
+          let finalAdjustedBars: ResearchDailyBar[];
 
-      symbolsByCode.set(spec.code, {
-        code: spec.code,
-        name: spec.name,
-        instrumentKind: spec.instrumentKind,
-        rawBars: rawUpToEval,
-        adjustedBars: adjUpToEval,
-      });
+          if (plan.mode === 'incremental' && cached) {
+            const incRaw = await fetchKisSeriesWindow({
+              kis,
+              tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
+              code: spec.code,
+              fromYmd: plan.fromYmd,
+              toYmd: plan.toYmd,
+              adjustment: 'raw',
+            });
+            const incAdj = await fetchKisSeriesWindow({
+              kis,
+              tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
+              code: spec.code,
+              fromYmd: plan.fromYmd,
+              toYmd: plan.toYmd,
+              adjustment: 'adjusted',
+            });
+
+            const mergeCheck = evaluateIncrementalDualSeriesMerge({
+              evalYmd,
+              cachedRawBars: cached.rawBars,
+              cachedAdjustedBars: cached.adjustedBars,
+              incrementalRawBars: incRaw,
+              incrementalAdjustedBars: incAdj,
+            });
+
+            if (mergeCheck.needsFullResync) {
+              resyncedCodes.push(spec.code);
+              const fullFromYmd = addDays(evalYmd, -fullLookbackCalendarDays);
+              finalRawBars = await fetchKisSeriesWindow({
+                kis,
+                tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
+                code: spec.code,
+                fromYmd: fullFromYmd,
+                toYmd: evalYmd,
+                adjustment: 'raw',
+              });
+              finalAdjustedBars = await fetchKisSeriesWindow({
+                kis,
+                tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
+                code: spec.code,
+                fromYmd: fullFromYmd,
+                toYmd: evalYmd,
+                adjustment: 'adjusted',
+              });
+            } else {
+              incrementalCodes.push(spec.code);
+              finalRawBars = [...mergeCheck.mergedRawBars];
+              finalAdjustedBars = [...mergeCheck.mergedAdjustedBars];
+            }
+          } else {
+            fullFetchedCodes.push(spec.code);
+            finalRawBars = await fetchKisSeriesWindow({
+              kis,
+              tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
+              code: spec.code,
+              fromYmd: plan.fromYmd,
+              toYmd: plan.toYmd,
+              adjustment: 'raw',
+            });
+            finalAdjustedBars = await fetchKisSeriesWindow({
+              kis,
+              tradingValueBySeriesCodeDate: roFirewall.tradingValueBySeriesCodeDate,
+              code: spec.code,
+              fromYmd: plan.fromYmd,
+              toYmd: plan.toYmd,
+              adjustment: 'adjusted',
+            });
+          }
+
+          const rawUpToEval = finalRawBars.filter((b) => b.date <= evalYmd);
+          const adjUpToEval = finalAdjustedBars.filter((b) => b.date <= evalYmd);
+
+          writeDualSymbolBarCacheAtomic(params.ledgerDir, {
+            schemaVersion: 1,
+            code: spec.code,
+            name: spec.name,
+            instrumentKind: spec.instrumentKind,
+            updatedAsOfDate: params.evalDate,
+            rawBars: rawUpToEval,
+            adjustedBars: adjUpToEval,
+          });
+
+          symbolsByCode.set(spec.code, {
+            code: spec.code,
+            name: spec.name,
+            instrumentKind: spec.instrumentKind,
+            rawBars: rawUpToEval,
+            adjustedBars: adjUpToEval,
+          });
+        }
+      } finally {
+        if (lockHandle) {
+          await lockHandle.release();
+        }
+      }
+
+      // 다음 청크 진입 전 잠금 없는 상태에서 다른 KIS/배포 스크립트에 양보
+      if (chunkIdx + 1 < chunks.length) {
+        if (params.onBetweenChunks) {
+          await params.onBetweenChunks(chunkIdx);
+        }
+        if (chunkYieldMs > 0) {
+          await sleepMs(chunkYieldMs);
+        }
+      }
     }
 
     return {
@@ -731,6 +857,8 @@ export async function collectDualUniverseBarsReadOnly(params: {
       incrementalCodes: Object.freeze(incrementalCodes),
       fullFetchedCodes: Object.freeze(fullFetchedCodes),
       httpCallCounts: Object.freeze({ ...roFirewall.httpCallCounts }),
+      lockAcquisitionCount,
+      lastLockedInode,
     };
   } finally {
     kis.close();
@@ -806,10 +934,12 @@ function findUnanchoredLatestIntentDigest(params: {
   readonly fallbackGitCommitSha: string;
   readonly savedPending: PendingWitnessLocalState | null;
   readonly forbiddenSecrets: readonly string[];
+  readonly desiredWitnessKind: ForwardWitnessChannelKind;
   readonly allowReanchorMissing?: boolean;
 }): {
   readonly intentRecord: ForwardChainRecord<'INTENT_SEALED'>;
   readonly digest: ForwardWitnessDigestPayload;
+  readonly wasPreviouslyMissing: boolean;
 } | null {
   const latestIntent = [...params.records]
     .reverse()
@@ -818,8 +948,25 @@ function findUnanchoredLatestIntentDigest(params: {
     );
   if (!latestIntent) return null;
 
+  if (
+    params.state.settledExecDates.has(latestIntent.payload.targetExecDate) &&
+    params.savedPending?.intentSeq !== latestIntent.seq &&
+    params.allowReanchorMissing !== true
+  ) {
+    return null;
+  }
+
   const witnessState = params.state.witnessByIntentSeq.get(latestIntent.seq);
-  if (witnessState?.status === 'anchored') {
+  if (
+    witnessState?.status === 'external_anchored' ||
+    witnessState?.status === 'external_late_reanchored'
+  ) {
+    return null;
+  }
+  if (
+    witnessState?.status === 'local_only' &&
+    params.desiredWitnessKind === 'local_only'
+  ) {
     return null;
   }
   if (witnessState?.status === 'missing' && params.allowReanchorMissing !== true) {
@@ -853,7 +1000,11 @@ function findUnanchoredLatestIntentDigest(params: {
     params.forbiddenSecrets,
   );
 
-  return { intentRecord: latestIntent, digest };
+  return {
+    intentRecord: latestIntent,
+    digest,
+    wasPreviouslyMissing: witnessState?.status === 'missing',
+  };
 }
 
 function collectExtraHeldSpecsFromState(
@@ -890,7 +1041,6 @@ export interface RunAlphaForwardPaperDailyOptions {
   readonly lockTimeoutMs?: number;
   readonly t0Date?: string;
   readonly evalDate?: string;
-  readonly nowKstIso?: string;
   readonly runId?: string;
   readonly pensionWhitelistFile?: string;
   readonly corporateActionsSqlitePath?: string;
@@ -903,11 +1053,16 @@ export interface RunAlphaForwardPaperDailyOptions {
 }
 
 export interface RunAlphaForwardPaperDailyDeps {
+  /** S3-MJ1 & S3-m2: 오직 프로그래밍 테스트 주입에만 허용되는 실시간 KST 시계 콜백 (CLI 플래그 노출 금지). */
+  readonly nowKstFn?: () => string;
   readonly resolveKisCredentials?: () => Promise<KisCredentials>;
   readonly baseKisTransport?: typeof fetch;
   readonly witnessTransport?: WitnessTransport;
   readonly baseWitnessFetch?: typeof fetch;
   readonly kisSpacingMs?: number;
+  readonly kisLockChunkSize?: number;
+  readonly kisLockChunkYieldMs?: number;
+  readonly onBetweenKisLockChunks?: (completedChunkIndex: number) => Promise<void> | void;
   readonly minWarmupBars?: number;
   readonly fullLookbackCalendarDays?: number;
   readonly incrementalOverlapCalendarDays?: number;
@@ -916,7 +1071,17 @@ export interface RunAlphaForwardPaperDailyDeps {
     readonly lockPath: string;
     readonly timeoutMs: number;
   }) => Promise<AcquiredKisFlockHandle>;
+  readonly acquireWriterLock?: (ledgerDir: string) => AcquiredLedgerWriterFlock;
 }
+
+export type ForwardBatchWitnessStatus =
+  | 'disabled'
+  | 'external_anchored'
+  | 'external_late_reanchored'
+  | 'local_only'
+  | 'retry_deferred'
+  | 'missing_expired'
+  | 'not_applicable';
 
 export interface AlphaForwardPaperDailyBatchResult {
   readonly ok: boolean;
@@ -931,7 +1096,8 @@ export interface AlphaForwardPaperDailyBatchResult {
   readonly lockAcquisitionCount: number;
   readonly lastLockedInode: { readonly dev: number; readonly ino: number } | null;
   readonly resyncedCodes: readonly string[];
-  readonly witnessStatus: 'disabled' | 'anchored' | 'retry_deferred' | 'missing_expired' | 'not_applicable';
+  readonly sealDeadlineExceeded: boolean;
+  readonly witnessStatus: ForwardBatchWitnessStatus;
   readonly witnessReceipt: WitnessPublishReceipt | null;
   readonly consecutiveWitnessMissing: number;
   readonly lifecycleStatus: string;
@@ -952,26 +1118,28 @@ export async function runAlphaForwardPaperDailyBatch(
       : process.env.FORWARD_PAPER_LEDGER_DIR?.trim() ||
           resolveDefaultForwardPaperLedgerDir(),
   );
-  const kisLockPath =
-    options.kisLockFile?.trim() || DEFAULT_KIS_FLOCK_PATH;
-  const lockTimeoutMs =
-    options.lockTimeoutMs ?? DEFAULT_KIS_FLOCK_TIMEOUT_MS;
-  const rawNowKst = options.nowKstIso?.trim() || formatSystemNowAsKstIso();
-  const kst = parseIsoTimestampToKst(rawNowKst);
+  const kisLockPath = options.kisLockFile?.trim() || DEFAULT_KIS_FLOCK_PATH;
+  const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_KIS_FLOCK_TIMEOUT_MS;
+  const nowKstFn = deps.nowKstFn ?? (() => formatSystemNowAsKstIso());
+  const readNowKst = () => parseIsoTimestampToKst(nowKstFn());
 
+  const entryKst = readNowKst();
   const explicitTargetDate =
     options.mode === 'bootstrap' ? options.t0Date : options.evalDate;
-  if (options.mode === 'bootstrap' && (!options.t0Date || options.t0Date.trim().length === 0)) {
+  if (
+    options.mode === 'bootstrap' &&
+    (!options.t0Date || options.t0Date.trim().length === 0)
+  ) {
     throw new ForwardDailyBatchError(
       'INVALID_PENSION_WHITELIST',
       '--bootstrap 모드에는 --t0 <YYYY-MM-DD> 기준 거래일 지정이 필수입니다.',
     );
   }
 
-  // 1) 시간·달력 Fail-Closed 가드 (KIS 호출 및 원장 쓰기 0건 선검증)
+  // 1) 시간·달력 Fail-Closed 가드 (KIS 호출·잠금 및 원장 디렉터리 생성 0건 선검증)
   const timeGuard = evaluateForwardPaperBatchTimeGuard({
-    todayKst: kst.todayKst,
-    nowKstMinutes: kst.nowKstMinutes,
+    todayKst: entryKst.todayKst,
+    nowKstMinutes: entryKst.nowKstMinutes,
     explicitEvalDate: explicitTargetDate,
     exchangeNotice: options.exchangeNotice,
     mode: options.mode,
@@ -990,13 +1158,14 @@ export async function runAlphaForwardPaperDailyBatch(
       code: outcomeCode,
       mode: options.mode,
       evalDate: timeGuard.evalDate,
-      recordedAtKstIso: kst.normalizedKstIso,
+      recordedAtKstIso: entryKst.normalizedKstIso,
       ledgerDir,
       kisHttpCallCounts: {},
       kisTotalHttpCalls: 0,
       lockAcquisitionCount: 0,
       lastLockedInode: null,
       resyncedCodes: [],
+      sealDeadlineExceeded: false,
       witnessStatus: 'not_applicable',
       witnessReceipt: null,
       consecutiveWitnessMissing: 0,
@@ -1008,9 +1177,118 @@ export async function runAlphaForwardPaperDailyBatch(
 
   const evalDate = timeGuard.evalDate;
   const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
-  const gitCommitSha = (deps.resolveGitCommitSha ?? defaultResolveGitCommitSha)();
 
-  // 외부 증인 어댑터 구성 (KIS transport와 물리 분리)
+  // 미초기화 원장에 대한 --run / --retry-witness 호출은 디렉터리·.writer.lock 생성 없이 즉시 거부
+  if (options.mode !== 'bootstrap' && !existsSync(paths.chainPath)) {
+    return {
+      ok: false,
+      exitCode: 1,
+      code: 'RUN_NOT_BOOTSTRAPPED',
+      mode: options.mode,
+      evalDate,
+      recordedAtKstIso: entryKst.normalizedKstIso,
+      ledgerDir: paths.ledgerDir,
+      kisHttpCallCounts: {},
+      kisTotalHttpCalls: 0,
+      lockAcquisitionCount: 0,
+      lastLockedInode: null,
+      resyncedCodes: [],
+      sealDeadlineExceeded: false,
+      witnessStatus: 'not_applicable',
+      witnessReceipt: null,
+      consecutiveWitnessMissing: 0,
+      lifecycleStatus: 'empty',
+      backup: null,
+      detail: `원장('${paths.ledgerDir}')이 아직 부트스트랩되지 않았습니다(--bootstrap --t0 <YYYY-MM-DD> 선행 필요).`,
+    };
+  }
+
+  // --bootstrap의 연금 화이트리스트 파일 사전 검증 (오류 시 원장 디렉터리 미생성 유지)
+  let bootstrapWhitelistCodes: readonly string[] | undefined;
+  if (
+    options.mode === 'bootstrap' &&
+    options.pensionWhitelistFile &&
+    options.pensionWhitelistFile.trim().length > 0
+  ) {
+    let wlPath: string;
+    try {
+      wlPath = assertNoSymlinkInLockPath(options.pensionWhitelistFile.trim());
+    } catch (symErr) {
+      return {
+        ok: false,
+        exitCode: 1,
+        code: 'INVALID_PENSION_WHITELIST',
+        mode: 'bootstrap',
+        evalDate,
+        recordedAtKstIso: entryKst.normalizedKstIso,
+        ledgerDir: paths.ledgerDir,
+        kisHttpCallCounts: {},
+        kisTotalHttpCalls: 0,
+        lockAcquisitionCount: 0,
+        lastLockedInode: null,
+        resyncedCodes: [],
+        sealDeadlineExceeded: false,
+        witnessStatus: 'not_applicable',
+        witnessReceipt: null,
+        consecutiveWitnessMissing: 0,
+        lifecycleStatus: 'empty',
+        backup: null,
+        detail: symErr instanceof Error ? symErr.message : String(symErr),
+      };
+    }
+    const noFollow =
+      typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+    const nonBlock =
+      typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
+    let wlFd: number | null = null;
+    try {
+      const wlLst = lstatSync(wlPath);
+      if (wlLst.isSymbolicLink() || !wlLst.isFile() || wlLst.size > 4 * 1024 * 1024) {
+        throw new Error(
+          `연금 화이트리스트 파일('${wlPath}')이 유효한 일반 파일(<=4MiB)이 아닙니다.`,
+        );
+      }
+      wlFd = openSync(wlPath, fsConstants.O_RDONLY | noFollow | nonBlock);
+      const wlFst = fstatSync(wlFd);
+      if (!wlFst.isFile() || wlFst.ino !== wlLst.ino || wlFst.size > 4 * 1024 * 1024) {
+        throw new Error(`연금 화이트리스트 파일('${wlPath}') 디스크립터 검증에 실패했습니다.`);
+      }
+      const wlText = readFileSync(wlFd, 'utf8');
+      bootstrapWhitelistCodes = parseAndValidatePensionWhitelistText(wlText);
+    } catch (wlErr) {
+      return {
+        ok: false,
+        exitCode: 1,
+        code: 'INVALID_PENSION_WHITELIST',
+        mode: 'bootstrap',
+        evalDate,
+        recordedAtKstIso: entryKst.normalizedKstIso,
+        ledgerDir: paths.ledgerDir,
+        kisHttpCallCounts: {},
+        kisTotalHttpCalls: 0,
+        lockAcquisitionCount: 0,
+        lastLockedInode: null,
+        resyncedCodes: [],
+        sealDeadlineExceeded: false,
+        witnessStatus: 'not_applicable',
+        witnessReceipt: null,
+        consecutiveWitnessMissing: 0,
+        lifecycleStatus: 'empty',
+        backup: null,
+        detail: wlErr instanceof Error ? wlErr.message : String(wlErr),
+      };
+    } finally {
+      if (wlFd !== null) {
+        try {
+          closeSync(wlFd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  // 외부 증인 어댑터 구성 (KIS transport와 물리 분리, 원장 잠금 전 유효성 선검증)
   const effectiveWitnessMode =
     options.witnessMode ??
     (process.env.FORWARD_WITNESS_MODE?.trim() as
@@ -1029,162 +1307,114 @@ export async function runAlphaForwardPaperDailyBatch(
       targetUrl: options.witnessUrl ?? process.env.FORWARD_WITNESS_API_URL,
       authToken: effectiveWitnessToken,
       baseFetch: deps.baseWitnessFetch,
-      nowIsoFn: () => kst.normalizedKstIso,
+      nowIsoFn: () => readNowKst().normalizedKstIso,
     });
   const witnessEnabled = witnessTransport.mode !== 'disabled';
+  const witnessChannelKind: ForwardWitnessChannelKind =
+    witnessTransport.mode === 'local-only' ? 'local_only' : 'external';
 
-  const acquireLock =
-    deps.acquireKisLock ??
-    ((p: { readonly lockPath: string; readonly timeoutMs: number }) =>
-      acquireExclusiveKisFlock(p));
-
-  let lockAcquisitionCount = 0;
-  let lastLockedInode: { readonly dev: number; readonly ino: number } | null = null;
-  let kisHttpCallCounts: Readonly<Record<string, number>> = {};
-  let resyncedCodes: readonly string[] = [];
-
-  const runSnapshotAndBackup = (snapshotDate: string): ForwardRollingBackupResult => {
-    rebuildForwardPaperSqliteView(paths.ledgerDir);
-    return createForwardPaperRollingBackup({
-      ledgerDir: paths.ledgerDir,
-      snapshotDate,
-      createdAtIso: kst.normalizedKstIso,
-      backupRootDir: options.backupDir,
-      retentionCount:
-        options.backupRetentionCount ?? DEFAULT_FORWARD_BACKUP_RETENTION_COUNT,
-    });
-  };
-
-  // ==========================================================================
-  // A. `--bootstrap --t0 <YYYY-MM-DD>` 초기 사전 등록 봉인
-  // ==========================================================================
-  if (options.mode === 'bootstrap') {
-    const existingReport = verifyForwardPaperChain(paths.ledgerDir);
-    if (!existingReport.valid) {
-      throw new ForwardPaperError(
-        existingReport.errorCode ?? 'HASH_TAMPER_DETECTED',
-        existingReport.detail,
-      );
-    }
-    if (existingReport.recordCount > 0) {
+  // S3-m5: 원장 단일 기록자 배타 잠금(`paper-forward/.writer.lock`, `flock -n`) 획득
+  const acquireWriter =
+    deps.acquireWriterLock ?? acquireNonBlockingLedgerWriterFlockSync;
+  let writerLock: AcquiredLedgerWriterFlock;
+  try {
+    writerLock = acquireWriter(paths.ledgerDir);
+  } catch (err) {
+    if (err instanceof ForwardLedgerWriterBusyError) {
       return {
         ok: false,
         exitCode: 1,
-        code: 'ALREADY_BOOTSTRAPPED',
-        mode: 'bootstrap',
+        code: 'LEDGER_WRITER_BUSY',
+        mode: options.mode,
         evalDate,
-        recordedAtKstIso: kst.normalizedKstIso,
+        recordedAtKstIso: readNowKst().normalizedKstIso,
         ledgerDir: paths.ledgerDir,
         kisHttpCallCounts: {},
         kisTotalHttpCalls: 0,
         lockAcquisitionCount: 0,
         lastLockedInode: null,
         resyncedCodes: [],
+        sealDeadlineExceeded: false,
         witnessStatus: 'not_applicable',
         witnessReceipt: null,
-        consecutiveWitnessMissing:
-          existingReport.state?.consecutiveWitnessMissing ?? 0,
-        lifecycleStatus: existingReport.state?.status ?? 'active',
+        consecutiveWitnessMissing: 0,
+        lifecycleStatus: 'writer_busy',
         backup: null,
-        detail: `원장('${paths.ledgerDir}')이 이미 부트스트랩되어 있습니다(records=${existingReport.recordCount}).`,
+        detail: err.message,
       };
     }
+    throw err;
+  }
 
-    let whitelistCodes: readonly string[] | undefined;
-    if (options.pensionWhitelistFile && options.pensionWhitelistFile.trim().length > 0) {
-      let wlPath: string;
-      try {
-        wlPath = assertNoSymlinkInLockPath(options.pensionWhitelistFile.trim());
-      } catch (symErr) {
-        return {
-          ok: false,
-          exitCode: 1,
-          code: 'INVALID_PENSION_WHITELIST',
-          mode: 'bootstrap',
-          evalDate,
-          recordedAtKstIso: kst.normalizedKstIso,
-          ledgerDir: paths.ledgerDir,
-          kisHttpCallCounts: {},
-          kisTotalHttpCalls: 0,
-          lockAcquisitionCount: 0,
-          lastLockedInode: null,
-          resyncedCodes: [],
-          witnessStatus: 'not_applicable',
-          witnessReceipt: null,
-          consecutiveWitnessMissing: 0,
-          lifecycleStatus: 'empty',
-          backup: null,
-          detail: symErr instanceof Error ? symErr.message : String(symErr),
-        };
-      }
-      const noFollow =
-        typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
-      const nonBlock =
-        typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0;
-      let wlText = '';
-      let wlFd: number | null = null;
-      try {
-        const wlLst = lstatSync(wlPath);
-        if (wlLst.isSymbolicLink() || !wlLst.isFile() || wlLst.size > 4 * 1024 * 1024) {
-          throw new Error(`연금 화이트리스트 파일('${wlPath}')이 유효한 일반 파일(<=4MiB)이 아닙니다.`);
-        }
-        wlFd = openSync(wlPath, fsConstants.O_RDONLY | noFollow | nonBlock);
-        const wlFst = fstatSync(wlFd);
-        if (!wlFst.isFile() || wlFst.ino !== wlLst.ino || wlFst.size > 4 * 1024 * 1024) {
-          throw new Error(`연금 화이트리스트 파일('${wlPath}') 디스크립터 검증에 실패했습니다.`);
-        }
-        wlText = readFileSync(wlFd, 'utf8');
-        whitelistCodes = parseAndValidatePensionWhitelistText(wlText);
-      } catch (wlErr) {
-        return {
-          ok: false,
-          exitCode: 1,
-          code: 'INVALID_PENSION_WHITELIST',
-          mode: 'bootstrap',
-          evalDate,
-          recordedAtKstIso: kst.normalizedKstIso,
-          ledgerDir: paths.ledgerDir,
-          kisHttpCallCounts: {},
-          kisTotalHttpCalls: 0,
-          lockAcquisitionCount: 0,
-          lastLockedInode: null,
-          resyncedCodes: [],
-          witnessStatus: 'not_applicable',
-          witnessReceipt: null,
-          consecutiveWitnessMissing: 0,
-          lifecycleStatus: 'empty',
-          backup: null,
-          detail: wlErr instanceof Error ? wlErr.message : String(wlErr),
-        };
-      } finally {
-        if (wlFd !== null) {
-          try {
-            closeSync(wlFd);
-          } catch {
-            // ignore
-          }
-        }
-      }
-    }
+  try {
+    const gitCommitSha = (deps.resolveGitCommitSha ?? (() => resolveForwardGitCommitSha()))();
+    const acquireKisLockFn =
+      deps.acquireKisLock ??
+      ((p: { readonly lockPath: string; readonly timeoutMs: number }) =>
+        acquireExclusiveKisFlock(p));
 
-    const mergedConfigInput: AlphaForwardPaperConfigInput = {
-      ...options.configInput,
-      ...(whitelistCodes !== undefined
-        ? { pensionEligibleWhitelist: whitelistCodes }
-        : {}),
-    };
-    const previewFrozen = freezeAlphaForwardPaperConfig(mergedConfigInput).config;
-    const universeSpecs = resolveForwardCollectorUniverseSpecs(previewFrozen);
-
-    const creds = await (deps.resolveKisCredentials ?? resolveReadOnlyKisCredentials)();
-    let collected: DualBarCollectionReport;
-    try {
-      const lockHandle = await acquireLock({
-        lockPath: kisLockPath,
-        timeoutMs: lockTimeoutMs,
+    const runSnapshotAndBackup = (snapshotDate: string): ForwardRollingBackupResult => {
+      const backupKst = readNowKst();
+      rebuildForwardPaperSqliteView(paths.ledgerDir);
+      return createForwardPaperRollingBackup({
+        ledgerDir: paths.ledgerDir,
+        snapshotDate,
+        createdAtIso: backupKst.normalizedKstIso,
+        backupRootDir: options.backupDir,
+        retentionCount:
+          options.backupRetentionCount ?? DEFAULT_FORWARD_BACKUP_RETENTION_COUNT,
       });
-      lockAcquisitionCount += 1;
-      lastLockedInode = { dev: lockHandle.dev, ino: lockHandle.ino };
+    };
+
+    // ========================================================================
+    // A. `--bootstrap --t0 <YYYY-MM-DD>` 초기 사전 등록 봉인
+    // ========================================================================
+    if (options.mode === 'bootstrap') {
+      const existingReport = verifyForwardPaperChain(paths.ledgerDir);
+      if (!existingReport.valid) {
+        throw new ForwardPaperError(
+          existingReport.errorCode ?? 'HASH_TAMPER_DETECTED',
+          existingReport.detail,
+        );
+      }
+      if (existingReport.recordCount > 0) {
+        return {
+          ok: false,
+          exitCode: 1,
+          code: 'ALREADY_BOOTSTRAPPED',
+          mode: 'bootstrap',
+          evalDate,
+          recordedAtKstIso: readNowKst().normalizedKstIso,
+          ledgerDir: paths.ledgerDir,
+          kisHttpCallCounts: {},
+          kisTotalHttpCalls: 0,
+          lockAcquisitionCount: 0,
+          lastLockedInode: null,
+          resyncedCodes: [],
+          sealDeadlineExceeded: false,
+          witnessStatus: 'not_applicable',
+          witnessReceipt: null,
+          consecutiveWitnessMissing:
+            existingReport.state?.consecutiveWitnessMissing ?? 0,
+          lifecycleStatus: existingReport.state?.status ?? 'active',
+          backup: null,
+          detail: `원장('${paths.ledgerDir}')이 이미 부트스트랩되어 있습니다(records=${existingReport.recordCount}).`,
+        };
+      }
+
+      const mergedConfigInput: AlphaForwardPaperConfigInput = {
+        ...options.configInput,
+        ...(bootstrapWhitelistCodes !== undefined
+          ? { pensionEligibleWhitelist: bootstrapWhitelistCodes }
+          : {}),
+      };
+      const previewFrozen = freezeAlphaForwardPaperConfig(mergedConfigInput).config;
+      const universeSpecs = resolveForwardCollectorUniverseSpecs(previewFrozen);
+
+      const creds = await (deps.resolveKisCredentials ?? resolveReadOnlyKisCredentials)();
+      let collected: DualBarCollectionReport;
+      let partialLocks = 0;
+      let partialInode: { readonly dev: number; readonly ino: number } | null = null;
       try {
         collected = await collectDualUniverseBarsReadOnly({
           ledgerDir: paths.ledgerDir,
@@ -1196,435 +1426,570 @@ export async function runAlphaForwardPaperDailyBatch(
           minWarmupBars: deps.minWarmupBars,
           fullLookbackCalendarDays: deps.fullLookbackCalendarDays,
           incrementalOverlapCalendarDays: deps.incrementalOverlapCalendarDays,
+          symbolChunkSize: deps.kisLockChunkSize,
+          chunkYieldMs: deps.kisLockChunkYieldMs,
+          onBetweenChunks: deps.onBetweenKisLockChunks,
+          acquireChunkLock: async () => {
+            const h = await acquireKisLockFn({
+              lockPath: kisLockPath,
+              timeoutMs: lockTimeoutMs,
+            });
+            partialLocks += 1;
+            partialInode = { dev: h.dev, ino: h.ino };
+            return h;
+          },
         });
-      } finally {
-        await lockHandle.release();
+      } catch (err) {
+        if (
+          err instanceof ForwardDailyBatchError &&
+          err.code === 'KIS_LOCK_TIMEOUT_RETRY_LATER'
+        ) {
+          return {
+            ok: false,
+            exitCode: 1,
+            code: 'KIS_LOCK_TIMEOUT_RETRY_LATER',
+            mode: 'bootstrap',
+            evalDate,
+            recordedAtKstIso: readNowKst().normalizedKstIso,
+            ledgerDir: paths.ledgerDir,
+            kisHttpCallCounts: {},
+            kisTotalHttpCalls: 0,
+            lockAcquisitionCount: partialLocks,
+            lastLockedInode: partialInode,
+            resyncedCodes: [],
+            sealDeadlineExceeded: false,
+            witnessStatus: 'not_applicable',
+            witnessReceipt: null,
+            consecutiveWitnessMissing: 0,
+            lifecycleStatus: 'empty',
+            backup: null,
+            detail: err.message,
+          };
+        }
+        throw err;
       }
-    } catch (err) {
+
+      const kisTotalCalls = Object.values(collected.httpCallCounts).reduce(
+        (a, b) => a + b,
+        0,
+      );
+
+      // S3-m2: 수집 완료 직후 실제 시계를 재측정하여 T_1 08:00 봉인 마감 도과 여부 확인
+      const preSealKst = readNowKst();
       if (
-        err instanceof ForwardDailyBatchError &&
-        err.code === 'KIS_LOCK_TIMEOUT_RETRY_LATER'
+        hasSettlementSealDeadlineExpired({
+          evalDate,
+          todayKst: preSealKst.todayKst,
+          nowKstMinutes: preSealKst.nowKstMinutes,
+        })
       ) {
         return {
           ok: false,
           exitCode: 1,
-          code: 'KIS_LOCK_TIMEOUT_RETRY_LATER',
+          code: 'PRE_CLOSE_SETTLEMENT_FORBIDDEN',
           mode: 'bootstrap',
           evalDate,
-          recordedAtKstIso: kst.normalizedKstIso,
+          recordedAtKstIso: preSealKst.normalizedKstIso,
           ledgerDir: paths.ledgerDir,
-          kisHttpCallCounts: {},
-          kisTotalHttpCalls: 0,
-          lockAcquisitionCount,
-          lastLockedInode,
-          resyncedCodes: [],
+          kisHttpCallCounts: collected.httpCallCounts,
+          kisTotalHttpCalls: kisTotalCalls,
+          lockAcquisitionCount: collected.lockAcquisitionCount,
+          lastLockedInode: collected.lastLockedInode,
+          resyncedCodes: collected.resyncedCodes,
+          sealDeadlineExceeded: true,
           witnessStatus: 'not_applicable',
           witnessReceipt: null,
           consecutiveWitnessMissing: 0,
           lifecycleStatus: 'empty',
           backup: null,
-          detail: err.message,
+          detail: `T_0(${evalDate}) 시세 수집 완료 시점(${preSealKst.normalizedKstIso})에 이미 익일 봉인 마감(08:00 KST)이 경과하여 부트스트랩을 거부했습니다.`,
         };
       }
-      throw err;
-    }
 
-    kisHttpCallCounts = collected.httpCallCounts;
-    resyncedCodes = collected.resyncedCodes;
-    const kisTotalCalls = Object.values(kisHttpCallCounts).reduce((a, b) => a + b, 0);
-
-    const corporateActions = loadMergedForwardCorporateActionsReadOnly({
-      ledgerDir: paths.ledgerDir,
-      corporateActionsSqlitePath: options.corporateActionsSqlitePath,
-    });
-
-    const boot = bootstrapForwardPaperRun({
-      ledgerDir: paths.ledgerDir,
-      runId: options.runId ?? 'alpha-ab-v1-forward-paper',
-      startedDate: evalDate,
-      recordedAtIso: kst.normalizedKstIso,
-      configInput: mergedConfigInput,
-      initialSymbolsByCode: collected.symbolsByCode,
-      corporateActions,
-      exchangeNotice: options.exchangeNotice,
-    });
-
-    let witnessStatus: AlphaForwardPaperDailyBatchResult['witnessStatus'] =
-      witnessEnabled ? 'retry_deferred' : 'disabled';
-    let witnessReceipt: WitnessPublishReceipt | null = null;
-
-    if (witnessEnabled && boot.initialIntentRecord) {
-      const t0Intent = boot.initialIntentRecord;
-      const forbiddenSecrets = [
-        creds.key,
-        creds.secret,
-        creds.account,
-        effectiveWitnessToken,
-      ];
-      const digest = buildSanitizedWitnessDigestPayload(
-        {
-          runId: boot.runId,
-          execDate: evalDate,
-          stepIndex: t0Intent.payload.stepIndex,
-          configFreezeSha256: boot.configFreezeSha256,
-          inputBarsSnapshotSha256: t0Intent.payload.inputBarsSnapshotSha256,
-          settlementRecordSha256: null,
-          nextIntentRecordSha256: t0Intent.recordSha256,
-          gitCommitSha,
-        },
-        forbiddenSecrets,
-      );
-      try {
-        const receipt = await witnessTransport.publish(digest);
-        appendForwardWitnessReceipt(paths.ledgerDir, {
-          witnessReceiptId: receipt.witnessReceiptId,
-          publishedAtIso: receipt.publishedAtIso,
-          targetUrl: receipt.targetUrl,
-          intentSeq: t0Intent.seq,
-          intentSealSha256: t0Intent.recordSha256,
-          signalDate: t0Intent.payload.signalDate,
-          targetExecDate: t0Intent.payload.targetExecDate,
-          digest,
-        });
-        recordForwardWitnessResult({
-          ledgerDir: paths.ledgerDir,
-          recordedAtIso: kst.normalizedKstIso,
-          intentSeq: t0Intent.seq,
-          outcome: { status: 'anchored', witnessReceiptId: receipt.witnessReceiptId },
-        });
-        clearPendingWitnessLocalState(paths.ledgerDir);
-        witnessStatus = 'anchored';
-        witnessReceipt = receipt;
-      } catch (wErr) {
-        writePendingWitnessLocalState(paths.ledgerDir, {
-          intentSeq: t0Intent.seq,
-          gitCommitSha,
-          lastFailureReason: wErr instanceof Error ? wErr.message : String(wErr),
-          lastAttemptAtIso: kst.normalizedKstIso,
-        });
-        witnessStatus = 'retry_deferred';
-      }
-    }
-
-    const backup = runSnapshotAndBackup(evalDate);
-    const afterVerify = verifyForwardPaperChain(paths.ledgerDir);
-
-    return {
-      ok: true,
-      exitCode: 0,
-      code: 'BOOTSTRAPPED_AND_SEALED',
-      mode: 'bootstrap',
-      evalDate,
-      recordedAtKstIso: kst.normalizedKstIso,
-      ledgerDir: paths.ledgerDir,
-      kisHttpCallCounts,
-      kisTotalHttpCalls: kisTotalCalls,
-      lockAcquisitionCount,
-      lastLockedInode,
-      resyncedCodes,
-      witnessStatus,
-      witnessReceipt,
-      consecutiveWitnessMissing:
-        afterVerify.state?.consecutiveWitnessMissing ?? 0,
-      lifecycleStatus: afterVerify.state?.status ?? 'active',
-      backup,
-      detail: `T_0(${evalDate}) 부트스트랩 및 첫 주문서 봉인 완료(configSha=${boot.configFreezeSha256.slice(0, 12)}).`,
-    };
-  }
-
-  // ==========================================================================
-  // B. `--run` / `--retry-witness`: 기존 정본 체인 무결성 및 멱등성·증인 마감 선점검
-  // ==========================================================================
-  let verified = verifyForwardPaperChain(paths.ledgerDir);
-  if (!verified.valid) {
-    throw new ForwardPaperError(
-      verified.errorCode ?? 'HASH_TAMPER_DETECTED',
-      verified.detail,
-    );
-  }
-  if (!verified.state || verified.recordCount === 0) {
-    return {
-      ok: false,
-      exitCode: 1,
-      code: 'RUN_NOT_BOOTSTRAPPED',
-      mode: options.mode,
-      evalDate,
-      recordedAtKstIso: kst.normalizedKstIso,
-      ledgerDir: paths.ledgerDir,
-      kisHttpCallCounts: {},
-      kisTotalHttpCalls: 0,
-      lockAcquisitionCount: 0,
-      lastLockedInode: null,
-      resyncedCodes: [],
-      witnessStatus: 'not_applicable',
-      witnessReceipt: null,
-      consecutiveWitnessMissing: 0,
-      lifecycleStatus: 'empty',
-      backup: null,
-      detail: `원장('${paths.ledgerDir}')이 아직 부트스트랩되지 않았습니다(--bootstrap --t0 <YYYY-MM-DD> 선행 필요).`,
-    };
-  }
-
-  const savedPendingWitness = readPendingWitnessLocalState(paths.ledgerDir);
-
-  // B-1) 이전 봉인 주문서의 외부 증인 마감(targetExecDate 08:30 KST) 도과 여부 선확정 (`n3`)
-  if (witnessEnabled) {
-    const unanchoredBefore = findUnanchoredLatestIntentDigest({
-      records: verified.records,
-      state: verified.state,
-      fallbackGitCommitSha: gitCommitSha,
-      savedPending: savedPendingWitness,
-      forbiddenSecrets: [effectiveWitnessToken],
-    });
-    if (
-      unanchoredBefore &&
-      hasWitnessDeadlineExpired({
-        targetExecDate: unanchoredBefore.intentRecord.payload.targetExecDate,
-        todayKst: kst.todayKst,
-        nowKstMinutes: kst.nowKstMinutes,
-      })
-    ) {
-      const reason =
-        savedPendingWitness?.intentSeq === unanchoredBefore.intentRecord.seq
-          ? `마감(${unanchoredBefore.intentRecord.payload.targetExecDate} 08:30 KST) 초과: ${savedPendingWitness.lastFailureReason}`
-          : `마감(${unanchoredBefore.intentRecord.payload.targetExecDate} 08:30 KST)까지 외부 증인 미게시`;
-      const missRes = recordForwardWitnessResult({
+      const corporateActions = loadMergedForwardCorporateActionsReadOnly({
         ledgerDir: paths.ledgerDir,
-        recordedAtIso: kst.normalizedKstIso,
-        intentSeq: unanchoredBefore.intentRecord.seq,
-        outcome: { status: 'missing', failureReason: reason },
+        corporateActionsSqlitePath: options.corporateActionsSqlitePath,
       });
-      clearPendingWitnessLocalState(paths.ledgerDir);
-      const missBackup = runSnapshotAndBackup(
-        unanchoredBefore.intentRecord.payload.signalDate,
-      );
-      verified = verifyForwardPaperChain(paths.ledgerDir);
 
-      if (missRes.pausedByWitnessOutage || verified.state?.status === 'paused_witness_outage') {
-        return {
-          ok: false,
-          exitCode: 1,
-          code: 'PAUSED_WITNESS_OUTAGE',
-          mode: options.mode,
-          evalDate,
-          recordedAtKstIso: kst.normalizedKstIso,
-          ledgerDir: paths.ledgerDir,
-          kisHttpCallCounts: {},
-          kisTotalHttpCalls: 0,
-          lockAcquisitionCount: 0,
-          lastLockedInode: null,
-          resyncedCodes: [],
-          witnessStatus: 'missing_expired',
-          witnessReceipt: null,
-          consecutiveWitnessMissing: missRes.consecutiveWitnessMissing,
-          lifecycleStatus: verified.state?.status ?? 'paused_witness_outage',
-          backup: missBackup,
-          detail: `외부 타임스탬프 증인 영수증이 연속 ${missRes.consecutiveWitnessMissing}회 마감 초과 누락되어 paused_witness_outage 보류로 전환했습니다.`,
-        };
+      const boot = bootstrapForwardPaperRun({
+        ledgerDir: paths.ledgerDir,
+        runId: options.runId ?? 'alpha-ab-v1-forward-paper',
+        startedDate: evalDate,
+        recordedAtIso: preSealKst.normalizedKstIso,
+        configInput: mergedConfigInput,
+        initialSymbolsByCode: collected.symbolsByCode,
+        corporateActions,
+        exchangeNotice: options.exchangeNotice,
+      });
+
+      let witnessStatus: ForwardBatchWitnessStatus = witnessEnabled
+        ? 'retry_deferred'
+        : 'disabled';
+      let witnessReceipt: WitnessPublishReceipt | null = null;
+
+      if (witnessEnabled && boot.initialIntentRecord) {
+        const t0Intent = boot.initialIntentRecord;
+        const preWitnessKst = readNowKst();
+        const forbiddenSecrets = [
+          creds.key,
+          creds.secret,
+          creds.account,
+          effectiveWitnessToken,
+        ];
+        const digest = buildSanitizedWitnessDigestPayload(
+          {
+            runId: boot.runId,
+            execDate: evalDate,
+            stepIndex: t0Intent.payload.stepIndex,
+            configFreezeSha256: boot.configFreezeSha256,
+            inputBarsSnapshotSha256: t0Intent.payload.inputBarsSnapshotSha256,
+            settlementRecordSha256: null,
+            nextIntentRecordSha256: t0Intent.recordSha256,
+            gitCommitSha,
+          },
+          forbiddenSecrets,
+        );
+
+        if (
+          witnessChannelKind === 'external' &&
+          hasWitnessDeadlineExpired({
+            targetExecDate: t0Intent.payload.targetExecDate,
+            todayKst: preWitnessKst.todayKst,
+            nowKstMinutes: preWitnessKst.nowKstMinutes,
+          })
+        ) {
+          recordForwardWitnessResult({
+            ledgerDir: paths.ledgerDir,
+            recordedAtIso: preWitnessKst.normalizedKstIso,
+            intentSeq: t0Intent.seq,
+            outcome: {
+              status: 'missing',
+              failureReason: `T_0 증인 게시 시점(${preWitnessKst.normalizedKstIso})이 마감(${t0Intent.payload.targetExecDate} 08:30 KST)을 초과함`,
+            },
+          });
+          witnessStatus = 'missing_expired';
+        } else {
+          try {
+            const receipt = await witnessTransport.publish(digest);
+            const postWitnessKst = readNowKst();
+            appendForwardWitnessReceipt(paths.ledgerDir, {
+              witnessReceiptId: receipt.witnessReceiptId,
+              publishedAtIso: receipt.publishedAtIso,
+              targetUrl: receipt.targetUrl,
+              intentSeq: t0Intent.seq,
+              intentSealSha256: t0Intent.recordSha256,
+              signalDate: t0Intent.payload.signalDate,
+              targetExecDate: t0Intent.payload.targetExecDate,
+              digest,
+              witnessKind: witnessChannelKind,
+              lateReanchored: false,
+            });
+            recordForwardWitnessResult({
+              ledgerDir: paths.ledgerDir,
+              recordedAtIso: postWitnessKst.normalizedKstIso,
+              intentSeq: t0Intent.seq,
+              outcome: {
+                status: 'anchored',
+                witnessReceiptId: receipt.witnessReceiptId,
+                witnessKind: witnessChannelKind,
+                lateReanchored: false,
+              },
+            });
+            clearPendingWitnessLocalState(paths.ledgerDir);
+            witnessStatus =
+              witnessChannelKind === 'local_only' ? 'local_only' : 'external_anchored';
+            witnessReceipt = receipt;
+          } catch (wErr) {
+            const failKst = readNowKst();
+            writePendingWitnessLocalState(paths.ledgerDir, {
+              intentSeq: t0Intent.seq,
+              gitCommitSha,
+              lastFailureReason: wErr instanceof Error ? wErr.message : String(wErr),
+              lastAttemptAtIso: failKst.normalizedKstIso,
+            });
+            witnessStatus = 'retry_deferred';
+          }
+        }
       }
+
+      const backup = runSnapshotAndBackup(evalDate);
+      const afterVerify = verifyForwardPaperChain(paths.ledgerDir);
+
+      return {
+        ok: true,
+        exitCode: 0,
+        code: 'BOOTSTRAPPED_AND_SEALED',
+        mode: 'bootstrap',
+        evalDate,
+        recordedAtKstIso: preSealKst.normalizedKstIso,
+        ledgerDir: paths.ledgerDir,
+        kisHttpCallCounts: collected.httpCallCounts,
+        kisTotalHttpCalls: kisTotalCalls,
+        lockAcquisitionCount: collected.lockAcquisitionCount,
+        lastLockedInode: collected.lastLockedInode,
+        resyncedCodes: collected.resyncedCodes,
+        sealDeadlineExceeded: false,
+        witnessStatus,
+        witnessReceipt,
+        consecutiveWitnessMissing:
+          afterVerify.state?.consecutiveWitnessMissing ?? 0,
+        lifecycleStatus: afterVerify.state?.status ?? 'active',
+        backup,
+        detail: `T_0(${evalDate}) 부트스트랩 및 첫 주문서 봉인 완료(configSha=${boot.configFreezeSha256.slice(0, 12)}, witness=${witnessStatus}).`,
+      };
     }
-  }
 
-  const state = verified.state!;
-
-  // B-2) 비활성 원장 생애주기(`halted_kill_switch`, `completed_244d`, `paused_*`) 확인 (KIS·잠금 0건)
-  if (state.status !== 'active') {
-    if (options.mode !== 'retry-witness' || state.status !== 'paused_witness_outage') {
+    // ========================================================================
+    // B. `--run` / `--retry-witness`: 기존 정본 체인 무결성 및 멱등성·증인 마감 선점검
+    // ========================================================================
+    let verified = verifyForwardPaperChain(paths.ledgerDir);
+    if (!verified.valid) {
+      throw new ForwardPaperError(
+        verified.errorCode ?? 'HASH_TAMPER_DETECTED',
+        verified.detail,
+      );
+    }
+    if (!verified.state || verified.recordCount === 0) {
       return {
         ok: false,
         exitCode: 1,
-        code:
-          state.status === 'paused_witness_outage'
-            ? 'PAUSED_WITNESS_OUTAGE'
-            : 'SKIPPED_INACTIVE_LIFECYCLE',
+        code: 'RUN_NOT_BOOTSTRAPPED',
         mode: options.mode,
         evalDate,
-        recordedAtKstIso: kst.normalizedKstIso,
+        recordedAtKstIso: readNowKst().normalizedKstIso,
         ledgerDir: paths.ledgerDir,
         kisHttpCallCounts: {},
         kisTotalHttpCalls: 0,
         lockAcquisitionCount: 0,
         lastLockedInode: null,
         resyncedCodes: [],
+        sealDeadlineExceeded: false,
+        witnessStatus: 'not_applicable',
+        witnessReceipt: null,
+        consecutiveWitnessMissing: 0,
+        lifecycleStatus: 'empty',
+        backup: null,
+        detail: `원장('${paths.ledgerDir}')이 아직 부트스트랩되지 않았습니다.`,
+      };
+    }
+
+    const savedPendingWitness = readPendingWitnessLocalState(paths.ledgerDir);
+
+    // B-1) 이전 봉인 주문서의 외부 증인 마감(targetExecDate 08:30 KST) 도과 여부 선확정 (`n3`)
+    if (witnessEnabled && witnessChannelKind === 'external') {
+      const checkKst = readNowKst();
+      const unanchoredBefore = findUnanchoredLatestIntentDigest({
+        records: verified.records,
+        state: verified.state,
+        fallbackGitCommitSha: gitCommitSha,
+        savedPending: savedPendingWitness,
+        forbiddenSecrets: [effectiveWitnessToken],
+        desiredWitnessKind: witnessChannelKind,
+      });
+      if (
+        unanchoredBefore &&
+        hasWitnessDeadlineExpired({
+          targetExecDate: unanchoredBefore.intentRecord.payload.targetExecDate,
+          todayKst: checkKst.todayKst,
+          nowKstMinutes: checkKst.nowKstMinutes,
+        })
+      ) {
+        const reason =
+          savedPendingWitness?.intentSeq === unanchoredBefore.intentRecord.seq
+            ? `마감(${unanchoredBefore.intentRecord.payload.targetExecDate} 08:30 KST) 초과: ${savedPendingWitness.lastFailureReason}`
+            : `마감(${unanchoredBefore.intentRecord.payload.targetExecDate} 08:30 KST)까지 외부 증인 미게시`;
+        const missRes = recordForwardWitnessResult({
+          ledgerDir: paths.ledgerDir,
+          recordedAtIso: checkKst.normalizedKstIso,
+          intentSeq: unanchoredBefore.intentRecord.seq,
+          outcome: { status: 'missing', failureReason: reason },
+        });
+        clearPendingWitnessLocalState(paths.ledgerDir);
+        const missBackup = runSnapshotAndBackup(
+          unanchoredBefore.intentRecord.payload.signalDate,
+        );
+        verified = verifyForwardPaperChain(paths.ledgerDir);
+
+        if (
+          (missRes.pausedByWitnessOutage ||
+            verified.state?.status === 'paused_witness_outage') &&
+          options.mode !== 'retry-witness'
+        ) {
+          return {
+            ok: false,
+            exitCode: 1,
+            code: 'PAUSED_WITNESS_OUTAGE',
+            mode: options.mode,
+            evalDate,
+            recordedAtKstIso: checkKst.normalizedKstIso,
+            ledgerDir: paths.ledgerDir,
+            kisHttpCallCounts: {},
+            kisTotalHttpCalls: 0,
+            lockAcquisitionCount: 0,
+            lastLockedInode: null,
+            resyncedCodes: [],
+            sealDeadlineExceeded: false,
+            witnessStatus: 'missing_expired',
+            witnessReceipt: null,
+            consecutiveWitnessMissing: missRes.consecutiveWitnessMissing,
+            lifecycleStatus: verified.state?.status ?? 'paused_witness_outage',
+            backup: missBackup,
+            detail: `외부 타임스탬프 증인 영수증이 연속 ${missRes.consecutiveWitnessMissing}회 마감 초과 누락되어 paused_witness_outage 보류로 전환했습니다.`,
+          };
+        }
+      }
+    }
+
+    const state = verified.state!;
+
+    // B-2) 비활성 원장 생애주기(`halted_kill_switch`, `completed_244d`, `paused_*`) 확인 (KIS·잠금 0건)
+    if (state.status !== 'active') {
+      const allowExternalUnpause =
+        options.mode === 'retry-witness' &&
+        state.status === 'paused_witness_outage' &&
+        witnessEnabled &&
+        witnessChannelKind === 'external';
+      if (!allowExternalUnpause) {
+        return {
+          ok: false,
+          exitCode: 1,
+          code:
+            state.status === 'paused_witness_outage'
+              ? 'PAUSED_WITNESS_OUTAGE'
+              : 'SKIPPED_INACTIVE_LIFECYCLE',
+          mode: options.mode,
+          evalDate,
+          recordedAtKstIso: readNowKst().normalizedKstIso,
+          ledgerDir: paths.ledgerDir,
+          kisHttpCallCounts: {},
+          kisTotalHttpCalls: 0,
+          lockAcquisitionCount: 0,
+          lastLockedInode: null,
+          resyncedCodes: [],
+          sealDeadlineExceeded: false,
+          witnessStatus: 'not_applicable',
+          witnessReceipt: null,
+          consecutiveWitnessMissing: state.consecutiveWitnessMissing,
+          lifecycleStatus: state.status,
+          backup: null,
+          detail: `원장 상태가 active가 아닙니다(${state.status}: ${state.haltReason ?? 'no-reason'}).`,
+        };
+      }
+    }
+
+    // B-3) 당일 기정산 완료 시 멱등성(`IDEMPOTENT_NOOP`) 및 보조 슬롯 미전송 증인 단독 재시도(KIS·잠금 0건!)
+    const alreadyCompletedForEvalDate =
+      state.settledExecDates.has(evalDate) ||
+      (evalDate === state.startedDate && state.sealedSignalDates.has(evalDate));
+
+    if (alreadyCompletedForEvalDate || options.mode === 'retry-witness') {
+      const isExplicitOperatorRetry = options.mode === 'retry-witness';
+      const pendingWitness = witnessEnabled
+        ? findUnanchoredLatestIntentDigest({
+            records: verified.records,
+            state,
+            fallbackGitCommitSha: gitCommitSha,
+            savedPending: readPendingWitnessLocalState(paths.ledgerDir),
+            forbiddenSecrets: [effectiveWitnessToken],
+            desiredWitnessKind: witnessChannelKind,
+            allowReanchorMissing:
+              isExplicitOperatorRetry && witnessChannelKind === 'external',
+          })
+        : null;
+
+      const preRetryKst = readNowKst();
+      const deadlineAlreadyExpired = pendingWitness
+        ? hasWitnessDeadlineExpired({
+            targetExecDate: pendingWitness.intentRecord.payload.targetExecDate,
+            todayKst: preRetryKst.todayKst,
+            nowKstMinutes: preRetryKst.nowKstMinutes,
+          })
+        : false;
+
+      if (
+        pendingWitness &&
+        timeGuard.allowWitnessRetry &&
+        (isExplicitOperatorRetry || !deadlineAlreadyExpired)
+      ) {
+        const isLateReanchor =
+          witnessChannelKind === 'external' &&
+          (deadlineAlreadyExpired || pendingWitness.wasPreviouslyMissing);
+        try {
+          const receipt = await witnessTransport.publish(pendingWitness.digest);
+          const postRetryKst = readNowKst();
+          const finalLateFlag =
+            isLateReanchor ||
+            (witnessChannelKind === 'external' &&
+              hasWitnessDeadlineExpired({
+                targetExecDate: pendingWitness.intentRecord.payload.targetExecDate,
+                todayKst: postRetryKst.todayKst,
+                nowKstMinutes: postRetryKst.nowKstMinutes,
+              }));
+
+          appendForwardWitnessReceipt(paths.ledgerDir, {
+            witnessReceiptId: receipt.witnessReceiptId,
+            publishedAtIso: receipt.publishedAtIso,
+            targetUrl: receipt.targetUrl,
+            intentSeq: pendingWitness.intentRecord.seq,
+            intentSealSha256: pendingWitness.intentRecord.recordSha256,
+            signalDate: pendingWitness.intentRecord.payload.signalDate,
+            targetExecDate: pendingWitness.intentRecord.payload.targetExecDate,
+            digest: pendingWitness.digest,
+            witnessKind: witnessChannelKind,
+            ...(finalLateFlag ? { lateReanchored: true } : {}),
+          });
+          recordForwardWitnessResult({
+            ledgerDir: paths.ledgerDir,
+            recordedAtIso: postRetryKst.normalizedKstIso,
+            intentSeq: pendingWitness.intentRecord.seq,
+            outcome: {
+              status: 'anchored',
+              witnessReceiptId: receipt.witnessReceiptId,
+              witnessKind: witnessChannelKind,
+              lateReanchored: finalLateFlag,
+            },
+          });
+          clearPendingWitnessLocalState(paths.ledgerDir);
+          const backup = runSnapshotAndBackup(
+            pendingWitness.intentRecord.payload.signalDate,
+          );
+          const refreshed = verifyForwardPaperChain(paths.ledgerDir);
+          const resultWitnessStatus: ForwardBatchWitnessStatus =
+            witnessChannelKind === 'local_only'
+              ? 'local_only'
+              : finalLateFlag
+                ? 'external_late_reanchored'
+                : 'external_anchored';
+          return {
+            ok: true,
+            exitCode: 0,
+            code: 'WITNESS_RETRY_ANCHORED',
+            mode: options.mode,
+            evalDate,
+            recordedAtKstIso: postRetryKst.normalizedKstIso,
+            ledgerDir: paths.ledgerDir,
+            kisHttpCallCounts: {},
+            kisTotalHttpCalls: 0,
+            lockAcquisitionCount: 0,
+            lastLockedInode: null,
+            resyncedCodes: [],
+            sealDeadlineExceeded: false,
+            witnessStatus: resultWitnessStatus,
+            witnessReceipt: receipt,
+            consecutiveWitnessMissing:
+              refreshed.state?.consecutiveWitnessMissing ?? 0,
+            lifecycleStatus: refreshed.state?.status ?? 'active',
+            backup,
+            detail: `보조 슬롯에서 미게시 증인 다이제스트(intentSeq=${pendingWitness.intentRecord.seq}, status=${resultWitnessStatus}) 재전송 및 봉인에 성공했습니다(KIS 호출·잠금 0건).`,
+          };
+        } catch (retryErr) {
+          const failKst = readNowKst();
+          const reason =
+            retryErr instanceof Error ? retryErr.message : String(retryErr);
+          writePendingWitnessLocalState(paths.ledgerDir, {
+            intentSeq: pendingWitness.intentRecord.seq,
+            gitCommitSha: pendingWitness.digest.gitCommitSha,
+            lastFailureReason: reason,
+            lastAttemptAtIso: failKst.normalizedKstIso,
+          });
+          return {
+            ok: true,
+            exitCode: 0,
+            code: 'WITNESS_RETRY_DEFERRED',
+            mode: options.mode,
+            evalDate,
+            recordedAtKstIso: failKst.normalizedKstIso,
+            ledgerDir: paths.ledgerDir,
+            kisHttpCallCounts: {},
+            kisTotalHttpCalls: 0,
+            lockAcquisitionCount: 0,
+            lastLockedInode: null,
+            resyncedCodes: [],
+            sealDeadlineExceeded: false,
+            witnessStatus: 'retry_deferred',
+            witnessReceipt: null,
+            consecutiveWitnessMissing: state.consecutiveWitnessMissing,
+            lifecycleStatus: state.status,
+            backup: null,
+            detail: `외부 증인 보조 재시도가 일시 실패하여 로컬 봉인 원장을 보존하고 차기 슬롯으로 연기합니다(${reason}).`,
+          };
+        }
+      }
+
+      const latestIntentRec = [...verified.records]
+        .reverse()
+        .find((r) => r.recordType === 'INTENT_SEALED');
+      const existingW = latestIntentRec
+        ? state.witnessByIntentSeq.get(latestIntentRec.seq)
+        : undefined;
+      const noopWitnessStatus: ForwardBatchWitnessStatus = !witnessEnabled
+        ? 'disabled'
+        : existingW?.status === 'missing'
+          ? 'missing_expired'
+          : (existingW?.status ?? 'not_applicable');
+
+      return {
+        ok: true,
+        exitCode: 0,
+        code: 'IDEMPOTENT_NOOP',
+        mode: options.mode,
+        evalDate,
+        recordedAtKstIso: preRetryKst.normalizedKstIso,
+        ledgerDir: paths.ledgerDir,
+        kisHttpCallCounts: {},
+        kisTotalHttpCalls: 0,
+        lockAcquisitionCount: 0,
+        lastLockedInode: null,
+        resyncedCodes: [],
+        sealDeadlineExceeded: false,
+        witnessStatus: noopWitnessStatus,
+        witnessReceipt: null,
+        consecutiveWitnessMissing: state.consecutiveWitnessMissing,
+        lifecycleStatus: state.status,
+        backup: null,
+        detail: `평가일(${evalDate}) 정산·봉인 및 증인 상태(${noopWitnessStatus})가 이미 완료되어 KIS 호출·잠금 0건으로 즉시 종료합니다.`,
+      };
+    }
+
+    // B-4) `08:00..08:30 KST` 증인 전용 창에서 미정산 KIS 수집 시도는 Fail-Closed 거부
+    if (!timeGuard.allowSettlementCollection) {
+      return {
+        ok: false,
+        exitCode: 1,
+        code: 'PRE_CLOSE_SETTLEMENT_FORBIDDEN',
+        mode: options.mode,
+        evalDate,
+        recordedAtKstIso: readNowKst().normalizedKstIso,
+        ledgerDir: paths.ledgerDir,
+        kisHttpCallCounts: {},
+        kisTotalHttpCalls: 0,
+        lockAcquisitionCount: 0,
+        lastLockedInode: null,
+        resyncedCodes: [],
+        sealDeadlineExceeded: true,
         witnessStatus: 'not_applicable',
         witnessReceipt: null,
         consecutiveWitnessMissing: state.consecutiveWitnessMissing,
         lifecycleStatus: state.status,
         backup: null,
-        detail: `원장 상태가 active가 아닙니다(${state.status}: ${state.haltReason ?? 'no-reason'}).`,
+        detail: `익일 정산 복구 마감(08:00 KST)이 경과하여 신규 시세 수집·정산이 거부되었습니다.`,
       };
     }
-  }
 
-  // B-3) 당일 기정산 완료 시 멱등성(`IDEMPOTENT_NOOP`) 및 보조 슬롯 미전송 증인 단독 재시도(KIS·잠금 0건!)
-  const alreadyCompletedForEvalDate =
-    state.settledExecDates.has(evalDate) ||
-    (evalDate === state.startedDate && state.sealedSignalDates.has(evalDate));
+    // ========================================================================
+    // C. 청크 단위 `flock` 획득·양보(`S3-m3`)로 이중 시세(`raw` + `adjusted`) 수집
+    // ========================================================================
+    const frozenConfig: FrozenAlphaForwardPaperConfig = state.frozenConfig;
+    const extraHeldSpecs = collectExtraHeldSpecsFromState(state);
+    const universeSpecs = resolveForwardCollectorUniverseSpecs(
+      frozenConfig,
+      extraHeldSpecs,
+    );
+    const creds = await (deps.resolveKisCredentials ?? resolveReadOnlyKisCredentials)();
 
-  if (alreadyCompletedForEvalDate || options.mode === 'retry-witness') {
-    const isExplicitOperatorRetry = options.mode === 'retry-witness';
-    const pendingWitness = witnessEnabled
-      ? findUnanchoredLatestIntentDigest({
-          records: verified.records,
-          state,
-          fallbackGitCommitSha: gitCommitSha,
-          savedPending: readPendingWitnessLocalState(paths.ledgerDir),
-          forbiddenSecrets: [effectiveWitnessToken],
-          allowReanchorMissing: isExplicitOperatorRetry,
-        })
-      : null;
-
-    if (
-      pendingWitness &&
-      timeGuard.allowWitnessRetry &&
-      (isExplicitOperatorRetry ||
-        !hasWitnessDeadlineExpired({
-          targetExecDate: pendingWitness.intentRecord.payload.targetExecDate,
-          todayKst: kst.todayKst,
-          nowKstMinutes: kst.nowKstMinutes,
-        }))
-    ) {
-      try {
-        const receipt = await witnessTransport.publish(pendingWitness.digest);
-        appendForwardWitnessReceipt(paths.ledgerDir, {
-          witnessReceiptId: receipt.witnessReceiptId,
-          publishedAtIso: receipt.publishedAtIso,
-          targetUrl: receipt.targetUrl,
-          intentSeq: pendingWitness.intentRecord.seq,
-          intentSealSha256: pendingWitness.intentRecord.recordSha256,
-          signalDate: pendingWitness.intentRecord.payload.signalDate,
-          targetExecDate: pendingWitness.intentRecord.payload.targetExecDate,
-          digest: pendingWitness.digest,
-        });
-        recordForwardWitnessResult({
-          ledgerDir: paths.ledgerDir,
-          recordedAtIso: kst.normalizedKstIso,
-          intentSeq: pendingWitness.intentRecord.seq,
-          outcome: { status: 'anchored', witnessReceiptId: receipt.witnessReceiptId },
-        });
-        clearPendingWitnessLocalState(paths.ledgerDir);
-        const backup = runSnapshotAndBackup(
-          pendingWitness.intentRecord.payload.signalDate,
-        );
-        const refreshed = verifyForwardPaperChain(paths.ledgerDir);
-        return {
-          ok: true,
-          exitCode: 0,
-          code: 'WITNESS_RETRY_ANCHORED',
-          mode: options.mode,
-          evalDate,
-          recordedAtKstIso: kst.normalizedKstIso,
-          ledgerDir: paths.ledgerDir,
-          kisHttpCallCounts: {},
-          kisTotalHttpCalls: 0,
-          lockAcquisitionCount: 0,
-          lastLockedInode: null,
-          resyncedCodes: [],
-          witnessStatus: 'anchored',
-          witnessReceipt: receipt,
-          consecutiveWitnessMissing:
-            refreshed.state?.consecutiveWitnessMissing ?? 0,
-          lifecycleStatus: refreshed.state?.status ?? 'active',
-          backup,
-          detail: `보조 슬롯에서 미게시 외부 증인 다이제스트(intentSeq=${pendingWitness.intentRecord.seq}) 재전송 및 영수증 봉인에 성공했습니다(KIS 호출·잠금 0건).`,
-        };
-      } catch (retryErr) {
-        const reason =
-          retryErr instanceof Error ? retryErr.message : String(retryErr);
-        writePendingWitnessLocalState(paths.ledgerDir, {
-          intentSeq: pendingWitness.intentRecord.seq,
-          gitCommitSha: pendingWitness.digest.gitCommitSha,
-          lastFailureReason: reason,
-          lastAttemptAtIso: kst.normalizedKstIso,
-        });
-        return {
-          ok: true,
-          exitCode: 0,
-          code: 'WITNESS_RETRY_DEFERRED',
-          mode: options.mode,
-          evalDate,
-          recordedAtKstIso: kst.normalizedKstIso,
-          ledgerDir: paths.ledgerDir,
-          kisHttpCallCounts: {},
-          kisTotalHttpCalls: 0,
-          lockAcquisitionCount: 0,
-          lastLockedInode: null,
-          resyncedCodes: [],
-          witnessStatus: 'retry_deferred',
-          witnessReceipt: null,
-          consecutiveWitnessMissing: state.consecutiveWitnessMissing,
-          lifecycleStatus: state.status,
-          backup: null,
-          detail: `외부 증인 보조 재시도가 일시 실패하여 로컬 봉인 원장을 보존하고 차기 슬롯으로 연기합니다(${reason}).`,
-        };
-      }
-    }
-
-    return {
-      ok: true,
-      exitCode: 0,
-      code: 'IDEMPOTENT_NOOP',
-      mode: options.mode,
-      evalDate,
-      recordedAtKstIso: kst.normalizedKstIso,
-      ledgerDir: paths.ledgerDir,
-      kisHttpCallCounts: {},
-      kisTotalHttpCalls: 0,
-      lockAcquisitionCount: 0,
-      lastLockedInode: null,
-      resyncedCodes: [],
-      witnessStatus: witnessEnabled ? 'anchored' : 'disabled',
-      witnessReceipt: null,
-      consecutiveWitnessMissing: state.consecutiveWitnessMissing,
-      lifecycleStatus: state.status,
-      backup: null,
-      detail: `평가일(${evalDate}) 정산·봉인 및 외부 증인이 이미 완료되어 KIS 호출·잠금 0건으로 즉시 종료합니다.`,
-    };
-  }
-
-  // B-4) `08:00..08:30 KST` 증인 전용 창에서 미정산 KIS 수집 시도는 Fail-Closed 거부
-  if (!timeGuard.allowSettlementCollection) {
-    return {
-      ok: false,
-      exitCode: 1,
-      code: 'PRE_CLOSE_SETTLEMENT_FORBIDDEN',
-      mode: options.mode,
-      evalDate,
-      recordedAtKstIso: kst.normalizedKstIso,
-      ledgerDir: paths.ledgerDir,
-      kisHttpCallCounts: {},
-      kisTotalHttpCalls: 0,
-      lockAcquisitionCount: 0,
-      lastLockedInode: null,
-      resyncedCodes: [],
-      witnessStatus: 'not_applicable',
-      witnessReceipt: null,
-      consecutiveWitnessMissing: state.consecutiveWitnessMissing,
-      lifecycleStatus: state.status,
-      backup: null,
-      detail: `익일 정산 복구 마감(08:00 KST)이 경과하여 신규 시세 수집·정산이 거부되었습니다.`,
-    };
-  }
-
-  // ==========================================================================
-  // C. 시세 수집 구간 단독 `flock` 획득 -> 이중 시세 수집 -> 즉시 잠금 해제
-  // ==========================================================================
-  const frozenConfig: FrozenAlphaForwardPaperConfig = state.frozenConfig;
-  const extraHeldSpecs = collectExtraHeldSpecsFromState(state);
-  const universeSpecs = resolveForwardCollectorUniverseSpecs(
-    frozenConfig,
-    extraHeldSpecs,
-  );
-  const creds = await (deps.resolveKisCredentials ?? resolveReadOnlyKisCredentials)();
-
-  let collected: DualBarCollectionReport;
-  try {
-    const lockHandle = await acquireLock({
-      lockPath: kisLockPath,
-      timeoutMs: lockTimeoutMs,
-    });
-    lockAcquisitionCount += 1;
-    lastLockedInode = { dev: lockHandle.dev, ino: lockHandle.ino };
+    let collected: DualBarCollectionReport;
+    let partialLocks = 0;
+    let partialInode: { readonly dev: number; readonly ino: number } | null = null;
     try {
       collected = await collectDualUniverseBarsReadOnly({
         ledgerDir: paths.ledgerDir,
@@ -1636,197 +2001,263 @@ export async function runAlphaForwardPaperDailyBatch(
         minWarmupBars: deps.minWarmupBars,
         fullLookbackCalendarDays: deps.fullLookbackCalendarDays,
         incrementalOverlapCalendarDays: deps.incrementalOverlapCalendarDays,
+        symbolChunkSize: deps.kisLockChunkSize,
+        chunkYieldMs: deps.kisLockChunkYieldMs,
+        onBetweenChunks: deps.onBetweenKisLockChunks,
+        acquireChunkLock: async () => {
+          const h = await acquireKisLockFn({
+            lockPath: kisLockPath,
+            timeoutMs: lockTimeoutMs,
+          });
+          partialLocks += 1;
+          partialInode = { dev: h.dev, ino: h.ino };
+          return h;
+        },
       });
-    } finally {
-      await lockHandle.release();
+    } catch (err) {
+      if (
+        err instanceof ForwardDailyBatchError &&
+        err.code === 'KIS_LOCK_TIMEOUT_RETRY_LATER'
+      ) {
+        return {
+          ok: false,
+          exitCode: 1,
+          code: 'KIS_LOCK_TIMEOUT_RETRY_LATER',
+          mode: options.mode,
+          evalDate,
+          recordedAtKstIso: readNowKst().normalizedKstIso,
+          ledgerDir: paths.ledgerDir,
+          kisHttpCallCounts: {},
+          kisTotalHttpCalls: 0,
+          lockAcquisitionCount: partialLocks,
+          lastLockedInode: partialInode,
+          resyncedCodes: [],
+          sealDeadlineExceeded: false,
+          witnessStatus: 'not_applicable',
+          witnessReceipt: null,
+          consecutiveWitnessMissing: state.consecutiveWitnessMissing,
+          lifecycleStatus: state.status,
+          backup: null,
+          detail: err.message,
+        };
+      }
+      throw err;
     }
-  } catch (err) {
-    if (
-      err instanceof ForwardDailyBatchError &&
-      err.code === 'KIS_LOCK_TIMEOUT_RETRY_LATER'
-    ) {
+
+    const kisTotalCalls = Object.values(collected.httpCallCounts).reduce(
+      (a, b) => a + b,
+      0,
+    );
+
+    // ========================================================================
+    // D. 수집 완료 직후 실시간 시계 재측정(`S3-m2`) -> 정산·봉인 -> 증인 게시 -> SQLite & 백업
+    // ========================================================================
+    const preSealKst = readNowKst();
+    const sealDeadlineExceeded = hasSettlementSealDeadlineExpired({
+      evalDate,
+      todayKst: preSealKst.todayKst,
+      nowKstMinutes: preSealKst.nowKstMinutes,
+    });
+
+    const corporateActions = loadMergedForwardCorporateActionsReadOnly({
+      ledgerDir: paths.ledgerDir,
+      corporateActionsSqlitePath: options.corporateActionsSqlitePath,
+    });
+
+    const catchUpRes = catchUpForwardPaperThroughDate({
+      ledgerDir: paths.ledgerDir,
+      targetEvalDate: evalDate,
+      recordedAtIso: preSealKst.normalizedKstIso,
+      symbolsByCode: collected.symbolsByCode,
+      corporateActions,
+      expectedConfig: frozenConfig,
+      exchangeNotice: options.exchangeNotice,
+      forceMissedSealHoldOnPendingDeadlineExceeded:
+        options.forceHoldOnPendingDeadlineExceeded,
+      skipFinalIntentSeal: sealDeadlineExceeded,
+    });
+    const finalStep = catchUpRes.finalStep;
+
+    if (finalStep.status === 'CORP_ACTION_PENDING') {
+      const afterHoldCheck = verifyForwardPaperChain(paths.ledgerDir);
+      const partialBackup =
+        catchUpRes.caughtUpIntermediateDates.length > 0
+          ? runSnapshotAndBackup(
+              catchUpRes.caughtUpIntermediateDates[
+                catchUpRes.caughtUpIntermediateDates.length - 1
+              ]!,
+            )
+          : null;
       return {
         ok: false,
         exitCode: 1,
-        code: 'KIS_LOCK_TIMEOUT_RETRY_LATER',
+        code: 'CORP_ACTION_PENDING',
         mode: options.mode,
-        evalDate,
-        recordedAtKstIso: kst.normalizedKstIso,
+        evalDate: finalStep.evalDate,
+        recordedAtKstIso: preSealKst.normalizedKstIso,
         ledgerDir: paths.ledgerDir,
-        kisHttpCallCounts: {},
-        kisTotalHttpCalls: 0,
-        lockAcquisitionCount,
-        lastLockedInode,
-        resyncedCodes: [],
+        kisHttpCallCounts: collected.httpCallCounts,
+        kisTotalHttpCalls: kisTotalCalls,
+        lockAcquisitionCount: collected.lockAcquisitionCount,
+        lastLockedInode: collected.lastLockedInode,
+        resyncedCodes: collected.resyncedCodes,
+        sealDeadlineExceeded,
         witnessStatus: 'not_applicable',
         witnessReceipt: null,
-        consecutiveWitnessMissing: state.consecutiveWitnessMissing,
-        lifecycleStatus: state.status,
-        backup: null,
-        detail: err.message,
+        consecutiveWitnessMissing:
+          afterHoldCheck.state?.consecutiveWitnessMissing ?? 0,
+        lifecycleStatus: 'corp_action_pending',
+        backup: partialBackup,
+        detail: `미검증 기업행위 의심 종목(${finalStep.pendingCorporateActions.map((s) => s.code).join(', ')})이 감지되어 정산·봉인을 Fail-Closed 보류했습니다.`,
       };
     }
-    throw err;
-  }
 
-  kisHttpCallCounts = collected.httpCallCounts;
-  resyncedCodes = collected.resyncedCodes;
-  const kisTotalCalls = Object.values(kisHttpCallCounts).reduce((a, b) => a + b, 0);
+    let witnessStatus: ForwardBatchWitnessStatus = witnessEnabled
+      ? 'not_applicable'
+      : 'disabled';
+    let witnessReceipt: WitnessPublishReceipt | null = null;
 
-  // ==========================================================================
-  // D. 기업행위 병합 -> 순차 Catch-Up 정산·봉인 -> 외부 증인 게시 -> SQLite & 60일 백업
-  // ==========================================================================
-  const corporateActions = loadMergedForwardCorporateActionsReadOnly({
-    ledgerDir: paths.ledgerDir,
-    corporateActionsSqlitePath: options.corporateActionsSqlitePath,
-  });
+    if (witnessEnabled && finalStep.intentRecord) {
+      const preWitnessKst = readNowKst();
+      const forbiddenSecrets = [
+        creds.key,
+        creds.secret,
+        creds.account,
+        effectiveWitnessToken,
+      ];
+      const digest = buildSanitizedWitnessDigestPayload(
+        {
+          runId: state.runId,
+          execDate: finalStep.evalDate,
+          stepIndex: finalStep.intentRecord.payload.stepIndex,
+          configFreezeSha256: state.configFreezeSha256,
+          inputBarsSnapshotSha256:
+            finalStep.intentRecord.payload.inputBarsSnapshotSha256,
+          settlementRecordSha256: finalStep.settlementRecord?.recordSha256 ?? null,
+          nextIntentRecordSha256: finalStep.intentRecord.recordSha256,
+          gitCommitSha,
+        },
+        forbiddenSecrets,
+      );
 
-  const catchUpRes = catchUpForwardPaperThroughDate({
-    ledgerDir: paths.ledgerDir,
-    targetEvalDate: evalDate,
-    recordedAtIso: kst.normalizedKstIso,
-    symbolsByCode: collected.symbolsByCode,
-    corporateActions,
-    expectedConfig: frozenConfig,
-    exchangeNotice: options.exchangeNotice,
-    forceMissedSealHoldOnPendingDeadlineExceeded:
-      options.forceHoldOnPendingDeadlineExceeded,
-  });
-  const finalStep = catchUpRes.finalStep;
+      // S3-m2: 정산 완료 후 증인 게시 진입 시점에 08:30 KST 마감이 이미 경과했는지 실시간 재검증
+      if (
+        witnessChannelKind === 'external' &&
+        hasWitnessDeadlineExpired({
+          targetExecDate: finalStep.intentRecord.payload.targetExecDate,
+          todayKst: preWitnessKst.todayKst,
+          nowKstMinutes: preWitnessKst.nowKstMinutes,
+        })
+      ) {
+        recordForwardWitnessResult({
+          ledgerDir: paths.ledgerDir,
+          recordedAtIso: preWitnessKst.normalizedKstIso,
+          intentSeq: finalStep.intentRecord.seq,
+          outcome: {
+            status: 'missing',
+            failureReason: `증인 게시 진입 시점(${preWitnessKst.normalizedKstIso})이 마감(${finalStep.intentRecord.payload.targetExecDate} 08:30 KST)을 초과함`,
+          },
+        });
+        witnessStatus = 'missing_expired';
+      } else {
+        try {
+          const receipt = await witnessTransport.publish(digest);
+          const postWitnessKst = readNowKst();
+          appendForwardWitnessReceipt(paths.ledgerDir, {
+            witnessReceiptId: receipt.witnessReceiptId,
+            publishedAtIso: receipt.publishedAtIso,
+            targetUrl: receipt.targetUrl,
+            intentSeq: finalStep.intentRecord.seq,
+            intentSealSha256: finalStep.intentRecord.recordSha256,
+            signalDate: finalStep.intentRecord.payload.signalDate,
+            targetExecDate: finalStep.intentRecord.payload.targetExecDate,
+            digest,
+            witnessKind: witnessChannelKind,
+            lateReanchored: false,
+          });
+          recordForwardWitnessResult({
+            ledgerDir: paths.ledgerDir,
+            recordedAtIso: postWitnessKst.normalizedKstIso,
+            intentSeq: finalStep.intentRecord.seq,
+            outcome: {
+              status: 'anchored',
+              witnessReceiptId: receipt.witnessReceiptId,
+              witnessKind: witnessChannelKind,
+              lateReanchored: false,
+            },
+          });
+          clearPendingWitnessLocalState(paths.ledgerDir);
+          witnessStatus =
+            witnessChannelKind === 'local_only' ? 'local_only' : 'external_anchored';
+          witnessReceipt = receipt;
+        } catch (wErr) {
+          // n3: 외부 증인 장애 시 이미 봉인된 로컬 원장은 절대 롤백하지 않고 다음 보조 슬롯(19:30 / 21:00 / 07:10)으로 재시도를 예약한다.
+          const failKst = readNowKst();
+          const reason = wErr instanceof Error ? wErr.message : String(wErr);
+          writePendingWitnessLocalState(paths.ledgerDir, {
+            intentSeq: finalStep.intentRecord.seq,
+            gitCommitSha,
+            lastFailureReason: reason,
+            lastAttemptAtIso: failKst.normalizedKstIso,
+          });
+          witnessStatus = 'retry_deferred';
+        }
+      }
+    }
 
-  if (finalStep.status === 'CORP_ACTION_PENDING') {
-    const afterHoldCheck = verifyForwardPaperChain(paths.ledgerDir);
-    const partialBackup =
-      catchUpRes.caughtUpIntermediateDates.length > 0
-        ? runSnapshotAndBackup(
-            catchUpRes.caughtUpIntermediateDates[
-              catchUpRes.caughtUpIntermediateDates.length - 1
-            ]!,
-          )
-        : null;
+    const backup = runSnapshotAndBackup(finalStep.evalDate);
+    const finalVerified = verifyForwardPaperChain(paths.ledgerDir);
+
+    const outcomeCode: ForwardBatchOutcomeCode =
+      finalStep.status === 'SETTLED_AND_HALTED'
+        ? 'SETTLED_AND_HALTED'
+        : finalStep.status === 'SETTLED_AND_PAUSED' ||
+            finalVerified.state?.status === 'paused_witness_outage'
+          ? finalVerified.state?.status === 'paused_witness_outage'
+            ? 'PAUSED_WITNESS_OUTAGE'
+            : 'SETTLED_AND_PAUSED'
+          : finalStep.status === 'COMPLETED_244D'
+            ? 'COMPLETED_244D'
+            : sealDeadlineExceeded
+              ? 'SETTLED_SEAL_SKIPPED_DEADLINE'
+              : 'SETTLED_AND_SEALED';
+
+    const isSuccessOutcome =
+      outcomeCode === 'SETTLED_AND_SEALED' ||
+      outcomeCode === 'SETTLED_SEAL_SKIPPED_DEADLINE' ||
+      outcomeCode === 'COMPLETED_244D';
+
     return {
-      ok: false,
-      exitCode: 1,
-      code: 'CORP_ACTION_PENDING',
+      ok: isSuccessOutcome,
+      exitCode: isSuccessOutcome ? 0 : 1,
+      code: outcomeCode,
       mode: options.mode,
       evalDate: finalStep.evalDate,
-      recordedAtKstIso: kst.normalizedKstIso,
+      recordedAtKstIso: preSealKst.normalizedKstIso,
       ledgerDir: paths.ledgerDir,
-      kisHttpCallCounts,
+      kisHttpCallCounts: collected.httpCallCounts,
       kisTotalHttpCalls: kisTotalCalls,
-      lockAcquisitionCount,
-      lastLockedInode,
-      resyncedCodes,
-      witnessStatus: 'not_applicable',
-      witnessReceipt: null,
+      lockAcquisitionCount: collected.lockAcquisitionCount,
+      lastLockedInode: collected.lastLockedInode,
+      resyncedCodes: collected.resyncedCodes,
+      sealDeadlineExceeded,
+      witnessStatus,
+      witnessReceipt,
       consecutiveWitnessMissing:
-        afterHoldCheck.state?.consecutiveWitnessMissing ?? 0,
-      lifecycleStatus: 'corp_action_pending',
-      backup: partialBackup,
-      detail: `미검증 기업행위 의심 종목(${finalStep.pendingCorporateActions.map((s) => s.code).join(', ')})이 감지되어 정산·봉인을 Fail-Closed 보류했습니다.`,
+        finalVerified.state?.consecutiveWitnessMissing ?? 0,
+      lifecycleStatus: finalVerified.state?.status ?? 'active',
+      backup,
+      detail: sealDeadlineExceeded
+        ? `평가일(${finalStep.evalDate}) 시세 수집 완료 시점(${preSealKst.normalizedKstIso})에 봉인 마감(08:00 KST)이 경과하여 당일 정산만 확정하고 사후 주문서 봉인을 생략했습니다(익일 MISSED_SEAL_HOLD 전환).`
+        : `평가일(${finalStep.evalDate}) 정산·봉인 및 백업 완료(outcome=${outcomeCode}, resynced=${collected.resyncedCodes.length}종, witness=${witnessStatus}).`,
     };
+  } finally {
+    writerLock.release();
   }
-
-  let witnessStatus: AlphaForwardPaperDailyBatchResult['witnessStatus'] =
-    witnessEnabled ? 'not_applicable' : 'disabled';
-  let witnessReceipt: WitnessPublishReceipt | null = null;
-
-  if (witnessEnabled && finalStep.intentRecord) {
-    const forbiddenSecrets = [
-      creds.key,
-      creds.secret,
-      creds.account,
-      effectiveWitnessToken,
-    ];
-    const digest = buildSanitizedWitnessDigestPayload(
-      {
-        runId: state.runId,
-        execDate: finalStep.evalDate,
-        stepIndex: finalStep.intentRecord.payload.stepIndex,
-        configFreezeSha256: state.configFreezeSha256,
-        inputBarsSnapshotSha256:
-          finalStep.intentRecord.payload.inputBarsSnapshotSha256,
-        settlementRecordSha256: finalStep.settlementRecord?.recordSha256 ?? null,
-        nextIntentRecordSha256: finalStep.intentRecord.recordSha256,
-        gitCommitSha,
-      },
-      forbiddenSecrets,
-    );
-
-    try {
-      const receipt = await witnessTransport.publish(digest);
-      appendForwardWitnessReceipt(paths.ledgerDir, {
-        witnessReceiptId: receipt.witnessReceiptId,
-        publishedAtIso: receipt.publishedAtIso,
-        targetUrl: receipt.targetUrl,
-        intentSeq: finalStep.intentRecord.seq,
-        intentSealSha256: finalStep.intentRecord.recordSha256,
-        signalDate: finalStep.intentRecord.payload.signalDate,
-        targetExecDate: finalStep.intentRecord.payload.targetExecDate,
-        digest,
-      });
-      recordForwardWitnessResult({
-        ledgerDir: paths.ledgerDir,
-        recordedAtIso: kst.normalizedKstIso,
-        intentSeq: finalStep.intentRecord.seq,
-        outcome: { status: 'anchored', witnessReceiptId: receipt.witnessReceiptId },
-      });
-      clearPendingWitnessLocalState(paths.ledgerDir);
-      witnessStatus = 'anchored';
-      witnessReceipt = receipt;
-    } catch (wErr) {
-      // n3: 외부 증인 장애 시 이미 봉인된 로컬 원장은 절대 롤백하지 않고 다음 보조 슬롯(19:30 / 21:00 / 07:10)으로 재시도를 예약한다.
-      const reason = wErr instanceof Error ? wErr.message : String(wErr);
-      writePendingWitnessLocalState(paths.ledgerDir, {
-        intentSeq: finalStep.intentRecord.seq,
-        gitCommitSha,
-        lastFailureReason: reason,
-        lastAttemptAtIso: kst.normalizedKstIso,
-      });
-      witnessStatus = 'retry_deferred';
-    }
-  }
-
-  const backup = runSnapshotAndBackup(finalStep.evalDate);
-  const finalVerified = verifyForwardPaperChain(paths.ledgerDir);
-
-  const outcomeCode: ForwardBatchOutcomeCode =
-    finalStep.status === 'SETTLED_AND_HALTED'
-      ? 'SETTLED_AND_HALTED'
-      : finalStep.status === 'SETTLED_AND_PAUSED'
-        ? 'SETTLED_AND_PAUSED'
-        : finalStep.status === 'COMPLETED_244D'
-          ? 'COMPLETED_244D'
-          : 'SETTLED_AND_SEALED';
-
-  return {
-    ok: outcomeCode === 'SETTLED_AND_SEALED' || outcomeCode === 'COMPLETED_244D',
-    exitCode:
-      outcomeCode === 'SETTLED_AND_SEALED' || outcomeCode === 'COMPLETED_244D'
-        ? 0
-        : 1,
-    code: outcomeCode,
-    mode: options.mode,
-    evalDate: finalStep.evalDate,
-    recordedAtKstIso: kst.normalizedKstIso,
-    ledgerDir: paths.ledgerDir,
-    kisHttpCallCounts,
-    kisTotalHttpCalls: kisTotalCalls,
-    lockAcquisitionCount,
-    lastLockedInode,
-    resyncedCodes,
-    witnessStatus,
-    witnessReceipt,
-    consecutiveWitnessMissing:
-      finalVerified.state?.consecutiveWitnessMissing ?? 0,
-    lifecycleStatus: finalVerified.state?.status ?? 'active',
-    backup,
-    detail: `평가일(${finalStep.evalDate}) 정산·봉인 및 백업 완료(outcome=${outcomeCode}, resynced=${resyncedCodes.length}종, witness=${witnessStatus}).`,
-  };
 }
 
 // ============================================================================
-// CLI 인자 파서 및 직접 진입점
+// CLI 인자 파서 및 직접 진입점 (`S3-MJ1`: `--now-kst` 플래그 전면 제거!)
 // ============================================================================
 
 export interface ParsedAlphaForwardDailyCliArgs {
@@ -1845,7 +2276,6 @@ export function parseAlphaForwardPaperDailyCliArgs(
   let lockTimeoutMs: number | undefined;
   let t0Date: string | undefined;
   let evalDate: string | undefined;
-  let nowKstIso: string | undefined;
   let runId: string | undefined;
   let pensionWhitelistFile: string | undefined;
   let corporateActionsSqlitePath: string | undefined;
@@ -1901,8 +2331,6 @@ export function parseAlphaForwardPaperDailyCliArgs(
       t0Date = nextVal();
     } else if (arg === '--eval-date') {
       evalDate = nextVal();
-    } else if (arg === '--now-kst') {
-      nowKstIso = nextVal();
     } else if (arg === '--run-id') {
       runId = nextVal();
     } else if (arg === '--pension-whitelist-file') {
@@ -1943,7 +2371,6 @@ export function parseAlphaForwardPaperDailyCliArgs(
       lockTimeoutMs,
       t0Date,
       evalDate,
-      nowKstIso,
       runId,
       pensionWhitelistFile,
       corporateActionsSqlitePath,
@@ -1983,7 +2410,9 @@ if (isDirectEntry) {
         ? err.code
         : err instanceof ForwardDailyBatchError
           ? err.code
-          : 'DAILY_BATCH_ERROR';
+          : err instanceof ForwardLedgerWriterBusyError
+            ? err.code
+            : 'DAILY_BATCH_ERROR';
     const message = err instanceof Error ? err.message : String(err);
     process.stderr.write(
       `${JSON.stringify({ ok: false, errorCode: code, message })}\n`,
