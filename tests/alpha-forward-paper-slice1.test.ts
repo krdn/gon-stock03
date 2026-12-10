@@ -633,7 +633,7 @@ test('픽스처 ② [B2·B-1·m4·m5]: 건너뛰기·역순 호출은 OUT_OF_ORD
         stepIndex: 0,
         missedTargetExecDate: toIsoCalendarDate(d1),
         missedSealCount: 1,
-        reason: 'simulated crash right after MISSED_SEAL_HOLD before SETTLEMENT_SEALED',
+        reason: `targetExecDate(${toIsoCalendarDate(d1)})에 대응하는 사전 봉인 주문서(INTENT_SEALED)가 누락되어 무거래 보유 유지(MISSED_SEAL_HOLD) 처리함`,
       },
     });
     appendForwardChainRecord(boot.paths, orphanMissedRec);

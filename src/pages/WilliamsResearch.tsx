@@ -660,11 +660,14 @@ export function WilliamsResearch() {
   const { status, available } = useWorkbench();
   const serverNowRef = useRef<number>(Number.NaN);
 
-  // 상단 실험실 모드 탭 (기본값 'basic'으로 1차 기능·테스트 100% 무회귀 유지)
+  // 상단 실험실 모드 탭 (기본값 'basic'으로 1차 기능·테스트 100% 무회귀 유지 · 탭 전환 시 히스토리 push)
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get('tab');
   const labMode: WilliamsLabMode = rawTab === 'forward-paper' || rawTab === 'exante' ? rawTab : 'basic';
-  const setLabMode = (next: WilliamsLabMode) => setSearchParams(p => { const n = new URLSearchParams(p); if (next === 'basic') n.delete('tab'); else n.set('tab', next); return n; }, { replace: true });
+  const setLabMode = (next: WilliamsLabMode) => {
+    if (next === labMode) return;
+    setSearchParams(p => { const n = new URLSearchParams(p); if (next === 'basic') n.delete('tab'); else n.set('tab', next); return n; });
+  };
 
   // 대상 종목 및 기간 (명시적 상수 — 브라우저 시계 호출 0건)
   const [code, setCode] = useState(DEFAULT_SYMBOL_CODE);
@@ -939,7 +942,11 @@ export function WilliamsResearch() {
     [],
   );
 
+  const [williamsActivated, setWilliamsActivated] = useState(labMode !== 'forward-paper');
+  if (labMode !== 'forward-paper' && !williamsActivated) setWilliamsActivated(true);
+
   useEffect(() => {
+    if (!williamsActivated) return;
     const controller = new AbortController();
     void loadInventory(controller.signal);
     return () => {
@@ -948,7 +955,7 @@ export function WilliamsResearch() {
       collectAbortRef.current?.abort();
       macroAbortRef.current?.abort();
     };
-  }, [loadInventory]);
+  }, [williamsActivated, loadInventory]);
 
   // 현재 종목·평가 구간·요구 워밍업에 대한 후보 런 및 자동 최적 런 계산
   const selectionInfo = useMemo(
@@ -1506,12 +1513,12 @@ export function WilliamsResearch() {
     ],
   );
 
-  // 1단계 기본 분석 리포트 (labMode === 'basic' 또는 공유 비교용)
+  // 1단계 기본 분석 리포트 (labMode === 'basic' 또는 공유 비교용 · forward-paper 직접 진입 시 지연)
   const computed = useMemo<{
     report: WilliamsResearchReport | null;
     error: string | null;
   }>(() => {
-    if (!activeDetail) return { report: null, error: null };
+    if (labMode === 'forward-paper' || !activeDetail) return { report: null, error: null };
     try {
       return {
         report: runWilliamsResearch(activeDetail.bars, researchConfig),
@@ -1523,7 +1530,7 @@ export function WilliamsResearch() {
         error: err instanceof Error ? err.message : '리서치 파라미터 검증 오류가 발생했습니다.',
       };
     }
-  }, [activeDetail, researchConfig]);
+  }, [labMode, activeDetail, researchConfig]);
 
   // 2단계 장전 조건부 알파 리포트 (창·런 정합성 검증 완료 데이터만 사용해 무통신 즉시 재계산)
   const exAnteComputed = useMemo<{

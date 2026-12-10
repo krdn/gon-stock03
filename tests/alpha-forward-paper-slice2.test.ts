@@ -19,11 +19,15 @@
  *    - ⑤ `POST` / `PUT` / `PATCH` / `DELETE` 쓰기 요청 `405` 거부 증명
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
+  appendFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -48,19 +52,32 @@ import {
 import {
   appendForwardChainRecord,
   buildSignedChainRecord,
+  computePreSettlementOrphanIdentity,
+  FORWARD_CHAIN_FILENAME,
+  resolveSafeForwardLedgerPaths,
   verifyForwardPaperChain,
 } from '../shared/research/alpha-forward-paper-ledger.ts';
 import {
+  canonicalJsonSha256,
+  canonicalJsonStringify,
+  FORWARD_CHAIN_GENESIS_PREV_SHA256,
   ForwardPaperError,
+  freezeAlphaForwardPaperConfig,
   type CorpActionAppliedPayload,
   type ForwardChainRecord,
   type ForwardHoldClearanceAuxEvent,
   type ForwardPaperAuxEvent,
   type ForwardSymbolBarBundle,
+  type FrozenAlphaForwardPaperConfig,
 } from '../shared/research/alpha-forward-paper-types.ts';
-import type {
-  AlphaForwardPaperDashboardResponse,
-  AlphaForwardPaperInitializedView,
+import {
+  computeNextRebalanceSchedule,
+  formatCorporateActionTypeLabel,
+  formatFinalVerdictLabel,
+  formatKillSwitchReasonLabel,
+  readAlphaForwardPaperDashboardView,
+  type AlphaForwardPaperDashboardResponse,
+  type AlphaForwardPaperInitializedView,
 } from '../shared/research/alpha-forward-paper-view.ts';
 import type { ResearchDailyBar } from '../shared/research/alpha-2024-2026-types.ts';
 
@@ -931,5 +948,580 @@ test('[API ③·④] 다일 정산 + CORP_ACTION_PENDING 보류 시드 원장에
       await closeHttpServer(appServer);
       store.close();
     }
+  });
+});
+
+// ============================================================================
+// 3. Slice 2 R2 적대적 감사 9건 회귀 검증 (M-1 · M-2 · m-1 · m-2 · m-5 · n-1 · n-2)
+// ============================================================================
+
+test('[R2 회귀 M-1 · n-1] 실제 미검증 1:50 액면분할 상태에서 no_corporate_action_verified 오해제를 Fail-Closed 거부하고, 해제 당일 C1 신규 이상치 재검사 및 MISSED_SEAL_HOLD reason 고아 해시를 강제한다', () => {
+  // (1) 미검증 실제 1:50 액면분할(raw 1/50 하락 + adjusted/raw 50배 점프 및 raw 단독 하락 변형 모두) 오해제 차단
+  withTempDir((ledgerDir) => {
+    const { allDatesYmd, evalStartIdx, symbols } = createFixtureUniverse();
+    const d0 = allDatesYmd[evalStartIdx]!;
+    const d1 = allDatesYmd[evalStartIdx + 1]!;
+    const d2 = allDatesYmd[evalStartIdx + 2]!;
+    const d3 = allDatesYmd[evalStartIdx + 3]!;
+    const d4 = allDatesYmd[evalStartIdx + 4]!;
+
+    // d2부터 실제 1:50 액면분할 발생: rawBars는 d2 이후 1/50로 하락, adjustedBars는 전 구간 1/50 소급 조정
+    const sam = symbols.get('005930')!;
+    const splitRawBars = sam.rawBars.map((b) =>
+      b.date >= d2
+        ? {
+            ...b,
+            open: Math.max(100, Math.round(b.open / 50)),
+            high: Math.max(100, Math.round(b.high / 50)),
+            low: Math.max(100, Math.round(b.low / 50)),
+            close: Math.max(100, Math.round(b.close / 50)),
+          }
+        : b,
+    );
+    const splitAdjBars = sam.adjustedBars.map((b) => ({
+      ...b,
+      open: Math.max(100, Math.round(b.open / 50)),
+      high: Math.max(100, Math.round(b.high / 50)),
+      low: Math.max(100, Math.round(b.low / 50)),
+      close: Math.max(100, Math.round(b.close / 50)),
+    }));
+
+    bootstrapForwardPaperRun({
+      ledgerDir,
+      runId: 'slice2-r2-m1-block-fake-split-clearance',
+      startedDate: toIsoCalendarDate(d0),
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+      initialSymbolsByCode: sliceBundlesAtYmd(symbols, d0),
+    });
+
+    const r1 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d1),
+      recordedAtIso: `${toIsoCalendarDate(d1)}T18:15:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d1),
+    });
+    assert.equal(r1.status, 'SETTLED_AND_SEALED');
+    const preSplitEquity =
+      r1.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.equityWon;
+
+    // d2부터 분할 후 시세 반영
+    symbols.set('005930', {
+      ...sam,
+      rawBars: splitRawBars,
+      adjustedBars: splitAdjBars,
+    });
+
+    // d2 당일 즉시 오해제 시도 -> 정량 검증에 의해 Fail-Closed 거부되어야 함
+    const sameDayBogusClearance: ForwardHoldClearanceAuxEvent = {
+      eventId: 'aux-m1-sameday-bogus-clearance',
+      code: '005930',
+      eventType: 'no_corporate_action_verified',
+      announceDate: toIsoCalendarDate(d2),
+      exDate: toIsoCalendarDate(d2),
+      detectedDate: toIsoCalendarDate(d2),
+      reason: '미검증 1:50 분할 당일 강제 오해제 시도',
+      approvedBy: 'adversary-probe',
+      verified: true,
+      sourceKind: 'manual',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+    const r2SameDayBlocked = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d2),
+      recordedAtIso: `${toIsoCalendarDate(d2)}T18:15:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d2),
+      corporateActions: { auxEvents: [sameDayBogusClearance] },
+    });
+    assert.equal(
+      r2SameDayBlocked.status,
+      'CORP_ACTION_PENDING',
+      '실제 1:50 분할 당일 no_corporate_action_verified 오해제는 거부되어야 합니다.',
+    );
+
+    // d2 마감 초과 동결
+    const r2Frozen = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d2),
+      recordedAtIso: `${toIsoCalendarDate(d2)}T21:00:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d2),
+      forceMissedSealHoldOnPendingDeadlineExceeded: true,
+    });
+    assert.equal(r2Frozen.status, 'SETTLED_AND_SEALED');
+    assert.equal(r2Frozen.pendingCorporateActionHolds?.length, 1);
+
+    // d3: ① 빈 sourceUrl / 비정상 sourceDocSha256 거부 확인
+    const emptyMetaClearance: ForwardHoldClearanceAuxEvent = {
+      eventId: 'aux-m1-empty-source-meta',
+      code: '005930',
+      eventType: 'no_corporate_action_verified',
+      announceDate: toIsoCalendarDate(d3),
+      exDate: toIsoCalendarDate(d3),
+      detectedDate: toIsoCalendarDate(d2),
+      reason: '빈 출처 메타데이터 주입',
+      approvedBy: 'adversary-probe',
+      verified: true,
+      sourceKind: 'manual',
+      sourceUrl: '',
+      sourceDocSha256: '',
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+    const r3EmptyMetaBlocked = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d3),
+      recordedAtIso: `${toIsoCalendarDate(d3)}T18:15:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d3),
+      corporateActions: { auxEvents: [emptyMetaClearance] },
+    });
+    assert.equal(r3EmptyMetaBlocked.status, 'CORP_ACTION_PENDING');
+
+    // d3: ② 메타데이터 형식이 모두 유효하더라도 1:50 분할 가격·계수 괴리가 그대로이면 Fail-Closed 거부!
+    const wellFormedBogusClearance: ForwardHoldClearanceAuxEvent = {
+      ...emptyMetaClearance,
+      eventId: 'aux-m1-wellformed-bogus-split-clearance',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+    };
+    const r3BogusBlocked = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d3),
+      recordedAtIso: `${toIsoCalendarDate(d3)}T18:20:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d3),
+      corporateActions: { auxEvents: [wellFormedBogusClearance] },
+    });
+    assert.equal(
+      r3BogusBlocked.status,
+      'CORP_ACTION_PENDING',
+      '실제 1:50 분할 괴리가 남은 상태에서 no_corporate_action_verified는 반드시 거부되어야 합니다.',
+    );
+    assert.equal(
+      r3BogusBlocked.pendingCorporateActions[0]?.trigger,
+      'VERIFIED_EVENT_FACTOR_MISMATCH',
+    );
+
+    // d3: ③ 벤더 수정주가조차 아직 미반영(adj === raw)되어 adj/raw 비율이 1.0이더라도 원시 가격 1/50 낙폭으로 거부!
+    symbols.set('005930', {
+      ...sam,
+      rawBars: splitRawBars,
+      adjustedBars: splitRawBars,
+    });
+    const r3UnadjustedSplitBlocked = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d3),
+      recordedAtIso: `${toIsoCalendarDate(d3)}T18:25:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d3),
+      corporateActions: { auxEvents: [wellFormedBogusClearance] },
+    });
+    assert.equal(
+      r3UnadjustedSplitBlocked.status,
+      'CORP_ACTION_PENDING',
+      '원시 가격이 보류 기준가 대비 분할 낙폭을 유지하면 adj/raw=1이어도 해제를 거부해야 합니다.',
+    );
+
+    // 원장 슬리브 A 평가액이 허위 24% MDD로 붕괴·봉인되지 않았음을 증명
+    const verifyAfterBlocks = verifyForwardPaperChain(ledgerDir);
+    assert.equal(verifyAfterBlocks.valid, true);
+    assert.ok(
+      verifyAfterBlocks.state!.portfolios10bp.sleeve_a_b5a_top4_fixed2022.equityWon >
+        preSplitEquity * 0.95,
+      '오해제 거부로 동결 종가가 유지되어 허위 평가액 붕괴가 0건이어야 합니다.',
+    );
+
+    // (2) 표준 1:50 분할 이벤트로 d3에 보류를 정상 해제할 때 d3 당일에 또 다른 신규 C1 이상치(+60% 폭등)가 있으면 건너뛰지 않고 탐지!
+    const spikedD3SplitRawBars = splitRawBars.map((b) =>
+      b.date === d3
+        ? {
+            ...b,
+            open: Math.round(b.open * 1.6),
+            high: Math.round(b.high * 1.65),
+            close: Math.round(b.close * 1.6),
+          }
+        : b,
+    );
+    symbols.set('005930', {
+      ...sam,
+      rawBars: spikedD3SplitRawBars,
+      adjustedBars: splitAdjBars,
+    });
+    const realSplitEv: CorporateActionEventRecord = {
+      eventId: 'ca-m1-real-split-d2',
+      code: '005930',
+      eventType: 'split',
+      announceDate: toIsoCalendarDate(d1),
+      exDate: toIsoCalendarDate(d2),
+      ratioNum: 1,
+      ratioDen: 50,
+      sourceKind: 'dart',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+    const r3ReleaseDaySpikeCaught = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d3),
+      recordedAtIso: `${toIsoCalendarDate(d3)}T18:30:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d3),
+      corporateActions: { verifiedEvents: [realSplitEv] },
+    });
+    assert.equal(
+      r3ReleaseDaySpikeCaught.status,
+      'CORP_ACTION_PENDING',
+      '보류 해제 당일(d3) 봉에 신규 C1 가격제한폭 이탈이 있으면 c1InspectCodes 재검사로 반드시 탐지해야 합니다.',
+    );
+    void d4;
+  });
+
+  // (3) [n-1] MISSED_SEAL_HOLD 고아 해시가 reason 필드 변조까지 정확히 구분하는지 검증
+  const idA = computePreSettlementOrphanIdentity({
+    recordType: 'MISSED_SEAL_HOLD',
+    payload: {
+      stepIndex: 1,
+      missedTargetExecDate: '2026-08-03',
+      missedSealCount: 1,
+      reason: '일반 주문서 미봉인 누락',
+    },
+  });
+  const idB = computePreSettlementOrphanIdentity({
+    recordType: 'MISSED_SEAL_HOLD',
+    payload: {
+      stepIndex: 1,
+      missedTargetExecDate: '2026-08-03',
+      missedSealCount: 1,
+      reason: '미검증 기업행위 마감 초과 강제 동결',
+    },
+  });
+  assert.ok(idA && idB);
+  assert.equal(idA!.orphanKey, idB!.orphanKey);
+  assert.notEqual(
+    idA!.normalizedPayloadSha256,
+    idB!.normalizedPayloadSha256,
+    'MISSED_SEAL_HOLD의 reason이 달라지면 고아 정규화 해시도 달라져야 합니다.',
+  );
+});
+
+test('[R2 회귀 m-1] KRX 액면분할 거래정지(d2 volume=0 HALTED) 정산 후 거래 재개일(d3)에 공식 exDate=d2 분할 이벤트를 등록하면 데드락 없이 좌수×50·원가 보존으로 정상 정산된다', () => {
+  withTempDir((ledgerDir) => {
+    const { allDatesYmd, evalStartIdx, symbols } = createFixtureUniverse();
+    const d0 = allDatesYmd[evalStartIdx]!;
+    const d1 = allDatesYmd[evalStartIdx + 1]!;
+    const d2 = allDatesYmd[evalStartIdx + 2]!;
+    const d3 = allDatesYmd[evalStartIdx + 3]!;
+
+    bootstrapForwardPaperRun({
+      ledgerDir,
+      runId: 'slice2-r2-m1-halted-exdate-split',
+      startedDate: toIsoCalendarDate(d0),
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+      initialSymbolsByCode: sliceBundlesAtYmd(symbols, d0),
+    });
+
+    const r1 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d1),
+      recordedAtIso: `${toIsoCalendarDate(d1)}T18:15:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d1),
+    });
+    assert.equal(r1.status, 'SETTLED_AND_SEALED');
+    const posD1 =
+      r1.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['005930']!;
+    assert.ok(posD1 && posD1.qty > 0);
+
+    // d2: 구주권 제출 매매거래정지(volume = 0) 상태에서 무거래 HALTED 정산 확정
+    const sam = symbols.get('005930')!;
+    const haltedD2RawBars = sam.rawBars.map((b) =>
+      b.date === d2 ? { ...b, volume: 0, tradingValue: 0 } : b,
+    );
+    symbols.set('005930', {
+      ...sam,
+      rawBars: haltedD2RawBars,
+    });
+
+    const r2Halted = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d2),
+      recordedAtIso: `${toIsoCalendarDate(d2)}T18:15:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d2),
+    });
+    assert.equal(r2Halted.status, 'SETTLED_AND_SEALED');
+    assert.equal(
+      r2Halted.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions[
+        '005930'
+      ]?.isHaltedToday,
+      true,
+    );
+
+    // d2 직후 뷰 조회 시 거래정지 상태 라벨에 영문 'HALTED'가 노출되지 않고 순수 한국어 '거래정지'로 매핑되는지 확인
+    const d2View = readAlphaForwardPaperDashboardView(ledgerDir);
+    assert.equal(d2View.initialized, true);
+    if (d2View.initialized) {
+      const samRow = d2View.tiers.bps10.sleeveA.holdings.find((h) => h.code === '005930');
+      assert.equal(samRow?.status, 'HALTED');
+      assert.equal(samRow?.statusLabel, '거래정지');
+    }
+
+    // d3: 신주 변경상장 거래 재개(1/50 분할 시세 + 소급 수정주가) 및 공식 exDate = d2 1:50 분할 이벤트 큐레이션
+    const resumedD3RawBars = haltedD2RawBars.map((b) =>
+      b.date >= d3
+        ? {
+            ...b,
+            open: Math.max(100, Math.round(b.open / 50)),
+            high: Math.max(100, Math.round(b.high / 50)),
+            low: Math.max(100, Math.round(b.low / 50)),
+            close: Math.max(100, Math.round(b.close / 50)),
+          }
+        : b,
+    );
+    const resumedD3AdjBars = sam.adjustedBars.map((b) => ({
+      ...b,
+      open: Math.max(100, Math.round(b.open / 50)),
+      high: Math.max(100, Math.round(b.high / 50)),
+      low: Math.max(100, Math.round(b.low / 50)),
+      close: Math.max(100, Math.round(b.close / 50)),
+    }));
+    symbols.set('005930', {
+      ...sam,
+      rawBars: resumedD3RawBars,
+      adjustedBars: resumedD3AdjBars,
+    });
+
+    const officialHaltedSplit: CorporateActionEventRecord = {
+      eventId: 'ca-halted-split-005930-ex-d2',
+      code: '005930',
+      eventType: 'split',
+      announceDate: toIsoCalendarDate(d1),
+      exDate: toIsoCalendarDate(d2),
+      ratioNum: 1,
+      ratioDen: 50,
+      sourceKind: 'dart',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+
+    const r3Resumed = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d3),
+      recordedAtIso: `${toIsoCalendarDate(d3)}T18:15:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d3),
+      corporateActions: { verifiedEvents: [officialHaltedSplit] },
+    });
+    assert.equal(
+      r3Resumed.status,
+      'SETTLED_AND_SEALED',
+      '연속 거래정지 무체결 구간의 exDate=d2 공식 분할 이벤트는 재개일(d3)에 데드락 없이 적용되어야 합니다.',
+    );
+
+    const posD3 =
+      r3Resumed.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions[
+        '005930'
+      ]!;
+    assert.equal(posD3.qty, posD1.qty * 50, '보유 좌수가 정확히 50배로 승계되어야 합니다.');
+    assert.equal(
+      posD3.totalCostBasisWon,
+      posD1.totalCostBasisWon,
+      '총 취득원가가 100% 보존되어야 합니다.',
+    );
+
+    const d3View = readAlphaForwardPaperDashboardView(ledgerDir);
+    assert.equal(d3View.initialized, true);
+    if (d3View.initialized) {
+      const caTimeline = d3View.recentTimeline.find(
+        (item) => item.recordType === 'CORP_ACTION_APPLIED',
+      );
+      assert.ok(
+        caTimeline?.summary.includes('액면분할 (1:50)'),
+        `타임라인 요약이 한국어 라벨('액면분할 (1:50)')로 매핑되어야 합니다: ${caTimeline?.summary}`,
+      );
+    }
+  });
+});
+
+test('[R2 회귀 M-2 · m-2 · m-5] 상위 심볼릭 링크 차단, TRUNCATED_TAIL_DETECTED·크기 상한·FIFO 비블로킹 방어, 비정수 리밸런싱 주기 O(1) 계산 및 STE-KO 라벨 규격을 검증한다', async () => {
+  await withTempDirAsync(async (sandbox) => {
+    const workspaceDbPath = join(sandbox, 'isolated-workspace.sqlite');
+    const researchDbPath = join(sandbox, 'isolated-research.sqlite');
+
+    // (1) [m-2] 상위 부모 디렉터리 심볼릭 링크 우회 차단 (resolveSafeForwardLedgerPaths + HTTP 400)
+    const realTargetRoot = join(sandbox, 'real-target');
+    mkdirSync(join(realTargetRoot, 'nested-ledger'), { recursive: true });
+    const symlinkParent = join(sandbox, 'symlink-parent');
+    symlinkSync(realTargetRoot, symlinkParent);
+    const viaAncestorSymlinkDir = join(symlinkParent, 'nested-ledger');
+
+    assert.throws(
+      () => resolveSafeForwardLedgerPaths(viaAncestorSymlinkDir, { ensureDir: false }),
+      (err: unknown) => err instanceof ForwardPaperError && err.code === 'UNSAFE_LEDGER_PATH',
+      '상위 부모 디렉터리가 심볼릭 링크인 경로는 UNSAFE_LEDGER_PATH로 즉시 거부해야 합니다.',
+    );
+
+    const symlinkMount = createResearchMount(
+      {
+        getRiskHalted: () => false,
+        getWorkspaceDbPath: () => workspaceDbPath,
+      },
+      {
+        researchDbPath,
+        forwardPaperDir: viaAncestorSymlinkDir,
+      },
+    );
+    const symlinkServer = createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      void symlinkMount.handle(req, res, pathname);
+    });
+    const symlinkPort = await listenEphemeralLoopback(symlinkServer);
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${symlinkPort}/api/research/alpha-forward-paper`,
+      );
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { code?: string };
+      assert.equal(body.code, 'UNSAFE_LEDGER_PATH');
+    } finally {
+      await closeHttpServer(symlinkServer);
+      await symlinkMount.close();
+    }
+
+    // (2) [M-2] TRUNCATED_TAIL_DETECTED 시 corrupt_unreadable 및 runId: null 반환 + 크기 상한 초과 차단
+    const truncDir = join(sandbox, 'truncated-ledger');
+    const { allDatesYmd, evalStartIdx, symbols } = createFixtureUniverse();
+    const d0 = allDatesYmd[evalStartIdx]!;
+    const d1 = allDatesYmd[evalStartIdx + 1]!;
+    const boot = bootstrapForwardPaperRun({
+      ledgerDir: truncDir,
+      runId: 'slice2-r2-truncated-tail',
+      startedDate: toIsoCalendarDate(d0),
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+      initialSymbolsByCode: sliceBundlesAtYmd(symbols, d0),
+    });
+    stepForwardPaperDay({
+      ledgerDir: truncDir,
+      evalDate: toIsoCalendarDate(d1),
+      recordedAtIso: `${toIsoCalendarDate(d1)}T18:15:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d1),
+    });
+
+    // 크기 상한 초과(maxChainReadBytes: 256) 읽기 전용 에러 보고 검증
+    const oversizedReport = verifyForwardPaperChain(truncDir, {
+      quarantineTruncatedTail: false,
+      maxChainReadBytes: 256,
+    });
+    assert.equal(oversizedReport.valid, false);
+    assert.equal(oversizedReport.errorCode, 'LEDGER_FILE_OVERSIZED_OR_INVALID');
+
+    // 개행 없는 절단 꼬리 주입
+    appendFileSync(boot.paths.chainPath, '{"seq":99,"incomplete":true', 'utf8');
+    const truncView = readAlphaForwardPaperDashboardView(truncDir);
+    assert.equal(truncView.initialized, true);
+    if (truncView.initialized) {
+      assert.equal(truncView.integrity.chainValid, false);
+      assert.equal(truncView.integrity.errorCode, 'TRUNCATED_TAIL_DETECTED');
+      assert.equal(truncView.progress.lifecycleStatus, 'corrupt_unreadable');
+      assert.equal(truncView.progress.runId, null);
+    }
+
+    // (3) [M-2] 명명된 파이프(FIFO)가 원장 파일 자리에 놓여도 O_NONBLOCK + 일반 파일 선검증으로 블로킹 없이 즉시 경보 반환
+    const fifoDir = join(sandbox, 'fifo-ledger');
+    mkdirSync(fifoDir, { recursive: true });
+    const fifoChainPath = join(fifoDir, FORWARD_CHAIN_FILENAME);
+    const mkfifoRes = spawnSync('mkfifo', [fifoChainPath]);
+    if (mkfifoRes.status === 0) {
+      const fifoMount = createResearchMount(
+        {
+          getRiskHalted: () => false,
+          getWorkspaceDbPath: () => workspaceDbPath,
+        },
+        {
+          researchDbPath,
+          forwardPaperDir: fifoDir,
+        },
+      );
+      const fifoServer = createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+        void fifoMount.handle(req, res, pathname);
+      });
+      const fifoPort = await listenEphemeralLoopback(fifoServer);
+      try {
+        const t0 = performance.now();
+        const res = await fetch(
+          `http://127.0.0.1:${fifoPort}/api/research/alpha-forward-paper`,
+          { signal: AbortSignal.timeout(2_000) },
+        );
+        const elapsedMs = performance.now() - t0;
+        assert.equal(res.status, 200);
+        assert.ok(elapsedMs < 1_000, `FIFO 경로에서 블로킹 없이 응답해야 합니다(${elapsedMs}ms).`);
+        const fifoBody = (await res.json()) as AlphaForwardPaperInitializedView;
+        assert.equal(fifoBody.initialized, true);
+        assert.equal(fifoBody.integrity.chainValid, false);
+        assert.equal(fifoBody.integrity.errorCode, 'LEDGER_FILE_OVERSIZED_OR_INVALID');
+      } finally {
+        await closeHttpServer(fifoServer);
+        await fifoMount.close();
+      }
+    }
+
+    // (4) [M-2] 비정수(1.5)·거대 정수(1e15) rebalanceEveryTradingDays O(1) 리밸런싱 계산 무블로킹 증명
+    assert.deepEqual(computeNextRebalanceSchedule(3, 1.5, 0.7), {
+      nextRebalanceStepIndex: 4,
+      tradingDaysUntilNextRebalance: 1,
+    });
+    const hugeSchedule = computeNextRebalanceSchedule(10, 1e15, -3);
+    assert.ok(Number.isInteger(hugeSchedule.nextRebalanceStepIndex));
+    assert.ok(hugeSchedule.tradingDaysUntilNextRebalance >= 1);
+
+    // 자체 해시 일관성을 갖춘 비정수 rebalanceEveryTradingDays: 1.5 RUN_BOOTSTRAPPED 디스크 원장 GET 검증
+    const nonIntDir = join(sandbox, 'non-int-reb-ledger');
+    const cleanBoot = bootstrapForwardPaperRun({
+      ledgerDir: nonIntDir,
+      runId: 'slice2-r2-non-integer-rebalance',
+      startedDate: toIsoCalendarDate(d0),
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+    });
+    const mutatedFrozenCfg: FrozenAlphaForwardPaperConfig = {
+      ...freezeAlphaForwardPaperConfig().config,
+      rebalanceEveryTradingDays: 1.5,
+    };
+    const mutatedCfgSha = canonicalJsonSha256(mutatedFrozenCfg);
+    const selfConsistentNonIntBoot = buildSignedChainRecord({
+      seq: 1,
+      runId: 'slice2-r2-non-integer-rebalance',
+      recordType: 'RUN_BOOTSTRAPPED',
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+      configFreezeSha256: mutatedCfgSha,
+      prevRecordSha256: FORWARD_CHAIN_GENESIS_PREV_SHA256,
+      payload: {
+        ...cleanBoot.bootstrapRecord.payload,
+        frozenConfig: mutatedFrozenCfg,
+      },
+    });
+    writeFileSync(
+      cleanBoot.paths.chainPath,
+      `${canonicalJsonStringify(selfConsistentNonIntBoot)}\n`,
+      'utf8',
+    );
+    const tStart = performance.now();
+    const nonIntView = readAlphaForwardPaperDashboardView(nonIntDir);
+    const nonIntElapsed = performance.now() - tStart;
+    assert.ok(nonIntElapsed < 200, `O(1) 계산으로 즉시 반환되어야 합니다(${nonIntElapsed}ms).`);
+    assert.equal(nonIntView.initialized, true);
+    if (nonIntView.initialized) {
+      assert.equal(nonIntView.integrity.chainValid, true);
+      assert.equal(Number.isInteger(nonIntView.progress.nextRebalanceStepIndex), true);
+    }
+
+    // (5) [m-5] 한국어 Enum 매핑 및 STE-KO startupProcedure 12어절 상한 검증
+    for (const stepText of nonIntView.frozenRules.startupProcedure) {
+      const wordCount = stepText.trim().split(/\s+/).length;
+      assert.ok(
+        wordCount <= 12,
+        `STE-KO UI 안내문 어절 상한(12어절) 초과(${wordCount}어절): "${stepText}"`,
+      );
+    }
+    assert.equal(formatCorporateActionTypeLabel('split'), '액면분할');
+    assert.equal(formatKillSwitchReasonLabel('MDD_BREACH'), '최대 낙폭 한도 초과');
+    assert.equal(
+      formatFinalVerdictLabel('ELIGIBLE_FOR_SATELLITE_REVIEW'),
+      '소액 위성 심의 상정 적격',
+    );
   });
 });

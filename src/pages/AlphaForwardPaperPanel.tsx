@@ -349,7 +349,7 @@ function SleeveHoldingsSection({
     <section className="afp-panel" aria-labelledby={headingId}>
       <div className="afp-panel-head">
         <div>
-          <h3 id={headingId}>{headingText}</h3>
+          <h2 id={headingId}>{headingText}</h2>
           <p className="afp-panel-sub">{sleeve.accountLabel}</p>
         </div>
         <span className={`afp-pill ${toneClass(sleeve.totalReturnPct)}`}>
@@ -491,29 +491,69 @@ export function AlphaForwardPaperPanel({ isActive = true }: { readonly isActive?
     data.integrity.chainValid &&
     data.integrity.corruptTailFiles.length === 0;
 
+  const isCorruptUnreadable =
+    data?.initialized === true &&
+    (!data.integrity.chainValid || data.progress.lifecycleStatus === 'corrupt_unreadable') &&
+    data.progress.runId === null;
+
+  const topStatusPill: { readonly className: string; readonly label: string } | null = (() => {
+    if (!data) return null;
+    if (!data.initialized) {
+      return { className: 'afp-pill', label: '원장 미개시' };
+    }
+    if (!chainHealthy) {
+      return { className: 'afp-pill afp-pill-danger', label: '해시 체인 경보' };
+    }
+    if (
+      data.alerts.killSwitch.triggered ||
+      data.progress.lifecycleStatus === 'halted_kill_switch'
+    ) {
+      return { className: 'afp-pill afp-pill-danger', label: '킬스위치 정지' };
+    }
+    if (data.progress.lifecycleStatus === 'paused_ops_inspection') {
+      return { className: 'afp-pill afp-pill-warn', label: '운영 점검 보류' };
+    }
+    if (data.progress.lifecycleStatus === 'paused_witness_outage') {
+      return { className: 'afp-pill afp-pill-warn', label: '증인 누락 보류' };
+    }
+    if (data.integrity.orphanWarnings.length > 0) {
+      return { className: 'afp-pill afp-pill-warn', label: '미완결 레코드 주의' };
+    }
+    if (data.progress.lifecycleStatus === 'completed_244d') {
+      return {
+        className: 'afp-pill afp-pill-ok',
+        label: `244일 검증 완주 (#${data.integrity.recordCount})`,
+      };
+    }
+    return {
+      className: 'afp-pill afp-pill-ok',
+      label: `해시 체인 정상 (#${data.integrity.recordCount})`,
+    };
+  })();
+
+  const hasActiveAlerts =
+    data?.initialized === true &&
+    (!data.integrity.chainValid ||
+      data.integrity.corruptTailFiles.length > 0 ||
+      data.alerts.killSwitch.triggered ||
+      data.progress.lifecycleStatus === 'paused_ops_inspection' ||
+      data.progress.lifecycleStatus === 'paused_witness_outage' ||
+      data.progress.lifecycleStatus === 'completed_244d' ||
+      data.integrity.orphanWarnings.length > 0 ||
+      data.alerts.interim122dTriggered ||
+      data.alerts.overheatedThemeP90Warning ||
+      data.alerts.pendingCorporateActionHolds.length > 0 ||
+      data.alerts.quarantinedUniverseSuspects.length > 0);
+
   return (
     <div className="afp-root" aria-busy={loading}>
-      {/* 최상단 고정 안전 배너 (해제 불가 · 실거래 계좌 혼동 원천 차단) */}
-      <header className="afp-safety-header" aria-label="모의 전진 검증 안전 경계 안내">
+      {/* 최상단 고정 안전 배너 (<main> 하위 유효 region 랜드마크 · 실거래 계좌 혼동 원천 차단) */}
+      <section className="afp-safety-header" aria-label="모의 전진 검증 안전 경계 안내">
         <div className="afp-safety-main">
           <div className="afp-safety-badge-row">
             <span className="afp-safety-badge">모의 전진 검증 · 실거래 미연결</span>
-            {data && (
-              <span
-                className={
-                  !data.initialized
-                    ? 'afp-pill'
-                    : chainHealthy
-                      ? 'afp-pill afp-pill-ok'
-                      : 'afp-pill afp-pill-danger'
-                }
-              >
-                {!data.initialized
-                  ? '원장 미개시'
-                  : chainHealthy
-                    ? `해시 체인 정상 (#${data.integrity.recordCount})`
-                    : '해시 체인 경보'}
-              </span>
+            {topStatusPill && (
+              <span className={topStatusPill.className}>{topStatusPill.label}</span>
             )}
             {data && (
               <span className="afp-pill afp-code-mono">
@@ -536,21 +576,21 @@ export function AlphaForwardPaperPanel({ isActive = true }: { readonly isActive?
             원장 다시 읽기
           </button>
         </div>
-      </header>
+      </section>
 
       {errorMsg && (
-        <div className="afp-alert afp-alert-danger" role="alert" aria-live="polite">
-          <h3>원장 조회 오류</h3>
+        <div className="afp-alert afp-alert-danger" role="alert">
+          <h2>원장 조회 오류</h2>
           <p>{errorMsg}</p>
         </div>
       )}
 
       {data && !data.initialized && (
         <>
-          <div className="afp-empty-banner" role="status" aria-live="polite">
+          <div className="afp-empty-banner" role="status">
             <h2>사전 등록 전진 검증 대기</h2>
             <p>
-              봉인된 전진 검증 원장이 아직 없습니다. 장후 배치가 실행되면 정산 기록을 표시합니다.
+              봉인된 원장이 아직 없습니다. 장후 배치 실행 뒤 정산을 표시합니다.
             </p>
           </div>
           <FrozenRulesSection rules={data.frozenRules} />
@@ -559,36 +599,71 @@ export function AlphaForwardPaperPanel({ isActive = true }: { readonly isActive?
 
       {data && data.initialized && (
         <>
-          {/* 활성 경보 영역: 해시 변조 · 킬스위치 · 미검증 기업행위 보류(CORP_ACTION_PENDING) */}
-          {(!data.integrity.chainValid ||
-            data.integrity.corruptTailFiles.length > 0 ||
-            data.alerts.killSwitch.triggered ||
-            data.alerts.pendingCorporateActionHolds.length > 0 ||
-            data.alerts.quarantinedUniverseSuspects.length > 0) && (
+          {/* 활성 경보 영역: 해시 변조 · 킬스위치 · 운영/증인 보류 · 고아 레코드 · 기업행위 보류 */}
+          {hasActiveAlerts && (
             <div className="afp-alerts-stack">
               {(!data.integrity.chainValid || data.integrity.corruptTailFiles.length > 0) && (
-                <div className="afp-alert afp-alert-danger" role="alert" aria-live="polite">
-                  <h3>해시 체인 무결성 경보</h3>
+                <div className="afp-alert afp-alert-danger" role="alert">
+                  <h2>해시 체인 무결성 경보</h2>
                   <p>
                     {data.integrity.tamperError ??
-                      `절단 꼬리 검역 파일(${data.integrity.corruptTailFiles.join(', ')})이 존재하여 수동 감사가 필요합니다.`}
+                      `절단 꼬리 검역 파일(${data.integrity.corruptTailFiles.join(', ')})을 수동 점검하십시오.`}
                   </p>
                 </div>
               )}
 
               {data.alerts.killSwitch.triggered && (
-                <div className="afp-alert afp-alert-danger" role="alert" aria-live="polite">
-                  <h3>자동 중단 킬스위치 발동</h3>
+                <div className="afp-alert afp-alert-danger" role="alert">
+                  <h2>자동 중단 킬스위치 발동</h2>
                   <p>
-                    {data.alerts.killSwitch.reason ?? 'HALTED'} ·{' '}
-                    {data.alerts.killSwitch.detail ?? '사전 등록 임계치 초과로 원장이 정지되었습니다.'}
+                    {data.alerts.killSwitch.reasonLabel ?? '한도 초과 정지'} ·{' '}
+                    {data.alerts.killSwitch.detail ??
+                      '사전 등록 임계치 초과로 원장을 정지했습니다.'}
                   </p>
                 </div>
               )}
 
+              {data.progress.lifecycleStatus === 'paused_ops_inspection' && (
+                <div className="afp-alert afp-alert-warn" role="alert">
+                  <h2>운영 점검 보류 경보</h2>
+                  <p>
+                    {data.progress.haltReason ??
+                      '봉인 누락 한도를 초과해 수동 운영 점검 전까지 정산을 보류합니다.'}
+                  </p>
+                </div>
+              )}
+
+              {data.progress.lifecycleStatus === 'paused_witness_outage' && (
+                <div className="afp-alert afp-alert-warn" role="alert">
+                  <h2>외부 증인 연속 누락 보류</h2>
+                  <p>
+                    {data.progress.haltReason ??
+                      '외부 증인 영수증이 연속 누락되어 채널 복구 전까지 정산을 보류합니다.'}
+                  </p>
+                </div>
+              )}
+
+              {data.integrity.orphanWarnings.length > 0 && (
+                <div className="afp-alert afp-alert-warn" role="alert">
+                  <h2>미완결 사전 레코드 감지</h2>
+                  <ul>
+                    {data.integrity.orphanWarnings.map((warning, idx) => (
+                      <li key={idx}>{warning}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {data.alerts.interim122dTriggered && (
+                <div className="afp-alert afp-alert-warn" role="alert">
+                  <h2>122거래일 중간 심사 경보</h2>
+                  <p>6개월 중간 심사 임계치를 이탈하여 조기 모형 점검이 필요합니다.</p>
+                </div>
+              )}
+
               {data.alerts.pendingCorporateActionHolds.length > 0 && (
-                <div className="afp-alert afp-alert-warn" role="alert" aria-live="polite">
-                  <h3>미검증 기업행위 보류 경보</h3>
+                <div className="afp-alert afp-alert-warn" role="alert">
+                  <h2>미검증 기업행위 보류 경보</h2>
                   <ul>
                     {data.alerts.pendingCorporateActionHolds.map((hold) => (
                       <li key={hold.code}>
@@ -603,9 +678,23 @@ export function AlphaForwardPaperPanel({ isActive = true }: { readonly isActive?
                 </div>
               )}
 
+              {data.progress.lifecycleStatus === 'completed_244d' && (
+                <div className="afp-alert afp-alert-info" role="status">
+                  <h2>244거래일 전진 검증 완주</h2>
+                  <p>최종 판정 결과: {data.alerts.verdictLabel}</p>
+                </div>
+              )}
+
+              {data.alerts.overheatedThemeP90Warning && (
+                <div className="afp-alert afp-alert-info" role="status">
+                  <h2>예측 밴드 상단 과열 주의</h2>
+                  <p>초과수익률이 상단(+33.80%p)을 넘어 특정 테마 편중 점검이 필요합니다.</p>
+                </div>
+              )}
+
               {data.alerts.quarantinedUniverseSuspects.length > 0 && (
-                <div className="afp-alert afp-alert-info" role="status" aria-live="polite">
-                  <h3>비보유 후보 이상치 격리</h3>
+                <div className="afp-alert afp-alert-info" role="status">
+                  <h2>비보유 후보 이상치 격리</h2>
                   <p>
                     당일 신규 매수 후보에서 자동 격리된 비보유 이상치 종목:{' '}
                     {data.alerts.quarantinedUniverseSuspects
@@ -617,7 +706,21 @@ export function AlphaForwardPaperPanel({ isActive = true }: { readonly isActive?
             </div>
           )}
 
-          {/* 10bp 판정 기준 / 5bp 참고 기준 전환 탭 */}
+          {isCorruptUnreadable ? (
+            <section className="afp-panel" aria-labelledby="afp-sec-recovery">
+              <div className="afp-panel-head">
+                <div>
+                  <h2 id="afp-sec-recovery">정본 체인 복구 안내</h2>
+                  <p className="afp-panel-sub">
+                    정본 체인 무결성이 깨져 자산 요약을 숨겼습니다. 복구 명령으로 원장을 먼저
+                    점검하십시오.
+                  </p>
+                </div>
+              </div>
+            </section>
+          ) : (
+            <>
+              {/* 10bp 판정 기준 / 5bp 참고 기준 전환 탭 */}
           <div className="afp-tier-bar">
             <div className="afp-tier-tablist" role="tablist" aria-label="슬리피지 기준 선택">
               <button
@@ -868,6 +971,8 @@ export function AlphaForwardPaperPanel({ isActive = true }: { readonly isActive?
               </table>
             </div>
           </section>
+            </>
+          )}
         </>
       )}
     </div>

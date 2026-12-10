@@ -109,7 +109,7 @@ export interface AlphaForwardPaperFrozenRulesSummary {
 export type AlphaForwardPaperHoldingStatus = 'NORMAL' | 'HALTED' | 'CORP_ACTION_HOLD';
 export type AlphaForwardPaperHoldingStatusLabel =
   | '정상'
-  | '거래정지 HALTED'
+  | '거래정지'
   | '기업행위 보류';
 
 export interface AlphaForwardPaperHoldingRow {
@@ -290,6 +290,7 @@ export interface AlphaForwardPaperInitializedView {
   readonly progress: {
     readonly runId: string | null;
     readonly lifecycleStatus: ForwardRunLifecycleStatus | 'corrupt_unreadable';
+    readonly lifecycleStatusLabel: string;
     readonly haltReason: string | null;
     readonly startedDate: string | null;
     readonly lastSettledDate: string | null;
@@ -319,9 +320,11 @@ export interface AlphaForwardPaperInitializedView {
     readonly killSwitch: {
       readonly triggered: boolean;
       readonly reason: ForwardKillSwitchReason | null;
+      readonly reasonLabel: string | null;
       readonly detail: string | null;
     };
     readonly verdict: ForwardFinalVerdictCode;
+    readonly verdictLabel: string;
     readonly interim122dTriggered: boolean;
     readonly overheatedThemeP90Warning: boolean;
   };
@@ -388,31 +391,145 @@ function buildFrozenRulesSummary(
     },
     killSwitchThresholds: cfg.killSwitchThresholds,
     startupProcedure: Object.freeze([
-      '장 마감 이후(18:15 KST 이후) 확정 원시 일봉과 수정 일봉 스냅샷을 읽기 전용으로 적재합니다.',
-      '부트스트랩 기준일(T_0)에 동결 설정 해시(configFreezeSha256)를 봉인하고 슬리브 A·B 각 5,000만 원을 분리 배정합니다.',
-      '매 거래일 장후 전일 봉인 주문서를 원시 시가로 정산하고 익일 목표 비중 주문서를 SHA-256 해시 체인에 추가 봉인합니다.',
-      '주문 API는 단 1건도 호출하지 않으며, 122거래일 중간 심사와 244거래일 최종 판정까지 규칙 변경 없이 추적합니다.',
+      '장 마감 뒤 원시 일봉과 수정 일봉 스냅샷을 읽습니다.',
+      '기준일에 동결 해시를 봉인하고 두 슬리브에 5,000만 원씩 배정합니다.',
+      '매일 장후 전일 주문서를 정산하고 익일 목표 비중을 봉인합니다.',
+      '주문 API 호출 없이 244거래일 최종 판정까지 추적합니다.',
     ]),
   };
 }
 
-function computeNextRebalanceSchedule(
+/**
+ * M-2: 비정수·음수·거대 정수 입력에도 무한 루프가 절대 발생하지 않는 O(1) 리밸런싱 예정 스텝 계산기.
+ */
+export function computeNextRebalanceSchedule(
   latestStepIndex: number,
   rebalanceEveryTradingDays: number,
   phaseOffset: number,
 ): { readonly nextRebalanceStepIndex: number; readonly tradingDaysUntilNextRebalance: number } {
-  const reb = Math.max(1, rebalanceEveryTradingDays);
-  const phase = ((phaseOffset % reb) + reb) % reb;
-  const startCandidate = latestStepIndex < 0 ? 0 : latestStepIndex + 1;
-  let candidate = startCandidate;
-  while (candidate % reb !== phase) {
-    candidate += 1;
-  }
-  const remaining = latestStepIndex < 0 ? candidate : candidate - latestStepIndex;
+  const rawReb = Number(rebalanceEveryTradingDays);
+  const reb = Math.max(
+    1,
+    Math.min(244, Number.isFinite(rawReb) && Math.trunc(rawReb) > 0 ? Math.trunc(rawReb) : 5),
+  );
+  const rawPhase = Number(phaseOffset);
+  const safePhaseInt = Number.isFinite(rawPhase) ? Math.trunc(rawPhase) : 0;
+  const phase = ((safePhaseInt % reb) + reb) % reb;
+  const safeLatest = Number.isFinite(latestStepIndex) ? Math.trunc(latestStepIndex) : -1;
+  const startCandidate = safeLatest < 0 ? 0 : safeLatest + 1;
+  const startMod = ((startCandidate % reb) + reb) % reb;
+  const delta = (((phase - startMod) % reb) + reb) % reb;
+  const candidate = startCandidate + delta;
+  const remaining = safeLatest < 0 ? candidate : candidate - safeLatest;
   return {
     nextRebalanceStepIndex: candidate,
     tradingDaysUntilNextRebalance: remaining,
   };
+}
+
+export function formatCorporateActionTypeLabel(eventType: string): string {
+  switch (eventType) {
+    case 'split':
+      return '액면분할';
+    case 'reverse_split':
+      return '액면병합';
+    case 'bonus_issue':
+      return '무상증자';
+    case 'stock_dividend':
+      return '주식배당';
+    case 'capital_reduction':
+      return '감자';
+    case 'cash_dividend':
+      return '현금배당';
+    case 'etf_distribution':
+      return '상장지수펀드 분배금';
+    case 'merger_terms':
+      return '흡수합병';
+    case 'delisting:cleanup_start':
+      return '정리매매 개시';
+    case 'delisting:cleanup_final':
+      return '정리매매 최종 정산';
+    case 'delisting:immediate_zero':
+      return '즉시 상장폐지';
+    case 'delisting':
+      return '상장폐지';
+    case 'no_corporate_action_verified':
+      return '기업행위 없음 확인';
+    case 'data_anomaly_cleared':
+      return '시세 오탐 해제';
+    default:
+      return '기업행위 조정';
+  }
+}
+
+export function formatKillSwitchReasonLabel(
+  reason: ForwardKillSwitchReason | null,
+): string | null {
+  switch (reason) {
+    case 'MDD_BREACH':
+      return '최대 낙폭 한도 초과';
+    case 'LIQUIDITY_EXIT_STALL':
+      return '유동성 청산 지연 한도 초과';
+    case 'ENGINE_INVARIANT_BUG_OR_TAMPER':
+      return '원장 불변식 또는 무결성 위반';
+    case 'HASH_TAMPER_DETECTED':
+      return '정본 해시 변조 감지';
+    case null:
+      return null;
+  }
+}
+
+export function formatFinalVerdictLabel(verdict: ForwardFinalVerdictCode): string {
+  switch (verdict) {
+    case 'IN_PROGRESS':
+      return '전진 검증 진행 중';
+    case 'EARLY_REVIEW_REQUIRED_122D':
+      return '122거래일 중간 점검 필요';
+    case 'MODEL_FALSIFIED':
+      return '모형 기각 판정';
+    case 'MODEL_CONSISTENT_HOLD':
+      return '모형 부합 · 보류 연장';
+    case 'ELIGIBLE_FOR_SATELLITE_REVIEW':
+      return '소액 위성 심의 상정 적격';
+  }
+}
+
+export function formatLifecycleStatusLabel(
+  status: ForwardRunLifecycleStatus | 'corrupt_unreadable',
+): string {
+  switch (status) {
+    case 'active':
+      return '정상 검증 진행 중';
+    case 'paused_ops_inspection':
+      return '운영 점검 보류';
+    case 'paused_witness_outage':
+      return '외부 증인 연속 누락 보류';
+    case 'halted_kill_switch':
+      return '자동 중단 킬스위치 정지';
+    case 'completed_244d':
+      return '244거래일 검증 완주';
+    case 'corrupt_unreadable':
+      return '정본 체인 손상 · 복구 필요';
+  }
+}
+
+function formatHaltReasonKorean(rawReason: string | null): string | null {
+  if (!rawReason) return null;
+  const replacements: ReadonlyArray<readonly [string, string]> = [
+    ['MISSED_SEAL_LIMIT_EXCEEDED:', '봉인 누락 상한 초과 ·'],
+    ['MAX_MISSED_SEAL_EXCEEDED:', '봉인 누락 상한 초과 ·'],
+    ['CONSECUTIVE_WITNESS_OUTAGE:', '외부 증인 연속 누락 ·'],
+    ['MDD_BREACH:', '최대 낙폭 한도 초과 ·'],
+    ['LIQUIDITY_EXIT_STALL:', '유동성 청산 지연 한도 초과 ·'],
+    ['ENGINE_INVARIANT_BUG_OR_TAMPER:', '원장 무결성 위반 ·'],
+    ['HASH_TAMPER_DETECTED:', '정본 해시 변조 감지 ·'],
+  ];
+  for (const [prefix, koPrefix] of replacements) {
+    if (rawReason.startsWith(prefix)) {
+      return `${koPrefix} ${rawReason.slice(prefix.length).trim()}`;
+    }
+  }
+  return rawReason;
 }
 
 function classifyPredictionBandPosition(
@@ -504,7 +621,7 @@ function buildSleeveView(params: {
         statusLabel = '기업행위 보류';
       } else if (pos.isHaltedToday) {
         status = 'HALTED';
-        statusLabel = '거래정지 HALTED';
+        statusLabel = '거래정지';
       }
 
       holdings.push({
@@ -846,9 +963,10 @@ function summarizeTimelineRecord(rec: ForwardChainRecord): AlphaForwardPaperTime
     case 'CORP_ACTION_APPLIED': {
       const p = rec.payload as ForwardChainPayloadByType['CORP_ACTION_APPLIED'];
       const symName = resolveForwardPaperSymbolName(p.code);
+      const actionLabel = formatCorporateActionTypeLabel(p.eventType);
       const detail = p.clearanceAudit
-        ? `오탐 보류 감사 해제 (승인 ${p.clearanceAudit.approvedBy})`
-        : `${p.eventType} (${p.ratioNum}:${p.ratioDen})`;
+        ? `${actionLabel} (승인 ${p.clearanceAudit.approvedBy})`
+        : `${actionLabel} (${p.ratioNum}:${p.ratioDen})`;
       return {
         seq: rec.seq,
         recordType: rec.recordType,
@@ -933,6 +1051,7 @@ function summarizeTimelineRecord(rec: ForwardChainRecord): AlphaForwardPaperTime
     }
     case 'HALTED_KILL_SWITCH': {
       const p = rec.payload as ForwardChainPayloadByType['HALTED_KILL_SWITCH'];
+      const reasonKo = formatKillSwitchReasonLabel(p.reason) ?? '한도 초과 정지';
       return {
         seq: rec.seq,
         recordType: rec.recordType,
@@ -940,13 +1059,14 @@ function summarizeTimelineRecord(rec: ForwardChainRecord): AlphaForwardPaperTime
         asOfDate: p.asOfDate,
         recordedAtIso: rec.recordedAtIso,
         stepIndex: null,
-        summary: `${p.reason} · ${p.detail}`,
+        summary: `${reasonKo} · ${p.detail}`,
         recordSha12: sha12,
         inputSnapshotSha12: null,
       };
     }
     case 'COMPLETED_244D': {
       const p = rec.payload as ForwardChainPayloadByType['COMPLETED_244D'];
+      const verdictKo = formatFinalVerdictLabel(p.gateSummary.verdict);
       return {
         seq: rec.seq,
         recordType: rec.recordType,
@@ -954,7 +1074,7 @@ function summarizeTimelineRecord(rec: ForwardChainRecord): AlphaForwardPaperTime
         asOfDate: p.completedDate,
         recordedAtIso: rec.recordedAtIso,
         stepIndex: p.gateSummary.latestStepIndex,
-        summary: `최종 판정 ${p.gateSummary.verdict} · 10bp 초과수익 ${formatSignedPct(p.gateSummary.excessReturn10bpVsBm3PctPt)}p`,
+        summary: `최종 판정 ${verdictKo} · 10bp 초과수익 ${formatSignedPct(p.gateSummary.excessReturn10bpVsBm3PctPt)}p`,
         recordSha12: sha12,
         inputSnapshotSha12: null,
       };
@@ -983,7 +1103,12 @@ export function projectForwardPaperVerificationToView(
   }
 
   let effectiveState: ReconstructedForwardChainState | null = report.state;
-  if (!effectiveState && report.records.length > 0 && report.records[0]?.recordType === 'RUN_BOOTSTRAPPED') {
+  if (
+    report.valid &&
+    !effectiveState &&
+    report.records.length > 0 &&
+    report.records[0]?.recordType === 'RUN_BOOTSTRAPPED'
+  ) {
     try {
       effectiveState = reconstructForwardChainState(report.records);
     } catch {
@@ -1084,8 +1209,14 @@ export function projectForwardPaperVerificationToView(
     Boolean(haltedRecord);
   const killSwitchReason: ForwardKillSwitchReason | null =
     haltedRecord?.payload.reason ?? gate?.killSwitchReason ?? null;
-  const killSwitchDetail: string | null =
+  const killSwitchReasonLabel = formatKillSwitchReasonLabel(killSwitchReason);
+  const rawKillSwitchDetail: string | null =
     haltedRecord?.payload.detail ?? gate?.killSwitchDetail ?? effectiveState?.haltReason ?? null;
+  const killSwitchDetail = formatHaltReasonKorean(rawKillSwitchDetail);
+  const lifecycleStatus: ForwardRunLifecycleStatus | 'corrupt_unreadable' = report.valid
+    ? (effectiveState?.status ?? 'active')
+    : 'corrupt_unreadable';
+  const verdict: ForwardFinalVerdictCode = gate?.verdict ?? 'IN_PROGRESS';
 
   const recentTimeline = report.records
     .slice(Math.max(0, report.records.length - 20))
@@ -1109,10 +1240,11 @@ export function projectForwardPaperVerificationToView(
     },
     progress: {
       runId: effectiveState?.runId ?? null,
-      lifecycleStatus: report.valid
-        ? (effectiveState?.status ?? 'active')
-        : 'corrupt_unreadable',
-      haltReason: effectiveState?.haltReason ?? (!report.valid ? report.detail : null),
+      lifecycleStatus,
+      lifecycleStatusLabel: formatLifecycleStatusLabel(lifecycleStatus),
+      haltReason: formatHaltReasonKorean(
+        effectiveState?.haltReason ?? (!report.valid ? report.detail : null),
+      ),
       startedDate: effectiveState?.startedDate ?? null,
       lastSettledDate: effectiveState?.lastSettledExecDate ?? null,
       latestSignalDate: latestIntent?.payload.signalDate ?? null,
@@ -1142,9 +1274,11 @@ export function projectForwardPaperVerificationToView(
       killSwitch: {
         triggered: killSwitchTriggered,
         reason: killSwitchReason,
+        reasonLabel: killSwitchReasonLabel,
         detail: killSwitchDetail,
       },
-      verdict: gate?.verdict ?? 'IN_PROGRESS',
+      verdict,
+      verdictLabel: formatFinalVerdictLabel(verdict),
       interim122dTriggered: gate?.interim122dTriggered ?? false,
       overheatedThemeP90Warning: gate?.overheatedThemeP90Warning ?? false,
     },
