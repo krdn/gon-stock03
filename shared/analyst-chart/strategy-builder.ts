@@ -1076,7 +1076,7 @@ export function buildStrategyAnalystChart(
         shortLabel: '① 매수 타점',
         headline: clampText(firstBuy.reason, 160),
         detail: clampText(
-          `${firstBuy.time} 종가/돌파가 ${formatWon(firstBuy.price)}에서 진입 조건이 충족되었습니다. (${summary.buyWhen})`,
+          `${firstBuy.time} ${formatWon(firstBuy.price)} 기준 "${firstBuy.reason}" 조건이 충족되어 진입 타점이 포착되었습니다.`,
           600,
         ),
         tone: 'buy',
@@ -1086,7 +1086,7 @@ export function buildStrategyAnalystChart(
         step: nextStep,
         title: clampText(`매수 진입 · ${formatWon(firstBuy.price)}`, 120),
         summary: clampText(
-          `${firstBuy.reason}. ${summary.buyWhen}` +
+          `${firstBuy.time} ${formatWon(firstBuy.price)}에서 ${firstBuy.reason} 조건이 확인되었습니다. 차트 상단 지표선과 매수 화살표에서 진입 구간을 확인할 수 있습니다.` +
             (ensembleLatestBreakdown ? ` [서브신호 기여: ${ensembleLatestBreakdown}]` : ''),
           600,
         ),
@@ -1118,7 +1118,10 @@ export function buildStrategyAnalystChart(
       briefingSteps.push({
         step: nextStep,
         title: clampText(`매도 청산 · ${formatWon(firstSellAfterBuy.price)}`, 120),
-        summary: clampText(`${firstSellAfterBuy.reason}. (${summary.sellWhen})`, 600),
+        summary: clampText(
+          `${firstSellAfterBuy.time} ${formatWon(firstSellAfterBuy.price)}에서 ${firstSellAfterBuy.reason} 조건으로 청산이 확정되었습니다 (구간 변동 ${formatPct(pctDiff)}).`,
+          600,
+        ),
         metricBadge: formatPct(pctDiff),
         tone: 'sell',
         targetTime: firstSellAfterBuy.time,

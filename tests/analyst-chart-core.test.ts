@@ -468,6 +468,26 @@ test('20종 전수 전략(운영 단일 11종 × 3프리셋 + P1 3종 + 앙상�
       assert.ok(model.briefingSteps.length >= 2);
       const summary = getStrategyAnalystSummary(rule);
       assert.ok(summary.buyWhen.length > 0 && summary.sellWhen.length > 0);
+      // 차트 말풍선·브리핑 문구가 RuleConfigSection 규칙 요약 원문을 그대로 중복 출력하지 않아야 함
+      const renderedText = [
+        ...model.callouts.flatMap(c => [c.shortLabel, c.headline, c.detail]),
+        ...model.briefingSteps.flatMap(s => [s.title, s.summary]),
+      ].join('\n');
+      assert.equal(
+        renderedText.includes(summary.buyWhen),
+        false,
+        `${kind}/${presetKey} 브리핑/말풍선에 buyWhen 원문이 중복 포함되면 안 됨`,
+      );
+      assert.equal(
+        renderedText.includes(summary.sellWhen),
+        false,
+        `${kind}/${presetKey} 브리핑/말풍선에 sellWhen 원문이 중복 포함되면 안 됨`,
+      );
+      assert.equal(
+        renderedText.includes(summary.cautionRegime),
+        false,
+        `${kind}/${presetKey} 브리핑/말풍선에 cautionRegime 원문이 중복 포함되면 안 됨`,
+      );
     }
   }
 

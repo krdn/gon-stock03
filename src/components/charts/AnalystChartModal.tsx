@@ -57,7 +57,7 @@ export function AnalystChartModal({
       const first = focusables[0]!;
       const last = focusables[focusables.length - 1]!;
       const active = document.activeElement as HTMLElement | null;
-      if (!active || !dialog.contains(active)) {
+      if (!active || !dialog.contains(active) || active === dialog) {
         event.preventDefault();
         (event.shiftKey ? last : first).focus();
         return;

@@ -63,6 +63,9 @@ export default function StrategyAnalystVisualizerBody({
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const reloadNonceRef = useRef(0);
+  reloadNonceRef.current = reloadNonce;
+  const lastHandledReloadNonceRef = useRef(0);
 
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -182,7 +185,13 @@ export default function StrategyAnalystVisualizerBody({
 
   // 실제 KRX 종목 일봉 온디맨드 조회 (캐시에 없는 종목만 1회 조회, KIS 호출 0건)
   useEffect(() => {
-    if (mode !== 'local_preview' || symbols.length === 0) return;
+    if (mode !== 'local_preview' || symbols.length === 0) {
+      abortRef.current?.abort();
+      seqRef.current += 1;
+      lastHandledReloadNonceRef.current = reloadNonce;
+      setPreviewLoading(false);
+      return;
+    }
 
     const targetCodes = portfolioMode
       ? [
@@ -195,14 +204,24 @@ export default function StrategyAnalystVisualizerBody({
         ? [selectedSingleCode]
         : [];
 
-    if (targetCodes.length === 0) return;
+    if (targetCodes.length === 0) {
+      abortRef.current?.abort();
+      seqRef.current += 1;
+      lastHandledReloadNonceRef.current = reloadNonce;
+      setPreviewLoading(false);
+      return;
+    }
 
-    const forceReload = reloadNonce > 0;
+    const forceReload = reloadNonce > lastHandledReloadNonceRef.current;
     const missing = forceReload
       ? targetCodes
       : targetCodes.filter(c => !cacheRef.current[c]);
 
     if (missing.length === 0) {
+      abortRef.current?.abort();
+      seqRef.current += 1;
+      lastHandledReloadNonceRef.current = reloadNonce;
+      setPreviewLoading(false);
       setPreviewError(null);
       return;
     }
@@ -250,6 +269,7 @@ export default function StrategyAnalystVisualizerBody({
         );
       } finally {
         if (!controller.signal.aborted && seq === seqRef.current) {
+          lastHandledReloadNonceRef.current = reloadNonce;
           setPreviewLoading(false);
         }
       }
@@ -390,7 +410,21 @@ export default function StrategyAnalystVisualizerBody({
     };
   }, [mode, effectiveSingleResponse]);
 
+  const chartReadingSummary = useMemo(() => {
+    const model = builtModelResult.model;
+    if (!model) {
+      return '차트 시뮬레이션 입력이 준비되면 신호 수와 핵심 판독 요약이 표시됩니다.';
+    }
+    if (model.kind === 'single_symbol') {
+      const buyCount = model.markers.filter(m => m.side === 'buy').length;
+      const sellCount = model.markers.filter(m => m.side === 'sell').length;
+      return `${model.positionDiagnosis.headline} (총 매수 ${buyCount}회 · 매도 ${sellCount}회)`;
+    }
+    return `공통 거래일 ${model.dates.length}봉 · 리밸런싱 비중 전환 ${model.weightSteps.length}회 시뮬레이션 완료`;
+  }, [builtModelResult.model]);
+
   const toggleBasketCode = (code: string) => {
+    lastHandledReloadNonceRef.current = reloadNonceRef.current;
     setSelectedBasketCodes(prev => {
       if (prev.includes(code)) {
         if (prev.length <= 2) return prev;
@@ -421,7 +455,10 @@ export default function StrategyAnalystVisualizerBody({
             aria-pressed={mode === 'textbook_synthetic'}
             className={`ac-tab-btn${mode === 'textbook_synthetic' ? ' is-active' : ''}`}
             data-testid="visualizer-mode-textbook"
-            onClick={() => setMode('textbook_synthetic')}
+            onClick={() => {
+              lastHandledReloadNonceRef.current = reloadNonceRef.current;
+              setMode('textbook_synthetic');
+            }}
           >
             <BookOpen size={14} aria-hidden="true" />
             원리 도해 (교과서 패턴)
@@ -431,7 +468,10 @@ export default function StrategyAnalystVisualizerBody({
             aria-pressed={mode === 'local_preview'}
             className={`ac-tab-btn${mode === 'local_preview' ? ' is-active' : ''}`}
             data-testid="visualizer-mode-preview"
-            onClick={() => setMode('local_preview')}
+            onClick={() => {
+              lastHandledReloadNonceRef.current = reloadNonceRef.current;
+              setMode('local_preview');
+            }}
           >
             <Database size={14} aria-hidden="true" />
             실제 KRX 종목 미리보기
@@ -478,7 +518,10 @@ export default function StrategyAnalystVisualizerBody({
                 <select
                   aria-label="미리보기 KRX 종목"
                   value={selectedSingleCode}
-                  onChange={e => setSelectedSingleCode(e.target.value)}
+                  onChange={e => {
+                    lastHandledReloadNonceRef.current = reloadNonceRef.current;
+                    setSelectedSingleCode(e.target.value);
+                  }}
                   data-testid="visualizer-preview-symbol-select"
                 >
                   {symbols.map(s => (
@@ -501,7 +544,10 @@ export default function StrategyAnalystVisualizerBody({
                   <select
                     aria-label="미리보기 안전자산"
                     value={selectedSafeCode}
-                    onChange={e => setSelectedSafeCode(e.target.value)}
+                    onChange={e => {
+                      lastHandledReloadNonceRef.current = reloadNonceRef.current;
+                      setSelectedSafeCode(e.target.value);
+                    }}
                     data-testid="visualizer-preview-safe-select"
                   >
                     <option value="">현금 보유 (미선택)</option>
@@ -591,19 +637,19 @@ export default function StrategyAnalystVisualizerBody({
         />
       ) : null}
 
-      {/* 5. 애널리스트 한눈 해설 3요점 (매수·매도·주의) */}
+      {/* 5. 애널리스트 차트 판독 요약 (파라미터·방어·시뮬레이션 결과, 상단 규칙 안내 원문 중복 방지) */}
       <dl className="ac-visualizer-summary" data-testid="visualizer-analyst-summary">
         <div>
-          <dt>매수 조건</dt>
-          <dd>{summary.buyWhen}</dd>
+          <dt>적용 파라미터</dt>
+          <dd>{summary.paramImpact}</dd>
         </div>
         <div>
-          <dt>매도 조건</dt>
-          <dd>{summary.sellWhen}</dd>
+          <dt>방어·사이징</dt>
+          <dd>{summary.guardrailSummary}</dd>
         </div>
         <div>
-          <dt>주의 장세</dt>
-          <dd>{summary.cautionRegime}</dd>
+          <dt>시뮬레이션 판독</dt>
+          <dd>{chartReadingSummary}</dd>
         </div>
       </dl>
     </section>
