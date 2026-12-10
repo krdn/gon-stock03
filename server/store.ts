@@ -188,6 +188,16 @@ export type BrokerExecutionReconcileResult =
     };
 const SETTLED_PAPER_STATUSES = new Set<PaperOrder['status']>(['filled', 'cancelled', 'rejected']);
 
+const SAVE_SYNC_ATTEMPT_BUSY_CAP_MS = 200;
+const SAVE_SYNC_MAX_BUSY_ELAPSED_MS = 1_200;
+const SAVE_SYNC_RETRY_DELAYS_MS = [15, 35, 70] as const;
+const DAILY_CLOSE_ALLOWED_TOP_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(paperAutopilotDailyCloseSchema.shape),
+);
+const DAILY_CLOSE_ALLOWED_CARRIED_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(paperAutopilotDailyCloseSchema.shape.carriedPositions.element.shape),
+);
+
 /**
  * SQLite 잠금 경합(`SQLITE_BUSY` / `SQLITE_LOCKED` / `database is locked`) 예외 여부를 판별한다.
  */
@@ -718,6 +728,12 @@ export class Store {
       summary: JSON.parse(String(r.summary_json)),
     };
   }
+  /**
+   * `market_sync_runs` 진행·확정 상태 및 연동된 `autopilot_daily_close` 마감 동기화 메타데이터를 원자적으로 저장한다.
+   * - 최외곽 호출(`!this.db.isTransaction`)에서 쓰기 잠금 경합(`SQLITE_BUSY`)이 발생하면 시도당 `PRAGMA busy_timeout`을
+   *   짧은 상한(`200ms`, 호출자가 더 낮게 설정한 경우 그 값 유지)으로 캡핑하고 단조 시계 총 경과 상한(`1,200ms`) 안에서만
+   *   짧은 지터 백오프(`15ms → 35ms → 70ms`)로 재시도한 뒤 `finally`에서 기존 `busy_timeout`(`5,000ms`)을 복원한다(`#417 n9`, `PR #418 m1`).
+   */
   saveSync(r: SyncRun) {
     const apply = () => {
       this.db.prepare(`INSERT INTO market_sync_runs
@@ -740,10 +756,71 @@ export class Store {
         }
       }
     };
-    if (r.status !== 'running') {
+    if (this.db.isTransaction) {
       this.runInImmediateTx(apply);
-    } else {
-      apply();
+      return;
+    }
+    let prevTimeoutMs = 5_000;
+    let mutatedBusyTimeout = false;
+    try {
+      const row = this.db.prepare('PRAGMA busy_timeout').get() as { timeout?: unknown } | undefined;
+      if (typeof row?.timeout === 'number' && Number.isFinite(row.timeout)) {
+        prevTimeoutMs = Math.max(0, Math.trunc(row.timeout));
+      }
+    } catch {
+      prevTimeoutMs = 5_000;
+    }
+    const baseAttemptCapMs = Math.min(prevTimeoutMs, SAVE_SYNC_ATTEMPT_BUSY_CAP_MS);
+    const startedMs = performance.now();
+    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const elapsedBeforeMs = Math.max(0, performance.now() - startedMs);
+        const remainingBeforeMs = SAVE_SYNC_MAX_BUSY_ELAPSED_MS - elapsedBeforeMs;
+        const attemptCapMs =
+          attempt === 0
+            ? baseAttemptCapMs
+            : Math.min(baseAttemptCapMs, Math.max(1, Math.floor(remainingBeforeMs)));
+        if (prevTimeoutMs > attemptCapMs) {
+          try {
+            this.db.exec(`PRAGMA busy_timeout = ${attemptCapMs}`);
+            mutatedBusyTimeout = true;
+          } catch {
+            // PRAGMA 적용 실패 시 기존 설정으로 계속 진행한다.
+          }
+        }
+        try {
+          this.runInImmediateTx(apply);
+          return;
+        } catch (err) {
+          const elapsedAfterMs = Math.max(0, performance.now() - startedMs);
+          const remainingAfterMs = SAVE_SYNC_MAX_BUSY_ELAPSED_MS - elapsedAfterMs;
+          if (
+            this.closed ||
+            !isSqliteBusyError(err) ||
+            attempt >= SAVE_SYNC_RETRY_DELAYS_MS.length ||
+            remainingAfterMs <= 0
+          ) {
+            throw err;
+          }
+          const jitterMs = Math.floor(Math.random() * 6);
+          const waitMs = Math.min(
+            Math.ceil(remainingAfterMs),
+            SAVE_SYNC_RETRY_DELAYS_MS[attempt]! + jitterMs,
+          );
+          if (waitMs > 0) {
+            Atomics.wait(waitBuf, 0, 0, waitMs);
+          }
+        }
+      }
+    } finally {
+      if (mutatedBusyTimeout && !this.closed) {
+        try {
+          this.db.exec(`PRAGMA busy_timeout = ${prevTimeoutMs}`);
+        } catch {
+          // 연결이 이미 닫힌 경우 복원 오류는 무시한다.
+        }
+      }
     }
   }
   syncRunById(runId: string): SyncRun | null {
@@ -759,11 +836,55 @@ export class Store {
     return row ? this.mapSyncRunRow(row) : null;
   }
   /**
-   * `syncRunId`가 없는 레거시 `autopilot_daily_close`(`syncStatus === 'running'`) 대조용:
+   * `syncRunId`가 없는 레거시 `autopilot_daily_close`(`syncStatus === 'running'`) 대조용(`#417 n8`):
    * - `KIS_UNCONFIGURED`·`BEFORE_CLOSE_BUFFER` 등 처음부터 `running`에 진입하지 않은 `skipped` 실행은 제외한다.
-   * - `trigger = 'post_close'` 장후 동기화 실행을 최우선 매칭하고, 없을 때만 마감 시각(`closeCompletedAt`)에 실제 진행 중이던 중복 결합 실행을 매칭한다.
+   * - `closeCompletedAt`이 유효할 때는 ① 마감 시각 구간에 실행·기동된 `trigger = 'post_close'` 실행 →
+   *   ② 마감 시각에 실제 진행 중이던 중복 결합(`manual`) 실행 → ③ 동일 `targetDate`의 최근접 `trigger = 'post_close'` 실행
+   *   순으로 결정론적 우선순위 정렬하여, 후행 무관 실행에 의한 오매칭을 차단하고 `post_close` 우선권을 보장한다.
    */
   findLegacyPostCloseSyncRun(targetDate: string, closeCompletedAt?: string | null): SyncRun | null {
+    const parsedCloseMs =
+      typeof closeCompletedAt === 'string' && closeCompletedAt.length > 0
+        ? Date.parse(closeCompletedAt)
+        : Number.NaN;
+    if (Number.isFinite(parsedCloseMs)) {
+      const closeIso = new Date(parsedCloseMs).toISOString();
+      const closeLaunchCeilingIso = new Date(parsedCloseMs + 5_000).toISOString();
+      const row = this.db
+        .prepare(
+          `SELECT * FROM market_sync_runs
+           WHERE target_date = ? AND status != 'skipped'
+             AND (
+               trigger = 'post_close'
+               OR (started_at <= ? AND (finished_at IS NULL OR finished_at >= ?))
+             )
+           ORDER BY
+             CASE
+               WHEN trigger = 'post_close'
+                 AND started_at <= ?
+                 AND (finished_at IS NULL OR finished_at >= ?) THEN 0
+               WHEN started_at <= ?
+                 AND (finished_at IS NULL OR finished_at >= ?) THEN 1
+               ELSE 2
+             END ASC,
+             CASE WHEN trigger = 'post_close' THEN 0 ELSE 1 END ASC,
+             ABS(COALESCE(julianday(started_at) - julianday(?), 0)) ASC,
+             started_at DESC,
+             rowid DESC
+           LIMIT 1`,
+        )
+        .get(
+          targetDate,
+          closeIso,
+          closeIso,
+          closeLaunchCeilingIso,
+          closeIso,
+          closeIso,
+          closeIso,
+          closeIso,
+        ) as Record<string, unknown> | undefined;
+      return row ? this.mapSyncRunRow(row) : null;
+    }
     const postCloseRow = this.db
       .prepare(
         `SELECT * FROM market_sync_runs
@@ -771,23 +892,7 @@ export class Store {
          ORDER BY started_at DESC, rowid DESC LIMIT 1`,
       )
       .get(targetDate) as Record<string, unknown> | undefined;
-    if (postCloseRow) {
-      return this.mapSyncRunRow(postCloseRow);
-    }
-    if (typeof closeCompletedAt === 'string' && closeCompletedAt.length > 0) {
-      const overlappingRow = this.db
-        .prepare(
-          `SELECT * FROM market_sync_runs
-           WHERE target_date = ? AND status != 'skipped'
-             AND started_at <= ? AND (finished_at IS NULL OR finished_at >= ?)
-           ORDER BY started_at DESC, rowid DESC LIMIT 1`,
-        )
-        .get(targetDate, closeCompletedAt, closeCompletedAt) as Record<string, unknown> | undefined;
-      if (overlappingRow) {
-        return this.mapSyncRunRow(overlappingRow);
-      }
-    }
-    return null;
+    return postCloseRow ? this.mapSyncRunRow(postCloseRow) : null;
   }
   syncRuns(limit:number, finishedOnly=false): SyncRun[] {
     return (
@@ -1934,8 +2039,8 @@ export class Store {
       }
     }
     this.pendingTxWorkspaceWrite = false;
-    this.inManagedImmediateTx = true;
     this.db.exec('BEGIN IMMEDIATE');
+    this.inManagedImmediateTx = true;
     try {
       const out = fn();
       this.db.exec('COMMIT');
@@ -5456,11 +5561,52 @@ export class Store {
       .all(account, capped)
       .map((row) => paperAutopilotEventSchema.parse(JSON.parse(String(row.body))));
   }
+  /**
+   * SQLite `autopilot_daily_close.body` JSON을 역직렬화하고 `paperAutopilotDailyCloseSchema`(`z.strictObject`)로 검증한다.
+   *
+   * [롤백 시 `strictObject` 호환 메모 (`#417 n3` · `PR #418 m3, n2`)]
+   * - 쓰기·외부 계약 경계(`saveAutopilotDailyClose*`, `updateAutopilotDailyCloseSync`, `paperAutopilotSnapshotSchema`)는
+   *   `z.strictObject`를 그대로 유지하여 미선언 키 유입을 Fail-Closed로 거부한다.
+   * - 저장소 읽기 경계에서는 `shared/paper-autopilot.ts`의 `paperAutopilotDailyCloseSchema.shape` 및
+   *   `carriedPositions.element.shape`에서 직접 파생한 선언 키 집합만 투영한 뒤 엄격 타입 검증을 수행하여,
+   *   스키마 드리프트 없이 코드 롤백(`prod:ctl rollback`) 후 `unrecognized_keys` 기동·조회 실패를 방지한다.
+   * - 투영 읽기를 거친 레코드가 이후 동기화 상태 갱신(`updateAutopilotDailyCloseSync`, `saveSync` 대조, 기동 복구)으로
+   *   재저장(`UPDATE autopilot_daily_close`)될 때는 현행 선언 필드만 직렬화되어 저장되고 차기 버전의 미선언 선택 필드는 함께 정리된다.
+   * - 단, PR #411(`37ad38db`) 이전 구 바이너리는 읽기 투영 없이 구 `z.strictObject`를 직접 호출하므로,
+   *   `syncRunId`·`syncCompletedAt`·`syncReasonCode`가 영속화된 뒤 `#411` 이전 릴리스로 되돌릴 때는 사전 백업 스냅샷 복원(`prod:ctl restore`)을 병행한다.
+   */
+  private parseStoredAutopilotDailyClose(rawBody: string): PaperAutopilotDailyClose {
+    const parsed: unknown = JSON.parse(rawBody);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return paperAutopilotDailyCloseSchema.parse(parsed);
+    }
+    const direct = paperAutopilotDailyCloseSchema.safeParse(parsed);
+    if (direct.success) {
+      return direct.data;
+    }
+    const projected: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!DAILY_CLOSE_ALLOWED_TOP_KEYS.has(key)) continue;
+      if (key === 'carriedPositions' && Array.isArray(value)) {
+        projected[key] = value.map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+          const cleanItem: Record<string, unknown> = {};
+          for (const [itemKey, itemVal] of Object.entries(item as Record<string, unknown>)) {
+            if (DAILY_CLOSE_ALLOWED_CARRIED_KEYS.has(itemKey)) cleanItem[itemKey] = itemVal;
+          }
+          return cleanItem;
+        });
+      } else {
+        projected[key] = value;
+      }
+    }
+    return paperAutopilotDailyCloseSchema.parse(projected);
+  }
   autopilotDailyClose(account: string, day: string): PaperAutopilotDailyClose | null {
     const row = this.db
       .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day=?')
       .get(account, day);
-    return row ? paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body))) : null;
+    return row ? this.parseStoredAutopilotDailyClose(String(row.body)) : null;
   }
   latestPriorAutopilotDailyClose(account: string, currentDay: string): PaperAutopilotDailyClose | null {
     const prevTradingDay = previousKrxTradingDay(currentDay);
@@ -5469,7 +5615,7 @@ export class Store {
       .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day=?')
       .get(account, prevTradingDay);
     if (!row) return null;
-    const parsed = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+    const parsed = this.parseStoredAutopilotDailyClose(String(row.body));
     return parsed.completeness === 'complete' ? parsed : null;
   }
   saveAutopilotDailyClose(account: string, day: string, close: PaperAutopilotDailyClose, createdAt: string): boolean {
@@ -5574,31 +5720,39 @@ export class Store {
       const rowSp = `sp_reconcile_close_row_${randomUUID().replaceAll('-', '')}`;
       this.db.exec(`SAVEPOINT ${rowSp}`);
       try {
-        const existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+        const existing = this.parseStoredAutopilotDailyClose(String(row.body));
         const exactRunMatch = existing.syncRunId === r.runId;
-        const legacyEligibleRun =
-          r.status !== 'skipped' &&
-          (r.trigger === 'post_close' ||
-            (r.startedAt <= existing.completedAt &&
-              (r.finishedAt === null || r.finishedAt >= existing.completedAt)));
-        const sameDayLegacyRunningMatch =
+        if (exactRunMatch && existing.syncStatus !== 'running' && existing.syncCompletedAt) {
+          this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
+          continue;
+        }
+        let resolvedRun: SyncRun | null = null;
+        if (exactRunMatch) {
+          resolvedRun = r;
+        } else if (
           !existing.syncRunId &&
           existing.day === targetIsoDay &&
-          existing.syncStatus === 'running' &&
-          legacyEligibleRun;
-        if ((!exactRunMatch && !sameDayLegacyRunningMatch) || (existing.syncStatus !== 'running' && existing.syncCompletedAt)) {
+          existing.syncStatus === 'running'
+        ) {
+          // [PR #418 m2] 레거시 행(syncRunId == null)은 findLegacyPostCloseSyncRun과 동일한 0 > 1 > 2 버킷 우선순위로 확정 대상을 선택한다.
+          const preferred = this.findLegacyPostCloseSyncRun(r.targetDate, existing.completedAt);
+          if (preferred && preferred.status !== 'running') {
+            resolvedRun = preferred;
+          }
+        }
+        if (!resolvedRun) {
           this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
           continue;
         }
         const safeCompletedAt =
-          typeof r.finishedAt === 'string' && !Number.isNaN(Date.parse(r.finishedAt))
-            ? new Date(Date.parse(r.finishedAt)).toISOString()
+          typeof resolvedRun.finishedAt === 'string' && !Number.isNaN(Date.parse(resolvedRun.finishedAt))
+            ? new Date(Date.parse(resolvedRun.finishedAt)).toISOString()
             : fallbackIso;
-        const safeRunId = (existing.syncRunId ?? r.runId).slice(0, 80) || null;
-        const safeReason = r.reasonCode ? r.reasonCode.slice(0, 80) : null;
+        const safeRunId = (existing.syncRunId ?? resolvedRun.runId).slice(0, 80) || null;
+        const safeReason = resolvedRun.reasonCode ? resolvedRun.reasonCode.slice(0, 80) : null;
         const updated = paperAutopilotDailyCloseSchema.parse({
           ...existing,
-          syncStatus: r.status,
+          syncStatus: resolvedRun.status,
           syncRunId: safeRunId,
           syncCompletedAt: safeCompletedAt,
           syncReasonCode: safeReason,
@@ -5632,7 +5786,7 @@ export class Store {
           const rowSp = `sp_recover_close_row_${randomUUID().replaceAll('-', '')}`;
           this.db.exec(`SAVEPOINT ${rowSp}`);
           try {
-            const existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+            const existing = this.parseStoredAutopilotDailyClose(String(row.body));
             if (existing.syncStatus !== 'running') {
               this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
               continue;
