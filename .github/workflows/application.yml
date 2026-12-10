@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   fast:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       # actions/checkout v7.0.1 (tests/infisical-dev.test.ts 정규식 계약 유지)
@@ -108,7 +108,7 @@ jobs:
 
   e2e:
     needs: [fast]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -196,7 +196,7 @@ jobs:
   application:
     needs: [fast, e2e]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify upstream jobs succeeded

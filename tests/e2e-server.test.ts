@@ -633,3 +633,33 @@ test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소,
     assert.ok(!nameMatch[1].includes('/'), `upload-artifact name must not contain '/': ${nameMatch[1]}`);
   }
 });
+
+test('GitHub Actions 워크플로의 모든 잡은 부동 ubuntu-latest 대신 ubuntu-24.04 러너로 고정한다', () => {
+  const workflows = [
+    ['application.yml', readFileSync(new URL('../.github/workflows/application.yml', import.meta.url), 'utf8'), 3],
+    ['workflow-config.yml', readFileSync(new URL('../.github/workflows/workflow-config.yml', import.meta.url), 'utf8'), 1],
+  ] as const;
+
+  for (const [label, content, expectedRunsOnCount] of workflows) {
+    assert.doesNotMatch(
+      content,
+      /\bubuntu-latest\b/,
+      `${label}은 부동 ubuntu-latest 러너를 사용하면 안 됩니다`,
+    );
+    const runsOnValues = [...content.matchAll(/^\s*runs-on:(.*)$/gm)].map((m) =>
+      m[1].replace(/\s+#.*$/, '').trim(),
+    );
+    assert.equal(
+      runsOnValues.length,
+      expectedRunsOnCount,
+      `${label}의 runs-on 선언 개수가 예상(${expectedRunsOnCount})과 다릅니다`,
+    );
+    for (const runner of runsOnValues) {
+      assert.equal(
+        runner,
+        'ubuntu-24.04',
+        `${label}의 모든 잡 러너는 ubuntu-24.04로 고정되어야 합니다 (실제: ${runner})`,
+      );
+    }
+  }
+});
