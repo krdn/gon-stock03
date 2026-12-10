@@ -9,10 +9,11 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type {
-  MorningDecisionContext,
-  MorningExecutionPlan,
-  MultiAssetStrategyDefinition,
+import {
+  runPortfolioSimulation,
+  type MorningDecisionContext,
+  type MorningExecutionPlan,
+  type MultiAssetStrategyDefinition,
 } from '../shared/research/alpha-2024-2026-engine.ts';
 import {
   buildAxis2CrossAssetMomentumStrategy,
@@ -397,12 +398,13 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
     id: string,
     label: string,
     cfg: ZeroSnoopingMasterEtfMomentumParams,
+    etfPoolCodes: readonly string[] = s3.allMasterEtfCodes,
   ) => {
     const strat = buildZeroSnoopingMasterEtfMomentumStrategy(
       id,
       label,
       s3.allAssetsByCode,
-      s3.allMasterEtfCodes,
+      etfPoolCodes,
       cfg,
     );
     const minAdvCost: BacktestCostAndTaxConfig = {
@@ -412,13 +414,13 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
     const { scorecard } = evaluateFourYearScorecard({
       dataset: s3,
       strategy: strat,
-      eligibleCodes: s3.allMasterEtfCodes,
+      eligibleCodes: etfPoolCodes,
       costAndTax: minAdvCost,
     });
     const lag = evaluateSignalLagAudit({
       dataset: s3,
       strategy: strat,
-      eligibleCodes: s3.allMasterEtfCodes,
+      eligibleCodes: etfPoolCodes,
       baseCostAndTax: minAdvCost,
     });
     return { strat, scorecard, lag };
@@ -466,6 +468,30 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
     );
     process.stdout.write(
       `  [ExpA-1B 1x 활성집중 >=${String(b).padStart(3)}억] 23:${fmtPct(res.scorecard.return2023Pct)} | 24:${fmtPct(res.scorecard.continuous2024Pct)} | 25:${fmtPct(res.scorecard.continuous2025Pct)} | 26:${fmtPct(res.scorecard.continuous2026Pct)} | CAGR:${fmtPct(res.scorecard.cagr2024To2026Pct)} | MDD:${res.scorecard.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(res.lag.lag1Day.min3Year)}\n`,
+    );
+    return { rollingMinAdv100MWon: b, ...res };
+  });
+
+  // 실험 A-1B-Pension (연금저축펀드 실물 적격 비파생 1x ETF 98종 · 선물/합성 12종 완전 배제 · B4-c 해결) 롤링 유동성 스윕
+  const expA1BPensionSweep = rollingCutoffsWon.map((minAdvWon) => {
+    const b = Math.round(minAdvWon / 1e8);
+    const res = evalExpAConfig(
+      `expA1b_pension_spot1x_conc_adv${b}B`,
+      `실험A-1B-Pension (연금저축적격 실물현물1x 98종 · 20/60/120 · SMA60 · Top2활성집중 · T-1 60일>=${b}억)`,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 2,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: minAdvWon,
+        tierScope: 'AB',
+        allowLeverageAndInverse: false,
+        concentrateAvailableWinners: true,
+      },
+      s3.pensionEligibleMasterEtfCodes,
+    );
+    process.stdout.write(
+      `  [ExpA-1B-Pension 실물1x >=${String(b).padStart(3)}억] 23:${fmtPct(res.scorecard.return2023Pct)} | 24:${fmtPct(res.scorecard.continuous2024Pct)} | 25:${fmtPct(res.scorecard.continuous2025Pct)} | 26:${fmtPct(res.scorecard.continuous2026Pct)} | CAGR:${fmtPct(res.scorecard.cagr2024To2026Pct)} | MDD:${res.scorecard.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(res.lag.lag1Day.min3Year)}\n`,
     );
     return { rollingMinAdv100MWon: b, ...res };
   });
@@ -544,6 +570,7 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
 
   // 실험 A 진정한 구조적 Walk-Forward OOS (유동성 컷 20/30/50/100억 × SMA 60/120 × topN 2/3 × reb 5/10 = 32개 순수 표준 격자 전체를 Train 안에서만 선택!)
   const expAStructuralGrid1x: WalkForwardCandidateEntry<ZeroSnoopingMasterEtfMomentumParams>[] = [];
+  const expAStructuralGrid1xPension: WalkForwardCandidateEntry<ZeroSnoopingMasterEtfMomentumParams>[] = [];
   const expAStructuralGrid2x: WalkForwardCandidateEntry<ZeroSnoopingMasterEtfMomentumParams>[] = [];
   for (const minAdvWon of [2_000_000_000, 3_000_000_000, 5_000_000_000, 10_000_000_000]) {
     const b = Math.round(minAdvWon / 1e8);
@@ -571,6 +598,19 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
                 `WF ExpA 1x`,
                 s3.allAssetsByCode,
                 s3.allMasterEtfCodes,
+                p1x,
+              ),
+              minEntry60dMedianAdvWonOverride: minAdvWon,
+            });
+            expAStructuralGrid1xPension.push({
+              paramId: `expA1xPen_adv${b}B_sma${sma}_top${topN}_reb${reb}_fx${fastExit ? 1 : 0}`,
+              paramSummary: `pensionSpot1x, adv>=${b}억, SMA=${sma}, topN=${topN}, reb=${reb}d, fastExit=${fastExit}`,
+              params: p1x,
+              strategy: buildZeroSnoopingMasterEtfMomentumStrategy(
+                `wf_expA1xPen_${b}_${sma}_${topN}_${reb}_${fastExit ? 1 : 0}`,
+                `WF ExpA 1x Pension`,
+                s3.allAssetsByCode,
+                s3.pensionEligibleMasterEtfCodes,
                 p1x,
               ),
               minEntry60dMedianAdvWonOverride: minAdvWon,
@@ -622,8 +662,18 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
     costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
   });
 
+  const wfExpA1xPension = runExpandingWalkForwardOos({
+    familyLabel:
+      '실험 A-1B-Pension (연금저축 적격 실물 현물 1x 98종 · 유동성컷+SMA+topN+주기 32격자 구조적 WF OOS)',
+    dataset: s3,
+    eligibleCodes: s3.pensionEligibleMasterEtfCodes,
+    candidates: expAStructuralGrid1xPension,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+
   process.stdout.write(
-    `  -> [구조적 WF OOS] ExpA-1 (1x): 2024=${fmtPct(wfExpA1x.stitchedOos2024Pct)}, 2025=${fmtPct(wfExpA1x.stitchedOos2025Pct)}, 2026=${fmtPct(wfExpA1x.stitchedOos2026Pct)} | OOS CAGR=${fmtPct(wfExpA1x.stitchedOosCagrPct)}, MDD=${wfExpA1x.stitchedOosMaxDrawdownPct.toFixed(2)}% (pass40=${wfExpA1x.passes40PctAll3OosYears})\n` +
+    `  -> [구조적 WF OOS] ExpA-1 (1x Full): 2024=${fmtPct(wfExpA1x.stitchedOos2024Pct)}, 2025=${fmtPct(wfExpA1x.stitchedOos2025Pct)}, 2026=${fmtPct(wfExpA1x.stitchedOos2026Pct)} | OOS CAGR=${fmtPct(wfExpA1x.stitchedOosCagrPct)}, MDD=${wfExpA1x.stitchedOosMaxDrawdownPct.toFixed(2)}% (pass40=${wfExpA1x.passes40PctAll3OosYears})\n` +
+      `  -> [구조적 WF OOS] ExpA-1B-Pension (실물1x): 2024=${fmtPct(wfExpA1xPension.stitchedOos2024Pct)}, 2025=${fmtPct(wfExpA1xPension.stitchedOos2025Pct)}, 2026=${fmtPct(wfExpA1xPension.stitchedOos2026Pct)} | OOS CAGR=${fmtPct(wfExpA1xPension.stitchedOosCagrPct)}, MDD=${wfExpA1xPension.stitchedOosMaxDrawdownPct.toFixed(2)}% (pass40=${wfExpA1xPension.passes40PctAll3OosYears})\n` +
       `  -> [구조적 WF OOS] ExpA-2 (2x): 2024=${fmtPct(wfExpA2x.stitchedOos2024Pct)}, 2025=${fmtPct(wfExpA2x.stitchedOos2025Pct)}, 2026=${fmtPct(wfExpA2x.stitchedOos2026Pct)} | OOS CAGR=${fmtPct(wfExpA2x.stitchedOosCagrPct)}, MDD=${wfExpA2x.stitchedOosMaxDrawdownPct.toFixed(2)}% (pass40=${wfExpA2x.passes40PctAll3OosYears})\n`,
   );
 
@@ -925,6 +975,37 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
     `  [${hybrid5050Score.strategyId.padEnd(42)}] 23:${fmtPct(hybrid5050Score.return2023Pct)} | 24:${fmtPct(hybrid5050Score.continuous2024Pct)} | 25:${fmtPct(hybrid5050Score.continuous2025Pct)} | 26:${fmtPct(hybrid5050Score.continuous2026Pct)} | CAGR:${fmtPct(hybrid5050Score.cagr2024To2026Pct)} | MDD:${hybrid5050Score.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(hybrid5050Lag.lag1Day.min3Year)}\n`,
   );
 
+  // B-6b: 50:50 고정 균등 직교 결합 (50% 실험 B-5a Clenow 비과세 대형주 + 50% 실험 A-1B-Pension 연금저축 적격 실물 1x ETF >=20억)
+  const hybrid5050PensionStrat = buildFixedIsolatedTwoSleeveStrategy({
+    id: 'expAB_50_50_hybrid_pension_spot1x',
+    label: '실험AB-50:50-Pension (50% Clenow 비과세대형주 + 50% 연금적격 실물1x ETF >=20억 · 고정균등)',
+    axis: 'expB_stock_hybrid',
+    tierScope: 'STOCK_HYBRID',
+    allowsLeverageAndInverse: false,
+    sleeveA: expBVariants[9].strat, // expB5a_clenow_regime_top40_cash_sma60_top4
+    sleeveB: expA1BPensionSweep[1].strat, // Pension-eligible Spot 1x ETFs >=20억, SMA60, Top2, reb5
+    weightA: 0.5,
+    weightB: 0.5,
+  });
+  const hybrid5050PensionCodes = [
+    ...new Set([...s3.top40Stock2022MedianCodes, ...s3.pensionEligibleMasterEtfCodes]),
+  ];
+  const hybrid5050PensionScore = evaluateFourYearScorecard({
+    dataset: s3,
+    strategy: hybrid5050PensionStrat,
+    eligibleCodes: hybrid5050PensionCodes,
+    costAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  }).scorecard;
+  const hybrid5050PensionLag = evaluateSignalLagAudit({
+    dataset: s3,
+    strategy: hybrid5050PensionStrat,
+    eligibleCodes: hybrid5050PensionCodes,
+    baseCostAndTax: DEFAULT_REALISTIC_COST_CONFIG,
+  });
+  process.stdout.write(
+    `  [${hybrid5050PensionScore.strategyId.padEnd(42)}] 23:${fmtPct(hybrid5050PensionScore.return2023Pct)} | 24:${fmtPct(hybrid5050PensionScore.continuous2024Pct)} | 25:${fmtPct(hybrid5050PensionScore.continuous2025Pct)} | 26:${fmtPct(hybrid5050PensionScore.continuous2026Pct)} | CAGR:${fmtPct(hybrid5050PensionScore.cagr2024To2026Pct)} | MDD:${hybrid5050PensionScore.maxDrawdown2024To2026Pct.toFixed(2)}% | 1일지연Min:${fmtPct(hybrid5050PensionLag.lag1Day.min3Year)}\n`,
+  );
+
   // 실험 B 구조적 Walk-Forward OOS (주식 유니버스 크기 Top30/Top40 × 방어모드 cash/fallback/joint × SMA 60/120 × topN 3/4/5 × reb 5/10 = 72개 표준 격자 전체를 Train 안에서만 선택!)
   const expBStructuralGrid: WalkForwardCandidateEntry<{
     poolSize: 30 | 40;
@@ -1194,8 +1275,85 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
       ),
   });
 
+  const phaseExpA1BPension = evaluateRebalancePhaseSensitivity({
+    label: '실험 A-1B-Pension (연금적격 실물1x 98종 >=20억 · 주간 5요일 offset 0..4)',
+    periodDays: 5,
+    dataset: s3,
+    eligibleCodes: s3.pensionEligibleMasterEtfCodes,
+    buildStrategyAtOffset: (offset) =>
+      buildZeroSnoopingMasterEtfMomentumStrategy(
+        `phase_expA1bPen_off${offset}`,
+        `ExpA-1B-Pension offset=${offset}`,
+        s3.allAssetsByCode,
+        s3.pensionEligibleMasterEtfCodes,
+        {
+          baseLookbackDays: 20,
+          trendSmaDays: 60,
+          topN: 2,
+          rebalanceEveryDays: 5,
+          rolling60dMinAdvWon: 2_000_000_000,
+          tierScope: 'AB',
+          allowLeverageAndInverse: false,
+          concentrateAvailableWinners: true,
+          rebalancePhaseOffset: offset,
+        },
+      ),
+  });
+
+  const phaseExpAB5050Pension = evaluateRebalancePhaseSensitivity({
+    label: '실험 AB-50:50-Pension (50% B-5a 대형주 + 50% A-1B-Pension 실물1x ETF · 주간 5요일 offset 0..4)',
+    periodDays: 5,
+    dataset: s3,
+    eligibleCodes: hybrid5050PensionCodes,
+    buildStrategyAtOffset: (offset) =>
+      buildFixedIsolatedTwoSleeveStrategy({
+        id: `phase_expABPen_off${offset}`,
+        label: `ExpAB-50:50-Pension offset=${offset}`,
+        axis: 'expB_stock_hybrid',
+        tierScope: 'STOCK_HYBRID',
+        allowsLeverageAndInverse: false,
+        sleeveA: buildZeroSnoopingLargeCapStockHybridStrategy(
+          `phase_abp_stk_${offset}`,
+          `B5a off=${offset}`,
+          s3.allAssetsByCode,
+          s3.top40Stock2022MedianCodes,
+          s3.tierAMasterEtfCodes,
+          {
+            baseLookbackDays: 20,
+            trendSmaDays: 60,
+            topN: 4,
+            rebalanceEveryDays: 5,
+            rolling60dMinAdvWon: 2_000_000_000,
+            defensiveMode: 'cash_only',
+            concentrateAvailableWinners: false,
+            requireDomesticIndexBullForStocks: true,
+            rebalancePhaseOffset: offset,
+          },
+        ),
+        sleeveB: buildZeroSnoopingMasterEtfMomentumStrategy(
+          `phase_abp_etf_${offset}`,
+          `A1BPen off=${offset}`,
+          s3.allAssetsByCode,
+          s3.pensionEligibleMasterEtfCodes,
+          {
+            baseLookbackDays: 20,
+            trendSmaDays: 60,
+            topN: 2,
+            rebalanceEveryDays: 5,
+            rolling60dMinAdvWon: 2_000_000_000,
+            tierScope: 'AB',
+            allowLeverageAndInverse: false,
+            concentrateAvailableWinners: true,
+            rebalancePhaseOffset: offset,
+          },
+        ),
+        weightA: 0.5,
+        weightB: 0.5,
+      }),
+  });
+
   process.stdout.write(
-    `  -> [리밸런싱 요일/위상 중앙값] ExpB-5a=${fmtPct(phaseExpB5a.medianCagrPct)} (${fmtPct(phaseExpB5a.minCagrPct)}~${fmtPct(phaseExpB5a.maxCagrPct)}) | ExpA-1B=${fmtPct(phaseExpA1B.medianCagrPct)} (${fmtPct(phaseExpA1B.minCagrPct)}~${fmtPct(phaseExpA1B.maxCagrPct)}) | ExpA-2(>=30억)=${fmtPct(phaseExpA2Adv30B.medianCagrPct)} | ExpAB-50:50=${fmtPct(phaseExpAB5050.medianCagrPct)} (${fmtPct(phaseExpAB5050.minCagrPct)}~${fmtPct(phaseExpAB5050.maxCagrPct)}) | WF ExpB(10위상)=${fmtPct(phaseWfExpBSelected.medianCagrPct)} (${fmtPct(phaseWfExpBSelected.minCagrPct)}~${fmtPct(phaseWfExpBSelected.maxCagrPct)})\n`,
+    `  -> [리밸런싱 요일/위상 중앙값] ExpB-5a=${fmtPct(phaseExpB5a.medianCagrPct)} (MDD max=${phaseExpB5a.maxMddPct.toFixed(2)}%) | ExpA-1B-Full=${fmtPct(phaseExpA1B.medianCagrPct)} (MDD max=${phaseExpA1B.maxMddPct.toFixed(2)}%) | ExpA-1B-Pension=${fmtPct(phaseExpA1BPension.medianCagrPct)} (MDD max=${phaseExpA1BPension.maxMddPct.toFixed(2)}%) | ExpAB-50:50-Full=${fmtPct(phaseExpAB5050.medianCagrPct)} (MDD max=${phaseExpAB5050.maxMddPct.toFixed(2)}%) | ExpAB-50:50-Pension=${fmtPct(phaseExpAB5050Pension.medianCagrPct)} (MDD max=${phaseExpAB5050Pension.maxMddPct.toFixed(2)}%)\n`,
   );
 
   // ===========================================================================
@@ -1445,6 +1603,426 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
     minEntry60dMedianAdvWon: 2_000_000_000,
     enforceAdvCapacityCap: true,
   });
+  const taxMatrixExpA1BPension = evaluateFrictionTaxAndCapacityMatrix({
+    dataset: s3,
+    strategy: expA1BPensionSweep[1].strat,
+    eligibleCodes: s3.pensionEligibleMasterEtfCodes,
+    minEntry60dMedianAdvWon: 2_000_000_000,
+    enforceAdvCapacityCap: true,
+  });
+  const taxMatrixExpAB5050Pension = evaluateFrictionTaxAndCapacityMatrix({
+    dataset: s3,
+    strategy: hybrid5050PensionStrat,
+    eligibleCodes: hybrid5050PensionCodes,
+    minEntry60dMedianAdvWon: 2_000_000_000,
+    enforceAdvCapacityCap: true,
+  });
+
+  // ===========================================================================
+  // 4-B. 사전 등록 모의 전진 검증(R2) 정합성 실측:
+  //      계좌 간 이체 0원(Zero-Transfer: 일반계좌 5,000만 B-5a Top4 + 연금저축 5,000만 A-1B-Pension)
+  //      vs 무이체 BM-3(일반계좌 5,000만 069500 + 연금저축 5,000만 360750) + 244거래일/122거래일 예측 분포 밴드 [P10, P90]
+  // ===========================================================================
+  const calcSeriesMaxDrawdownPct = (equities: readonly number[]): number => {
+    let peak = equities[0] ?? 0;
+    let maxDd = 0;
+    for (const eq of equities) {
+      if (eq > peak) peak = eq;
+      if (peak > 0) {
+        const dd = ((peak - eq) / peak) * 100;
+        if (dd > maxDd) maxDd = dd;
+      }
+    }
+    return maxDd;
+  };
+
+  const calcEmpiricalQuantiles = (vals: readonly number[]) => {
+    if (vals.length === 0) {
+      return { count: 0, min: 0, p05: 0, p10: 0, p25: 0, median: 0, p75: 0, p90: 0, p95: 0, max: 0, mean: 0 };
+    }
+    const sorted = [...vals].sort((a, b) => a - b);
+    const q = (p: number) => {
+      const pos = (sorted.length - 1) * p;
+      const lo = Math.floor(pos);
+      const hi = Math.ceil(pos);
+      return lo === hi ? sorted[lo] : sorted[lo] * (hi - pos) + sorted[hi] * (pos - lo);
+    };
+    const mean = sorted.reduce((acc, v) => acc + v, 0) / sorted.length;
+    return {
+      count: sorted.length,
+      min: sorted[0],
+      p05: q(0.05),
+      p10: q(0.10),
+      p25: q(0.25),
+      median: q(0.50),
+      p75: q(0.75),
+      p90: q(0.90),
+      p95: q(0.95),
+      max: sorted[sorted.length - 1],
+      mean,
+    };
+  };
+
+  const evalZeroTransferTwoAccount = (params: {
+    slippageBps: 5 | 10;
+    phaseOffset: number;
+    sleeveBPool: readonly string[];
+    evalFrom: string;
+    evalTo: string;
+  }) => {
+    const stratA = buildZeroSnoopingLargeCapStockHybridStrategy(
+      `zt_A_s${params.slippageBps}_off${params.phaseOffset}`,
+      'Sleeve A (General B-5a Top4)',
+      s3.allAssetsByCode,
+      s3.top40Stock2022MedianCodes,
+      s3.tierAMasterEtfCodes,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 4,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        defensiveMode: 'cash_only',
+        concentrateAvailableWinners: false,
+        requireDomesticIndexBullForStocks: true,
+        rebalancePhaseOffset: params.phaseOffset,
+      },
+    );
+    const stratB = buildZeroSnoopingMasterEtfMomentumStrategy(
+      `zt_B_s${params.slippageBps}_off${params.phaseOffset}`,
+      'Sleeve B (Pension 1x >=20B)',
+      s3.allAssetsByCode,
+      params.sleeveBPool,
+      {
+        baseLookbackDays: 20,
+        trendSmaDays: 60,
+        topN: 2,
+        rebalanceEveryDays: 5,
+        rolling60dMinAdvWon: 2_000_000_000,
+        tierScope: 'AB',
+        allowLeverageAndInverse: false,
+        concentrateAvailableWinners: true,
+        rebalancePhaseOffset: params.phaseOffset,
+      },
+    );
+
+    // 일반계좌 5,000만 원: 소액주주 양도세 0%(매도 증권거래세 20bp 자동 차감, general_comp_38_5 모드에서도 국내 보통주 매매차익 세금 0원)
+    const simA = runPortfolioSimulation({
+      calendarDates: s3.calendarDates,
+      assetsByCode: s3.allAssetsByCode,
+      eligibleCodes: s3.top40Stock2022MedianCodes,
+      macro: s3.macro,
+      strategy: stratA,
+      evalFrom: params.evalFrom,
+      evalTo: params.evalTo,
+      costAndTax: {
+        ...DEFAULT_REALISTIC_COST_CONFIG,
+        initialCapitalWon: 50_000_000,
+        slippageBps: params.slippageBps,
+        taxMode: 'general_comp_38_5',
+        minEntry60dMedianAdvWon: 2_000_000_000,
+      },
+      liquidateAtEnd: false,
+    });
+
+    // 연금저축펀드 5,000만 원: 운용 중 과세이연(0% 원천징수 = pretax)
+    const simB = runPortfolioSimulation({
+      calendarDates: s3.calendarDates,
+      assetsByCode: s3.allAssetsByCode,
+      eligibleCodes: params.sleeveBPool,
+      macro: s3.macro,
+      strategy: stratB,
+      evalFrom: params.evalFrom,
+      evalTo: params.evalTo,
+      costAndTax: {
+        ...DEFAULT_REALISTIC_COST_CONFIG,
+        initialCapitalWon: 50_000_000,
+        slippageBps: params.slippageBps,
+        taxMode: 'pretax',
+        minEntry60dMedianAdvWon: 2_000_000_000,
+      },
+      liquidateAtEnd: false,
+    });
+
+    const combinedCurve = simA.equityCurve.map((pt, idx) => ({
+      date: pt.date,
+      equityA: pt.equityWon,
+      equityB: simB.equityCurve[idx]?.equityWon ?? 50_000_000,
+      totalEquityWon: pt.equityWon + (simB.equityCurve[idx]?.equityWon ?? 50_000_000),
+    }));
+
+    const yearRet = (yr: string): number => {
+      const idxFirst = combinedCurve.findIndex((p) => p.date.startsWith(yr));
+      if (idxFirst < 0) return 0;
+      let idxLast = idxFirst;
+      for (let i = idxFirst; i < combinedCurve.length; i++) {
+        if (combinedCurve[i].date.startsWith(yr)) idxLast = i;
+      }
+      const startEq = idxFirst > 0 ? combinedCurve[idxFirst - 1].totalEquityWon : 100_000_000;
+      const endEq = combinedCurve[idxLast].totalEquityWon;
+      return ((endEq / startEq) - 1) * 100;
+    };
+
+    const totalEnd = combinedCurve.at(-1)?.totalEquityWon ?? 100_000_000;
+    const yearsCount = Math.max(1 / 252, combinedCurve.length / 245);
+    const cagrPct = (Math.pow(totalEnd / 100_000_000, 1 / yearsCount) - 1) * 100;
+    const mddCombinedPct = calcSeriesMaxDrawdownPct(combinedCurve.map((c) => c.totalEquityWon));
+    const mddAPct = calcSeriesMaxDrawdownPct(combinedCurve.map((c) => c.equityA));
+    const mddBPct = calcSeriesMaxDrawdownPct(combinedCurve.map((c) => c.equityB));
+
+    return {
+      simA,
+      simB,
+      combinedCurve,
+      r2023Pct: yearRet('2023'),
+      r2024Pct: yearRet('2024'),
+      r2025Pct: yearRet('2025'),
+      r2026Pct: yearRet('2026'),
+      cagrPct,
+      mddCombinedPct,
+      mddAPct,
+      mddBPct,
+    };
+  };
+
+  const evalZeroTransferBm3 = (slippageBps: 5 | 10, evalFrom: string, evalTo: string) => {
+    const simBm1 = runPortfolioSimulation({
+      calendarDates: s3.calendarDates,
+      assetsByCode: s3.allAssetsByCode,
+      eligibleCodes: ['069500'],
+      macro: s3.macro,
+      strategy: buildSingleAssetBuyAndHoldStrategy('069500', 'BM-1 KODEX 200', 'A'),
+      evalFrom,
+      evalTo,
+      costAndTax: {
+        ...DEFAULT_REALISTIC_COST_CONFIG,
+        initialCapitalWon: 50_000_000,
+        slippageBps,
+        enforceAdvCapacityCap: false,
+        minEntry60dMedianAdvWon: 0,
+      },
+      liquidateAtEnd: false,
+    });
+    const simBm2 = runPortfolioSimulation({
+      calendarDates: s3.calendarDates,
+      assetsByCode: s3.allAssetsByCode,
+      eligibleCodes: ['360750'],
+      macro: s3.macro,
+      strategy: buildSingleAssetBuyAndHoldStrategy('360750', 'BM-2 TIGER S&P500', 'A'),
+      evalFrom,
+      evalTo,
+      costAndTax: {
+        ...DEFAULT_REALISTIC_COST_CONFIG,
+        initialCapitalWon: 50_000_000,
+        slippageBps,
+        taxMode: 'pretax', // 연금저축 보유 중 과세이연
+        enforceAdvCapacityCap: false,
+        minEntry60dMedianAdvWon: 0,
+      },
+      liquidateAtEnd: false,
+    });
+    const combinedCurve = simBm1.equityCurve.map((pt, idx) => ({
+      date: pt.date,
+      equityBm1: pt.equityWon,
+      equityBm2: simBm2.equityCurve[idx]?.equityWon ?? 50_000_000,
+      totalEquityWon: pt.equityWon + (simBm2.equityCurve[idx]?.equityWon ?? 50_000_000),
+    }));
+    const yearRet = (yr: string): number => {
+      const idxFirst = combinedCurve.findIndex((p) => p.date.startsWith(yr));
+      if (idxFirst < 0) return 0;
+      let idxLast = idxFirst;
+      for (let i = idxFirst; i < combinedCurve.length; i++) {
+        if (combinedCurve[i].date.startsWith(yr)) idxLast = i;
+      }
+      const startEq = idxFirst > 0 ? combinedCurve[idxFirst - 1].totalEquityWon : 100_000_000;
+      return ((combinedCurve[idxLast].totalEquityWon / startEq) - 1) * 100;
+    };
+    const totalEnd = combinedCurve.at(-1)?.totalEquityWon ?? 100_000_000;
+    const cagrPct = (Math.pow(totalEnd / 100_000_000, 1 / Math.max(1 / 252, combinedCurve.length / 245)) - 1) * 100;
+    const mddCombinedPct = calcSeriesMaxDrawdownPct(combinedCurve.map((c) => c.totalEquityWon));
+    return {
+      combinedCurve,
+      r2023Pct: yearRet('2023'),
+      r2024Pct: yearRet('2024'),
+      r2025Pct: yearRet('2025'),
+      r2026Pct: yearRet('2026'),
+      cagrPct,
+      mddCombinedPct,
+    };
+  };
+
+  // 2024-2026 3개년(offset 0..4) 무이체 2계좌 실측 & 2023-2026 4개년 연속(967거래일 × 5위상) 롤링 244일/122일 분포 산출
+  const zt3yPhases10bpPension = [0, 1, 2, 3, 4].map((off) =>
+    evalZeroTransferTwoAccount({
+      slippageBps: 10,
+      phaseOffset: off,
+      sleeveBPool: s3.pensionEligibleMasterEtfCodes,
+      evalFrom: '20240101',
+      evalTo: '20261209',
+    }),
+  );
+  const zt3yOff0_5bpPension = evalZeroTransferTwoAccount({
+    slippageBps: 5,
+    phaseOffset: 0,
+    sleeveBPool: s3.pensionEligibleMasterEtfCodes,
+    evalFrom: '20240101',
+    evalTo: '20261209',
+  });
+  const zt3yOff0_10bpFull = evalZeroTransferTwoAccount({
+    slippageBps: 10,
+    phaseOffset: 0,
+    sleeveBPool: s3.allMasterEtfCodes,
+    evalFrom: '20240101',
+    evalTo: '20261209',
+  });
+  const ztBm3_3y_5bp = evalZeroTransferBm3(5, '20240101', '20261209');
+  const ztBm3_3y_10bp = evalZeroTransferBm3(10, '20240101', '20261209');
+
+  const zt4yPhases10bpPension = [0, 1, 2, 3, 4].map((off) =>
+    evalZeroTransferTwoAccount({
+      slippageBps: 10,
+      phaseOffset: off,
+      sleeveBPool: s3.pensionEligibleMasterEtfCodes,
+      evalFrom: '20230101',
+      evalTo: '20261209',
+    }),
+  );
+  const zt4yPhases10bpFull = [0, 1, 2, 3, 4].map((off) =>
+    evalZeroTransferTwoAccount({
+      slippageBps: 10,
+      phaseOffset: off,
+      sleeveBPool: s3.allMasterEtfCodes,
+      evalFrom: '20230101',
+      evalTo: '20261209',
+    }),
+  );
+  const ztBm3_4y_10bp = evalZeroTransferBm3(10, '20230101', '20261209');
+
+  const rolling244AbsRetPct: number[] = [];
+  const rolling244ExcessVsBm3Pct: number[] = [];
+  const rolling244CombinedMddPct: number[] = [];
+  const rolling244SleeveAMddPct: number[] = [];
+  const rolling244SleeveBPensionMddPct: number[] = [];
+  const rolling244SleeveBFullMddPct: number[] = [];
+  const rolling122ExcessVsBm3Pct: number[] = [];
+  const rolling122CombinedMddPct: number[] = [];
+
+  for (let off = 0; off < 5; off++) {
+    const curvePen = zt4yPhases10bpPension[off].combinedCurve;
+    const curveFull = zt4yPhases10bpFull[off].combinedCurve;
+    const curveBm = ztBm3_4y_10bp.combinedCurve;
+    for (let start = 0; start + 244 < curvePen.length; start++) {
+      const end = start + 244;
+      const retStrat = ((curvePen[end].totalEquityWon / curvePen[start].totalEquityWon) - 1) * 100;
+      const retBm = ((curveBm[end].totalEquityWon / curveBm[start].totalEquityWon) - 1) * 100;
+      rolling244AbsRetPct.push(retStrat);
+      rolling244ExcessVsBm3Pct.push(retStrat - retBm);
+
+      const slicePen = curvePen.slice(start, end + 1);
+      const sliceFull = curveFull.slice(start, end + 1);
+      rolling244CombinedMddPct.push(calcSeriesMaxDrawdownPct(slicePen.map((x) => x.totalEquityWon)));
+      rolling244SleeveAMddPct.push(calcSeriesMaxDrawdownPct(slicePen.map((x) => x.equityA)));
+      rolling244SleeveBPensionMddPct.push(calcSeriesMaxDrawdownPct(slicePen.map((x) => x.equityB)));
+      rolling244SleeveBFullMddPct.push(calcSeriesMaxDrawdownPct(sliceFull.map((x) => x.equityB)));
+    }
+    for (let start = 0; start + 122 < curvePen.length; start++) {
+      const end = start + 122;
+      const retStrat = ((curvePen[end].totalEquityWon / curvePen[start].totalEquityWon) - 1) * 100;
+      const retBm = ((curveBm[end].totalEquityWon / curveBm[start].totalEquityWon) - 1) * 100;
+      rolling122ExcessVsBm3Pct.push(retStrat - retBm);
+      const slicePen = curvePen.slice(start, end + 1);
+      rolling122CombinedMddPct.push(calcSeriesMaxDrawdownPct(slicePen.map((x) => x.totalEquityWon)));
+    }
+  }
+
+  const forwardPreRegistrationCalibration = {
+    pensionUniverseCounts: {
+      totalMasterEtfsExcludingCashParking: s3.allMasterEtfCodes.filter(
+        (c) => s3.allAssetsByCode.get(c)?.spec.role !== 'cash_parking_1x',
+      ).length,
+      pensionEligibleSpot1xCount: s3.pensionEligibleMasterEtfCodes.length,
+      excludedDerivative1xCount: s3.excludedDerivative1xEtfCodes.length,
+      excludedDerivative1xList: s3.excludedDerivative1xEtfCodes.map((code) => ({
+        code,
+        name: s3.allAssetsByCode.get(code)?.actualName ?? code,
+        cluster: s3.allAssetsByCode.get(code)?.spec.duplicateBenchmarkGroup ?? '',
+      })),
+    },
+    zeroTransferTwoAccount2024To2026: {
+      ab5050Pension5bpOff0: {
+        r2024Pct: zt3yOff0_5bpPension.r2024Pct,
+        r2025Pct: zt3yOff0_5bpPension.r2025Pct,
+        r2026Pct: zt3yOff0_5bpPension.r2026Pct,
+        cagrPct: zt3yOff0_5bpPension.cagrPct,
+        mddCombinedPct: zt3yOff0_5bpPension.mddCombinedPct,
+        mddSleeveAPct: zt3yOff0_5bpPension.mddAPct,
+        mddSleeveBPct: zt3yOff0_5bpPension.mddBPct,
+      },
+      ab5050Pension10bpOff0: {
+        r2023PrePct: zt4yPhases10bpPension[0].r2023Pct,
+        r2024Pct: zt3yPhases10bpPension[0].r2024Pct,
+        r2025Pct: zt3yPhases10bpPension[0].r2025Pct,
+        r2026Pct: zt3yPhases10bpPension[0].r2026Pct,
+        cagrPct: zt3yPhases10bpPension[0].cagrPct,
+        mddCombinedPct: zt3yPhases10bpPension[0].mddCombinedPct,
+        mddSleeveAPct: zt3yPhases10bpPension[0].mddAPct,
+        mddSleeveBPct: zt3yPhases10bpPension[0].mddBPct,
+      },
+      ab5050Pension10bpAll5Phases: {
+        cagrQuantiles: calcEmpiricalQuantiles(zt3yPhases10bpPension.map((x) => x.cagrPct)),
+        mddCombinedQuantiles: calcEmpiricalQuantiles(zt3yPhases10bpPension.map((x) => x.mddCombinedPct)),
+        mddSleeveAQuantiles: calcEmpiricalQuantiles(zt3yPhases10bpPension.map((x) => x.mddAPct)),
+        mddSleeveBPensionQuantiles: calcEmpiricalQuantiles(zt3yPhases10bpPension.map((x) => x.mddBPct)),
+        mdd4Year2023To2026CombinedMaxPct: Math.max(...zt4yPhases10bpPension.map((x) => x.mddCombinedPct)),
+        mdd4Year2023To2026SleeveAMaxPct: Math.max(...zt4yPhases10bpPension.map((x) => x.mddAPct)),
+        mdd4Year2023To2026SleeveBPensionMaxPct: Math.max(...zt4yPhases10bpPension.map((x) => x.mddBPct)),
+        mdd4Year2023To2026SleeveBFullMaxPct: Math.max(...zt4yPhases10bpFull.map((x) => x.mddBPct)),
+      },
+      ab5050Full10bpOff0: {
+        r2023PrePct: zt4yPhases10bpFull[0].r2023Pct,
+        r2024Pct: zt3yOff0_10bpFull.r2024Pct,
+        r2025Pct: zt3yOff0_10bpFull.r2025Pct,
+        r2026Pct: zt3yOff0_10bpFull.r2026Pct,
+        cagrPct: zt3yOff0_10bpFull.cagrPct,
+        mddCombinedPct: zt3yOff0_10bpFull.mddCombinedPct,
+        mddSleeveBPct: zt3yOff0_10bpFull.mddBPct,
+      },
+      bm3NoTransfer5bp: {
+        r2024Pct: ztBm3_3y_5bp.r2024Pct,
+        r2025Pct: ztBm3_3y_5bp.r2025Pct,
+        r2026Pct: ztBm3_3y_5bp.r2026Pct,
+        cagrPct: ztBm3_3y_5bp.cagrPct,
+        mddCombinedPct: ztBm3_3y_5bp.mddCombinedPct,
+      },
+      bm3NoTransfer10bp: {
+        r2023PrePct: ztBm3_4y_10bp.r2023Pct,
+        r2024Pct: ztBm3_3y_10bp.r2024Pct,
+        r2025Pct: ztBm3_3y_10bp.r2025Pct,
+        r2026Pct: ztBm3_3y_10bp.r2026Pct,
+        cagrPct: ztBm3_3y_10bp.cagrPct,
+        mddCombinedPct: ztBm3_3y_10bp.mddCombinedPct,
+      },
+    },
+    rolling244DayPredictionBands10bp5Phases2023To2026: {
+      absReturn244dPct: calcEmpiricalQuantiles(rolling244AbsRetPct),
+      excessReturnVsBm3_244dPctP: calcEmpiricalQuantiles(rolling244ExcessVsBm3Pct),
+      positiveExcessVsBm3RatioPct:
+        (rolling244ExcessVsBm3Pct.filter((v) => v > 0).length / Math.max(1, rolling244ExcessVsBm3Pct.length)) * 100,
+      combinedMdd244dPct: calcEmpiricalQuantiles(rolling244CombinedMddPct),
+      sleeveAMdd244dPct: calcEmpiricalQuantiles(rolling244SleeveAMddPct),
+      sleeveBPensionMdd244dPct: calcEmpiricalQuantiles(rolling244SleeveBPensionMddPct),
+      sleeveBFullMdd244dPct: calcEmpiricalQuantiles(rolling244SleeveBFullMddPct),
+    },
+    rolling122DayInterimBands10bp5Phases2023To2026: {
+      excessReturnVsBm3_122dPctP: calcEmpiricalQuantiles(rolling122ExcessVsBm3Pct),
+      combinedMdd122dPct: calcEmpiricalQuantiles(rolling122CombinedMddPct),
+    },
+  };
+
+  process.stdout.write(
+    `  -> [무이체 2계좌 10bp 실측 2024-2026] AB-50:50-Pension: 24=${fmtPct(zt3yPhases10bpPension[0].r2024Pct)}, 25=${fmtPct(zt3yPhases10bpPension[0].r2025Pct)}, 26=${fmtPct(zt3yPhases10bpPension[0].r2026Pct)}, CAGR=${fmtPct(zt3yPhases10bpPension[0].cagrPct)} (5위상 중앙값=${fmtPct(forwardPreRegistrationCalibration.zeroTransferTwoAccount2024To2026.ab5050Pension10bpAll5Phases.cagrQuantiles.median)}), MDD=${zt3yPhases10bpPension[0].mddCombinedPct.toFixed(2)}% | 무이체 BM-3(10bp): CAGR=${fmtPct(ztBm3_3y_10bp.cagrPct)}, MDD=${ztBm3_3y_10bp.mddCombinedPct.toFixed(2)}%\n` +
+      `  -> [244일 예측 밴드 10bp (표본 ${rolling244ExcessVsBm3Pct.length}경로)] BM-3 대비 초과수익 P10=${fmtPct(forwardPreRegistrationCalibration.rolling244DayPredictionBands10bp5Phases2023To2026.excessReturnVsBm3_244dPctP.p10)}, 중앙값=${fmtPct(forwardPreRegistrationCalibration.rolling244DayPredictionBands10bp5Phases2023To2026.excessReturnVsBm3_244dPctP.median)}, P90=${fmtPct(forwardPreRegistrationCalibration.rolling244DayPredictionBands10bp5Phases2023To2026.excessReturnVsBm3_244dPctP.p90)} (양수비율=${forwardPreRegistrationCalibration.rolling244DayPredictionBands10bp5Phases2023To2026.positiveExcessVsBm3RatioPct.toFixed(1)}%)\n`,
+  );
 
   // 2022 상위 40개 국내 대형주 및 신규 편입 KRX 마스터 ETF 연도별 단순보유(B&H) 수익률 표 생성
   process.stdout.write(`\n[5/5] 전 종목 B&H 매니페스트 및 results-summary.json 동결 저장...\n`);
@@ -1630,6 +2208,11 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
         scorecard: r.scorecard,
         signalLag: r.lag,
       })),
+      sweep1xPensionEligibleSpot98: expA1BPensionSweep.map((r) => ({
+        rollingMinAdv100MWon: r.rollingMinAdv100MWon,
+        scorecard: r.scorecard,
+        signalLag: r.lag,
+      })),
       sweep1xDualSmaProtective: expA1Sweep1xDualSma.map((r) => ({
         rollingMinAdv100MWon: r.rollingMinAdv100MWon,
         scorecard: r.scorecard,
@@ -1646,12 +2229,15 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
         signalLag: r.lag,
       })),
       structuralWalkForward1x: wfExpA1x,
+      structuralWalkForward1xPensionSpot98: wfExpA1xPension,
       structuralWalkForward2x: wfExpA2x,
       perturbationPlateau1xAdv20B: plateauExpA,
       perturbationPlateau2xAdv20B: plateauExpA2,
       rebalancePhase5Day1xAdv20B: phaseExpA1B,
+      rebalancePhase5Day1xPensionAdv20B: phaseExpA1BPension,
       rebalancePhase5Day2xAdv30B: phaseExpA2Adv30B,
       frictionAnd5TaxMatrix1xAdv20B: taxMatrixExpA1B,
+      frictionAnd5TaxMatrix1xPensionAdv20B: taxMatrixExpA1BPension,
       frictionAnd5TaxMatrix2xAdv20B: taxMatrixExpA2,
       frictionAnd5TaxMatrix2xAdv30B: taxMatrixExpA2Adv30B,
     },
@@ -1670,17 +2256,24 @@ export function runStage3ComprehensiveResearch(cacheDir = DEFAULT_CACHE_DIR): vo
         scorecard: hybrid5050Score,
         signalLag: hybrid5050Lag,
       },
+      fixed5050StockPlusPensionSpot1xHybrid: {
+        scorecard: hybrid5050PensionScore,
+        signalLag: hybrid5050PensionLag,
+      },
       structuralWalkForward72Grid: wfExpB,
       structuralWalkForward96GridComp38_5: wfExpBComp38,
       rebalancePhase5DayExpB5a: phaseExpB5a,
       rebalancePhase5DayExpAB5050: phaseExpAB5050,
+      rebalancePhase5DayExpAB5050Pension: phaseExpAB5050Pension,
       rebalancePhase10DayWfExpBSelected: phaseWfExpBSelected,
       perturbationPlateauPureStockTop4: plateauExpB,
       perturbationPlateauHybrid5050: plateauExpAB,
       frictionAnd5TaxMatrixPureStockTop4: taxMatrixExpB1b,
       frictionAnd5TaxMatrixClenowMacroFallback: taxMatrixExpB5c,
       frictionAnd5TaxMatrixHybrid5050: taxMatrixExpAB5050,
+      frictionAnd5TaxMatrixHybrid5050Pension: taxMatrixExpAB5050Pension,
     },
+    forwardPreRegistrationCalibration,
     overnightVsIntradayDecomposition: overnightDecomp,
     assetManifestTable: stage3AssetManifestTable,
   };

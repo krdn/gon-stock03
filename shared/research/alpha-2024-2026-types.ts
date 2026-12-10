@@ -102,6 +102,13 @@ export interface BacktestCostAndTaxConfig {
   readonly signalLagDays?: number;
 }
 
+export type TerminalSettlementReason =
+  | 'isa_tax_cover'
+  | 'comp_tax_cover'
+  | 'delisting_merger_settlement'
+  | 'same_day_close'
+  | 'eval_end_liquidation';
+
 export interface ExecutedTradeRecord {
   readonly date: string;
   readonly code: string;
@@ -126,7 +133,10 @@ export interface ExecutedTradeRecord {
   readonly exAnte20dMedianAdvWon: number;
   /** 사전(`T-1` 20일 중앙값 거래대금) 대비 체결금액 비중 (%, 하드 캡 활성 시 <= 1.0%). */
   readonly exAnte20dAdvParticipationPct: number;
+  /** 다중 슬리브 전략에서 주문을 발생시킨 실제 슬리브 식별자 (정산 사유와 분리). */
   readonly sleeveId?: string;
+  /** 기말·세금충당·합병상폐·당일종가 등 비자발/종단 정산 사유 (`sleeveId` 오염 방지용 별도 필드). */
+  readonly settlementReason?: TerminalSettlementReason;
 }
 
 export interface CompletedRoundTripStat {
@@ -187,17 +197,26 @@ export interface CapacityAuditSummary {
   readonly p99ParticipationPct: number;
   readonly medianParticipationPct: number;
   readonly exceeds1PctFillCount: number;
+  /** 자발적 시장 주문(`open` / `intraday_stop`) 기준 `(date, code)` 일간 합산 최대 사전 20일 ADV 비중 (%). */
   readonly maxExAnte20dAdvPct: number;
+  /** 자발적 시장 주문 기준 `(date, code)` 일간 합산 > 1.0% 사전 20일 ADV 위반 건수. */
   readonly exceeds1PctExAnte20dAdvCount: number;
+  /** 참고용: 기말·상폐·당일종가 등 `close_terminal` 종단 정산 체결의 최대 사전 20일 ADV 비중 (%). */
+  readonly maxTerminalExAnte20dAdvPct?: number;
   readonly advCapTrimmedOrBlockedOrderCount: number;
   readonly worstFill: {
     readonly date: string;
     readonly code: string;
     readonly grossNotionalWon: number;
+    readonly voluntaryGrossNotionalWon?: number;
+    readonly terminalGrossNotionalWon?: number;
     readonly dailyTradingValueWon: number;
     readonly participationPct: number;
     readonly exAnte20dMedianAdvWon: number;
+    /** 자발적 시장 주문(`voluntaryGrossNotionalWon`) 기준 사전 20일 ADV 비중 (위반 판정 기준과 100% 일치). */
     readonly exAnte20dAdvParticipationPct: number;
+    /** `close_terminal` 종단 정산 체결분만의 사전 20일 ADV 비중 (%). */
+    readonly terminalExAnte20dAdvParticipationPct?: number;
   } | null;
 }
 

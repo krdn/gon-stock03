@@ -1519,6 +1519,13 @@ export interface LoadedStage3ResearchDataset {
   readonly allAssetsByCode: ReadonlyMap<string, AlignedAssetSeries>;
   /** KRX 마스터 전수 점검 통과 비-머니마켓 ETF 전체 코드 목록. */
   readonly allMasterEtfCodes: readonly string[];
+  /**
+   * 연금저축펀드 적격 비파생 실물 현물 `1x` ETF 코드 목록
+   * (레버리지·인버스·머니마켓 및 `선물`·`합성` 명칭 파생형 `1x` ETF 12종을 제외한 순수 실물 현물 `1x` 98종, `411060 ACE KRX금현물` 포함).
+   */
+  readonly pensionEligibleMasterEtfCodes: readonly string[];
+  /** 연금저축 적격 유니버스에서 제외된 선물·합성 파생형 `1x` ETF 코드 목록 (12종). */
+  readonly excludedDerivative1xEtfCodes: readonly string[];
   /** 순수 거시(Tier A) 비-머니마켓 ETF 코드 목록. */
   readonly tierAMasterEtfCodes: readonly string[];
   /** 머니마켓·단기금리(KOFR/CD금리) 참고 ETF 코드 목록. */
@@ -1651,6 +1658,18 @@ export function loadStage3ExtendedResearchDataset(
   const allMasterEtfCodes = etfEntries
     .filter((s) => s.role !== 'cash_parking_1x')
     .map((s) => s.code);
+  const pensionEligibleMasterEtfCodes = etfEntries
+    .filter((s) => s.pensionSavingsEligible === true)
+    .map((s) => s.code);
+  const excludedDerivative1xEtfCodes = etfEntries
+    .filter(
+      (s) =>
+        s.role !== 'cash_parking_1x' &&
+        s.leverageMultiple === 1 &&
+        !s.role.includes('inverse') &&
+        s.pensionSavingsEligible !== true,
+    )
+    .map((s) => s.code);
   const tierAMasterEtfCodes = etfEntries
     .filter((s) => s.tier === 'A' && s.role !== 'cash_parking_1x')
     .map((s) => s.code);
@@ -1675,6 +1694,8 @@ export function loadStage3ExtendedResearchDataset(
     macro,
     allAssetsByCode,
     allMasterEtfCodes,
+    pensionEligibleMasterEtfCodes,
+    excludedDerivative1xEtfCodes,
     tierAMasterEtfCodes,
     cashParkingEtfCodes,
     top30Stock2022MedianCodes: byMed22

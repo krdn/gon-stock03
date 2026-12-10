@@ -50,6 +50,12 @@ export interface AlphaUniverseCandidateSpec {
   readonly instrumentKind?: ResearchInstrumentKind;
   /** 매도 시 증권거래세·농특세 합산 비용 (bps; ETF = 0, 국내 상장 개별주식 = 보수적 20 bps). */
   readonly sellTransactionTaxBps?: number;
+  /**
+   * 연금저축펀드 적격 실물 현물 `1x` ETF 여부:
+   * - 개별주식(`stock`), 레버리지(`2x`/`-2x`), 인버스(`-1x`), 머니마켓 제외
+   * - 선물(`선물`)·합성(`(합성)`/`합성 H`) 등 파생상품 위험평가액 > 40% 제한 우려 파생형 `1x` ETF를 보수적으로 전량 제외한 순수 실물/현물 `1x` ETF(`411060 ACE KRX금현물` 포함).
+   */
+  readonly pensionSavingsEligible?: boolean;
 }
 
 /** 사전 편입 자격 하드 필터 상수 (2024-01-02 이전 데이터만 참조). */
@@ -628,23 +634,34 @@ const EXISTING_SPEC_BY_CODE = new Map<string, AlphaUniverseCandidateSpec>(
 );
 
 /**
- * KRX 종목 마스터(`group === 'EF'`)의 모든 ETF에 대해 수작업 선별 없이 종목명·코드만으로
- * 과세 구분(`0%` vs `15.4%`), 레버리지/인버스 배율, 기초지수 중복 클러스터(`duplicateBenchmarkGroup`),
- * 현물 `1x/2x` 쌍 패밀리(`leveragePairFamily`)를 결정론적으로 분류한다.
+ * 연금저축펀드(소득세법 시행령·자본시장법 연금계좌 편입 기준)에서 파생상품 위험평가액(>40%) 매수 제한에 걸리지 않는
+ * 보수적 실물·현물 `1x` 정방향 ETF인지 판정한다.
+ * - 제외: 국내 보통주(`stock`), 레버리지(`2x`), 인버스(`-1x`/`-2x`), 머니마켓(`cash_parking_1x`),
+ *         및 종목명에 `선물` 또는 `합성`(`(합성`, `합성)`, `합성 H`)이 포함된 모든 파생·스왑형 `1x` ETF
+ *         (예: `261240 미국달러선물`, `132030 골드선물(H)`, `305080 미국채10년선물`, `261220 WTI원유선물`, `292560 일본엔선물`, `200250 인도Nifty50(합성)` 등).
+ * - 포함: 국내외 현물 주식/섹터/채권 `1x` ETF 및 KRX 금시장 실물 보유형 `411060 ACE KRX금현물`.
  */
-export function classifyKrxEtfFromMaster(
+export function isPensionSavingsEligibleSpot1xEtf(params: {
+  readonly instrumentKind?: ResearchInstrumentKind;
+  readonly leverageMultiple: 1 | 2 | -1 | -2;
+  readonly role: AssetDirectionRole;
+  readonly name: string;
+}): boolean {
+  if ((params.instrumentKind ?? 'etf') !== 'etf') return false;
+  if (params.leverageMultiple !== 1) return false;
+  if (params.role.includes('inverse') || params.role === 'cash_parking_1x') return false;
+  if (/(선물|\(합성|합성\)|합성\s*H)/i.test(params.name.trim())) return false;
+  return true;
+}
+
+/**
+ * 종목 코드 사전 테이블(`EXISTING_SPEC_BY_CODE`)을 참조하지 않고 오직 종목명·코드 규칙만으로
+ * KRX ETF의 과세 구분, 배율, 기초지수 중복 클러스터, 연금저축 적격성을 결정론적으로 분류한다.
+ */
+export function classifyKrxEtfByNameRule(
   code: string,
   name: string,
 ): AlphaUniverseCandidateSpec {
-  const existing = EXISTING_SPEC_BY_CODE.get(code);
-  if (existing) {
-    return {
-      ...existing,
-      instrumentKind: 'etf',
-      sellTransactionTaxBps: 0,
-    };
-  }
-
   const trimmed = name.trim();
   const isInverse2x = /(인버스\s*2X|선물인버스2X)/i.test(trimmed);
   const isInverse1x = !isInverse2x && /인버스/i.test(trimmed);
@@ -809,7 +826,8 @@ export function classifyKrxEtfFromMaster(
     assetClassLabel = `미국 S&P500 ${leverageMultiple}x`;
   } else if (/미국나스닥100/i.test(trimmed)) {
     tier = 'A';
-    duplicateBenchmarkGroup = `US_NDX_${multSuffix}`;
+    const isUnhedged2x = leverageMultiple === 2 && !/\(H\)|\sH\)/i.test(trimmed);
+    duplicateBenchmarkGroup = isUnhedged2x ? 'US_NDX_2X_UNHEDGED' : `US_NDX_${multSuffix}`;
     leveragePairFamily = leverageMultiple > 0 ? 'US_NDX_LONG' : null;
     assetClassLabel = `미국 나스닥100 ${leverageMultiple}x`;
   } else if (/(미국필라델피아반도체|미국반도체|글로벌AI반도체)/i.test(trimmed)) {
@@ -860,6 +878,33 @@ export function classifyKrxEtfFromMaster(
   } else if (!isForeign && /건설/i.test(trimmed)) {
     duplicateBenchmarkGroup = 'SECTOR_KR_CONSTRUCT';
     assetClassLabel = '국내 섹터 · 건설';
+  } else if (!isForeign && /보험/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_INSURANCE';
+    assetClassLabel = '국내 섹터 · 보험';
+  } else if (!isForeign && /기계장비/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_MACHINERY';
+    assetClassLabel = '국내 섹터 · 기계장비';
+  } else if (!isForeign && /에너지화학/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_ENERGY_CHEM';
+    assetClassLabel = '국내 섹터 · 에너지화학';
+  } else if (!isForeign && /철강/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_STEEL';
+    assetClassLabel = '국내 섹터 · 철강';
+  } else if (!isForeign && /운송/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_TRANSPORT';
+    assetClassLabel = '국내 섹터 · 운송';
+  } else if (!isForeign && /경기소비재/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_CONS_DISC';
+    assetClassLabel = '국내 섹터 · 경기소비재';
+  } else if (!isForeign && /필수소비재/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_CONS_STAPLES';
+    assetClassLabel = '국내 섹터 · 필수소비재';
+  } else if (!isForeign && /화장품/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_COSMETICS';
+    assetClassLabel = '국내 섹터 · 화장품';
+  } else if (!isForeign && /게임/i.test(trimmed)) {
+    duplicateBenchmarkGroup = 'SECTOR_KR_GAME';
+    assetClassLabel = '국내 섹터 · 게임';
   } else if (/(차이나전기차|글로벌리튬)/i.test(trimmed)) {
     duplicateBenchmarkGroup = 'SECTOR_CN_EV';
     assetClassLabel = '글로벌 섹터 · 차이나전기차/리튬';
@@ -895,6 +940,13 @@ export function classifyKrxEtfFromMaster(
     assetClassLabel = '원자재 · 구리';
   }
 
+  const pensionSavingsEligible = isPensionSavingsEligibleSpot1xEtf({
+    instrumentKind: 'etf',
+    leverageMultiple,
+    role,
+    name: trimmed,
+  });
+
   return {
     code,
     expectedName: trimmed,
@@ -907,7 +959,35 @@ export function classifyKrxEtfFromMaster(
     assetClassLabel,
     instrumentKind: 'etf',
     sellTransactionTaxBps: 0,
+    pensionSavingsEligible,
   };
+}
+
+/**
+ * KRX 종목 마스터(`group === 'EF'`)의 모든 ETF에 대해 수작업 선별 없이 종목명·코드만으로
+ * 과세 구분(`0%` vs `15.4%`), 레버리지/인버스 배율, 기초지수 중복 클러스터(`duplicateBenchmarkGroup`),
+ * 현물 `1x/2x` 쌍 패밀리(`leveragePairFamily`), 연금저축 적격성을 결정론적으로 분류한다.
+ */
+export function classifyKrxEtfFromMaster(
+  code: string,
+  name: string,
+): AlphaUniverseCandidateSpec {
+  const existing = EXISTING_SPEC_BY_CODE.get(code);
+  if (existing) {
+    const effectiveName = name.trim() || existing.expectedName;
+    return {
+      ...existing,
+      instrumentKind: 'etf',
+      sellTransactionTaxBps: 0,
+      pensionSavingsEligible: isPensionSavingsEligibleSpot1xEtf({
+        instrumentKind: 'etf',
+        leverageMultiple: existing.leverageMultiple,
+        role: existing.role,
+        name: effectiveName,
+      }),
+    };
+  }
+  return classifyKrxEtfByNameRule(code, name);
 }
 
 /**
@@ -932,6 +1012,7 @@ export function buildDomesticCommonStockSpec(
     assetClassLabel: `국내 대형주(${exchangeLabel})`,
     instrumentKind: 'stock',
     sellTransactionTaxBps: 20,
+    pensionSavingsEligible: false,
   };
 }
 

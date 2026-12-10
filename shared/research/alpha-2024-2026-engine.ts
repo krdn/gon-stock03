@@ -35,6 +35,7 @@ import type {
   PortfolioSimulationResult,
   ResearchDailyBar,
   StrategyTierScope,
+  TerminalSettlementReason,
 } from './alpha-2024-2026-types.ts';
 import type {
   EtfTaxCategory,
@@ -610,6 +611,11 @@ export interface MorningExecutionPlan {
   readonly intradayBreakoutSlots?: readonly IntradayBreakoutSlotOrder[];
   /** `Open[t]` 매수 체결 종목들을 당일 종가(`Close[t]`)에 즉시 청산할지 여부 (장중 드리프트 실험용, 기본 `false`). */
   readonly exitOpenBuysAtSameDayClose?: boolean;
+  /**
+   * 당일 의사결정 시점에 사전 확정된 활성 폴드별 최소 `T-1` 60일 중앙값 거래대금 진입 게이트 오버라이드 (원).
+   * (연속 Walk-Forward OOS에서 미래 폴드의 임계치를 앞당겨 참조하지 않도록 해당 폴드의 사전 동결 임계치만 적용한다.)
+   */
+  readonly minEntry60dMedianAdvWonOverride?: number;
 }
 
 export interface MorningDecisionContext {
@@ -789,6 +795,9 @@ export function runPortfolioSimulation(
     taxMode === 'general_comp_26_4' ||
     taxMode === 'general_comp_38_5';
 
+  // 당일 의사결정 계획(MorningExecutionPlan)이 지정한 폴드별 사전 동결 진입 ADV 게이트 (미지정 시 기본 minEntry60dAdvWon)
+  let currentDayMinEntry60dAdvWon = minEntry60dAdvWon;
+
   const executeSell = (
     code: string,
     sellQty: number,
@@ -796,8 +805,11 @@ export function runPortfolioSimulation(
     bar: ResearchDailyBar,
     timing: ExecutedTradeRecord['executionTiming'],
     dayIndex: number,
-    sleeveId?: string,
-    tradeDateOverride?: string,
+    options?: {
+      sleeveId?: string;
+      settlementReason?: TerminalSettlementReason;
+      tradeDateOverride?: string;
+    },
   ): void => {
     const pos = positions.get(code);
     if (!pos || sellQty <= 0) return;
@@ -813,7 +825,7 @@ export function runPortfolioSimulation(
       instrumentKind,
     );
 
-    const effectiveTradeDate = tradeDateOverride ?? bar.date;
+    const effectiveTradeDate = options?.tradeDateOverride ?? bar.date;
     const { adv20Won } = resolveExAnteAdvMetrics(code, dayIndex);
     let qty = Math.min(pos.qty, Math.floor(sellQty));
     if (enforceAdvCap && timing !== 'close_terminal') {
@@ -894,7 +906,8 @@ export function runPortfolioSimulation(
       participationPct,
       exAnte20dMedianAdvWon: adv20Won,
       exAnte20dAdvParticipationPct,
-      ...(sleeveId ? { sleeveId } : {}),
+      ...(options?.sleeveId ? { sleeveId: options.sleeveId } : {}),
+      ...(options?.settlementReason ? { settlementReason: options.settlementReason } : {}),
     });
 
     pos.qty -= qty;
@@ -939,7 +952,7 @@ export function runPortfolioSimulation(
     const { adv20Won, adv60Won } = resolveExAnteAdvMetrics(code, dayIndex);
     let effectiveBudgetWon = budgetWon;
     if (enforceAdvCap) {
-      if (minEntry60dAdvWon > 0 && adv60Won < minEntry60dAdvWon) {
+      if (currentDayMinEntry60dAdvWon > 0 && adv60Won < currentDayMinEntry60dAdvWon) {
         advCapTrimmedOrBlockedOrderCount += 1;
         return 0;
       }
@@ -1030,7 +1043,11 @@ export function runPortfolioSimulation(
     return totalOutflowWon;
   };
 
-  const coverCashDeficitForTax = (requiredTaxWon: number, dayIndex: number, reason: string) => {
+  const coverCashDeficitForTax = (
+    requiredTaxWon: number,
+    dayIndex: number,
+    reason: 'isa_tax_cover' | 'comp_tax_cover',
+  ) => {
     if (cashWon >= requiredTaxWon || positions.size === 0) return;
     for (const [code, pos] of [...positions.entries()]) {
       if (cashWon >= requiredTaxWon) break;
@@ -1039,7 +1056,9 @@ export function runPortfolioSimulation(
       const deficit = requiredTaxWon - cashWon;
       const approxNetPerShare = Math.max(1, bar.close * 0.992);
       const sellQty = Math.min(pos.qty, Math.ceil(deficit / approxNetPerShare));
-      executeSell(code, sellQty, bar.close, bar, 'close_terminal', dayIndex, reason);
+      executeSell(code, sellQty, bar.close, bar, 'close_terminal', dayIndex, {
+        settlementReason: reason,
+      });
     }
   };
 
@@ -1144,16 +1163,10 @@ export function runPortfolioSimulation(
       if (series && series.lastBarDate < evalDate) {
         const lastBar = lastSeenTradableBar.get(code);
         if (lastBar) {
-          executeSell(
-            code,
-            pos.qty,
-            lastBar.close,
-            lastBar,
-            'close_terminal',
-            t,
-            'delisting_merger_settlement',
-            evalDate,
-          );
+          executeSell(code, pos.qty, lastBar.close, lastBar, 'close_terminal', t, {
+            settlementReason: 'delisting_merger_settlement',
+            tradeDateOverride: evalDate,
+          });
         }
       }
     }
@@ -1190,6 +1203,10 @@ export function runPortfolioSimulation(
       history: getHistory,
       eligibleCodes,
     });
+    currentDayMinEntry60dAdvWon =
+      plan.minEntry60dMedianAdvWonOverride !== undefined
+        ? Math.max(0, plan.minEntry60dMedianAdvWonOverride)
+        : minEntry60dAdvWon;
 
     // 2) 09:00 KST 시가 명시적 청산, 전일 ADV 캡 잔여 청산 연속 집행, 또는 목표 비중 리밸런싱 집행
     if (plan.explicitExitAtOpenCodes && plan.explicitExitAtOpenCodes.length > 0) {
@@ -1255,17 +1272,18 @@ export function runPortfolioSimulation(
 
       const band = Math.max(0, plan.rebalanceBandAbs ?? 0);
 
-      // 2-A) 매도(전량 청산 + 비중 축소)를 먼저 실행해 현금을 확보한다
-      // (전량 청산 대상은 직전 pendingFullExitCodes 루프에서 이미 당일 ADV 한도까지 매도되었으며,
-      //  미청산 잔량은 pendingFullExitCodes에 남아 익일로 자동 이월된다; 설령 중복 호출되더라도 dailyUsedAdvNotional이 차단한다.)
+      // 2-A) 비중 축소(부분 매도)를 먼저 실행해 현금을 확보한다.
+      // 불변식: targetW <= 1e-6인 전량 청산 대상 보유 종목은 모두 선행 루프(1203-1226행)에서 이미 pendingFullExitCodes에 등록되어
+      // 당일 1.0% ADV 한도까지 매도되었으며, 미청산 잔량은 pendingFullExitCodes에 남아 익일 시가로 자동 이월된다.
       for (const [code, pos] of [...positions.entries()]) {
         const bar = assetsByCode.get(code)?.alignedBars[t];
         if (!isTradableDailyBar(bar)) continue;
         const targetW = cleanWeights.get(code) ?? 0;
         if (targetW <= 1e-6) {
           if (!pendingFullExitCodes.has(code)) {
-            pendingFullExitCodes.add(code);
-            executeSell(code, pos.qty, bar.open, bar, 'open', t);
+            throw new Error(
+              `불변식 위반: 전량 청산 대상(${code})이 선행 pendingFullExitCodes 등록에서 누락됨`,
+            );
           }
           continue;
         }
@@ -1391,7 +1409,9 @@ export function runPortfolioSimulation(
       if (!pos.exitAtSameDayClose) continue;
       const bar = assetsByCode.get(code)?.alignedBars[t];
       if (isTradableDailyBar(bar)) {
-        executeSell(code, pos.qty, bar.close, bar, 'close_terminal', t, 'same_day_close');
+        executeSell(code, pos.qty, bar.close, bar, 'close_terminal', t, {
+          settlementReason: 'same_day_close',
+        });
       }
     }
 
@@ -1402,16 +1422,10 @@ export function runPortfolioSimulation(
         const bar =
           assetsByCode.get(code)?.alignedBars[t] ?? lastSeenTradableBar.get(code) ?? null;
         if (bar && bar.close > 0) {
-          executeSell(
-            code,
-            pos.qty,
-            bar.close,
-            bar,
-            'close_terminal',
-            t,
-            'eval_end_liquidation',
-            evalDate,
-          );
+          executeSell(code, pos.qty, bar.close, bar, 'close_terminal', t, {
+            settlementReason: 'eval_end_liquidation',
+            tradeDateOverride: evalDate,
+          });
         }
       }
     }
@@ -1543,6 +1557,7 @@ function buildCapacityAudit(
       exceeds1PctFillCount: 0,
       maxExAnte20dAdvPct: 0,
       exceeds1PctExAnte20dAdvCount: 0,
+      maxTerminalExAnte20dAdvPct: 0,
       advCapTrimmedOrBlockedOrderCount,
       worstFill: null,
     };
@@ -1553,6 +1568,7 @@ function buildCapacityAudit(
     code: string;
     allGrossNotionalWon: number;
     voluntaryGrossNotionalWon: number;
+    terminalGrossNotionalWon: number;
     dailyTradingValueWon: number;
     exAnte20dMedianAdvWon: number;
   }
@@ -1560,10 +1576,13 @@ function buildCapacityAudit(
   for (const t of trades) {
     const key = `${t.date}:${t.code}`;
     const existing = byDateCode.get(key);
-    const voluntaryAdd = t.executionTiming !== 'close_terminal' ? t.grossNotionalWon : 0;
+    const isVoluntary = t.executionTiming !== 'close_terminal';
+    const voluntaryAdd = isVoluntary ? t.grossNotionalWon : 0;
+    const terminalAdd = isVoluntary ? 0 : t.grossNotionalWon;
     if (existing) {
       existing.allGrossNotionalWon += t.grossNotionalWon;
       existing.voluntaryGrossNotionalWon += voluntaryAdd;
+      existing.terminalGrossNotionalWon += terminalAdd;
       existing.dailyTradingValueWon = Math.max(
         existing.dailyTradingValueWon,
         t.dailyTradingValueWon,
@@ -1578,6 +1597,7 @@ function buildCapacityAudit(
         code: t.code,
         allGrossNotionalWon: t.grossNotionalWon,
         voluntaryGrossNotionalWon: voluntaryAdd,
+        terminalGrossNotionalWon: terminalAdd,
         dailyTradingValueWon: t.dailyTradingValueWon,
         exAnte20dMedianAdvWon: t.exAnte20dMedianAdvWon,
       });
@@ -1602,6 +1622,7 @@ function buildCapacityAudit(
   let exceeds1PctFillCount = 0;
   let maxExAnte20dAdvPct = 0;
   let exceeds1PctExAnte20dAdvCount = 0;
+  let maxTerminalExAnte20dAdvPct = 0;
 
   for (const agg of dailyAggs) {
     const partPct =
@@ -1623,11 +1644,22 @@ function buildCapacityAudit(
         exceeds1PctExAnte20dAdvCount += 1;
       }
     }
+    if (agg.terminalGrossNotionalWon > 0 && agg.exAnte20dMedianAdvWon > 0) {
+      maxTerminalExAnte20dAdvPct = Math.max(
+        maxTerminalExAnte20dAdvPct,
+        (agg.terminalGrossNotionalWon / agg.exAnte20dMedianAdvWon) * 100,
+      );
+    }
   }
 
-  const worstExAntePct =
+  // 자발적 시장 주문 기준 사전 20일 ADV 비중(위반 집계 기준과 동일)과 종단 정산분을 명시적으로 분리한다.
+  const worstVoluntaryExAntePct =
     worstAgg.exAnte20dMedianAdvWon > 0
-      ? (worstAgg.allGrossNotionalWon / worstAgg.exAnte20dMedianAdvWon) * 100
+      ? (worstAgg.voluntaryGrossNotionalWon / worstAgg.exAnte20dMedianAdvWon) * 100
+      : 0;
+  const worstTerminalExAntePct =
+    worstAgg.exAnte20dMedianAdvWon > 0
+      ? (worstAgg.terminalGrossNotionalWon / worstAgg.exAnte20dMedianAdvWon) * 100
       : 0;
 
   return {
@@ -1639,15 +1671,19 @@ function buildCapacityAudit(
     exceeds1PctFillCount,
     maxExAnte20dAdvPct,
     exceeds1PctExAnte20dAdvCount,
+    maxTerminalExAnte20dAdvPct,
     advCapTrimmedOrBlockedOrderCount,
     worstFill: {
       date: worstAgg.date,
       code: worstAgg.code,
       grossNotionalWon: worstAgg.allGrossNotionalWon,
+      voluntaryGrossNotionalWon: worstAgg.voluntaryGrossNotionalWon,
+      terminalGrossNotionalWon: worstAgg.terminalGrossNotionalWon,
       dailyTradingValueWon: worstAgg.dailyTradingValueWon,
       participationPct: worstPartPct,
       exAnte20dMedianAdvWon: worstAgg.exAnte20dMedianAdvWon,
-      exAnte20dAdvParticipationPct: worstExAntePct,
+      exAnte20dAdvParticipationPct: worstVoluntaryExAntePct,
+      terminalExAnte20dAdvParticipationPct: worstTerminalExAntePct,
     },
   };
 }

@@ -42,7 +42,9 @@ import type {
 import {
   ALPHA_2024_2026_CANDIDATE_SPECS,
   buildDomesticCommonStockSpec,
+  classifyKrxEtfByNameRule,
   classifyKrxEtfFromMaster,
+  isPensionSavingsEligibleSpot1xEtf,
 } from '../shared/research/alpha-2024-2026-universe.ts';
 
 function makeSyntheticSeries(
@@ -992,8 +994,9 @@ test('Stage 3 흡수합병·상장폐지 종목(lastBarDate < evalDate) 중도 �
     },
   });
 
-  const settleTrade = sim.trades.find((t) => t.sleeveId === 'delisting_merger_settlement');
+  const settleTrade = sim.trades.find((t) => t.settlementReason === 'delisting_merger_settlement');
   assert.ok(settleTrade, '상장폐지일 도달 시 자동 현금 정산 체결이 기록되어야 함');
+  assert.equal(settleTrade.sleeveId, undefined, 'settlementReason이 sleeveId 필드를 오염시키지 않아야 함');
   assert.equal(settleTrade.date, '20240112');
   assert.ok(settleTrade.sellTransactionTaxWon > 0);
   assert.equal(sim.cashFloorViolations, 0);
@@ -1350,5 +1353,282 @@ test('Stage 5 Walk-Forward OOS 연초 리밸런싱 시계 리셋 착시 제거: 
   );
   assert.ok(
     Math.abs(wf.stitchedOos2026Pct - (directContinuous.annualMetrics['2026']?.returnPct ?? 0)) < 1e-9,
+  );
+});
+
+test('Stage 8 (a1 & a5): buildCapacityAudit worstFill 자발적 체결 기준 통일 및 settlementReason-sleeveId 완전 격리 검증', () => {
+  // 0~60일: 거래대금 100억 (1% ADV = 1억). 61일 아침 8,000만 원 매수 (0.8% ADV <= 1.0%)
+  // 62~82일: 거래대금 10억 원으로 급감 (20일 중앙값 ADV = 10억 -> 1% ADV = 1,000만 원)
+  // 83일: 마지막 봉에서 liquidateAtEnd=true 로 close_terminal 8,000만 원(8.0% ADV) 강제 정산 발생!
+  // a1 수리 후: 자발적 체결 위반 건수 === 0건일 때 worstFill.exAnte20dAdvParticipationPct 역시 자발적 체결(<= 1.0%)만 표시하고,
+  //            close_terminal 8.0%는 maxTerminalExAnte20dAdvPct / terminalExAnte20dAdvParticipationPct로 분리 기록되어야 한다.
+  const dates: string[] = [];
+  const bars: ResearchDailyBar[] = [];
+  for (let i = 0; i < 84; i++) {
+    const month = String(Math.floor(i / 25) + 1).padStart(2, '0');
+    const day = String((i % 25) + 1).padStart(2, '0');
+    const d = `2024${month}${day}`;
+    dates.push(d);
+    const tv = i <= 61 ? 10_000_000_000 : 1_000_000_000;
+    bars.push({
+      date: d,
+      open: 10000,
+      high: 10100,
+      low: 9900,
+      close: 10000,
+      volume: Math.floor(tv / 10000),
+      tradingValue: tv,
+    });
+  }
+
+  const assets = new Map<string, AlignedAssetSeries>([
+    ['069500', makeSyntheticSeries('069500', bars)],
+  ]);
+  const emptyMacro: MacroSeriesMap = { SP500: [], NASDAQCOM: [], VIXCLS: [], DGS10: [] };
+
+  const buyAndHoldTerminal: MultiAssetStrategyDefinition = {
+    id: 'buy_once_terminal_settle',
+    label: '자발적 매수 후 만기 정산',
+    axis: 'axis2_momentum',
+    tierScope: 'A',
+    allowsLeverageAndInverse: false,
+    createRunner: () => (ctx) =>
+      ctx.dayIndex === 61 ? { openTargetWeights: { '069500': 0.8 } } : { openTargetWeights: null },
+  };
+
+  const sim = runPortfolioSimulation({
+    calendarDates: dates,
+    assetsByCode: assets,
+    eligibleCodes: ['069500'],
+    macro: emptyMacro,
+    strategy: buyAndHoldTerminal,
+    evalFrom: dates[61],
+    evalTo: dates[83],
+    costAndTax: {
+      initialCapitalWon: 100_000_000,
+      feeBps: 0,
+      slippageBps: 0,
+      adverseEtfTickRounding: false,
+      taxMode: 'pretax',
+      enforceAdvCapacityCap: true,
+      maxOrderPctOf20dMedianAdv: 1.0,
+      minEntry60dMedianAdvWon: 1_000_000_000,
+    },
+    liquidateAtEnd: true,
+  });
+
+  assert.equal(sim.capacityAudit.exceeds1PctExAnte20dAdvCount, 0);
+  assert.ok(sim.capacityAudit.maxExAnte20dAdvPct <= 1.0 + 1e-9);
+  assert.ok(
+    (sim.capacityAudit.worstFill?.exAnte20dAdvParticipationPct ?? 0) <= 1.0 + 1e-9,
+    `worstFill 자발적 체결 비율이 1.0% 이하로 일치해야 함: ${sim.capacityAudit.worstFill?.exAnte20dAdvParticipationPct}`,
+  );
+  assert.ok(
+    (sim.capacityAudit.maxTerminalExAnte20dAdvPct ?? 0) > 5.0,
+    `만기 close_terminal 정산 비율은 maxTerminalExAnte20dAdvPct에 분리 집계되어야 함: ${sim.capacityAudit.maxTerminalExAnte20dAdvPct}`,
+  );
+
+  const terminalSell = sim.trades.find((t) => t.executionTiming === 'close_terminal');
+  assert.ok(terminalSell);
+  assert.equal(terminalSell.settlementReason, 'eval_end_liquidation');
+  assert.equal(terminalSell.sleeveId, undefined);
+});
+
+test('Stage 8 (a3 & a4): Walk-Forward OOS 폴드별 진입 유동성 게이트 미래참조 차단, 비활성 러너 보유 상태 격리, oosRoundTripCount 연속 기준 통일 검증', () => {
+  // 2022 워밍업 65봉 + 2023(10봉) + 2024(10봉) + 2025(10봉) + 2026(10봉)
+  // 자산 A('069500'): 거래대금 200억(>=100억 통과), 2023 상승(+3%/일), 2024 보합, 2025 하락(-2%/일)
+  // 자산 B('229200'): 거래대금 50억(100억 게이트 탈락 / 20억 게이트 통과!), 2023 보합, 2024 보합, 2025 급등(+4%/일), 2026 상승(+1%/일)
+  // 후보 1 (strict100B): minEntry60dMedianAdvWonOverride = 100억 -> 2023 Train에서 자산 A 상승으로 Fold 1(2024 OOS) 선택됨!
+  //   만약 후보 1이 자체 필터 없이 '229200' 매수를 요청하더라도, Fold 1의 엔진 진입 게이트(100억)가 2024년에 50억 자산 '229200' 진입을 차단해야 한다!
+  //   (과거 Math.min(100억, 20억) = 20억 버그에서는 미래 Fold 3의 20억 게이트가 2024년에 소급 적용되어 '229200'이 매수되었음!)
+  // 후보 2 (loose20B): minEntry60dMedianAdvWonOverride = 20억 -> 2025 자산 B 급등 덕분에 Fold 3(2026 OOS)에서 선택되고 2026년에는 '229200' 진입이 허용됨!
+  const makeSeqDates = (year: string, count: number) =>
+    Array.from({ length: count }, (_, i) => {
+      const m = String(Math.floor(i / 25) + 1).padStart(2, '0');
+      const d = String((i % 25) + 1).padStart(2, '0');
+      return `${year}${m}${d}`;
+    });
+  const dates = [
+    ...makeSeqDates('2022', 65),
+    ...makeSeqDates('2023', 10),
+    ...makeSeqDates('2024', 10),
+    ...makeSeqDates('2025', 10),
+    ...makeSeqDates('2026', 10),
+  ];
+
+  const barsA: ResearchDailyBar[] = [];
+  const barsB: ResearchDailyBar[] = [];
+  let pA = 10000;
+  let pB = 10000;
+  for (const d of dates) {
+    if (d.startsWith('2023')) {
+      pA = Math.round(pA * 1.025);
+    } else if (d.startsWith('2025')) {
+      pA = Math.round(pA * 0.985);
+      pB = Math.round(pB * 1.04);
+    } else if (d.startsWith('2026')) {
+      pB = Math.round(pB * 1.015);
+    }
+    barsA.push({
+      date: d,
+      open: pA,
+      high: pA + 50,
+      low: pA - 50,
+      close: pA,
+      volume: 2_000_000,
+      tradingValue: 20_000_000_000, // 200억
+    });
+    barsB.push({
+      date: d,
+      open: pB,
+      high: pB + 50,
+      low: pB - 50,
+      close: pB,
+      volume: 500_000,
+      tradingValue: 5_000_000_000, // 50억 (< 100억, >= 20억)
+    });
+  }
+
+  const assets = new Map<string, AlignedAssetSeries>([
+    ['069500', makeSyntheticSeries('069500', barsA)],
+    ['229200', makeSyntheticSeries('229200', barsB)],
+  ]);
+  const emptyMacro: MacroSeriesMap = { SP500: [], NASDAQCOM: [], VIXCLS: [], DGS10: [] };
+
+  const inactiveSawHoldingsSizes: number[] = [];
+
+  const candStrict100B: MultiAssetStrategyDefinition = {
+    id: 'cand_strict_100b',
+    label: 'Fold 1 승자 (100억 게이트)',
+    axis: 'expA_etf_master',
+    tierScope: 'A',
+    allowsLeverageAndInverse: false,
+    createRunner: () => (ctx): MorningExecutionPlan => {
+      if (ctx.evalDate.startsWith('2026')) {
+        // 2026년에는 비활성 러너이므로 격리된 빈 holdings만 보아야 함 (a4 검증)
+        inactiveSawHoldingsSizes.push(ctx.holdings.size);
+      }
+      // 2023에는 069500 보유로 승리, 2024에는 50억짜리 229200 진입을 시도(엔진의 Fold 1 100억 게이트가 막아야 함!)
+      if (ctx.evalDate.startsWith('2023')) {
+        return { openTargetWeights: { '069500': 0.9 } };
+      }
+      return { openTargetWeights: { '229200': 0.9 } };
+    },
+  };
+
+  const candLoose20B: MultiAssetStrategyDefinition = {
+    id: 'cand_loose_20b',
+    label: 'Fold 3 승자 (20억 게이트)',
+    axis: 'expA_etf_master',
+    tierScope: 'A',
+    allowsLeverageAndInverse: false,
+    createRunner: () => (ctx): MorningExecutionPlan => {
+      if (ctx.evalDate.startsWith('2023')) {
+        return { openTargetWeights: {} };
+      }
+      return { openTargetWeights: { '229200': 0.9 } };
+    },
+  };
+
+  const wf = runExpandingWalkForwardOos({
+    familyLabel: 'Per-Fold ADV Gate & Holdings Isolation Probe',
+    dataset: { calendarDates: dates, allAssetsByCode: assets, macro: emptyMacro },
+    eligibleCodes: ['069500', '229200'],
+    candidates: [
+      {
+        paramId: 'strict100B',
+        paramSummary: 'adv>=100억',
+        params: 100,
+        strategy: candStrict100B,
+        minEntry60dMedianAdvWonOverride: 10_000_000_000,
+      },
+      {
+        paramId: 'loose20B',
+        paramSummary: 'adv>=20억',
+        params: 20,
+        strategy: candLoose20B,
+        minEntry60dMedianAdvWonOverride: 2_000_000_000,
+      },
+    ],
+    trainFrom: '20230101',
+    costAndTax: {
+      ...DEFAULT_REALISTIC_COST_CONFIG,
+      enforceAdvCapacityCap: true,
+    },
+  });
+
+  assert.equal(wf.folds[0].selectedParamId, 'strict100B');
+  assert.equal(wf.folds[2].selectedParamId, 'loose20B');
+  // Fold 1(2024)에서는 100억 게이트가 적용되어 50억 자산 229200 진입이 100% 차단되었으므로 2024 수익률 === 0%
+  assert.equal(wf.stitchedOos2024Pct, 0);
+  // Fold 3(2026)에서는 20억 게이트가 적용되어 50억 자산 229200 진입이 성공하고 양(+)의 수익률 기록
+  assert.ok(wf.stitchedOos2026Pct > 5, `2026 OOS에서는 20억 게이트로 진입 성공해야 함: ${wf.stitchedOos2026Pct}`);
+  // Fold 3(2026) 동안 비활성 러너(strict100B)가 관측한 ctx.holdings 크기는 모두 0이어야 함 (a4 격리 불변식)
+  assert.ok(inactiveSawHoldingsSizes.length > 0);
+  assert.ok(
+    inactiveSawHoldingsSizes.every((sz) => sz === 0),
+    `비활성 폴드 러너에 활성 포지션이 노출되지 않아야 함: ${JSON.stringify(inactiveSawHoldingsSizes)}`,
+  );
+  // oosRoundTripCount가 연속 OOS 기준으로 집계됨 (2024년에 진입 0건이므로 roundTripCount === 0)
+  assert.equal(wf.folds[0].oosRoundTripCount, 0);
+});
+
+test('Stage 8 (a5 & B4-c): Stage 1 후보 50종 전수 ↔ 마스터 이름 분류기(classifyKrxEtfByNameRule) 50/50 완벽 일치 및 연금저축 실물 적격 1x 필터 검증', () => {
+  assert.equal(ALPHA_2024_2026_CANDIDATE_SPECS.length, 50);
+  const mismatches: string[] = [];
+  for (const spec of ALPHA_2024_2026_CANDIDATE_SPECS) {
+    // 코드 사전 조회 없이 순수 종목명 규칙(classifyKrxEtfByNameRule)으로 분류했을 때도 50종 전원의 클러스터·세제·배율이 일치해야 함
+    const byRule = classifyKrxEtfByNameRule('999999', spec.expectedName);
+    if (
+      byRule.duplicateBenchmarkGroup !== spec.duplicateBenchmarkGroup ||
+      byRule.taxCategory !== spec.taxCategory ||
+      byRule.leverageMultiple !== spec.leverageMultiple
+    ) {
+      mismatches.push(
+        `${spec.code} ${spec.expectedName}: spec=(${spec.duplicateBenchmarkGroup},${spec.taxCategory},${spec.leverageMultiple}) vs rule=(${byRule.duplicateBenchmarkGroup},${byRule.taxCategory},${byRule.leverageMultiple})`,
+      );
+    }
+  }
+  assert.deepEqual(mismatches, [], `Stage 1 50종 스펙과 이름 분류기 불일치 발견:\n${mismatches.join('\n')}`);
+
+  // 연금저축펀드 실물 적격 1x ETF 판정 검증 (B4-c)
+  const checkEligible = (code: string, name: string) => {
+    const spec = classifyKrxEtfFromMaster(code, name);
+    return isPensionSavingsEligibleSpot1xEtf({
+      instrumentKind: spec.instrumentKind,
+      leverageMultiple: spec.leverageMultiple,
+      role: spec.role,
+      name,
+    });
+  };
+
+  // 적격(실물/현물 1x 주식·섹터·국고채·KRX금현물)
+  assert.equal(checkEligible('069500', 'KODEX 200'), true);
+  assert.equal(checkEligible('133690', 'TIGER 미국나스닥100'), true);
+  assert.equal(checkEligible('360750', 'TIGER 미국S&P500'), true);
+  assert.equal(checkEligible('381180', 'TIGER 미국필라델피아반도체나스닥'), true);
+  assert.equal(checkEligible('148070', 'KIWOOM 국고채10년'), true);
+  assert.equal(checkEligible('411060', 'ACE KRX금현물'), true);
+
+  // 부적격(선물·합성 1x 파생형, 2x 레버리지, 인버스, 단기금리 파킹, 개별 보통주)
+  assert.equal(checkEligible('132030', 'KODEX 골드선물(H)'), false);
+  assert.equal(checkEligible('261240', 'KODEX 미국달러선물'), false);
+  assert.equal(checkEligible('305080', 'TIGER 미국채10년선물'), false);
+  assert.equal(checkEligible('261220', 'KODEX WTI원유선물(H)'), false);
+  assert.equal(checkEligible('292560', 'TIGER 일본엔선물'), false);
+  assert.equal(checkEligible('200250', 'KIWOOM 인도Nifty50(합성)'), false);
+  assert.equal(checkEligible('122630', 'KODEX 레버리지'), false);
+  assert.equal(checkEligible('114800', 'KODEX 인버스'), false);
+  assert.equal(checkEligible('252670', 'KODEX 200선물인버스2X'), false);
+  assert.equal(checkEligible('153130', 'KODEX 단기채권'), false);
+  const stockSpec = buildDomesticCommonStockSpec('005930', '삼성전자');
+  assert.equal(
+    isPensionSavingsEligibleSpot1xEtf({
+      instrumentKind: stockSpec.instrumentKind,
+      leverageMultiple: stockSpec.leverageMultiple,
+      role: stockSpec.role,
+      name: stockSpec.expectedName,
+    }),
+    false,
   );
 });

@@ -353,23 +353,16 @@ export function runExpandingWalkForwardOos<TParam>(params: {
   }
 
   // 연초 시계·포트폴리오 리셋 없는 단일 연속 OOS 시뮬레이션 (2024-01-02 ~ 2026-12-09)
+  // - a3: 미래 폴드의 minEntry60dMedianAdvWonOverride를 전 기간에 일괄(Math.min) 적용하지 않고,
+  //       당일 활성 폴드가 사전 학습 구간(Train)에서만 확정한 임계치를 MorningExecutionPlan 오버라이드로 전달한다.
+  // - a4: 비활성 폴드 러너에는 공유 ctx.holdings 대신 빈 보유 맵을 전달해 보유 상태 오염을 차단하고,
+  //       oosRoundTripCount도 연속 OOS 실행의 연도별 실제 라운드트립 수로 통일한다.
   const unionEligibleSet = new Set<string>();
-  const minAdvOverrides: number[] = [];
   for (const sf of selectedFolds) {
     for (const c of sf.bestCand.candidateEligibleCodes ?? eligibleCodes) {
       unionEligibleSet.add(c);
     }
-    if (sf.bestCand.minEntry60dMedianAdvWonOverride !== undefined) {
-      minAdvOverrides.push(sf.bestCand.minEntry60dMedianAdvWonOverride);
-    }
   }
-  const continuousOosCost: BacktestCostAndTaxConfig =
-    minAdvOverrides.length > 0
-      ? {
-          ...costAndTax,
-          minEntry60dMedianAdvWon: Math.min(...minAdvOverrides),
-        }
-      : costAndTax;
 
   const continuousPiecewiseOosStrategy: MultiAssetStrategyDefinition = {
     id: 'wf_continuous_no_reset_oos',
@@ -397,14 +390,29 @@ export function runExpandingWalkForwardOos<TParam>(params: {
       }
 
       let prevActiveParamId: string | null = null;
+      const emptyHoldings: MorningDecisionContext['holdings'] = new Map();
 
       return (ctx: MorningDecisionContext): MorningExecutionPlan => {
-        // 모든 선택 후보 러너를 2024년 첫 거래일부터 매 거래일 연속 진행시켜 연초 stepCounter 리셋을 원천 차단
+        const activeFold =
+          ctx.evalDate <= foldSpecs[0].oosTo
+            ? selectedFolds[0]
+            : ctx.evalDate <= foldSpecs[1].oosTo
+              ? selectedFolds[1]
+              : selectedFolds[2];
+        const activeParamId = activeFold.bestCand.paramId;
+        const activeMinAdvOverride =
+          activeFold.bestCand.minEntry60dMedianAdvWonOverride !== undefined
+            ? activeFold.bestCand.minEntry60dMedianAdvWonOverride
+            : costAndTax.minEntry60dMedianAdvWon;
+
+        // 모든 선택 후보 러너를 2024년 첫 거래일부터 매 거래일 연속 진행시켜 연초 stepCounter 리셋을 원천 차단하되,
+        // 비활성 러너는 실제 포트폴리오 보유(ctx.holdings)를 열람하지 못하도록 빈 맵으로 격리한다.
         const planByParamId = new Map<string, MorningExecutionPlan>();
         for (const [paramId, runner] of runnerByParamId.entries()) {
           const allowed = allowedSetByParamId.get(paramId)!;
           const subPlan = runner({
             ...ctx,
+            holdings: paramId === activeParamId ? ctx.holdings : emptyHoldings,
             eligibleCodes: [...allowed],
           });
           planByParamId.set(paramId, subPlan);
@@ -413,13 +421,6 @@ export function runExpandingWalkForwardOos<TParam>(params: {
           }
         }
 
-        const activeFold =
-          ctx.evalDate <= foldSpecs[0].oosTo
-            ? selectedFolds[0]
-            : ctx.evalDate <= foldSpecs[1].oosTo
-              ? selectedFolds[1]
-              : selectedFolds[2];
-        const activeParamId = activeFold.bestCand.paramId;
         const activePlan = planByParamId.get(activeParamId)!;
         const switchedModel = prevActiveParamId !== null && prevActiveParamId !== activeParamId;
         prevActiveParamId = activeParamId;
@@ -431,10 +432,14 @@ export function runExpandingWalkForwardOos<TParam>(params: {
               ...activePlan,
               openTargetWeights: { ...cachedWeights },
               rebalanceBandAbs: 0.05,
+              minEntry60dMedianAdvWonOverride: activeMinAdvOverride,
             };
           }
         }
-        return activePlan;
+        return {
+          ...activePlan,
+          minEntry60dMedianAdvWonOverride: activeMinAdvOverride,
+        };
       };
     },
   };
@@ -447,7 +452,7 @@ export function runExpandingWalkForwardOos<TParam>(params: {
     strategy: continuousPiecewiseOosStrategy,
     evalFrom: foldSpecs[0].oosFrom,
     evalTo: foldSpecs[2].oosTo,
-    costAndTax: continuousOosCost,
+    costAndTax,
     liquidateAtEnd: true,
   });
 
@@ -471,7 +476,7 @@ export function runExpandingWalkForwardOos<TParam>(params: {
       oosMddPct: ann?.maxDrawdownPct ?? sf.standaloneResetSim.maxDrawdownPct,
       oosSharpe: ann?.sharpe ?? sf.standaloneResetSim.sharpe,
       oosSortino: ann?.sortino ?? sf.standaloneResetSim.sortino,
-      oosRoundTripCount: sf.standaloneResetSim.roundTripCount,
+      oosRoundTripCount: ann?.roundTripCount ?? sf.standaloneResetSim.roundTripCount,
       standaloneAnnualResetOosReturnPct: sf.standaloneResetSim.totalReturnPct,
     };
   });
@@ -843,7 +848,9 @@ export interface RebalancePhaseSensitivityReport {
   readonly median2025Pct: number;
   readonly median2026Pct: number;
   readonly medianMin3YearPct: number;
+  readonly minMddPct: number;
   readonly medianMddPct: number;
+  readonly maxMddPct: number;
   readonly pass40All3YearsCount: number;
   readonly rows: readonly RebalancePhaseOffsetRow[];
 }
@@ -891,6 +898,8 @@ export function evaluateRebalancePhaseSensitivity(params: {
 
   const cagrs = rows.map((r) => r.cagr2024To2026Pct);
   const sortedCagrs = [...cagrs].sort((a, b) => a - b);
+  const mdds = rows.map((r) => r.mdd2024To2026Pct);
+  const sortedMdds = [...mdds].sort((a, b) => a - b);
   const meanCagr = cagrs.reduce((s, v) => s + v, 0) / Math.max(1, cagrs.length);
 
   return {
@@ -905,7 +914,9 @@ export function evaluateRebalancePhaseSensitivity(params: {
     median2025Pct: exactStatisticalMedian(rows.map((r) => r.return2025Pct)),
     median2026Pct: exactStatisticalMedian(rows.map((r) => r.return2026Pct)),
     medianMin3YearPct: exactStatisticalMedian(rows.map((r) => r.min3YearPct)),
-    medianMddPct: exactStatisticalMedian(rows.map((r) => r.mdd2024To2026Pct)),
+    minMddPct: sortedMdds[0] ?? 0,
+    medianMddPct: exactStatisticalMedian(mdds),
+    maxMddPct: sortedMdds[sortedMdds.length - 1] ?? 0,
     pass40All3YearsCount: rows.filter((r) => r.min3YearPct >= 40.0).length,
     rows,
   };

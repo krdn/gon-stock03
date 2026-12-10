@@ -1,170 +1,223 @@
-# Alpha AB v1 사전 등록형 모의 전진 검증(`DEMO` Forward Paper Test) 실행 설계서
+# Alpha AB v1 사전 등록형 모의 전진 검증(`DEMO` Forward Paper Test) 실행 설계서 (R2)
 
-- **작성일**: `2026-12-10` (KST)
-- **대상 PR**: Draft PR `#422` (`krdn/alpha-2024-2026-40pct`, `isDraft: true` 유지)
-- **근거 보고서**: [`docs/research/alpha-2024-2026-40pct-report.md`](../research/alpha-2024-2026-40pct-report.md) (Stage 1-5 적대적 감사 완결본)
-- **현재 상태**: 본 문서는 소유자 승인(`item:517`)에 따른 **사전 등록 설계서**다. 실거래(Plane L)와 KIS 모의 주문 API는 연결하지 않으며, 런타임 코드는 6장의 얇은 슬라이스 승인 후 구현한다.
+- **작성·개정일**: `2026-12-10` (KST · Stage 7 `Claude Opus 5.5` 교차 검토 지적 `B1-B4`, `M1-M4`, `m1-m6` 전량 반영 **R2 확정판**)
+- **대상 PR**: Draft PR `#422` (`krdn/alpha-2024-2026-40pct`, `isDraft: true` 초안 유지)
+- **근거 보고서**: [`docs/research/alpha-2024-2026-40pct-report.md`](../research/alpha-2024-2026-40pct-report.md) (Stage 8 연금 적격 실물 `1x` 분리 및 무이체 2계좌 실측 완결본)
+- **연동 운영 규약**: [`docs/operations/corporate-actions.md`](../operations/corporate-actions.md) · [`docs/operations/systemd-supervision.md`](../operations/systemd-supervision.md) · [`shared/krx-calendar.ts`](../../shared/krx-calendar.ts)
+- **현재 상태**: 본 문서는 소유자 승인(`item:517`)에 따른 **사전 등록 설계서 R2**다. 실거래(Plane L)와 KIS 모의 주문 API는 연결하지 않으며, 런타임 코드는 6장의 위험 분리형 3개 슬라이스 승인 후 구현한다.
 
 ## 요약 결론
 
-2024-2026년 무스누핑 검증에서 세후 효율이 확인된 **계좌 분리형 `Alpha AB v1` 전략(`50%` 일반계좌 비과세 국내 대형주 + `50%` 연금저축 과세이연 `1x` 마스터 ETF)**을 6-12개월간 표본 외 실시간 시장(`Out-of-Time`)에서 전진 검증한다. KIS 모의투자(VTS) 주문 API의 호가 왜곡과 운영 계좌 간섭을 막기 위해 **주문 API 호출이 `0건`인 장후 확정 일봉 기반 그림자 원장(Zero-Order Shadow Paper Ledger)**과 **2단계 해시 봉인 파이프라인(`T-1 사전 주문서 봉인 -> T 장후 시가 정산`)**으로 사후 조작 가능성을 `0%`로 차단한다.
+2024-2026년 무스누핑 검증과 Stage 8 연금 적격성 실측에서 확인된 **무이체 계좌 분리형 `Alpha AB v1` 전략(`일반 위탁계좌 5,000만 원 B-5a Top 4 [2022 Top 40 고정]` + `연금저축펀드 5,000만 원 A-1B-Pension 실물 1x 98종`)**을 6-12개월(`122` / `244` KRX 거래일) 동안 실시간 시장(`Out-of-Time`)에서 전진 검증한다. KIS 모의투자(VTS) 주문 API의 호가 왜곡과 운영 계좌 간섭을 막기 위해 **주문 API 호출이 `0건`인 `18:15 KST` 장후 확정 원시(`raw`) 일봉 정산 그림자 원장**을 채택하고, **입력 일봉 스냅샷 해시 봉인(`T-1 Intent Seal -> T Settlement`) + `T+1 09:00 KST` 이전 외부 타임스탬프 증인 게시**로 우발적 재계산과 사후 소급 편집을 모두 검출한다.
 
 ---
 
-## 1. 사전 등록 동결 명세 (Pre-Registration Freeze)
+## 1. 사전 등록 동결 명세 (Pre-Registration Freeze — `B1`, `B4`, `m4` 반영)
 
-전진 검증을 시작한 뒤에는 유니버스 규칙, 파라미터, 리밸런싱 요일, 비용·세금 산식을 중간에 수정할 수 없다. 파라미터를 1개라도 바꾸면 기존 원장을 종료(`terminated_rule_change`)하고 새 버전 ID로 처음부터 다시 12개월을 측정한다.
+전진 검증을 시작한 뒤에는 유니버스, 파라미터, 거래일 시계, 기업행위 회계, 비용·세금 산식을 중간에 수정할 수 없다. 동결 항목을 1개라도 바꾸면 기존 원장을 종료(`terminated_rule_change`)하고 새 버전 ID로 244거래일을 처음부터 다시 측정한다.
 
-### 1.1 검증 일정 및 가상 자본 배정
+### 1.1 검증 일정 · 결정론적 KRX 거래일 시계(`B1`) · 무이체 가상 자본 배정
 
-- **검증 기간**: 시작 거래일 `T_0`로부터 **6개월 중간 심사(`122` KRX 거래일)** 및 **12개월 최종 판정(`244` KRX 거래일)**을 고정한다.
-- **초기 가상 자본**: 총 **`100,000,000원`(`1억 원`)**을 두 개의 독립 세제 계좌 슬리브에 **`50,000,000원`(`5,000만 원`)씩 `50:50` 고정 배정**한다.
-- **슬리브 간 자금 이체 금지**: 실제 일반 위탁계좌와 연금저축펀드는 수시 자금 이동이 불가능하다. 따라서 두 슬리브는 12개월 동안 각자의 현금(`cash >= 0`)과 보유 자산 안에서만 독립 복리로 운용하며 슬리브 간 리밸런싱 이체를 수행하지 않는다.
-- **듀얼 마찰 원장 동시 기록**: 모든 슬리브와 벤치마크는 기본 마찰(`편도 슬리피지 5bp`) 원장과 악천후 마찰(`편도 슬리피지 10bp`) 원장을 동시에 기록한다.
+- **검증 기간**: 최초 부트스트랩 기준 거래일 `T_0`로부터 **6개월 중간 심사(`122` KRX 거래일)** 및 **12개월 최종 판정(`244` KRX 거래일)**을 고정한다.
+- **결정론적 KRX 거래일 리밸런싱 시계 (`B1` 해결 — 요일 고정 착시 및 일별 프로세스 리셋 원천 제거)**:
+  - 백테스트 엔진(`alpha-2024-2026-strategies.ts`)과 100% 동일한 `5거래일` 주기 규칙을 달력 함수로 고정한다.
+  - 검증된 KRX 거래일 달력(`shared/krx-calendar.ts`)에서 `T_0`부터 신호 기준일 `signalDate`(`T`)까지의 누적 거래일 인덱스를 `stepIndex(signalDate) = krxTradingDates(T_0, signalDate).length - 1`로 정의한다(`stepIndex(T_0) = 0`).
+  - 리밸런싱 판정식은 **`isRebalanceDay(signalDate) <=> (stepIndex(signalDate) % 5 === phaseOffset)`**(`phaseOffset = 0` 사전 동결)으로만 결정하며, 매 봉인 주문서(`intent`)에 `step_index`를 영속 기록한다.
+  - 따라서 휴장일이 낀 주에도 백테스트와 1거래일의 오차 없이 동일 주기가 유지되며, 매일 새 장후 배치 프로세스가 기동되거나 전일 배치가 누락(`MISSED_SEAL_HOLD`)되더라도 `stepCounter = 0` 초기화는 구조적으로 발생할 수 없다.
+- **초기 가상 자본 및 슬리브 간 자금 이체 금지 (`m4` 정합화)**:
+  - 총 **`100,000,000원`(`1억 원`)**을 일반 위탁계좌 슬리브 A에 **`50,000,000원`**, 연금저축펀드 슬리브 B에 **`50,000,000원`**으로 분리 배정한다.
+  - 실제 일반계좌와 연금저축펀드 간에는 수시 자금 이동이 불가능하므로, 244거래일 동안 **슬리브 A, 슬리브 B, 그리고 비교 기준선 `BM-3` 모두 계좌 간 리밸런싱 자금 이체를 `0원`으로 금지**하고 각 계좌 내부 현금(`cash_won >= 0`)으로만 독립 복리 운용한다(합산 성과는 매일 두 계좌 평가액의 단순 합 `E_A(t) + E_B(t)`로 산출).
+- **듀얼 마찰 원장 동시 기록**: 모든 주력·대조 슬리브와 벤치마크는 기본 마찰(`편도 슬리피지 5bp`)과 악천후 판정 마찰(`편도 슬리피지 10bp`) 원장을 동시에 봉인·정산한다.
 
-### 1.2 슬리브 및 비교 기준선 동결 파라미터
+### 1.2 백테스트 1:1 정합 동결 슬리브 및 기준선 명세 (`B4-a..d`, `m4`)
 
-| 구분 | 식별자 | 계좌·세제 규칙 | 대상 유니버스 (사전 확정) | 신호 및 체결 규칙 (`<= 4개` 표준 파라미터) | 마찰·호가·용량 불변식 |
+| 구분 | 원장 ID | 계좌·세제 규칙 (`B4-d` 교정 반영) | 동결 유니버스 (`B4-a..c` 백테스트 1:1 정합) | 신호 및 체결 규칙 (`<= 4개` 표준 파라미터) | 마찰·호가·용량 불변식 |
 | --- | --- | --- | --- | --- | --- |
-| **가상 슬리브 A (주력)** | `sleeve_a_b5a_top3` | 일반 위탁계좌 · 국내 상장 보통주 양도세·배당세·종합과세 `0%` | 직전 완료 연도 연간 중앙값 거래대금 상위 `40`개 보통주 (초기값: `2022 Top 40` 동결, 매년 12월 마지막 거래일 장후 차년도 `Top 40` 기계적 갱신; 비교용 `2022 Top 40` 영구 고정 코호트 병행) | ① 시장 게이트: `069500 Close[T-1] > SMA60[T-1]`일 때만 주식 보유(하방이면 `100%` 현금)<br>② 점수: `(R20 + R60 + R120) / 3 / Vol20` (`Close > SMA60`, 평균수익률 `> 0`)<br>③ 슬롯: 상위 **`3종목`** (`1/3` 고정 슬롯; Stage 5 기준선 `Top 4` 보조 대조군 동시 봉인)<br>④ 주기: 고정 요일(월요일 기준 `5거래일`) `T-1` 종가 신호 -> `T` 시가(`Open[T]`) 체결 (`밴드 5%p`) | 편도 수수료 `2bp` + 매도 증권거래세 `20bp` + 슬리피지 `5bp/10bp` + KRX 7단계 주식 호가 불리 라운딩 + `T-1` 60일 중앙값 `< 20억` 진입 차단 + `(date, code)` 일간 누적 `<= 1.0%` 20일 중앙값 ADV |
-| **가상 슬리브 B (주력)** | `sleeve_b_a1b_top2` | 연금저축펀드 · 운용 중 매매차익 과세이연 (`0%`, 수령 시 연금소득세 대상 별도 표기) | KRX 마스터 비파생·비머니마켓 `1x` 정방향 ETF 중 `T-1` 60일 중앙값 거래대금 `>= 20억 원` 통과 & Stage 5 통일 클러스터(`9쌍 + FX_JPY_1X` 분리)별 `T-1` 최고 유동성 대표 `1종` | ① 점수: `(R20 + R60 + R120) / 3 / Vol20` (`Close[T-1] > SMA60[T-1]`, 평균수익률 `> 0`)<br>② 슬롯: 상위 **`2종목`** (`1/K` 활성 집중 슬롯, 상승 통과 자산 `0개` 시 `100%` 현금)<br>③ 주기: 슬리브 A와 동일 고정 `5거래일` `T-1` 종가 신호 -> `T` 시가 체결 (`밴드 5%p`) | 편도 수수료 `2bp` + 증권거래세 `0bp`(ETF 면제) + 슬리피지 `5bp/10bp` + ETF `5원` 단위 불리 라운딩 + `(date, code)` 일간 누적 `<= 1.0%` 20일 중앙값 ADV |
-| **세제 그림자 대조 1** | `shadow_general_38_5` | 단일 일반계좌 합산 시 금융소득종합과세 `38.5%` | `슬리브 A + 슬리브 B` 동일 체결 | 과세형 ETF(`dividend_income_15_4`) 매도 양(+)의 차익 건별 `15.4%` 원천징수 + 연 `2,000만 원` 초과분 연말 `23.1%p` 추가 정산 | 계좌 물리 분리 구조가 절감한 실효 세액(`세금 알파`) 정량 산출용 |
-| **세제 그림자 대조 2** | `shadow_irp_70pct` | 퇴직연금 IRP 위험자산 `70%` 한도 변형 | 슬리브 B 목표 비중 × `0.70` + 현금/금리형 안전자산 `30%` | 근로자퇴직급여보장법 위험자산 `70%` 캡 준수 | IRP 계좌 적용 시 감쇠 폭 실측용 |
-| **벤치마크 1** | `bm1_kodex200_bh` | 일반계좌 비과세 (`0%`) | `069500` (KODEX 200) 단독 | 첫날 `Open[T_0]` `100%` 매수 후 단순 보유 | 동일 수수료 `2bp` · 슬리피지 `5bp/10bp` · `5원` 불리 호가 적용 |
-| **벤치마크 2** | `bm2_us_spx_bh` | 연금저축 과세이연 및 일반 `38.5%` 병기 | `360750` (TIGER 미국S&P500, `379800` 대비 고유동성 대표 고정) | 첫날 `Open[T_0]` `100%` 매수 후 단순 보유 | 동일 수수료 `2bp` · 슬리피지 `5bp/10bp` · `5원` 불리 호가 적용 |
-| **벤치마크 3 (승격 기준)** | `bm3_passive_50_50` | `50% 069500`(일반) + `50% 360750`(연금) | 국내·미국 대표지수 `50:50` 정적 패시브 | 첫날 `50:50` 매수 후 **연 1회(매년 1월 첫 거래일 시가)** 정기 리밸런싱 | 12개월 종료 시 승격 심사의 1차 초과수익·위험조정 기준선 |
+| **주력 슬리브 A** | `sleeve_a_b5a_top4_fixed2022` | **일반 위탁계좌** · 소액주주 장내 **매매(양도)차익 `0%` 비과세**(종합과세 합산 제외), 매도 증권거래세 `20bp` 부과, **보유 중 현금배당은 배당소득세 `15.4%` 원천징수 및 금융소득종합과세 합산** | Stage 3-8 백테스트 검증 완료 **`2022년` 연간 중앙값 거래대금 상위 `40`개 보통주 영구 고정** (`stock-2022-census.json` `#1 삼성전자` - `#40 S-Oil`, 연말 임의 교체 없음) | ① 시장 게이트: `069500` 수정종가 `Close_adj[T] > SMA60_adj[T]`일 때만 주식 보유(하방 시 익일 시가 `100%` 현금)<br>② 점수: `(R20 + R60 + R120) / 3 / Vol20` (`Close_adj > SMA60_adj`, 평균수익률 `> 0`)<br>③ 슬롯: 백테스트 검증 완료 상위 **`4종목`(`Top 4`, `1/4` 고정 슬롯)**<br>④ 주기: `stepIndex % 5 === 0` `T` 종가 신호 -> `T+1` 원시 시가(`Open_raw[T+1]`) 체결 (`밴드 5%p`) | 수수료 `2bp` + 매도 증권거래세 `20bp` + 슬리피지 `5bp/10bp` + KRX 7단계 주식 호가 불리 라운딩 + `T` 60일 중앙값 `< 20억` 진입 차단 + `(date, code)` 일간 누적 `<= 1.0%` 20일 중앙값 ADV |
+| **주력 슬리브 B (연금 적격)** | `sleeve_b_a1b_pension_spot98` | **연금저축펀드** · 파생위험평가액 `>40%` 제한 준수 · 운용 중 매매차익·분배금 원천징수 `0원`(과세이연, 수령 시 `3.3-5.5%` 연금소득세 별도 표기) | Stage 8 실측 검증 완료 **연금저축 적격 비파생 실물 현물 `1x` ETF `98종`** (`411060 ACE KRX금현물` 및 실물 주식·섹터·채권 포함, **`선물`·`합성` 명칭 파생형 `1x` `12종` 완전 배제**) 중 `T` 60일 중앙값 거래대금 `>= 20억 원` & 통일 클러스터별 최고 유동성 대표 `1종` | ① 점수: `(R20 + R60 + R120) / 3 / Vol20` (`Close_adj > SMA60_adj`, 평균수익률 `> 0`)<br>② 슬롯: 상위 **`2종목`(`Top 2`, `1/K` 활성 집중 슬롯, 통과 자산 `0개` 시 `100%` 현금)**<br>③ 주기: 슬리브 A와 동일 `stepIndex % 5 === 0` `T` 종가 신호 -> `T+1` 원시 시가 체결 (`밴드 5%p`) | 수수료 `2bp` + 증권거래세 `0bp`(ETF 면제) + 슬리피지 `5bp/10bp` + ETF `5원` 불리 라운딩 + `T` 60일 중앙값 `< 20억` 진입 차단 + `(date, code)` 일간 누적 `<= 1.0%` 20일 중앙값 ADV |
+| **참고 슬리브 B-Full** | `shadow_b_a1b_full110` | ISA / 일반계좌 참고 비교용 (과세이연 vs 일반 `38.5%` 병기) | 선물·합성 `1x` `12종`(`261240`, `132030`, `305080`, `261220`, `292560`, `200250` 등)을 포함한 Stage 5 전체 `1x` 마스터 `110종` (`>= 20억` & 통일 클러스터 대표 `1종`) | `sleeve_b_a1b_pension_spot98`과 100% 동일 규칙 (Stage 5 백테스트 연속성 및 선물 방어자산 기여도 대조용, 승격 판정에는 불사용) | 주력 슬리브 B와 동일 마찰·용량 캡 |
+| **세제 그림자 대조 1** | `shadow_single_general_38_5` | 단일 일반계좌 합산 시 금융소득종합과세 `38.5%` | `주력 슬리브 A + 주력 슬리브 B` 동일 시가 주문 | 보통주 현금배당 및 과세형 ETF 매도 양(+)의 차익·분배금 건별 `15.4%` 원천징수 + 연간 금융소득 `2,000만 원` 초과분 연말 `23.1%p` 추가 차감 | 계좌 물리 분리 구조가 절감한 실효 세액(`세금 알파`) 정량 산출용 |
+| **세제 그림자 대조 2** | `shadow_irp_70pct` | 퇴직연금 IRP 위험자산 `70%` 한도 변형 | 주력 슬리브 B 목표 비중 × `0.70` + 현금 `30%` 유지 | 근로자퇴직급여보장법 위험자산 `70%` 하드 캡 준수 | IRP 계좌 적용 시 수익·낙폭 감쇠 폭 실측용 |
+| **참고 연구 대조군** | `shadow_a_top3_ exploratory` | 일반계좌 참고용 (주력 판정 제외) | `2022 Top 40` 고정 유니버스 · `Top 3` 슬롯 변형 | 주력 슬리브 A에서 `topN = 3`만 변경한 순수 관측용 그림자 원장 | 킬스위치 및 12개월 승격 판정에서 완전히 제외 |
+| **벤치마크 1** | `bm1_kodex200_bh` | 일반계좌 (`5,000만 원`, 매매차익 비과세 · 분배금 `15.4%`) | `069500` (KODEX 200) 단독 | 첫 거래일 시가(`Open_raw[T_1]`) `100%` 매수 후 무이체 단순 보유 | 동일 수수료 `2bp` · 슬리피지 `5bp/10bp` · `5원` 불리 호가 |
+| **벤치마크 2** | `bm2_tiger_spx_bh` | 연금저축 (`5,000만 원`, 과세이연 `0%`) | `360750` (TIGER 미국S&P500) 단독 | 첫 거래일 시가(`Open_raw[T_1]`) `100%` 매수 후 무이체 단순 보유 | 동일 수수료 `2bp` · 슬리피지 `5bp/10bp` · `5원` 불리 호가 |
+| **벤치마크 3 (주 기준선)** | `bm3_two_account_no_transfer` | **무이체 2계좌 합산** (`BM-1` 일반 `5,000만` + `BM-2` 연금 `5,000만`) | 국내·미국 대표지수 계좌별 독립 보유 (`m4` 이체 모순 해결) | **계좌 간 리밸런싱 이체 `0원`**: `E_BM3(t) = E_BM1(t) + E_BM2(t)` (주력 `AB-50:50-Pension`과 1:1 동일 제약) | Stage 8 `10bp` 실측 3년 CAGR `+26.52%`, MDD `40.07%` |
 
-### 1.3 동결 설정 해시(`configFreezeSha256`) 불변식
+### 1.3 동결 설정 해시(`configFreezeSha256`) 및 달력 선행 조건(`m5`)
 
-- 초기 부트스트랩 시 위 파라미터 JSON을 키 정렬 직렬화(`canonicalJsonSha256`)하여 `configFreezeSha256`을 원장 헤더에 영구 기록한다.
-- 매일 장후 정산기는 실행 직전 코드의 설정 해시와 원장 헤더의 `configFreezeSha256`을 대조한다. 두 해시가 1비트라도 다르면 정산기가 즉시 `CONFIG_FREEZE_MISMATCH` 오류를 내고 실행을 중단한다.
+- **설정 동결 해시**: 부트스트랩(`T_0`) 시 위 동결 파라미터·유니버스 코드 목록·수수료·세율·킬스위치 상수를 키 정렬 직렬화(`canonicalJsonSha256`)해 `configFreezeSha256`으로 봉인한다. 매 실행 시 코드 내 계산 해시와 원장 헤더 해시가 1비트라도 다르면 `CONFIG_FREEZE_MISMATCH`로 즉시 중단한다.
+- **KRX 달력 검증 기한 및 특수 세션 공지 선행 조건 (`m5`)**:
+  1. 현재 [`shared/krx-calendar.ts`](../../shared/krx-calendar.ts)의 `KRX_REQUIRED_SESSION_NOTICE_DATES`에는 `'2027-01-04'`(2027년 연초 개장일)와 `'2027-11-18'`(2027년 수능일)이 등록되어 있으며 공지 미등록 시 Fail-Closed된다. 따라서 해당 거래일 도래 최소 3영업일 전 KRX 공식 개장·폐장 시각 공지를 `KRX_SPECIAL_SESSION_HOURS`에 반영해야 한다(`configFreezeSha256`은 전략 규칙만 해싱하므로 공식 거래소 휴장·개장 시각 테이블 갱신은 규칙 변경 종료 사유에 해당하지 않음).
+  2. 현재 `CALENDAR_VERIFIED_THROUGH = '2027-12-31'`이므로 `T_0`가 `2026년 12월 하순` 이후여서 `244거래일` 완주 시점이 `2028년`으로 넘어가는 경우, `2027년 12월` KRX의 2028년 휴장일 공지 직후 `KRX_HOLIDAYS` 및 `CALENDAR_VERIFIED_THROUGH`를 `'2028-12-31'`로 연장하는 운영 체크리스트를 선행 완료해야 한다.
 
 ---
 
-## 2. 운영 Plane L 무간섭 · 무주문 그림자 원장 아키텍처
+## 2. 운영 Plane L 무간섭 · 무주문 그림자 원장 및 저장·잠금 아키텍처 (`M1`, `M2`, `m1`, `m3`)
 
-### 2.1 KIS VTS 주문 API 대신 무주문 확정 일봉 그림자 원장을 채택하는 근거
+### 2.1 무주문 확정 원시(`raw`) 일봉 그림자 원장 채택 근거
 
-1. **호가 공백 및 체결 왜곡 배제**: KIS 모의투자(VTS) 주문 서버는 실제 유동성공급자(LP)가 호가를 채우지 않아 ETF와 대형주 시가 동시호가에서 비현실적 미체결이나 상·하한가 왜곡 체결이 빈번하다. 반면 장후 확정된 KRX 공식 시가(`Open[T]`)와 실제 거래대금(`TradingValue[T]`)에 불리 호가와 `5-10bp` 슬리피지, `<= 1.0%` 20일 중앙값 ADV 하드 캡을 적용하면 실제 시장 유동성을 왜곡 없이 반영한다.
-2. **단일 모의계좌 충돌 및 무장 위험 `0%`**: 상시 운영 중인 `/paper` 자율 모의매매(`PaperAutopilotCockpit`)는 호스트 전역 계좌 Lease(`account-leases.sqlite`)로 단일 VTS 계좌를 점유한다. 그림자 원장은 KIS 주문·정정·취소·잔고 API를 단 1건도 호출하지 않으므로(`0건`) 운영 서비스와 계좌 충돌이나 오발주 위험이 물리적으로 불가능하다.
-3. **복수 세제·복수 슬리피지 동시 추적**: 단일 VTS 계좌로는 분리 불가능한 일반계좌(`38.5%` 종합과세 / 보통주 비과세), 연금저축(`100%` 과세이연), IRP(`70%` 위험자산 캡), `5bp/10bp` 듀얼 슬리피지, 3종 패시브 벤치마크를 동일 시계열 위에서 오차 `0원`으로 병렬 비교할 수 있다.
+1. **호가 공백 왜곡 배제**: KIS 모의투자(VTS) 서버는 유동성공급자(LP) 호가가 비어 시가 동시호가 체결이 심하게 왜곡된다. 장후 확정된 KRX 실제 원시 시가(`Open_raw[T]`)와 거래대금(`TradingValue_raw[T]`)에 불리 호가, `5bp/10bp` 슬리피지, `(date, code)` 일간 `<= 1.0%` 20일 중앙값 ADV 캡을 적용하면 실제 시장 유동성을 정확히 반영한다.
+2. **운영 계좌 Lease 충돌 및 오발주 위험 `0%`**: 상시 운영 `/paper` 자율 모의매매가 점유하는 호스트 계좌 Lease(`account-leases.sqlite`) 및 KIS 주문·정정·취소·잔고 API를 단 1건도 호출하지 않는다(`0건`).
 
-### 2.2 저장 경로 물리 격리 (`FIXED_PROTECTED_LIVE_DIRS` 완전 분리)
+### 2.2 JSONL 정본(Single Source of Truth) + `journal_mode=DELETE` SQLite 파생 뷰 + 전용 백업 (`m1`, `m3`)
 
-`server/backup.ts`의 보호 경로(`~/.local/share/gon-stock03/data`, `~/.local/state/gon-stock03/backups`, `~/srv/gon-stock03/data`) 및 `assertNoSymlinkInChain` 규칙을 100% 준수하기 위해 그림자 원장을 아래 별도 디렉터리에 격리한다.
+이중 쓰기 중 프로세스 강제 종료로 인한 SQLite-JSONL 불일치와 읽기 전용 WAL(`-shm`) 부작용을 원천 차단하기 위해 저장 계층을 다음과 같이 설계한다.
 
-| 실행 환경 | 디렉터리 및 파일 경로 (`0700` / `0600`, 심볼릭 링크 금지) | 접근 권한 및 격리 규칙 |
+| 계층 | 경로 (`0700` 디렉터리 / `0600` 파일, 심볼릭 링크 금지) | 정본 여부 및 복구·격리 불변식 |
 | --- | --- | --- |
-| **호스트 전진 검증 정식 원장** | `~/.local/share/gon-stock03/paper-forward/alpha-ab-v1.sqlite`<br>`~/.local/share/gon-stock03/paper-forward/alpha-ab-v1-intents.jsonl`<br>`~/.local/share/gon-stock03/paper-forward/alpha-ab-v1-settlements.jsonl` | 장후 전용 배치(`scripts/run-alpha-forward-paper.ts`)만 쓰기 가능. 운영 `workspace.sqlite`·`research.sqlite`와 디렉터리 수준에서 완전 분리되어 `prod:ctl deploy/rollback/restore`와 간섭이 `0바이트`다. |
-| **상시 서버(`4303/4304`) 조회** | 위 `alpha-ab-v1.sqlite`를 `DatabaseSync(..., { readOnly: true })`로 열람 | HTTP `GET` 읽기 전용 조회만 허용하며, 웹 서버 프로세스에는 쓰기 핸들을 부여하지 않는다. |
-| **격리 개발(`dev:isolated` `4323/4324`)** | `<cwd>/.local/isolated-runtime/paper-forward/alpha-ab-v1.sqlite` | `STOCK_DEV_DEMO_ONLY=1` 환경에서는 격리 런타임 폴더만 읽고 쓴다. 정식 전진 검증 원장 스냅샷 열람이 필요할 때도 `--snapshot-copy` 복사본만 읽어 정식 원장 변이를 원천 차단한다. |
+| **1. 정본 이벤트 로그 (유일한 진실 원천)** | `~/.local/share/gon-stock03/paper-forward/alpha-ab-v1-chain.jsonl`<br>`~/.local/share/gon-stock03/paper-forward/alpha-ab-v1-bar-snapshots.jsonl` | **유일한 정본(Canonical Source)**. 각 줄은 완결 JSON + `lineSha256` + `\n`이며 `O_APPEND` 후 즉시 `fsync`한다. 비정상 종료로 마지막 줄이 개행 전 절단된 경우에만 재기동 시 미완결 꼬리 바이트를 검역 파일(`.corrupt-tail`)로 분리 복구하고, 완결된 줄의 수정·삭제는 절대 금지한다. |
+| **2. 파생 읽기 전용 SQLite 투영 뷰** | `~/.local/share/gon-stock03/paper-forward/alpha-ab-v1.sqlite` | 정본 `alpha-ab-v1-chain.jsonl`로부터 100% 결정론적으로 재생성(`--rebuild-sqlite`)되는 **파생 조회 뷰**다. 웹 서버가 `{ readOnly: true }`로 열 때 `-wal`/`-shm` 파일 생성이나 쓰기 권한 오류가 발생하지 않도록 반드시 **`PRAGMA journal_mode = DELETE`**로 빌드하며, 스테이징 파일(`alpha-ab-v1.sqlite.tmp`)에 생성·무결성 검사(`PRAGMA integrity_check`) 완료 후 원자적 `rename`으로 교체한다. |
+| **3. 전용 일일 백업 보관소 (`m3`)** | `~/.local/state/gon-stock03/paper-forward-backups/YYYY-MM-DD/` | `paper-forward/`는 `FIXED_PROTECTED_LIVE_DIRS` 및 기존 `gon-stock03-backup.service`(`--data-dir .../data`) 대상 밖이므로 `prod:ctl`에 간섭이 `0바이트`인 대신 자동 백업되지 않는다. 따라서 전진 배치 스크립트가 매일 봉인 직후 정본 JSONL 2종과 SQLite 사본을 위 전용 백업 경로(`0700`, 최근 60거래일 롤링 보존)에 복사하고 SHA-256을 대조 검증한다. |
+| **4. 연구 서버 경계 준수 (`m1`)** | `server/research/alpha-forward-paper-store.ts`<br>`server/research/routes.ts` | `tests/research-boundary.test.ts`가 `server/research/**` 내부의 `process`와 `fetch` 식별자를 AST 수준에서 금지하므로, 스토어는 `node:os`의 `homedir()` 또는 상위 라우터가 주입한 `paperForwardDir` 문자열만 사용한다. 또한 `GET /api/research/forward-paper/alpha-ab-v1`은 `routes.ts`의 **`ensureService()` 호출 이전(`0-a..0-c` 콜드 읽기 전용 구간)**에서 처리하여 조회 요청이 `research.sqlite`를 부수 생성하지 않음을 보장한다. |
+| **5. 격리 개발 런타임 (`4323/4324`)** | `<cwd>/.local/isolated-runtime/paper-forward/` | `dev:isolated`에서는 상위 서버 엔트리가 격리 경로를 주입하므로 호스트 정식 원장(`~/.local/share/...`)에는 읽기·쓰기 접촉이 `0건`이다. |
 
-### 2.3 장중 실행 금지 및 잠금(`flock`) 시간표
+### 2.3 `18:15 KST` 확정 시각 가드(`M1`) · 다중 재시도(`B2`) · `PrivateTmp=no` 잠금(`M2`)
 
-평일 정규장 및 기존 운영 백업·배포 창과 절대 겹치지 않도록 실행 허용 시각과 커널 잠금 순서를 고정한다.
+KRX 시간외 단일가 종료(`18:00 KST`) 전 거래대금(`acml_tr_pbmn`) 변동과 수능일 등 늦은 폐장일(`16:30 KST`) 장중 오실행을 원천 차단하기 위해 주 실행 시각을 **`18:15 KST` 이후**로 고정한다.
 
 ```mermaid
 flowchart LR
-  A["08:00-15:30 KST<br/>KRX 정규장 (전진 배치 실행 금지)"] --> B["16:10 KST<br/>gon-stock03-backup.timer<br/>(prod-ops.lock)"]
-  B --> C["16:25 KST<br/>장후 확정 일봉 수집 + 전진 정산·봉인<br/>(flock -n /tmp/gon-stock03-kis.lock)"]
-  C --> D["16:46 KST 이후<br/>prod:ctl deploy 허용 창"]
+  A["08:00-18:00 KST<br/>정규장 + 시간외 단일가<br/>(전진 정산·봉인 실행 금지)"] --> B["16:10 / 16:46 KST<br/>기존 운영 백업 및<br/>prod:ctl 배포 허용 창"]
+  B --> C["18:15 KST (1차 주 실행)<br/>resolveConfirmedKrxHours 마감+10분 & >=18:15 확인<br/>flock -w 60 /tmp/gon-stock03-kis.lock"]
+  C --> D["19:30 / 21:00 / 익일 07:10 KST<br/>멱등 보조 재시도 슬롯 (Persistent=true)<br/>마감: target_exec_date 08:00 KST"]
+  D --> E["T+1 09:00 KST 이전<br/>외부 타임스탬프 증인 다이제스트 게시"]
 ```
 
-- **시간 가드(Fail-Closed)**: 배치 실행기는 KRX 공식 거래일 달력(`shared/krx-calendar.ts`)을 확인해 휴장일, 평일 `08:00-16:15 KST` 장중·직후 구간, 자정 경계(`23:50-00:10 KST`)에서는 즉시 실행을 거부한다.
-- **읽기 전용 시세 전송기**: 일봉 조회는 `flock -n /tmp/gon-stock03-kis.lock`(비차단 `-n`: 다른 배치가 잠금을 보유 중이면 대기열을 만들지 않고 즉시 종료 후 다음 타이머 주기에 재시도) 아래에서 `createReadOnlyCollectorTransport` 화이트리스트(`inquire-daily-itemchartprice` GET 전용)만 호출한다. 주문·정정·취소·잔고 경로와 운영 포트(`4303`/`4304`) 호출은 전송 계층에서 Fail-Closed로 차단한다.
+- **이중 시각 가드 (`M1` Fail-Closed)**:
+  1. `resolveConfirmedKrxHours(T)`로 당일 확정 폐장 시각(`close`)을 조회한다. 공지 미등록 특수일(`KRX_REQUIRED_SESSION_NOTICE_DATES`)이면 즉시 `UNCONFIRMED_KRX_SESSION_NOTICE`로 종료하고 원장을 건드리지 않는다.
+  2. 현재 시각이 **`max(18:15 KST, confirmedClose + 10분)` 이전**이거나 평일 장전·장중(`08:00-18:14 KST`) 또는 자정 경계(`23:50-00:10 KST`)이면 실행을 거부한다(단, 직전 거래일 미봉인 복구를 위한 익일 아침 `07:10 KST` 슬롯은 `07:00-07:50 KST` 창에서만 직전 거래일 `T` 기준 수집·봉인을 허용하며 봉인 마감 시각은 `target_exec_date 08:00 KST`다).
+- **`PrivateTmp=no` 및 커널 잠금 정합성 (`M2`)**:
+  - `deploy/systemd/gon-stock03-alpha-forward.service`는 반드시 **`PrivateTmp=no`**(`UMask=0077`, `NoNewPrivileges=yes` 유지)로 선언한다. 그래야 커널 마운트 네임스페이스 분리 환경에서도 호스트 `prod:ctl` 및 다른 KIS 배치 스크립트와 **동일한 `/tmp/gon-stock03-kis.lock` inode**를 공유해 상호 배제가 깨지지 않는다(Slice 3 자동 테스트로 inode 일치 검증).
+  - 일봉 수집 구간만 `flock -w 60 /tmp/gon-stock03-kis.lock`으로 최대 60초 대기 획득한 뒤 `createReadOnlyCollectorTransport`(주문·잔고·운영 포트 Fail-Closed 차단)로 읽기 전용 일봉만 조회하고 즉시 잠금을 해제한다.
 
 ---
 
-## 3. 2단계 암호학적 봉인 파이프라인 및 원장 스키마
+## 3. 2단계 봉인 파이프라인 · 복구 상태 머신(`B2`) · 기업행위·시장 미시구조 회계(`B3`) · 외부 증인(`M3`)
 
-사후에 전일 신호를 고쳐 쓰는 백테스트 분식을 막기 위해 **사전 주문서 생성(`T-1`)**과 **실제 시가 체결 정산(`T`)**을 하루 간격의 해시 체인으로 분리한다.
+### 3.1 일일 장후(`>= 18:15 KST`) 2단계 봉인 절차 및 입력 스냅샷 고정(`M1`)
 
-### 3.1 일일 장후(`>= 16:25 KST`) 2단계 실행 절차
+1. **0단계 — 멱등성 확인 및 입력 일봉 스냅샷 봉인 (`inputBarsSnapshotSha256`)**:
+   - 정본 `alpha-ab-v1-chain.jsonl`에 이미 당일 `T` 정산과 `T+1` 주문서 봉인이 완료되어 있으면 `0`으로 즉시 종료한다(보조 타이머 슬롯 무부하 보장).
+   - 활성 유니버스(주력·참고 슬리브 및 벤치마크 전 종목)의 당일 원시 일봉(`observed_daily_raw`)과 신호용 수정 일봉 윈도(`observed_daily_adjusted`, 최근 `130`봉), 그리고 당일 효력 verified `corporate_action_events`를 조회해 `alpha-ab-v1-bar-snapshots.jsonl`에 먼저 기록하고 **`inputBarsSnapshotSha256`**을 산출한다. 이후 사후 KIS 수정주가 소급 재조정이 일어나더라도 12개월 종료 감사는 봉인된 `inputBarsSnapshotSha256` 입력본 대비 `0.0000 bp` 결정론적 재현성을 검증하고, 동시에 KRX 공식 원시 시가·종가와 스냅샷의 일치 여부를 교차 대조한다.
+2. **1단계 — 당일(`T`) 기업행위 반영 후 전일 봉인 주문서(`target_exec_date === T`) 원시 시가 정산**:
+   - 정본 체인에서 `target_exec_date === T`인 봉인 주문서를 검증한다.
+   - **누락 vs 변조 분리 상태 머신 (`B2` 핵심)**:
+     - **변조 검출 (`HASH_TAMPER_DETECTED`)**: 기존 체인의 `prevSealSha256`, `sealSha256`, `configFreezeSha256` 중 하나라도 불일치하면 즉시 `halted_kill_switch`(`HASH_TAMPER_DETECTED`)를 기록하고 영구 중단한다.
+     - **운영 누락 복구 (`MISSED_SEAL_HOLD`)**: 호스트 장기 정전·네트워크 단절로 마감(`T 08:00 KST`)까지 `target_exec_date === T` 주문서가 봉인되지 못한 채 `T` 장후에 도달한 경우, 당일 시가를 본 뒤 전일 신호를 소급 계산하는 행위를 절대 금지한다. 대신 체인에 결정론적 **`MISSED_SEAL_HOLD`** 이벤트를 봉인하여 당일(`T`) 자발적 매수·매도를 `0건`으로 처리(기존 보유 좌수 그대로 유지, 기존 `pendingFullExitCodes`는 `T+1`로 이월, 당일 `Close_raw[T]`로 시가평가만 수행, `missed_seal_count += 1`)한 뒤 즉시 2단계(`T+1` 주문서 봉인)로 정상 복귀한다(단, 누적 `missed_seal_count > 5`회 초과 시 운영 환경 불량으로 일시 정지 점검).
+   - 정상 봉인 주문서가 존재하면 3.2절의 기업행위·거래정지·상하한가 규칙을 순서대로 적용해 `Open_raw[T]` 기준으로 체결·세금·순자산(`Equity_raw[T]`)을 정산하고 `SETTLEMENT_SEALED` 이벤트를 기록한다.
+3. **2단계 — 익일(`T+1`) 사전 주문서 봉인 및 외부 타임스탬프 증인 게시 (`M3`)**:
+   - `stepIndex(T) = krxTradingDates(T_0, T).length - 1`과 `T`까지 확정된 `adjusted` 시계열만으로 다음 KRX 거래일(`T+1`) 아침용 목표 비중(`openTargetWeights`) 및 미소진 `pendingFullExitCodes`를 산출해 `INTENT_SEALED`(`sealSha256`)로 기록한다.
+   - **외부 타임스탬프 증인 앵커 (`M3`)**: 로컬 파일만으로는 호스트 소유자가 체인 전체를 처음부터 다시 계산해 덮어쓰는 소급 조작을 제3자에게 반증할 수 없다. 따라서 봉인 직후(`늦어도 T+1 08:30 KST 이전`) `{ runId, stepIndex, signalDate: T, targetExecDate: T+1, sealSha256, inputBarsSnapshotSha256, configFreezeSha256, gitCommitSha }` 다이제스트 1줄(보유 종목명은 해시 뒤에만 두고 비노출 가능)을 외부 서버 타임스탬프가 찍히는 증인 채널(기본: `krdn/gon-stock03` 전용 전진 검증 증인 GitHub Issue 댓글 API 또는 별도 원격 감사 저장소 append 커밋)에 게시하고 수신 영수증 ID(`witnessReceiptId`)를 보조 로그에 남긴다.
 
-1. **0단계 — 당일(`T`) 확정 일봉 완결성 검증**:
-   - 마스터 기준 종목(`069500`)과 활성 유니버스의 최신 확정 일봉 날짜가 오늘(`T`)인지 확인한다. 일봉이 아직 미확정이면 원장을 건드리지 않고 종료한다.
-2. **1단계 — 전일 봉인 주문서(`targetExecDate === T`) 체결 정산 (`Settlement`)**:
-   - `forward_intents` 테이블과 `alpha-ab-v1-intents.jsonl` 마지막 레코드에서 직전 거래일(`T-1`) 장후에 봉인된 주문서를 읽고 `sealSha256` 해시 체인을 대조한다.
-   - 봉인된 목표 비중과 이월 청산 잔량(`pendingFullExitCodes`)을 오직 당일 실제 KRX 시가(`Open[T]`)와 `T-1` 20일 중앙값 거래대금(`<= 1.0% ADV`)에 대입해 `alpha-2024-2026-engine.ts`와 동일한 원 단위 회계로 체결·세금·순자산(`Equity[T]`)을 정산한다.
-   - 당일 `T`에 대한 봉인 주문서가 누락되었거나 해시가 불일치하면 소급 계산을 수행하지 않고 즉시 `INTENT_CHAIN_BROKEN` 경보 상태를 기록한 뒤 중단한다(단, 최초 부트스트랩 거래일 `T_0` 장후에는 `Day 0` 현금 원장 초기화 후 `T_1` 첫 주문서만 봉인한다).
-3. **2단계 — 익일(`T+1`) 사전 주문서 생성 및 해시 봉인 (`Intent Seal`)**:
-   - `T` 종가까지 확정된 시계열(`PointInTimeAssetHistory`, `endExclusive = idx(T) + 1`)만 참조해 다음 KRX 거래일(`T+1`) 아침 시가용 목표 비중 또는 비리밸런싱 유지 계획(`openTargetWeights: null` + 미소진 `pendingFullExitCodes`)을 결정론적으로 산출한다.
-   - `sealSha256 = SHA256(prevSealSha256 + "|" + canonicalIntentJson)`을 계산해 SQLite `forward_intents`와 `alpha-ab-v1-intents.jsonl`에 동시 추가(`O_APPEND`, `fsync`)한다.
+### 3.2 기업행위 · 거래정지 · 상하한가 · 상장폐지 · 현금배당 회계 규약 (`B3` — `corporate-actions.md` 연동)
 
-### 3.2 SQLite 불변 스키마 (`alpha-ab-v1.sqlite`)
+저장소의 기존 [`docs/operations/corporate-actions.md`](../operations/corporate-actions.md) 및 `corporate_action_events`(`verified === true`, append-only) 규약과 100% 일치하도록 다음 6개 미시구조 회계 규칙을 동결한다.
 
-- `forward_run_meta`: `run_id`, `config_freeze_sha256`, `started_date`, `target_interim_days(122)`, `target_final_days(244)`, `status('active' | 'halted_kill_switch' | 'completed_244d' | 'terminated_rule_change')`, `halt_reason`.
-- `forward_intents` (**UPDATE/DELETE 금지 트리거 적용**): `seq`, `signal_date(T)`, `target_exec_date(T+1)`, `is_rebalance_day`, `kospi_bull_gate`, `sleeve_a_targets_json`, `sleeve_b_targets_json`, `pending_exits_json`, `prev_seal_sha256`, `seal_sha256`, `sealed_at_utc`.
-- `forward_settlements` (**UPDATE/DELETE 금지 트리거 적용**): `seq`, `exec_date(T)`, `intent_seal_sha256`, `slippage_bps(5 | 10)`, `portfolio_id`, `cash_won`, `market_value_won`, `equity_won`, `drawdown_pct`, `cum_fee_won`, `cum_tx_tax_won`, `cum_income_tax_won`, `max_daily_adv_pct`, `settlement_sha256`.
-- `forward_trades` (**UPDATE/DELETE 금지 트리거 적용**): 개별 시가 체결 원장(`exec_date`, `portfolio_id`, `slippage_bps`, `code`, `side`, `ref_open`, `exec_price`, `qty`, `gross_won`, `fee_won`, `sell_tx_tax_won`, `withheld_tax_won`, `ex_ante_20d_adv_pct`).
+1. **원시(`raw`) 원장 평가 vs 수정(`adjusted`) 신호 이원화 (순환 유도 `0건`)**:
+   - 모든 보유 좌수(`qty`), 취득원가(`total_cost_basis_won`), 시가 체결가(`Open_raw[T]`), 일별 종가 평가액(`Close_raw[T]`), 사전 20일/60일 중앙값 거래대금(`TradingValue_raw`)은 **원시(`raw`) 스냅샷**으로만 계산한다. 과거 봉인된 정산 평가액을 사후 수정주가로 재계산하지 않는다.
+   - 모멘텀 점수(`R20/60/120`, `Vol20`)와 추세 필터(`SMA60`) 계산에만 `observed_daily_adjusted`를 사용한다. `adjusted / raw` 비율로 분할 비율을 역산하는 순환 유도는 금지하며, 미등록 기업행위 의심 경보(`CORP_ACTION_RAW_ADJ_DRIFT_WARN`) 감지에만 사용한다.
+2. **액면분할 · 병합 · 무상증자 · 주식배당 (`ex_date === T`, `CORP_ACTION_APPLIED`)**:
+   - `T`일 시가 체결 전, `corporate_action_events`에서 `ex_date === T`이고 `verified === true`인 좌수 변경 이벤트(`split`, `reverse_split`, `bonus_issue`, `stock_dividend`)를 먼저 적용한다.
+   - 보유 좌수를 `newQty = Math.floor(oldQty * ratio_den / ratio_num)`으로 갱신하고 총 취득원가(`total_cost_basis_won`)는 그대로 유지한다. 소수점 단주(`fractional = (oldQty * ratio_den / ratio_num) - newQty > 0`)는 `ex_base_price` 기준 현금 정산액을 `cash_won`에 가산하고 `CORP_ACTION_APPLIED` 레코드를 봉인한다. `T-1`에 봉인된 목표 비중(`%`)은 금액 비율이므로 분할 후 `Open_raw[T]`에 그대로 적용되어 단가 불일치가 발생하지 않는다.
+3. **매매거래정지(`HALTED`) 및 백테스트 사후 상장폐지 휴리스틱 명시적 금지**:
+   - 백테스트 엔진의 `series.lastBarDate < evalDate` 상장폐지 판정은 사후 정보를 사용하는 백테스트 전용 규칙이므로 **전진 검증 코드에서 호출을 엄격히 금지**한다(이를 전진 모드에 쓰면 분할·조회공시 정지 첫날 강제 청산 오류가 발생함).
+   - 당일 `volume_raw[T] === 0` 또는 `!isTradableDailyBar(bar_raw[T])`인 종목은 **`HALTED`**로 표기해 당일 매수·매도를 보류(익일 시가로 자동 이월)하고, 일별 평가는 직전 거래 가능일의 원시 종가(`last_tradable_raw_close`)로 유지한다.
+   - **킬스위치 #2 정지일 제외**: `pendingFullExitCodes` 청산 지연 일수는 **해당 종목이 실제 거래 가능했던 날(`isTradableDailyBar === true`)만 합산**하며 `HALTED` 일수는 제외한다.
+4. **상·하한가(`±30%`) 시가 동시호가 잠금 (`LIMIT_LOCKED_DEFERRED`)**:
+   - `corporate-actions.md` §1-5의 기준가(`ex_base_price`, 일반일 직전 원시 종가)에 KRX 가격제한폭(`±30%`, 호가 단위 절사)을 적용해 당일 상한가(`upperLimit`)와 하한가(`lowerLimit`)를 산출한다.
+   - 매수 주문 시 `Open_raw[T] >= upperLimit`이거나 매도 주문 시 `Open_raw[T] <= lowerLimit`이면 시가 동시호가 체결 불능으로 보아 당일 `0주` 미체결(`LIMIT_LOCKED_DEFERRED`) 처리 후 익일 시가로 이월한다(하한가 잠금으로 인한 미매도일 역시 비자발적 가격제한 잠금이므로 ADV 캡 지연 카운트와 분리 기록한다).
+5. **공식 상장폐지 및 흡수합병 (`KIND`/`DART` 확정 공시 이벤트 전용)**:
+   - `merger`(흡수합병): 확정 합병비율(`exchange_ratio`)에 따라 합병 효력·신주 상장일에 존속법인 좌수와 취득원가로 승계(단주 현금 정산 포함)한다.
+   - `delisting`(상장폐지): 정리매매 개시 이벤트 등록 시 익일 시가 전량 매도(`pendingFullExitCodes`)로 전환하고, 정리매매 최종일까지 미매도 잔량이 남으면 정리매매 최종 원시 종가(정리매매 없는 즉시 상폐 시 보수적 `0원`)로 정산 후 `DELISTING_SETTLED`를 봉인한다.
+6. **현금배당 및 ETF 분배금 대칭 회계 (`전략 슬리브 · 벤치마크 3종 100% 동일 적용`)**:
+   - verified `cash_dividend` / `etf_distribution` 이벤트(`ex_date`, `dps_won`, `pay_date`) 기준으로 **모든 전략 슬리브와 `BM-1/2/3` 벤치마크에 동일하게** 배당락일(`ex_date`) 세후 미수배당금(`receivable_dividend_won`)을 순자산(`equity_won`)에 반영해 배당락 착시 낙폭을 막고, 지급일(`pay_date`)에 `cash_won`으로 대체 입금한다.
+   - **계좌별 배당 과세**: 일반 위탁계좌(`주력 슬리브 A`, `BM-1`, `shadow_single_general_38_5`)의 보통주 현금배당과 ETF 분배금은 **`15.4%` 배당소득세를 즉시 원천징수**하고 연간 금융소득 `2,000만 원` 초과 시 연말 종합과세(`38.5%` 대조 원장에서는 추가 `23.1%p`)에 합산한다. 연금저축펀드(`주력 슬리브 B`, `BM-2`)의 ETF 분배금은 운용 중 원천징수 `0원`(`100%` 과세이연)으로 입금한다.
+
+### 3.3 정본 JSONL 이벤트 유형 및 파생 SQLite 스키마
+
+- **정본 `alpha-ab-v1-chain.jsonl` 레코드 유형**: `RUN_BOOTSTRAPPED` | `CORP_ACTION_APPLIED` | `DIVIDEND_ACCRUED` | `DIVIDEND_PAID` | `SETTLEMENT_SEALED` | `MISSED_SEAL_HOLD` | `INTENT_SEALED` | `HALTED_KILL_SWITCH` | `COMPLETED_244D`.
+- **파생 `alpha-ab-v1.sqlite` (`PRAGMA journal_mode = DELETE`, 조회 전용 뷰)**:
+  - `forward_run_meta`: `run_id`, `config_freeze_sha256`, `started_date(T_0)`, `latest_step_index`, `missed_seal_count`, `status`, `halt_reason`.
+  - `forward_intents`: `seq`, `step_index`, `signal_date`, `target_exec_date`, `is_rebalance_day`, `kospi_bull_gate`, `input_bars_snapshot_sha256`, `targets_json`, `pending_exits_json`, `prev_seal_sha256`, `seal_sha256`, `witness_receipt_id`.
+  - `forward_settlements`: `seq`, `step_index`, `exec_date`, `settlement_mode('normal' | 'missed_seal_hold')`, `intent_seal_sha256`, `slippage_bps(5 | 10)`, `portfolio_id`, `cash_won`, `receivable_div_won`, `market_value_won`, `equity_won`, `drawdown_pct`, `cum_fee_won`, `cum_tx_tax_won`, `cum_income_tax_won`, `max_daily_adv_pct`, `halted_codes_json`, `settlement_sha256`.
+  - `forward_trades`: 개별 시가 체결 및 단주·상폐 정산 원장(`exec_date`, `portfolio_id`, `slippage_bps`, `code`, `side`, `ref_open_raw`, `exec_price_raw`, `qty`, `gross_won`, `fee_won`, `sell_tx_tax_won`, `withheld_tax_won`, `ex_ante_20d_adv_pct`, `defer_reason`).
 
 ---
 
-## 4. 격리 화면(`dev:isolated` `4323-4324` 및 `/backtest/williams`) 조회 UX 설계
+## 4. 격리 화면(`dev:isolated` `4323-4324` 및 `/backtest/williams`) 분리형 조회 UX 설계 (`m1`, `m2`)
 
-소유자가 모의 전진 검증 화면을 실제 계좌나 `/paper` KIS 모의 자동발주 화면과 절대 혼동하지 않도록 진입 경로와 시각적 안전 배지를 엄격히 분리한다.
+소유자가 모의 전진 검증 화면을 실제 계좌나 `/paper` KIS 모의 자동발주 화면과 혼동하지 않도록 시각 배지를 고정하고, `3,509`행인 `WilliamsResearch.tsx`의 비대화를 막기 위해 독립 패널 컴포넌트로 분리한다.
 
-### 4.1 진입 경로 및 읽기 전용 API 계약
+### 4.1 독립 패널 분리(`m2`) 및 콜드 읽기 전용 API 계약(`m1`)
 
-- **화면 위치**: 좌측 메뉴 `백테스트 -> 윌리엄스 돌파 리서치`(`/backtest/williams`, `src/pages/WilliamsResearch.tsx`) 상단 모드 전환 탭(`기본 윌리엄스` | `사전 필터 검증` | **`모의 전진 검증 (Alpha AB v1)`**, URL `/backtest/williams?tab=forward-paper`)에 배치한다. 좌측 글로벌 내비게이션 17개 라우트 수와 `/paper` 자율 매매 관제판은 변경하지 않는다.
-- **읽기 전용 엔드포인트**: `GET /api/research/forward-paper/alpha-ab-v1` 단 1개만 추가한다. 이 화면에는 주문, 정정, 취소, 무장(`Arm`), 파라미터 수정 등 상태를 바꾸는 `POST`/`PUT`/`DELETE` 버튼을 단 1개도 두지 않는다(`POST 0건`).
+- **컴포넌트 분리**: 전진 검증 UI 전체를 신규 **`src/pages/AlphaForwardPaperPanel.tsx`**(전용 스타일 `AlphaForwardPaperPanel.css`)로 독립 구현한다. 기존 `src/pages/WilliamsResearch.tsx`에는 상단 모드 전환 버튼(`'basic' | 'exante' | 'forward-paper'`)과 초기 마운트 시 `window.location.search`의 `?tab=forward-paper` 인식 분기(`25줄` 이내)만 연결한다. 좌측 글로벌 17개 메뉴와 `/paper` 관제판은 수정하지 않는다.
+- **콜드 읽기 전용 GET 라우트**: `server/research/routes.ts`의 `ensureService()` 호출 이전에 `GET /api/research/forward-paper/alpha-ab-v1` 단 1개만 추가한다(`research.sqlite` 미생성 보장, `POST`/`PUT`/`DELETE` 엔드포인트 및 액션 버튼 `0개`).
 
 ### 4.2 화면 혼동 방지 배지 및 5대 정보 패널 구성
 
 1. **상단 고정 이중 안전 배너 (해제 불가)**:
-   - 좌측 고정 배지: **`[모의 전진 검증 · 실거래/KIS 모의발주 미연결 · 주문 API 0건]`**
-   - 우측 런타임 출처 배지: 접속 포트·환경에 따라 **`[상시 워크벤치 4303 · 정식 장후 봉인 원장 읽기 전용]`** 또는 **`[격리 개발 4323 (DEMO) · 로컬 격리 리플레이 원장]`**을 대비 색상으로 명시하고 최신 봉인 거래일과 해시 체인 검증 상태(`CHAIN VERIFIED` / `BROKEN`)를 한 줄로 표시한다.
-2. **진행률 및 게이트 상태 스트립**:
-   - 누적 검증 거래일(`예: 48 / 244거래일`, 6개월 중간 심사 `D-74`, 12개월 최종 판정 `D-196`)과 5장 킬스위치 건전성(`정상` / `경고` / `중단`)을 상단 카드에 표시한다.
-3. **계좌 분리형 슬리브 A · 슬리브 B · 합산 `AB-50:50` 성과 카드 (`5bp` 기본 / `10bp` 스트레스 토글)**:
-   - 슬리브 A(일반계좌 비과세 대형주 `5,000만`), 슬리브 B(연금저축 `1x` ETF `5,000만`), 합산 `AB-50:50`(`1억`)의 현재 평가액, 누적 수익률, 연중/누적 MDD, 현재 현금 비중, 보유 종목·평균단가·일간 ADV 참여율을 표시한다.
-4. **벤치마크 3종 초과수익 및 세금 절감(`세금 알파`) 비교 패널**:
-   - `BM-1(KODEX 200)`, `BM-2(미국S&P500)`, `BM-3(50:50 패시브)` 대비 누적 초과수익률(`%p`) 곡선과 함께, 단일 일반계좌 `38.5%` 종합과세 그림자 원장(`shadow_general_38_5`) 및 IRP `70%` 한도 원장(`shadow_irp_70pct`) 대비 계좌 분리 구조가 절감한 누적 세액(원)을 직관적으로 비교한다.
-5. **최근 봉인 주문서(`T+1 Intent`) 및 시가 정산 감사 로그 표**:
-   - 최근 20회 리밸런싱·분할 청산의 봉인 시각(`T-1 16:25 KST`), 봉인 SHA-256 앞 12자리, 익일 실제 KRX 시가(`Open[T]`), 불리 체결가, 증권거래세, 사전 20일 ADV 대비 체결 비중(`<= 1.000%`)을 투명하게 공개한다.
+   - 좌측 고정 배지: **`[모의 전진 검증 (R2) · 실거래/KIS 모의발주 미연결 · 주문 API 0건]`**
+   - 우측 런타임 출처 배지: **`[상시 워크벤치 4303 · 정식 장후 봉인 원장 읽기 전용]`** 또는 **`[격리 개발 4323 (DEMO) · 로컬 격리 리플레이 원장]`**, 최신 `stepIndex`, 해시 체인 상태(`CHAIN VERIFIED`), 외부 증인 게시 상태(`WITNESS ANCHORED`), 누락 복구 횟수(`MISSED_SEAL: 0/5`)를 한 줄로 표시한다.
+2. **진행률 · 예측 밴드 위치 · 킬스위치 건전성 스트립**:
+   - 누적 거래일(`예: 48 / 244거래일`), 5장 킬스위치 여유폭, 그리고 현재 `10bp` 무이체 초과수익률($\Delta R_t$)이 사전 등록 백테스트 예측 밴드(`[P10, P90]`) 내 어디에 위치하는지 표시한다.
+3. **무이체 계좌 분리형 주력 슬리브 A · 슬리브 B(`Pension`) · 합산 `AB-50:50` 카드 (`10bp` 주 판정 / `5bp` 기본 토글)**:
+   - 일반계좌 `B-5a Top 4`(`5,000만`), 연금저축 `A-1B-Pension 실물 1x`(`5,000만`), 무이체 합산(`1억`) 및 참고 `A-1B-Full`의 원시 종가 기준 평가액, 누적 수익률, 누적 MDD, 현금·미수배당금, 보유 종목 상태(`NORMAL` / `HALTED` / `LIMIT_DEFERRED`), 일간 ADV 참여율을 표시한다.
+4. **무이체 `BM-3` 초과수익 및 세금 절감(`세금 알파`) 비교 패널**:
+   - 무이체 `BM-3`(`069500 5,000만 + 360750 5,000만`), `BM-1`, `BM-2` 대비 누적 초과수익률 곡선과 단일 일반계좌 `38.5%` 종합과세 대조 원장(`shadow_single_general_38_5`)·IRP `70%` 대조 원장 대비 실효 절감 세액(원)을 표시한다.
+5. **최근 봉인 주문서(`Intent`) · 입력 스냅샷 해시 · 기업행위 감사 로그 표**:
+   - 최근 20회 이벤트의 `stepIndex`, 봉인 시각(`18:15 KST`), `sealSha256`·`inputBarsSnapshotSha256` 앞 12자리, 외부 증인 영수증, 익일 원시 시가(`Open_raw[T]`), 기업행위·배당 적용 내역, 사전 20일 ADV 비중(`<= 1.000%`)을 투명하게 공개한다.
 
 ---
 
-## 5. 6개월 중간 심사 · 12개월 승격/폐기 정량 게이트
+## 5. 6개월 중간 심사 · 12개월 모형 적합성 및 소액 위성 심의 게이트 (`M4`, `B3` 반영)
 
-백테스트(`2024-2026`) 분포에서 벗어나는 구조 붕괴를 조기에 포착하기 위해 자동 중단(Kill-Switch) 조건과 12개월 승격 조건을 사전 등록한다.
+단일 위상(`offset=0`) 착시와 244거래일 저검정력 다중 비교(`OR` 조건)를 제거하고, Stage 8 오프라인 실측 분포(`2023-2026` × `5`개 위상 = **`3,585`개 244거래일 경로**, **`4,195`개 122거래일 경로**, `10bp` 무이체 기준)에 근거해 중단·심의 기준을 엄밀하게 사전 등록한다.
 
-### 5.1 즉시 중단 게이트 (Automatic Kill-Switch / Falsification)
+### 5.1 자동 중단 및 엔진 불변식 진단 게이트 (Kill-Switch & Invariant Alarms)
 
-다음 4개 조건 중 하나라도 발생하면 정산기가 원장 상태를 `halted_kill_switch`로 전환하고 중단 사유를 봉인 기록한다.
+1. **킬스위치 #1 — 5요일 위상 최대치 기반 최대낙폭(MDD) 상한 돌파 (`halted_kill_switch: MDD_BREACH`)**:
+   - Stage 8 오프라인 `10bp` 무이체 실측 최대 MDD는 **슬리브 A `46.49%`(3년 5위상) / `49.31%`(4년 244일 롤링 최대)**, **슬리브 B-Pension `47.27%`(3년 5위상) / `48.35%`(244일 롤링 최대)**, **무이체 합산 `AB-50:50-Pension` `42.92%`(3년 5위상) / `43.36%`(244일 롤링 최대)**다(Stage 6의 슬리브 B `40.0%`는 `offset=0` 단일 경로만 본 값으로 5위상 중앙값 `44.50%`보다 낮아 정상 경로 오발동 위험이 있었으므로 폐기한다).
+   - 위 실측 전 위상 최대치에 `+2.6-2.7%p` 안전 마진을 더한 **`10bp` 주 판정 원장 일별 종가 기준 슬리브 A `> 52.0%`, 주력 슬리브 B-Pension `> 51.0%`(참고 `B-Full > 57.0%`), 무이체 합산 `AB-50:50-Pension > 46.0%`** 중 하나라도 초과하면 즉시 중단한다.
+2. **킬스위치 #2 — 거래 가능일 기준 유동성 캡 청산 지연 이상 (`halted_kill_switch: LIQUIDITY_EXIT_STALL`)**:
+   - `(date, code)` 일간 `1.0%` ADV 하드 캡으로 인해 단일 종목 전량 청산(`pendingFullExitCodes`)이 **해당 종목의 실제 거래 가능일(`isTradableDailyBar === true`이며 하한가 잠금이 아닌 날) 기준 연속 `5거래일` 이상** 미소진될 때 중단한다(`HALTED` 거래정지일 및 하한가 시가 잠금일은 카운트에서 제외).
+3. **진단 게이트 #3 — 엔진 불변식·해시 무결성 버그 검출 (`halted_kill_switch: ENGINE_INVARIANT_BUG_OR_TAMPER`)**:
+   - `(date, code)` 일간 자발적 체결액의 사전 20일 중앙값 ADV `1.0%` 초과는 엔진 하드 캡이 정상 동작하면 시장 상황과 무관하게 구조상 `0건`이다. 따라서 ① 일간 자발적 체결 `> 1.0%` 20일 ADV 발생, ② `cash_won < 0` 또는 `qty < 0`, ③ `sealSha256` 또는 `configFreezeSha256` 불일치는 시장 킬스위치가 아니라 **구현 버그 또는 원장 변조 경보**로 분류해 즉시 정지·감사한다.
+4. **6개월 중간 심사 (`122거래일` 시점 모형 이탈 조기 점검)**:
+   - Stage 8 `122거래일` 롤링 `4,195`경로 실측에서 무이체 `BM-3` 대비 초과수익률 분포는 **`P10 = -20.17%p`, `중앙값 = +0.68%p`, `P90 = +35.13%p`**다. 122거래일 시점에 `10bp` 무이체 합산 초과수익률이 `P10` 하단인 **`-20.17%p` 미만**이면서 동시에 합산 MDD가 `BM-3` MDD보다 **`+10.0%p` 이상** 악화된 경우 조기 폐기 심사를 소집한다.
 
-1. **역사적 최대낙폭(MDD) 상한 돌파**: `5bp` 기본 원장 일별 종가 평가액 기준 누적 MDD가 Stage 5 백테스트 역사적 상한에 안전 마진을 더한 임계치(**슬리브 A `> 47.0%`**, **슬리브 B `> 40.0%`**, **합산 `AB-50:50 > 43.0%`**)를 단 1거래일이라도 초과할 때.
-2. **유동성 캡 지연 누적 이상**: `(date, code)` 일간 `1.0%` ADV 하드 캡으로 인해 단일 종목 전량 청산(`pendingFullExitCodes`)이 **연속 `5거래일` 이상** 미소진 상태로 지연될 때(실제 유동성 고갈 신호).
-3. **원장·해시 무결성 위반 (`0원` / `0비트` 무관용)**: 현금 음수(`cash_won < 0`), 보유 수량 음수, `sealSha256` 체인 불일치, `configFreezeSha256` 불일치, 또는 `(date, code)` 일간 체결액의 사전 20일 중앙값 ADV `1.0%` 초과가 **단 1건이라도** 발생할 때.
-4. **패시브 기준선 대비 구조적 열위 (6개월 중간 심사 `122거래일` 시점)**: 6개월 시점에 합산 `AB-50:50` 수익률이 `BM-3(50:50 패시브)` 대비 **`-20.0%p` 이상** 하회하면서 동시에 합산 MDD가 `BM-3` MDD보다 **`+10.0%p` 이상** 악화된 경우 조기 폐기 심사를 진행한다.
+### 5.2 12개월(`244거래일`) 단일 주 지표 모형 적합성 검증 및 소액 위성 심의 기준 (`M4`)
 
-### 5.2 12개월(`244거래일`) 종료 후 소액 위성 실전 검토 승격 게이트
+> **통계적 검정력 한계 사전 명시**: 1년(`244거래일`) 표본에서 연간 `Sharpe` 추정치의 표준오차는 $\text{SE}(\widehat{\text{SR}}) \approx \sqrt{1 + \text{SR}^2 / 2} \approx 1.0 - 1.1$에 달한다. 따라서 **244거래일 전진 검증 통과는 "실시간 운영 파이프라인 무결성 입증 및 백테스트 모형 불일치 기각 면제(소액 위성 심의 상정 자격)"를 뜻할 뿐, 통계적 알파($p < 0.05$)의 영구적 확증이 아니다.**
 
-12개월 완주 후 아래 **정량 4개 조건 + 거버넌스 3개 관문**을 모두 통과한 경우에만 전체 자산의 `10-20%` 이내 소액 위성 슬리브 실전 검토 안건으로 상정할 수 있다(자동 실전 전환 절대 불가).
+분석 경로 분기(`Sharpe 또는 Calmar` OR 조건)를 원천 배제하기 위해 **단일 주 지표(`Primary Metric`) 1개**와 백테스트 경험적 예측 밴드(`3,585`개 244거래일 경로, `10bp` 무이체 기준)를 다음과 같이 고정한다.
 
-- **정량 통과 조건 (4항목 모두 충족 필수)**:
-  1. **세후 초과 성과 또는 위험조정 우위 (`10bp` 악천후 슬리피지 원장 기준)**: 계좌 분리형 합산 `AB-50:50`의 12개월 세후 누적 수익률이 `BM-3(50:50 패시브)` 세후 수익률을 상회하고, 동시에 `Sharpe` 또는 `Calmar` 비율이 `BM-3` 대비 우위일 것.
-  2. **낙폭 통제**: 12개월 전 구간에서 5.1절의 MDD 킬스위치 상한을 단 한 번도 침범하지 않았을 것.
-  3. **마찰·회전율 예측 부합성**: 연간 왕복 회전율과 매도 증권거래세 누적 비용이 백테스트 연평균(`연 854만 원 / 1억 원` 환산 비율 대비 `1.3배` 이내) 범위 안에 들어올 것.
-  4. **체결 용량 무결성**: 244거래일 전체에서 `(date, code)` 일간 `1.0%` 20일 중앙값 ADV 초과 `0건` 및 해시 체인 검증 `100%` 통과.
-- **3중 독립 거버넌스 관문**:
-  1. **`Claude Opus 5.5` 독립 코드·원장 감사**: 244거래일 봉인 JSONL 해시 체인과 KRX 실제 시가·거래대금 대조 감사 `PASS`(오차 `0.0000 bp`).
-  2. **`decision-arbiter` Track A 심사**: 거시 레짐 편향 및 자본 배분 위험 심사 통과.
-  3. **소유자 Hard Gate 최종 승인**: 소유자의 명시적 서면 승인과 별도 실전 안전 아키텍처 승인 전까지 Plane L 영구 잠금을 유지한다.
+- **단일 주 지표 ($\Delta R_{244}$)**:
+  $$\Delta R_{244} = R_{244}(\text{무이체 AB-50:50-Pension, 10bp 세후}) - R_{244}(\text{무이체 BM-3, 10bp 세후})$$
+- **사전 등록 경험적 예측 분포 (`2023-2026` × `5`개 리밸런싱 위상 = `3,585`경로 실측)**:
+  - **초과수익률 $\Delta R_{244}$ 분포**: `최소 -52.31%p` | `P05 -30.51%p` | **`P10 -26.05%p`** | `P25 -15.42%p` | **`중앙값 +2.04%p`** (`평균 +3.52%p`) | `P75 +19.12%p` | **`P90 +33.80%p`** | `P95 +44.33%p` (`양수 비율 54.3%`).
+  - **절대 수익률 $R_{244}$ 분포**: **`P10 -3.82%`** | **`중앙값 +31.05%`** | **`P90 +111.83%`** (244일 롤링 합산 MDD `중앙값 16.23%`, `P90 30.77%`, `최대 43.36%`).
+- **244거래일 완주 후 3단계 판정 규칙**:
+  1. **모형 불일치 즉시 기각 (`MODEL_FALSIFIED`)**: $\Delta R_{244} < -26.05\%\text{p}$(`P10` 하회)이거나 5.1절 킬스위치가 1회라도 발동한 경우 실전 검토 없이 폐기한다(반대로 $\Delta R_{244} > +33.80\%\text{p}$로 `P90` 상단을 초과한 경우에도 `"단일 강세 테마 과열 편중 주의"` 플래그를 부착해 섹터 집중도 감사를 의무화한다).
+  2. **모형 부합 · 보류 연장 (`MODEL_CONSISTENT_HOLD`)**: $-26.05\%\text{p} \le \Delta R_{244} \le 0.00\%\text{p}$인 경우 모형 붕괴는 아니나 패시브 기준선을 상회하지 못했으므로 실전 자금 배정을 보류하고 추가 6개월 전진 관측 여부를 심의한다.
+  3. **소액 위성(`전체 자산의 10-20% 이내`) 실전 심의 상정 자격 획득 (`ELIGIBLE_FOR_SATELLITE_REVIEW`)**: ① 244거래일 킬스위치 미발동 완주(`누락 복구 <= 5회`, 엔진 불변식 위반 `0건`), ② **단일 주 지표 $\Delta R_{244} > 0.00\%\text{p}$ (`10bp` 무이체 세후 기준 `BM-3` 초과)**, ③ 연간 매도 증권거래세 비용이 백테스트 연평균 비율(`연 285만 원 / 슬리브 A 5,000만 원` 대비 `1.3배` 이내)에 부합할 때만 아래 3중 거버넌스 심의에 상정한다.
+- **3중 독립 거버넌스 관문 (자동 실전 전환 영구 금지)**:
+  1. **`Claude Opus 5.5` 독립 원장 감사**: 244거래일 정본 JSONL 해시 체인, 외부 타임스탬프 증인 영수증(`created_at < T+1 09:00 KST`), 봉인된 `inputBarsSnapshotSha256` 대비 `0.0000 bp` 재연산 및 KRX 원시 시세·기업행위 대조 감사 `PASS`.
+  2. **`decision-arbiter` Track A 심사**: 거시·섹터 레짐 집중 위험 및 위성 자본 한도 심사 통과.
+  3. **소유자 Hard Gate 최종 승인**: 소유자의 명시적 서면 승인 전까지 Plane L은 영구 잠금을 유지한다.
 
 ---
 
-## 6. 얇은 구현 슬라이스 분해 (Thin Slices & 검증 계획)
+## 6. 위험 등급별 얇은 구현 슬라이스 분해 (Thin Slices — `m6` 반영)
 
-향후 소유자가 구현 착수를 승인하면 운영 코드와 충돌하지 않도록 아래 3개의 독립된 소형 PR 슬라이스로 나누어 순차 검증·병합한다.
+서버 코드와 운영 `systemd --user` 타이머가 한 PR에 섞이지 않도록 위험 등급을 3단계로 완전 분리하고, Slice 1에 `B1-B3` 미시구조·복구 픽스처 단위 테스트를 필수로 포함한다.
 
-| 슬라이스 | 목표 및 범위 | 예상 신규·수정 파일 | 필수 품질·격리 검증 명령 |
+| 슬라이스 (위험 등급) | 목표 및 격리 범위 | 예상 신규·수정 파일 | 필수 품질·픽스처 검증 명령 |
 | --- | --- | --- | --- |
-| **Slice 1**<br>그림자 원장 코어 · 2단계 봉인 엔진 · CLI | 네트워크 호출이 `0건`인 순수 그림자 원장 SQLite/JSONL 스토어, `UPDATE/DELETE` 차단 트리거, `T-1 봉인 -> T 정산` 결정론 엔진, 과거 동결 캐시(`2026년`) 리플레이 드라이런 CLI 구현 | - `shared/research/alpha-forward-paper-types.ts` (신규)<br>- `server/research/alpha-forward-paper-store.ts` (신규, `node:sqlite` + 해시 체인)<br>- `scripts/run-alpha-forward-paper.ts` (신규, `--dry-run-replay` · `--status`)<br>- `tests/alpha-forward-paper-ledger.test.ts` (신규: 해시 변조 탐지, `1%` ADV 이월, 세제·듀얼 슬리피지 `0.0000 bp` 대조) | `npm run typecheck`<br>`npx tsx --test tests/alpha-forward-paper-ledger.test.ts tests/research-boundary.test.ts`<br>`npm test` |
-| **Slice 2**<br>장후 읽기 전용 일봉 연동 · `systemd --user` 타이머 | 평일 `16:25 KST` 시간 가드, `flock -n /tmp/gon-stock03-kis.lock` 래핑, 읽기 전용 확정 일봉 조회(`주문 API 0건` Fail-Closed), 비활성 기본값(`opt-in`) 사용자 타이머 템플릿 및 읽기 전용 `GET /api/research/forward-paper/alpha-ab-v1` 라우트 추가 | - `server/research/routes.ts` (`GET` 읽기 전용 1개 추가)<br>- `deploy/systemd/gon-stock03-alpha-forward.service` (신규)<br>- `deploy/systemd/gon-stock03-alpha-forward.timer` (신규, `Mon..Fri 16:25 KST`)<br>- `tests/alpha-forward-paper-batch.test.ts` (신규: 장중 `09:00` 실행 차단, `FIXED_PROTECTED_LIVE_DIRS` 무접촉, 읽기 전용 트랜스포트 검증) | `npm run typecheck`<br>`npx tsx --test tests/alpha-forward-paper-batch.test.ts tests/step1-local-prod-separation.test.ts`<br>`npm run build` |
-| **Slice 3**<br>`/backtest/williams` 전진 검증 읽기 전용 탭 UI · 격리 E2E | `/backtest/williams?tab=forward-paper` 읽기 전용 대시보드 탭, `[모의 전진 검증 · 실거래 미연결]` 및 `4323/4303` 포트 구분 배지, 슬리브·벤치마크·세금 절감·봉인 해시 감사 표, 격리 Playwright E2E 검증 | - `src/pages/WilliamsResearch.tsx` (`forward_paper` 읽기 전용 탭 추가)<br>- `src/pages/WilliamsResearch.css`<br>- `tests/browser/alpha-forward-paper.spec.ts` (신규: `POST 0건`, 안전 배지 노출, 빈 원장·봉인 원장 렌더링 검증) | `npm run build`<br>`flock -o -w 1200 /tmp/orca-playwright-e2e.lock env -i PATH="$PATH" HOME="$HOME" E2E_PORT=4524 E2E_WORKERS=1 npm run test:e2e -- tests/browser/alpha-forward-paper.spec.ts` |
+| **Slice 1 (Low · 순수 오프라인 코어)**<br>정본 JSONL 원장 · 기업행위/복구 엔진 · 리플레이 CLI | 서버 라우트·네트워크·타이머 접촉이 `0줄`인 순수 그림자 원장 코어(`os.homedir()` / 주입 경로, `process`·`fetch` `0건`), JSONL 정본 -> `journal_mode=DELETE` SQLite 파생 투영기, `2026년` 동결 캐시 리플레이 CLI 및 **`B1-B3` 5대 필수 픽스처 테스트** 구현 | - `shared/research/alpha-forward-paper-types.ts` (신규)<br>- `server/research/alpha-forward-paper-store.ts` (신규)<br>- `scripts/run-alpha-forward-paper.ts` (신규: `--dry-run-replay`, `--rebuild-sqlite`, `--status`)<br>- `tests/alpha-forward-paper-ledger.test.ts` (신규: **① 배치 누락일 `MISSED_SEAL_HOLD` 복구 vs 해시 변조 `HASH_TAMPER_DETECTED` 분리, ② 액면분할 `CORP_ACTION_APPLIED` 좌수·원가 보존, ③ 거래정지 `HALTED` 강제청산 금지 및 킬 #2 일수 제외, ④ 상·하한가 `LIMIT_LOCKED_DEFERRED` 이월, ⑤ 휴장·수능일 `stepIndex` 달력 시계 및 현금배당 `15.4%` 과세**) | `npm run typecheck`<br>`npx tsx --test tests/alpha-forward-paper-ledger.test.ts tests/research-boundary.test.ts`<br>`npm test` |
+| **Slice 2 (Medium · 읽기 전용 API + 분리 UI)**<br>`ensureService` 이전 GET 라우트 · `AlphaForwardPaperPanel` · E2E | 운영 타이머 접촉 `0줄`. `routes.ts`의 `ensureService()` 이전 콜드 읽기 전용 `GET` 1개 추가(`research.sqlite` 미생성 보장), 독립 컴포넌트 `AlphaForwardPaperPanel.tsx` 분리 및 `WilliamsResearch.tsx` 탭 브리지 연결, 격리 Playwright E2E 검증 | - `server/research/routes.ts` (`ensureService()` 이전 `GET` 1개)<br>- `src/pages/AlphaForwardPaperPanel.tsx` · `AlphaForwardPaperPanel.css` (신규)<br>- `src/pages/WilliamsResearch.tsx` (`?tab=forward-paper` 마운트 브리지 `25줄 이내`)<br>- `tests/browser/alpha-forward-paper.spec.ts` (신규: `POST 0건`, 안전 배지·예측 밴드·빈 원장/리플레이 원장 렌더링 검증) | `npm run typecheck`<br>`npx tsx --test tests/research-boundary.test.ts`<br>`npm run build`<br>`flock -o -w 1200 /tmp/orca-playwright-e2e.lock env -i PATH="$PATH" HOME="$HOME" E2E_PORT=4524 E2E_WORKERS=1 npm run test:e2e -- tests/browser/alpha-forward-paper.spec.ts` |
+| **Slice 3 (Ops Opt-In · 장후 배치 · 타이머 · 외부 증인)**<br>`18:15 KST` 읽기 전용 수집 · `PrivateTmp=no` 타이머 · `kis.lock` inode 검증 | `resolveConfirmedKrxHours` + `>= 18:15 KST` 이중 시간 가드, `flock -w 60 /tmp/gon-stock03-kis.lock` 읽기 전용 일봉 스냅샷 수집, 외부 타임스탬프 증인 다이제스트 게시기, 전용 일일 백업(`paper-forward-backups/`), 비활성 기본값(`opt-in`) `PrivateTmp=no` `systemd --user` 유닛 및 다중 재시도 타이머(`18:15/19:30/21:00/07:10`, `Persistent=true`) 추가 | - `scripts/run-alpha-forward-paper.ts` (`--post-close-seal`, `--anchor-witness`)<br>- `deploy/systemd/gon-stock03-alpha-forward.service` (`PrivateTmp=no`, 신규)<br>- `deploy/systemd/gon-stock03-alpha-forward.timer` (다중 `OnCalendar`, `Persistent=true`, 신규)<br>- `tests/alpha-forward-paper-batch.test.ts` (신규: 장중·미공지 특수일 Fail-Closed, **`PrivateTmp=no` `/tmp/gon-stock03-kis.lock` 동일 inode 검증**, `FIXED_PROTECTED_LIVE_DIRS` 무접촉, 전용 백업 해시 검증) | `npm run typecheck`<br>`npx tsx --test tests/alpha-forward-paper-batch.test.ts tests/step1-local-prod-separation.test.ts`<br>`npm run build` |
 
 ## 다음 행동
 
-1. Draft PR `#422`를 초안(`isDraft: true`) 상태로 유지하며 GitHub Actions CI 통과를 확인한다.
-2. 소유자가 본 사전 등록 명세(`슬리브 A Top 3 vs Top 4 주력 고정`, `초기 가상 자본 5,000만 + 5,000만`, `킬스위치 MDD 47% / 40% / 43%`)를 승인하면 **Slice 1(그림자 원장 코어 및 오프라인 리플레이 검증)**부터 별도 작업 브랜치로 착수한다.
+1. Draft PR `#422`를 초안(`isDraft: true`) 상태로 유지하며 Stage 8 보정 코드(`a1-a5`, `A-1B-Pension`)와 본 R2 설계서의 교차 검토 및 CI 통과를 확인한다.
+2. 소유자가 본 R2 동결 명세(`주력 슬리브 A: B-5a Top 4 · 2022 Top 40 고정`, `주력 슬리브 B: A-1B-Pension 실물 1x 98종`, `무이체 5,000만 + 5,000만`, `5위상 기준 MDD 킬스위치 52% / 51% / 46%`, `단일 주 지표 ΔR_244 및 [P10 -26.05%p, P90 +33.80%p] 모형 적합성 밴드`)를 승인하면 **Slice 1(순수 오프라인 원장 코어 및 `B1-B3` 5대 픽스처 검증)**부터 별도 작업 브랜치로 착수한다.
