@@ -150,6 +150,84 @@ function assertNotSymlinkIfExists(targetPath: string, label: string): void {
 }
 
 /**
+ * 호스트 기본 모의 전진 검증 원장 디렉터리 경로(`~/.local/share/gon-stock03/paper-forward`)를 반환한다.
+ * - 폴더나 파일을 생성하지 않는 순수 경로 계산 함수다.
+ */
+export function resolveDefaultForwardPaperLedgerDir(): string {
+  return resolve(homedir(), '.local', 'share', 'gon-stock03', 'paper-forward');
+}
+
+/**
+ * 원장 디렉터리에 정본 체인(1바이트 이상), 스냅샷, 또는 절단 꼬리 검역 파일이 존재하는지 완전 읽기 전용으로 확인한다.
+ * - 디렉터리·파일을 단 1건도 생성하지 않는다.
+ */
+export function hasForwardPaperLedgerArtifactsReadOnly(ledgerDir: string): boolean {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
+  if (!existsSync(paths.ledgerDir)) {
+    return false;
+  }
+  if (existsSync(paths.chainPath) && lstatSync(paths.chainPath).size > 0) {
+    return true;
+  }
+  if (existsSync(paths.barSnapshotsPath) && lstatSync(paths.barSnapshotsPath).size > 0) {
+    return true;
+  }
+  return listCorruptTailFiles(paths.ledgerDir).length > 0;
+}
+
+/**
+ * r2: SETTLEMENT_SEALED 이전 미완결 사전 레코드의 고유 대조 키와 정규화 payload 해시를 산출한다.
+ */
+export function computePreSettlementOrphanIdentity(rec: {
+  readonly recordType: string;
+  readonly payload: unknown;
+}): { readonly orphanKey: string; readonly normalizedPayloadSha256: string } | null {
+  if (rec.recordType === 'MISSED_SEAL_HOLD') {
+    const p = rec.payload as ForwardChainPayloadByType['MISSED_SEAL_HOLD'];
+    return {
+      orphanKey: `MISSED_SEAL_HOLD:${p.missedTargetExecDate}`,
+      normalizedPayloadSha256: canonicalJsonSha256({
+        recordType: 'MISSED_SEAL_HOLD',
+        stepIndex: p.stepIndex,
+        missedTargetExecDate: p.missedTargetExecDate,
+        missedSealCount: p.missedSealCount,
+      }),
+    };
+  }
+  if (rec.recordType === 'CORP_ACTION_APPLIED') {
+    const p = rec.payload as ForwardChainPayloadByType['CORP_ACTION_APPLIED'];
+    return {
+      orphanKey: `CORP_ACTION_APPLIED:${p.execDate}:${p.eventId}`,
+      normalizedPayloadSha256: canonicalJsonSha256({
+        recordType: 'CORP_ACTION_APPLIED',
+        payload: p,
+      }),
+    };
+  }
+  if (rec.recordType === 'DIVIDEND_ACCRUED') {
+    const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_ACCRUED'];
+    return {
+      orphanKey: `DIVIDEND_ACCRUED:${p.exDate}:${p.eventId}`,
+      normalizedPayloadSha256: canonicalJsonSha256({
+        recordType: 'DIVIDEND_ACCRUED',
+        payload: p,
+      }),
+    };
+  }
+  if (rec.recordType === 'DIVIDEND_PAID') {
+    const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_PAID'];
+    return {
+      orphanKey: `DIVIDEND_PAID:${p.payExecDate}:${p.eventId}:${p.code}`,
+      normalizedPayloadSha256: canonicalJsonSha256({
+        recordType: 'DIVIDEND_PAID',
+        payload: p,
+      }),
+    };
+  }
+  return null;
+}
+
+/**
  * 전진 검증 원장 디렉터리가 상시 운영 원장(`~/.local/share/gon-stock03/data`) 및 KIS 락 파일과
  * 완전히 격리되어 있고 심볼릭 링크가 아닌지 검증한 뒤 표준 파일 경로 묶음을 반환한다.
  */
@@ -512,13 +590,18 @@ export function reconstructForwardChainState(
         }
         pendingCorporateActionHolds = nextHolds;
 
-        for (const eid of stagedPreSettlementEventIds) {
-          committedAppliedEventIds.add(eid);
+        // r2: SETTLEMENT_SEALED에 확정 봉인된 appliedCorporateActionEventIds만을 정본으로 채택하여,
+        // 크래시 후 대체(superseded)되거나 실제 정산에 미반영된 고아 레코드 eventId 오염을 차단한다.
+        if (Array.isArray(p.appliedCorporateActionEventIds)) {
+          for (const eid of p.appliedCorporateActionEventIds) {
+            committedAppliedEventIds.add(eid);
+          }
+        } else {
+          for (const eid of stagedPreSettlementEventIds) {
+            committedAppliedEventIds.add(eid);
+          }
         }
         stagedPreSettlementEventIds.clear();
-        for (const eid of p.appliedCorporateActionEventIds ?? []) {
-          committedAppliedEventIds.add(eid);
-        }
         trailingPreSettlementRecords.length = 0;
 
         if (

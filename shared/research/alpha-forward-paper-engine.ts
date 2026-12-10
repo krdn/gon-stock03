@@ -43,6 +43,7 @@ import {
   appendForwardBarSnapshotRecord,
   appendForwardChainRecord,
   buildSignedChainRecord,
+  computePreSettlementOrphanIdentity,
   loadVerifiedForwardChainOrThrow,
   resolveSafeForwardLedgerPaths,
   type ForwardLedgerPaths,
@@ -69,6 +70,7 @@ import {
   type ForwardEtfDistributionAuxEvent,
   type ForwardFinalVerdictCode,
   type ForwardGateEvaluationSummary,
+  type ForwardHoldClearanceAuxEvent,
   type ForwardKillSwitchReason,
   type ForwardMergerTermsAuxEvent,
   type ForwardPaperAuxEvent,
@@ -262,6 +264,95 @@ export function computeKrxPriceLimits(
 // 2. 보조 이벤트(C2) 활성 필터링 및 C1 미검증 기업행위 Fail-Closed 가드
 // ============================================================================
 
+function isHoldClearanceAuxEvent(
+  ev: ForwardPaperAuxEvent,
+): ev is ForwardHoldClearanceAuxEvent {
+  return (
+    ev.eventType === 'no_corporate_action_verified' ||
+    ev.eventType === 'data_anomaly_cleared'
+  );
+}
+
+function validateHoldClearanceAuxEvent(
+  ev: ForwardHoldClearanceAuxEvent,
+):
+  | {
+      readonly valid: true;
+      readonly detectedIso: string;
+      readonly reason: string;
+      readonly approvedBy: string;
+    }
+  | { readonly valid: false; readonly detail: string } {
+  if (typeof ev.detectedDate !== 'string' || ev.detectedDate.trim().length === 0) {
+    return {
+      valid: false,
+      detail: `오탐 해제 보조 이벤트(${ev.eventId})에 대상 detectedDate가 누락되었습니다.`,
+    };
+  }
+  let detectedIso: string;
+  try {
+    detectedIso = toIsoCalendarDate(ev.detectedDate, 'detectedDate');
+  } catch {
+    return {
+      valid: false,
+      detail: `오탐 해제 보조 이벤트(${ev.eventId})의 detectedDate('${String(ev.detectedDate)}') 형식이 유효하지 않습니다.`,
+    };
+  }
+  const reason = typeof ev.reason === 'string' ? ev.reason.trim() : '';
+  if (reason.length === 0) {
+    return {
+      valid: false,
+      detail: `오탐 해제 보조 이벤트(${ev.eventId})에 감사 사유(reason)가 누락되었습니다.`,
+    };
+  }
+  const approvedBy = typeof ev.approvedBy === 'string' ? ev.approvedBy.trim() : '';
+  if (approvedBy.length === 0) {
+    return {
+      valid: false,
+      detail: `오탐 해제 보조 이벤트(${ev.eventId})에 승인자(approvedBy)가 누락되었습니다.`,
+    };
+  }
+  return { valid: true, detectedIso, reason, approvedBy };
+}
+
+/**
+ * r1: 과거 권리락일(`exDateIso`) 아침 개장 시점(시가 체결 전)에 활성 슬리피지 티어 원장 중 하나라도
+ * 해당 종목(`code`)을 실제 보유(`qty > 0`)하고 있었는지 정본 정산 이력으로 판정한다.
+ */
+function wasCodeHeldEnteringExDate(
+  records: readonly ForwardChainRecord[],
+  cfg: FrozenAlphaForwardPaperConfig,
+  code: string,
+  exDateIso: string,
+): boolean {
+  let priorSettlement: SettlementSealedPayload | null = null;
+  for (let i = records.length - 1; i >= 0; i--) {
+    const rec = records[i]!;
+    if (rec.recordType === 'SETTLEMENT_SEALED') {
+      const p = rec.payload as SettlementSealedPayload;
+      if (compareAsciiLex(p.execDate, exDateIso) < 0) {
+        priorSettlement = p;
+        break;
+      }
+    }
+  }
+  // exDate 이전에 확정된 정산이 없으면 T_0 초기 100% 현금 상태이므로 보유 수량은 0주다.
+  if (!priorSettlement) {
+    return false;
+  }
+  for (const bps of cfg.slippageTiersBps) {
+    const map =
+      bps === 5 ? priorSettlement.portfolios5bp : priorSettlement.portfolios10bp;
+    for (const pid of FORWARD_ACTUAL_PORTFOLIO_IDS) {
+      const qty = map[pid]?.positions[code]?.qty ?? 0;
+      if (qty > 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function resolveActiveVerifiedAuxEvents(
   auxEvents: readonly ForwardPaperAuxEvent[] | undefined,
   asOfIso: string,
@@ -345,18 +436,60 @@ export function detectUnverifiedCorporateActions(params: {
 
   for (const code of sortedCodes) {
     const bundle = params.symbolsByCode.get(code);
-    if (!bundle) continue;
-
-    const todayRaw = findBarOnYmd(bundle.rawBars, evalYmd);
-    if (!todayRaw) continue;
-
-    const prevRawBar = findLastTradableBarStrictlyBeforeYmd(bundle.rawBars, evalYmd);
+    const todayRaw = bundle ? findBarOnYmd(bundle.rawBars, evalYmd) : null;
+    const prevRawBar = bundle
+      ? findLastTradableBarStrictlyBeforeYmd(bundle.rawBars, evalYmd)
+      : null;
     // B-2: 보유 종목은 번들 직전 봉보다 원장에 봉인된 상태 기반 lastTradableRawClose를 최우선 기준가로 교차 대조한다.
     const heldStateClose = params.heldLastRawCloseByCode?.get(code) ?? null;
     const prevRawClose =
       heldStateClose !== null && heldStateClose > 0
         ? heldStateClose
         : (prevRawBar?.close ?? null);
+
+    const sameDayAux = activeAuxEvents.filter(
+      (ev) =>
+        ev.code === code &&
+        ev.exDate === evalIso &&
+        ev.eventType !== 'share_listing_or_pay_schedule' &&
+        !isHoldClearanceAuxEvent(ev),
+    );
+    const sameDayMergers = sameDayAux.filter(
+      (ev): ev is ForwardMergerTermsAuxEvent => ev.eventType === 'merger_terms',
+    );
+
+    // m9 & n2: 흡수합병 소멸 종목은 당일 원시 봉(todayRaw)이 없는 경우가 일반적이므로,
+    // todayRaw 유무 검사 이전에 존속법인 기준가 존재 여부를 먼저 검증해 throw 대신 일관된 CORP_ACTION_PENDING으로 반환한다.
+    let unresolvedMergerDetail: string | null = null;
+    for (const mg of sameDayMergers) {
+      const survBundle = params.symbolsByCode.get(mg.survivingCode);
+      const survToday = survBundle ? findBarOnYmd(survBundle.rawBars, evalYmd) : null;
+      const survBase =
+        mg.survivingBasePriceWon ?? survToday?.open ?? survToday?.close ?? null;
+      if (survBase === null || !Number.isFinite(survBase) || survBase <= 0) {
+        unresolvedMergerDetail = `흡수합병(${code} -> ${mg.survivingCode}) 존속법인의 기준가(survivingBasePriceWon 및 당일 원시 시가·종가)가 누락되어 Fail-Closed 보류합니다.`;
+        break;
+      }
+    }
+    if (unresolvedMergerDetail !== null) {
+      suspects.push({
+        code,
+        evalDate: evalIso,
+        trigger: 'EX_DATE_BASE_PRICE_UNRESOLVED',
+        prevRawClose: prevRawClose ?? 0,
+        todayRawOpen: todayRaw?.open ?? 0,
+        todayRawClose: todayRaw?.close ?? 0,
+        effectiveBasePrice: null,
+        lowerLimit: null,
+        upperLimit: null,
+        prevAdjOverRaw: null,
+        currAdjOverRaw: null,
+        detail: unresolvedMergerDetail,
+      });
+      continue;
+    }
+
+    if (!bundle || !todayRaw) continue;
     if (prevRawClose === null || prevRawClose <= 0) continue;
 
     const isEtf = bundle.instrumentKind === 'etf';
@@ -365,17 +498,8 @@ export function detectUnverifiedCorporateActions(params: {
     );
     const sameDayPriceStd = sameDayStd.filter((ev) => ev.eventType !== 'cash_dividend');
     const sameDayCashDivs = sameDayStd.filter((ev) => ev.eventType === 'cash_dividend');
-    const sameDayAux = activeAuxEvents.filter(
-      (ev) =>
-        ev.code === code &&
-        ev.exDate === evalIso &&
-        ev.eventType !== 'share_listing_or_pay_schedule',
-    );
     const sameDayEtfDists = sameDayAux.filter(
       (ev): ev is ForwardEtfDistributionAuxEvent => ev.eventType === 'etf_distribution',
-    );
-    const sameDayMergers = sameDayAux.filter(
-      (ev): ev is ForwardMergerTermsAuxEvent => ev.eventType === 'merger_terms',
     );
     const activeDelisting = activeAuxEvents.find(
       (ev): ev is ForwardDelistingAuxEvent =>
@@ -399,36 +523,6 @@ export function detectUnverifiedCorporateActions(params: {
         prevAdjOverRaw: null,
         currAdjOverRaw: null,
         detail: `동일 종목(${code})·동일 배당락일(${evalIso})에 현금배당/ETF 분배금 이벤트가 ${sameDayCashDivs.length + sameDayEtfDists.length}건 중복 등록되었습니다.`,
-      });
-      continue;
-    }
-
-    // m9: 흡수합병 이벤트가 있으나 존속법인 기준가를 결정할 수 없는 경우 1원 폴백 대신 Fail-Closed 보류
-    let unresolvedMergerDetail: string | null = null;
-    for (const mg of sameDayMergers) {
-      const survBundle = params.symbolsByCode.get(mg.survivingCode);
-      const survToday = survBundle ? findBarOnYmd(survBundle.rawBars, evalYmd) : null;
-      const survBase =
-        mg.survivingBasePriceWon ?? survToday?.open ?? survToday?.close ?? null;
-      if (survBase === null || !Number.isFinite(survBase) || survBase <= 0) {
-        unresolvedMergerDetail = `흡수합병(${code} -> ${mg.survivingCode}) 존속법인의 기준가(survivingBasePriceWon 및 당일 원시 시가·종가)가 누락되어 Fail-Closed 보류합니다.`;
-        break;
-      }
-    }
-    if (unresolvedMergerDetail !== null) {
-      suspects.push({
-        code,
-        evalDate: evalIso,
-        trigger: 'EX_DATE_BASE_PRICE_UNRESOLVED',
-        prevRawClose,
-        todayRawOpen: todayRaw.open,
-        todayRawClose: todayRaw.close,
-        effectiveBasePrice: null,
-        lowerLimit: null,
-        upperLimit: null,
-        prevAdjOverRaw: null,
-        currAdjOverRaw: null,
-        detail: unresolvedMergerDetail,
       });
       continue;
     }
@@ -1690,8 +1784,24 @@ export function stepForwardPaperDay(
   const appliedEventIds = new Set<string>(state.appliedCorporateActionEventIds);
   const releasingHoldCodes = new Set<string>();
   const holdReleaseMismatchSuspects: UnverifiedCorporateActionSuspect[] = [];
+  const validatedClearancesByCode = new Map<
+    string,
+    {
+      readonly event: ForwardHoldClearanceAuxEvent;
+      readonly detectedDate: string;
+      readonly reason: string;
+      readonly approvedBy: string;
+    }
+  >();
 
   for (const [holdCode, hold] of Array.from(activeHolds.entries())) {
+    const candidateClearances = activeAuxEvents.filter(
+      (ev): ev is ForwardHoldClearanceAuxEvent =>
+        isHoldClearanceAuxEvent(ev) &&
+        ev.code === holdCode &&
+        !appliedEventIds.has(ev.eventId) &&
+        compareAsciiLex(ev.exDate, evalIso) <= 0,
+    );
     const candidatePriceStd = activeStdEvents.filter(
       (ev) =>
         ev.code === holdCode &&
@@ -1704,19 +1814,73 @@ export function stepForwardPaperDay(
       (ev) =>
         ev.code === holdCode &&
         ev.eventType !== 'share_listing_or_pay_schedule' &&
+        !isHoldClearanceAuxEvent(ev) &&
         !appliedEventIds.has(ev.eventId) &&
         compareAsciiLex(hold.detectedDate, ev.exDate) <= 0 &&
         compareAsciiLex(ev.exDate, evalIso) <= 0,
     );
+
+    const bundle = params.symbolsByCode.get(holdCode);
+    const todayRaw = bundle ? findBarOnYmd(bundle.rawBars, evalYmd) : null;
+
+    if (candidateClearances.length > 0) {
+      let clearanceMatched = false;
+      for (const cl of candidateClearances) {
+        const val = validateHoldClearanceAuxEvent(cl);
+        if (!val.valid) {
+          holdReleaseMismatchSuspects.push({
+            code: holdCode,
+            evalDate: evalIso,
+            trigger: 'VERIFIED_EVENT_FACTOR_MISMATCH',
+            prevRawClose: hold.frozenRawClose,
+            todayRawOpen: todayRaw?.open ?? 0,
+            todayRawClose: todayRaw?.close ?? 0,
+            effectiveBasePrice: null,
+            lowerLimit: null,
+            upperLimit: null,
+            prevAdjOverRaw: null,
+            currAdjOverRaw: null,
+            detail: val.detail,
+          });
+          continue;
+        }
+        if (val.detectedIso !== hold.detectedDate) {
+          holdReleaseMismatchSuspects.push({
+            code: holdCode,
+            evalDate: evalIso,
+            trigger: 'VERIFIED_EVENT_FACTOR_MISMATCH',
+            prevRawClose: hold.frozenRawClose,
+            todayRawOpen: todayRaw?.open ?? 0,
+            todayRawClose: todayRaw?.close ?? 0,
+            effectiveBasePrice: null,
+            lowerLimit: null,
+            upperLimit: null,
+            prevAdjOverRaw: null,
+            currAdjOverRaw: null,
+            detail: `오탐 해제 보조 이벤트(${cl.eventId})의 detectedDate('${val.detectedIso}')가 원장 동결 감지일('${hold.detectedDate}')과 불일치합니다.`,
+          });
+          continue;
+        }
+        validatedClearancesByCode.set(holdCode, {
+          event: cl,
+          detectedDate: val.detectedIso,
+          reason: val.reason,
+          approvedBy: val.approvedBy,
+        });
+        releasingHoldCodes.add(holdCode);
+        clearanceMatched = true;
+      }
+      if (clearanceMatched && candidatePriceStd.length === 0 && candidateAux.length === 0) {
+        continue;
+      }
+    }
 
     if (candidatePriceStd.length === 0 && candidateAux.length === 0) {
       // 아직 사후 큐레이션이 등록되지 않았으므로 오늘도 매매 차단 + frozenRawClose 평가 동결을 그대로 유지한다.
       continue;
     }
 
-    const bundle = params.symbolsByCode.get(holdCode);
     const isEtf = (bundle?.instrumentKind ?? 'stock') === 'etf';
-    const todayRaw = bundle ? findBarOnYmd(bundle.rawBars, evalYmd) : null;
     let releaseValid = true;
 
     if (candidatePriceStd.length > 0) {
@@ -1870,7 +2034,7 @@ export function stepForwardPaperDay(
     }
   }
   const heldLastRawCloseByCode = collectHeldLastRawCloses(state);
-  const detectedTodaySuspects = detectUnverifiedCorporateActions({
+  const rawDetectedTodaySuspects = detectUnverifiedCorporateActions({
     evalDate: evalIso,
     symbolsByCode: params.symbolsByCode,
     trackedCodes: c1InspectCodes,
@@ -1879,18 +2043,60 @@ export function stepForwardPaperDay(
     adjustedConflatedReplayTolerance: params.adjustedConflatedReplayTolerance,
   });
 
-  // B-1 보조 방어: 영속 보류(activeHolds) 상태가 아닌 현재 보유 종목에 대해 과거(startedDate < exDate <= prevSettledIso) 미적용 verified 이벤트가 뒤늦게 유입되면 즉시 Fail-Closed 보류
+  // r1: 당일(evalIso) C1 오탐에 대해 동일 detectedDate === evalIso의 유효한 오탐 해제 보조 이벤트가 등록된 경우 감사 기록과 함께 통과 허용
+  const detectedTodaySuspects: UnverifiedCorporateActionSuspect[] = [];
+  for (const s of rawDetectedTodaySuspects) {
+    const sameDayClearances = activeAuxEvents.filter(
+      (ev): ev is ForwardHoldClearanceAuxEvent =>
+        isHoldClearanceAuxEvent(ev) &&
+        ev.code === s.code &&
+        !appliedEventIds.has(ev.eventId) &&
+        compareAsciiLex(ev.exDate, evalIso) <= 0,
+    );
+    if (sameDayClearances.length === 0) {
+      detectedTodaySuspects.push(s);
+      continue;
+    }
+    let clearedToday = false;
+    let invalidDetail: string | null = null;
+    for (const cl of sameDayClearances) {
+      const val = validateHoldClearanceAuxEvent(cl);
+      if (!val.valid) {
+        invalidDetail = val.detail;
+        continue;
+      }
+      if (val.detectedIso === evalIso) {
+        validatedClearancesByCode.set(s.code, {
+          event: cl,
+          detectedDate: val.detectedIso,
+          reason: val.reason,
+          approvedBy: val.approvedBy,
+        });
+        clearedToday = true;
+      }
+    }
+    if (!clearedToday) {
+      detectedTodaySuspects.push(
+        invalidDetail ? { ...s, detail: `${s.detail} (${invalidDetail})` } : s,
+      );
+    }
+  }
+
+  // B-1 & r1 정밀 방어: 영속 보류(activeHolds) 상태가 아닌 종목에 대해 과거(startedDate < exDate <= prevSettledIso) 미적용 verified 이벤트가 뒤늦게 유입되었을 때,
+  // 실제 해당 exDate 시점(시가 체결 전)에 보유하고 있던 종목만 Fail-Closed 보류하고 매수 이전 과거 이벤트 백필은 오차단하지 않는다.
   const prevSettledAnchorIso = lastSettledIso ?? state.startedDate;
   const lateUnappliedSuspects: UnverifiedCorporateActionSuspect[] = [];
+  const blockingCodes = collectBlockingCodesForDay(cfg, state, evalIso);
   if (needsSettlementToday) {
     for (const ev of activeStdEvents) {
       if (
         !appliedEventIds.has(ev.eventId) &&
         !activeHolds.has(ev.code) &&
-        heldLastRawCloseByCode.has(ev.code) &&
         compareAsciiLex(state.startedDate, ev.exDate) < 0 &&
-        compareAsciiLex(ev.exDate, prevSettledAnchorIso) <= 0
+        compareAsciiLex(ev.exDate, prevSettledAnchorIso) <= 0 &&
+        wasCodeHeldEnteringExDate(verified.records, cfg, ev.code, ev.exDate)
       ) {
+        blockingCodes.add(ev.code);
         const b = params.symbolsByCode.get(ev.code);
         const tr = b ? findBarOnYmd(b.rawBars, evalYmd) : null;
         lateUnappliedSuspects.push({
@@ -1905,13 +2111,41 @@ export function stepForwardPaperDay(
           upperLimit: null,
           prevAdjOverRaw: null,
           currAdjOverRaw: null,
-          detail: `이미 정산 완료된 과거 구간(${ev.exDate} <= ${prevSettledAnchorIso})의 미적용 verified 이벤트(${ev.eventId})가 보유 종목(${ev.code})에서 발견되어 Fail-Closed 보류합니다.`,
+          detail: `이미 정산 완료된 과거 구간(${ev.exDate} <= ${prevSettledAnchorIso})에 실제 보유 중이던 종목(${ev.code})의 미적용 verified 이벤트(${ev.eventId})가 발견되어 Fail-Closed 보류합니다.`,
+        });
+      }
+    }
+    for (const auxEv of activeAuxEvents) {
+      if (
+        auxEv.eventType !== 'share_listing_or_pay_schedule' &&
+        !isHoldClearanceAuxEvent(auxEv) &&
+        !appliedEventIds.has(auxEv.eventId) &&
+        !activeHolds.has(auxEv.code) &&
+        compareAsciiLex(state.startedDate, auxEv.exDate) < 0 &&
+        compareAsciiLex(auxEv.exDate, prevSettledAnchorIso) <= 0 &&
+        wasCodeHeldEnteringExDate(verified.records, cfg, auxEv.code, auxEv.exDate)
+      ) {
+        blockingCodes.add(auxEv.code);
+        const b = params.symbolsByCode.get(auxEv.code);
+        const tr = b ? findBarOnYmd(b.rawBars, evalYmd) : null;
+        lateUnappliedSuspects.push({
+          code: auxEv.code,
+          evalDate: evalIso,
+          trigger: 'VERIFIED_EVENT_FACTOR_MISMATCH',
+          prevRawClose: heldLastRawCloseByCode.get(auxEv.code) ?? 0,
+          todayRawOpen: tr?.open ?? 0,
+          todayRawClose: tr?.close ?? 0,
+          effectiveBasePrice: null,
+          lowerLimit: null,
+          upperLimit: null,
+          prevAdjOverRaw: null,
+          currAdjOverRaw: null,
+          detail: `이미 정산 완료된 과거 구간(${auxEv.exDate} <= ${prevSettledAnchorIso})에 실제 보유 중이던 종목(${auxEv.code})의 미적용 verified 보조 이벤트(${auxEv.eventId})가 발견되어 Fail-Closed 보류합니다.`,
         });
       }
     }
   }
 
-  const blockingCodes = collectBlockingCodesForDay(cfg, state, evalIso);
   const allNewSuspects = [
     ...holdReleaseMismatchSuspects,
     ...lateUnappliedSuspects,
@@ -1955,15 +2189,29 @@ export function stepForwardPaperDay(
     }
   }
 
-  // 체인 쓰기 커서 초기화
+  // 체인 쓰기 커서 및 입력 일봉 스냅샷 지연 봉인 초기화
   let nextSeq = state.headSeq + 1;
   let prevSha = state.headSha256;
   const allRecords: ForwardChainRecord[] = [...verified.records];
+  const barSnapshot = buildInputBarsSnapshotRecord({
+    seq: nextSeq,
+    runId: state.runId,
+    asOfDate: evalIso,
+    recordedAtIso: params.recordedAtIso,
+    symbolsByCode: params.symbolsByCode,
+    trackedCodes,
+    corporateActions: params.corporateActions,
+  });
+  let barSnapshotAppended = false;
 
   const emitRecord = <T extends ForwardChainRecordType>(
     recordType: T,
     payload: ForwardChainPayloadByType[T],
   ): ForwardChainRecord<T> => {
+    if (!barSnapshotAppended) {
+      appendForwardBarSnapshotRecord(paths, barSnapshot);
+      barSnapshotAppended = true;
+    }
     const signed = buildSignedChainRecord({
       seq: nextSeq,
       runId: state.runId,
@@ -1980,26 +2228,11 @@ export function stepForwardPaperDay(
     return signed;
   };
 
-  // m4: 마지막 SETTLEMENT_SEALED 이후 미완결 크래시로 남은 고아 사전 레코드 키 수집(재실행 시 중복 append 방지)
-  const existingUncommittedOrphanKeys = new Set<string>();
-  for (const orphanRec of state.uncommittedPreSettlementRecords) {
-    if (orphanRec.recordType === 'MISSED_SEAL_HOLD') {
-      const p = orphanRec.payload as ForwardChainPayloadByType['MISSED_SEAL_HOLD'];
-      existingUncommittedOrphanKeys.add(`MISSED_SEAL_HOLD:${p.missedTargetExecDate}`);
-    } else if (orphanRec.recordType === 'CORP_ACTION_APPLIED') {
-      const p = orphanRec.payload as ForwardChainPayloadByType['CORP_ACTION_APPLIED'];
-      existingUncommittedOrphanKeys.add(`CORP_ACTION_APPLIED:${p.execDate}:${p.eventId}`);
-    } else if (orphanRec.recordType === 'DIVIDEND_ACCRUED') {
-      const p = orphanRec.payload as ForwardChainPayloadByType['DIVIDEND_ACCRUED'];
-      existingUncommittedOrphanKeys.add(`DIVIDEND_ACCRUED:${p.exDate}:${p.eventId}`);
-    } else if (orphanRec.recordType === 'DIVIDEND_PAID') {
-      const p = orphanRec.payload as ForwardChainPayloadByType['DIVIDEND_PAID'];
-      existingUncommittedOrphanKeys.add(`DIVIDEND_PAID:${p.payExecDate}:${p.eventId}:${p.code}`);
-    }
-  }
-
+  // m4 & r2: 마지막 SETTLEMENT_SEALED 이후 미완결 크래시로 남은 고아 사전 레코드는
+  // 키뿐 아니라 정규화 payload 해시까지 재실행 결과와 일치하는지 대조(불일치 시 Fail-Closed)한다.
   const stagedPhase1Records: Array<{
     orphanKey: string;
+    normalizedPayloadSha256: string;
     recordType: 'MISSED_SEAL_HOLD' | 'CORP_ACTION_APPLIED' | 'DIVIDEND_ACCRUED' | 'DIVIDEND_PAID';
     payload: ForwardChainPayloadByType['MISSED_SEAL_HOLD' | 'CORP_ACTION_APPLIED' | 'DIVIDEND_ACCRUED' | 'DIVIDEND_PAID'];
   }> = [];
@@ -2011,23 +2244,14 @@ export function stepForwardPaperDay(
     recordType: T,
     payload: ForwardChainPayloadByType[T],
   ): void => {
-    if (existingUncommittedOrphanKeys.has(orphanKey)) {
-      return;
-    }
-    stagedPhase1Records.push({ orphanKey, recordType, payload });
+    const ident = computePreSettlementOrphanIdentity({ recordType, payload });
+    stagedPhase1Records.push({
+      orphanKey: ident?.orphanKey ?? orphanKey,
+      normalizedPayloadSha256: ident?.normalizedPayloadSha256 ?? canonicalJsonSha256(payload),
+      recordType,
+      payload,
+    });
   };
-
-  // 0-c) 입력 일봉 스냅샷 봉인 (`alpha-ab-v1-bar-snapshots.jsonl`)
-  const barSnapshot = buildInputBarsSnapshotRecord({
-    seq: nextSeq,
-    runId: state.runId,
-    asOfDate: evalIso,
-    recordedAtIso: params.recordedAtIso,
-    symbolsByCode: params.symbolsByCode,
-    trackedCodes,
-    corporateActions: params.corporateActions,
-  });
-  appendForwardBarSnapshotRecord(paths, barSnapshot);
 
   // m7: 동결 설정의 cfg.slippageTiersBps 티어만 실제 가변 원장으로 실행
   const activeTiers = cfg.slippageTiersBps;
@@ -2130,7 +2354,6 @@ export function stepForwardPaperDay(
 
     const yearKey = evalIso.slice(0, 4);
     for (const divEv of unifiedDividends) {
-      appliedEventIds.add(divEv.eventId);
       const divYearKey = divEv.exDate.slice(0, 4);
       const accruedEntries: Array<DividendAccruedPayload['entries'][number]> = [];
       for (const m of allMutableLedgers()) {
@@ -2173,7 +2396,9 @@ export function stepForwardPaperDay(
           netReceivableWon,
         });
       }
+      // r2: 실제 보유 포지션에 배당/분배금이 반영된 경우에만 appliedEventIds 및 체인에 확정 기록한다.
       if (accruedEntries.length > 0) {
+        appliedEventIds.add(divEv.eventId);
         stagePhase1Record(
           `DIVIDEND_ACCRUED:${divEv.exDate}:${divEv.eventId}`,
           'DIVIDEND_ACCRUED',
@@ -2260,7 +2485,6 @@ export function stepForwardPaperDay(
     const tradesToday: ForwardTradeRecord[] = [];
 
     for (const ev of eligibleShareEvents) {
-      appliedEventIds.add(ev.eventId);
       const bundle = params.symbolsByCode.get(ev.code);
       const isEtf = (bundle?.instrumentKind ?? 'stock') === 'etf';
       const exYmd = toCompactYmd(ev.exDate);
@@ -2400,21 +2624,24 @@ export function stepForwardPaperDay(
         });
       }
 
-      stagePhase1Record(
-        `CORP_ACTION_APPLIED:${evalIso}:${ev.eventId}`,
-        'CORP_ACTION_APPLIED',
-        {
-          execDate: evalIso,
-          eventId: ev.eventId,
-          eventType: ev.eventType,
-          code: ev.code,
-          ratioNum: ev.ratioNum,
-          ratioDen: ev.ratioDen,
-          effectiveBasePriceWon: resolvedBasePrice,
-          listingDate,
-          affectedLedgers: affected,
-        },
-      );
+      if (affected.length > 0 || releasingHoldCodes.has(ev.code)) {
+        appliedEventIds.add(ev.eventId);
+        stagePhase1Record(
+          `CORP_ACTION_APPLIED:${evalIso}:${ev.eventId}`,
+          'CORP_ACTION_APPLIED',
+          {
+            execDate: evalIso,
+            eventId: ev.eventId,
+            eventType: ev.eventType,
+            code: ev.code,
+            ratioNum: ev.ratioNum,
+            ratioDen: ev.ratioDen,
+            effectiveBasePriceWon: resolvedBasePrice,
+            listingDate,
+            affectedLedgers: affected,
+          },
+        );
+      }
     }
 
     // 1-e) 흡수합병(`merger_terms`) 승계 처리 (m9: ratioNum/ratioDen 정방향 기록 및 존속법인 기준가 누락 시 Fail-Closed)
@@ -2431,7 +2658,12 @@ export function stepForwardPaperDay(
           compareAsciiLex(a.eventId, b.eventId),
       );
     for (const mg of eligibleMergers) {
-      appliedEventIds.add(mg.eventId);
+      const anyHeld = allMutableLedgers().some(
+        (m) => (m.positions.get(mg.code)?.qty ?? 0) > 0,
+      );
+      if (!anyHeld && !releasingHoldCodes.has(mg.code)) {
+        continue;
+      }
       const survivorBundle = params.symbolsByCode.get(mg.survivingCode);
       const survivorExOrTodayRaw = survivorBundle
         ? (findBarOnYmd(survivorBundle.rawBars, toCompactYmd(mg.exDate)) ??
@@ -2550,22 +2782,25 @@ export function stepForwardPaperDay(
         });
       }
 
-      stagePhase1Record(
-        `CORP_ACTION_APPLIED:${evalIso}:${mg.eventId}`,
-        'CORP_ACTION_APPLIED',
-        {
-          execDate: evalIso,
-          eventId: mg.eventId,
-          eventType: 'merger_terms',
-          code: mg.code,
-          survivingCode: mg.survivingCode,
-          ratioNum: mg.survivingSharesPerOldNum,
-          ratioDen: mg.survivingSharesPerOldDen,
-          effectiveBasePriceWon: survivorBase,
-          listingDate: mg.listingDate ?? null,
-          affectedLedgers: affected,
-        },
-      );
+      if (affected.length > 0 || releasingHoldCodes.has(mg.code)) {
+        appliedEventIds.add(mg.eventId);
+        stagePhase1Record(
+          `CORP_ACTION_APPLIED:${evalIso}:${mg.eventId}`,
+          'CORP_ACTION_APPLIED',
+          {
+            execDate: evalIso,
+            eventId: mg.eventId,
+            eventType: 'merger_terms',
+            code: mg.code,
+            survivingCode: mg.survivingCode,
+            ratioNum: mg.survivingSharesPerOldNum,
+            ratioDen: mg.survivingSharesPerOldDen,
+            effectiveBasePriceWon: survivorBase,
+            listingDate: mg.listingDate ?? null,
+            affectedLedgers: affected,
+          },
+        );
+      }
     }
 
     // 1-f) 상장폐지(`delisting`) 이벤트 처리 (`cleanup_start` / `cleanup_final` / `immediate_zero`)
@@ -2582,7 +2817,6 @@ export function stepForwardPaperDay(
           compareAsciiLex(a.eventId, b.eventId),
       );
     for (const dl of eligibleDelistings) {
-      appliedEventIds.add(dl.eventId);
       const affected: Array<CorpActionAppliedPayload['affectedLedgers'][number]> = [];
       const bundle = params.symbolsByCode.get(dl.code);
       const todayRaw = bundle
@@ -2683,18 +2917,70 @@ export function stepForwardPaperDay(
         }
       }
 
+      if (affected.length > 0 || releasingHoldCodes.has(dl.code)) {
+        appliedEventIds.add(dl.eventId);
+        stagePhase1Record(
+          `CORP_ACTION_APPLIED:${evalIso}:${dl.eventId}`,
+          'CORP_ACTION_APPLIED',
+          {
+            execDate: evalIso,
+            eventId: dl.eventId,
+            eventType: `delisting:${dl.delistingStage}`,
+            code: dl.code,
+            ratioNum: 1,
+            ratioDen: 1,
+            effectiveBasePriceWon: dl.finalSettlementPriceWon ?? 0,
+            listingDate: null,
+            affectedLedgers: affected,
+          },
+        );
+      }
+    }
+
+    // 1-f-2) r1: 오탐 보류 감사 해제(no_corporate_action_verified / data_anomaly_cleared) 확정 및 감사 레코드 봉인
+    for (const [clearCode, clr] of Array.from(validatedClearancesByCode.entries()).sort(
+      ([a], [b]) => compareAsciiLex(a, b),
+    )) {
+      if (activeHolds.has(clearCode) && !releasingHoldCodes.has(clearCode)) {
+        continue;
+      }
+      const bundle = params.symbolsByCode.get(clearCode);
+      const todayRaw = bundle ? findBarOnYmd(bundle.rawBars, evalYmd) : null;
+      const origHold = state.pendingCorporateActionHolds.get(clearCode);
+      const effectiveBasePriceWon =
+        todayRaw?.close ?? origHold?.frozenRawClose ?? null;
+      const affected: Array<CorpActionAppliedPayload['affectedLedgers'][number]> = [];
+      for (const m of allMutableLedgers()) {
+        const pos = m.positions.get(clearCode);
+        if (!pos || pos.qty <= 0) continue;
+        affected.push({
+          portfolioId: m.portfolioId,
+          slippageBps: m.slippageBps,
+          oldQty: pos.qty,
+          newQty: pos.qty,
+          addedUnlistedLockedQty: 0,
+          fractionalCashWon: 0,
+          preservedCostBasisWon: pos.totalCostBasisWon,
+        });
+      }
+      appliedEventIds.add(clr.event.eventId);
       stagePhase1Record(
-        `CORP_ACTION_APPLIED:${evalIso}:${dl.eventId}`,
+        `CORP_ACTION_APPLIED:${evalIso}:${clr.event.eventId}`,
         'CORP_ACTION_APPLIED',
         {
           execDate: evalIso,
-          eventId: dl.eventId,
-          eventType: `delisting:${dl.delistingStage}`,
-          code: dl.code,
+          eventId: clr.event.eventId,
+          eventType: clr.event.eventType,
+          code: clearCode,
           ratioNum: 1,
           ratioDen: 1,
-          effectiveBasePriceWon: dl.finalSettlementPriceWon ?? 0,
+          effectiveBasePriceWon,
           listingDate: null,
+          clearanceAudit: {
+            detectedDate: clr.detectedDate,
+            approvedBy: clr.approvedBy,
+            reason: clr.reason,
+          },
           affectedLedgers: affected,
         },
       );
@@ -3788,8 +4074,38 @@ export function stepForwardPaperDay(
       predictionBandCaveatNote: cfg.predictionBandCaveatNote,
     };
 
-    // m4: 검증·계산 완료 후 1단계 사전 레코드와 SETTLEMENT_SEALED를 연속 기록한다.
+    // m4 & r2: 크래시 고아 레코드가 존재하는 경우 키뿐 아니라 정규화 payload 해시가 100% 일치하는지 검증한 뒤 미기록분만 append한다.
+    const stagedByOrphanKey = new Map(
+      stagedPhase1Records.map((item) => [item.orphanKey, item]),
+    );
+    const verifiedExistingOrphanKeys = new Set<string>();
+    for (const orphanRec of state.uncommittedPreSettlementRecords) {
+      const ident = computePreSettlementOrphanIdentity(orphanRec);
+      const matched = ident ? stagedByOrphanKey.get(ident.orphanKey) : undefined;
+      if (
+        !ident ||
+        !matched ||
+        matched.normalizedPayloadSha256 !== ident.normalizedPayloadSha256
+      ) {
+        throw new ForwardPaperError(
+          'ORPHAN_PAYLOAD_MISMATCH',
+          `미완결 크래시 고아 레코드(seq=${orphanRec.seq}, key=${ident?.orphanKey ?? orphanRec.recordType})의 정규화 payload 해시가 재실행 계산 결과와 불일치합니다. 임의 대체·병합을 중단하므로 정본 감사 및 백업 복구를 수행하세요.`,
+          {
+            orphanSeq: orphanRec.seq,
+            orphanRecordType: orphanRec.recordType,
+            orphanKey: ident?.orphanKey ?? null,
+            orphanPayloadSha256: ident?.normalizedPayloadSha256 ?? null,
+            computedPayloadSha256: matched?.normalizedPayloadSha256 ?? null,
+          },
+        );
+      }
+      verifiedExistingOrphanKeys.add(ident.orphanKey);
+    }
+
     for (const staged of stagedPhase1Records) {
+      if (verifiedExistingOrphanKeys.has(staged.orphanKey)) {
+        continue;
+      }
       emitRecord(staged.recordType, staged.payload);
     }
 

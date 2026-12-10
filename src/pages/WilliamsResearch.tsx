@@ -8,7 +8,7 @@ import {
   type KeyboardEvent,
   type MutableRefObject,
 } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Play, RefreshCw, Square } from 'lucide-react';
 import { dailyDetailSchema, dailyRunsSchema } from '../../shared/data-inventory';
 import {
@@ -52,6 +52,7 @@ import {
   type WilliamsStrategyResult,
   type WilliamsTickMode,
 } from './williams-research-engine';
+import { AlphaForwardPaperPanel } from './AlphaForwardPaperPanel';
 import './WilliamsResearch.css';
 
 const DEFAULT_SYMBOL_CODE = '069500';
@@ -65,7 +66,7 @@ const START_REQUEST_TIMEOUT_MS = 15_000;
 const STEP_REQUEST_TIMEOUT_MS = 25_000;
 const MACRO_REQUEST_TIMEOUT_MS = 15_000;
 
-type WilliamsLabMode = 'basic' | 'exante';
+type WilliamsLabMode = 'basic' | 'exante' | 'forward-paper';
 
 const FALLBACK_INSTRUMENT_NAMES: Readonly<
   Record<string, { name: string; kind: 'etf' | 'stock'; exchange: string }>
@@ -660,7 +661,10 @@ export function WilliamsResearch() {
   const serverNowRef = useRef<number>(Number.NaN);
 
   // 상단 실험실 모드 탭 (기본값 'basic'으로 1차 기능·테스트 100% 무회귀 유지)
-  const [labMode, setLabMode] = useState<WilliamsLabMode>('basic');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawTab = searchParams.get('tab');
+  const labMode: WilliamsLabMode = rawTab === 'forward-paper' || rawTab === 'exante' ? rawTab : 'basic';
+  const setLabMode = (next: WilliamsLabMode) => setSearchParams(p => { const n = new URLSearchParams(p); if (next === 'basic') n.delete('tab'); else n.set('tab', next); return n; }, { replace: true });
 
   // 대상 종목 및 기간 (명시적 상수 — 브라우저 시계 호출 0건)
   const [code, setCode] = useState(DEFAULT_SYMBOL_CODE);
@@ -1169,7 +1173,7 @@ export function WilliamsResearch() {
 
   // 기본 탭('basic') 복귀 시 진행 중 매크로 조회를 중단하고 macroLoading 고착을 즉시 해제
   useEffect(() => {
-    if (labMode !== 'basic') return;
+    if (labMode === 'exante') return;
     macroAbortRef.current?.abort();
     setMacroLoading(false);
   }, [labMode]);
@@ -1604,7 +1608,7 @@ export function WilliamsResearch() {
     enableLeverageSwitching,
   ]);
 
-  const modeOrder: readonly WilliamsLabMode[] = ['basic', 'exante'];
+  const modeOrder: readonly WilliamsLabMode[] = ['basic', 'exante', 'forward-paper'];
   function handleModeTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, idx: number) {
     let nextIdx = idx;
     if (event.key === 'ArrowRight') nextIdx = (idx + 1) % modeOrder.length;
@@ -1682,12 +1686,8 @@ export function WilliamsResearch() {
     );
   }, [activeMacroPayload]);
 
-  const activeModeTabPanelId =
-    labMode === 'basic' ? 'wr-mode-tabpanel-basic' : 'wr-mode-tabpanel-exante';
-  const activeModeTabId = labMode === 'basic' ? 'wr-mode-tab-basic' : 'wr-mode-tab-exante';
-  const inactiveModeTabPanelId =
-    labMode === 'basic' ? 'wr-mode-tabpanel-exante' : 'wr-mode-tabpanel-basic';
-  const inactiveModeTabId = labMode === 'basic' ? 'wr-mode-tab-exante' : 'wr-mode-tab-basic';
+  const activeModeTabPanelId = `wr-mode-tabpanel-${labMode}`;
+  const activeModeTabId = `wr-mode-tab-${labMode}`;
 
   return (
     <div
@@ -1731,6 +1731,11 @@ export function WilliamsResearch() {
             FRED 매크로(H.15 시차 보정) + 전일 미시구조 + 09:00 시가 갭 · 6단계 Ablation &amp; 122630 레버리지 스위칭
           </span>
         </button>
+
+        <button id="wr-mode-tab-forward-paper" type="button" role="tab" aria-selected={labMode === 'forward-paper'} aria-controls="wr-mode-tabpanel-forward-paper" tabIndex={labMode === 'forward-paper' ? 0 : -1} className={labMode === 'forward-paper' ? 'wr-mode-tab active' : 'wr-mode-tab'} onClick={() => setLabMode('forward-paper')} onKeyDown={e => handleModeTabKeyDown(e, 2)}>
+          <span className="wr-mode-tab-title">모의 전진 검증</span>
+          <span className="wr-mode-tab-sub">장후 그림자 원장 · 실거래 미연결</span>
+        </button>
       </div>
 
       <div
@@ -1739,6 +1744,7 @@ export function WilliamsResearch() {
         role="tabpanel"
         aria-labelledby={activeModeTabId}
       >
+      {labMode === 'forward-paper' ? <AlphaForwardPaperPanel /> : (<>
 
       {/* 섹션 1 — 리서치 대상 & 마찰비용·파라미터 제어판 */}
       <section className="wr-panel" aria-labelledby="wr-sec-controls">
@@ -3497,13 +3503,11 @@ export function WilliamsResearch() {
           )}
         </>
       )}
+      </>)}
       </div>
-      <div
-        id={inactiveModeTabPanelId}
-        role="tabpanel"
-        aria-labelledby={inactiveModeTabId}
-        hidden
-      />
+      {modeOrder.filter(m => m !== labMode).map(m => (
+        <div key={m} id={`wr-mode-tabpanel-${m}`} role="tabpanel" aria-labelledby={`wr-mode-tab-${m}`} hidden />
+      ))}
     </div>
   );
 }

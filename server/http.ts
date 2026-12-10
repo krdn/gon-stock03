@@ -273,6 +273,7 @@ export function makeServer(
       { getRiskHalted: () => store.read().risk.halted, getWorkspaceDbPath: () => store.path },
       {
         rsiDir: process.env.GON_ORCA_RSI_DIR,
+        forwardPaperDir: process.env.GON_ALPHA_FORWARD_PAPER_DIR,
         nodeEnv: process.env.NODE_ENV,
         projectRoot: process.cwd(),
         ...researchOptions,

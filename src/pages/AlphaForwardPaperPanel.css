@@ -1,0 +1,555 @@
+/* 모의 전진 검증 전용 읽기 전용 대시보드 패널 (AlphaForwardPaperPanel) 스타일 */
+
+.afp-root {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* 최상단 실거래 혼동 방지 안전 헤더 (고정 노출) */
+.afp-safety-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 16px 20px;
+  background: #f2f9f7;
+  border: 1.5px solid #087d72;
+  border-radius: 10px;
+}
+
+.afp-safety-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.afp-safety-badge-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.afp-safety-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: #075e52;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.afp-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid #cbd8df;
+  background: #ffffff;
+  color: #243b47;
+}
+
+.afp-pill-ok {
+  border-color: #8ccbb8;
+  background: #eaf8f3;
+  color: #06574c;
+}
+
+.afp-pill-warn {
+  border-color: #e0a85c;
+  background: #fff6e8;
+  color: #6b3e00;
+}
+
+.afp-pill-danger {
+  border-color: #e08b8b;
+  background: #fef2f2;
+  color: #7f1d1d;
+}
+
+.afp-safety-notice {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #16302b;
+  line-height: 1.55;
+}
+
+.afp-safety-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.afp-refresh-btn {
+  padding: 8px 13px;
+  border-radius: 7px;
+  border: 1px solid #087d72;
+  background: #ffffff;
+  color: #06574c;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  min-height: 36px;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.afp-refresh-btn:hover:not(:disabled) {
+  background: #e6f5f2;
+}
+
+.afp-refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.afp-refresh-btn:focus-visible,
+.afp-tier-tab:focus-visible {
+  outline: 2px solid #075e52;
+  outline-offset: 2px;
+}
+
+/* 경보 배너 (WCAG 2.2 AA 고대비) */
+.afp-alerts-stack {
+  display: grid;
+  gap: 10px;
+}
+
+.afp-alert {
+  padding: 14px 18px;
+  border-radius: 9px;
+  border: 1.5px solid;
+  line-height: 1.55;
+}
+
+.afp-alert h3 {
+  margin: 0 0 6px 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.afp-alert p,
+.afp-alert ul {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.afp-alert ul {
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+}
+
+.afp-alert-danger {
+  background: #fef2f2;
+  border-color: #d9534f;
+  color: #7f1d1d;
+}
+
+.afp-alert-warn {
+  background: #fff8eb;
+  border-color: #d9822b;
+  color: #5c3400;
+}
+
+.afp-alert-info {
+  background: #f3f8fc;
+  border-color: #7ea8cc;
+  color: #183b59;
+}
+
+/* 공통 섹션 패널 */
+.afp-panel {
+  background: #ffffff;
+  border: 1px solid var(--line, #dce5ea);
+  border-radius: 10px;
+  padding: 20px;
+  min-width: 0;
+}
+
+.afp-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.afp-panel-head h2,
+.afp-panel-head h3 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  color: #1c2e38;
+  line-height: 1.4;
+}
+
+.afp-panel-sub {
+  margin: 4px 0 0 0;
+  font-size: 12px;
+  color: #425864;
+  line-height: 1.55;
+}
+
+/* 빈 상태(미초기화) 안내 및 사전 등록 규칙 카드 */
+.afp-empty-banner {
+  padding: 18px 20px;
+  border-radius: 9px;
+  border: 1px dashed #9fb5c2;
+  background: #f8fbfc;
+  color: #1f333e;
+}
+
+.afp-empty-banner h2 {
+  margin: 0 0 6px 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #1c2e38;
+}
+
+.afp-empty-banner p {
+  margin: 0;
+  font-size: 13px;
+  color: #384e5a;
+  line-height: 1.6;
+}
+
+.afp-rules-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.afp-rule-card {
+  padding: 15px 16px;
+  border-radius: 8px;
+  border: 1px solid #dde6eb;
+  background: #fafcfd;
+  min-width: 0;
+}
+
+.afp-rule-card h3 {
+  margin: 0 0 8px 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #17303b;
+}
+
+.afp-rule-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  color: #2f4652;
+  line-height: 1.55;
+}
+
+/* 슬리피지 티어 전환 탭바 (10bp 판정 기준 / 5bp 참고 기준) */
+.afp-tier-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.afp-tier-tablist {
+  display: inline-flex;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 8px;
+  background: #eef3f6;
+  border: 1px solid #d4e0e6;
+}
+
+.afp-tier-tab {
+  padding: 8px 14px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #364d59;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  min-height: 36px;
+}
+
+.afp-tier-tab.active {
+  background: #ffffff;
+  border-color: #087d72;
+  color: #06574c;
+  box-shadow: 0 1px 2px rgba(15, 36, 48, 0.08);
+}
+
+.afp-tier-caption {
+  font-size: 12px;
+  color: #425864;
+}
+
+.afp-tier-tabpanel {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+}
+
+/* 4대 핵심 요약 카드 */
+.afp-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.afp-kpi-card {
+  padding: 15px 16px;
+  border-radius: 9px;
+  border: 1px solid #dce5ea;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.afp-kpi-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #3f5562;
+}
+
+.afp-kpi-value {
+  font-size: 20px;
+  font-weight: 800;
+  color: #162933;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.afp-kpi-sub {
+  font-size: 11.5px;
+  color: #3d5360;
+  line-height: 1.45;
+}
+
+.afp-pos {
+  color: #06695c;
+}
+
+.afp-neg {
+  color: #b42318;
+}
+
+.afp-neutral {
+  color: #2f4652;
+}
+
+/* 패시브 기준선 & 세제 대조군 비교 스트립 */
+.afp-bm-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #f7fafb;
+  border: 1px solid #e1eaee;
+}
+
+.afp-bm-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.afp-bm-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #364d59;
+}
+
+.afp-bm-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #182c36;
+}
+
+/* 순수 SVG 누적 수익률 차트 */
+.afp-chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #263c47;
+}
+
+.afp-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.afp-legend-line {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top: 2.6px solid #076e63;
+}
+
+.afp-legend-line.dashed {
+  border-top: 2.2px dashed #475c68;
+}
+
+.afp-chart-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid #e4ecef;
+  border-radius: 8px;
+  background: #fbfdfe;
+  padding: 10px;
+}
+
+.afp-chart-svg {
+  display: block;
+  width: 100%;
+  min-width: 480px;
+  height: auto;
+}
+
+/* 슬리브 보유 종목 표 및 최근 타임라인 표 */
+.afp-sleeves-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.afp-sleeve-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 7px;
+  background: #f6f9fb;
+  border: 1px solid #e3ecef;
+  font-size: 12px;
+  color: #243b47;
+}
+
+.afp-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.afp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.afp-table caption {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #425864;
+  margin-bottom: 8px;
+}
+
+.afp-table th,
+.afp-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid #e7eef2;
+  text-align: left;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.afp-table th {
+  background: #f4f8fa;
+  color: #2c434f;
+  font-weight: 700;
+  font-size: 11.5px;
+}
+
+.afp-table td.num,
+.afp-table th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.afp-table td.wrap-cell {
+  white-space: normal;
+  min-width: 180px;
+  line-height: 1.45;
+}
+
+.afp-status-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.afp-status-normal {
+  background: #eaf8f3;
+  color: #06574c;
+  border: 1px solid #9fd3c1;
+}
+
+.afp-status-halted {
+  background: #f1f5f8;
+  color: #364d59;
+  border: 1px solid #b8c7d1;
+}
+
+.afp-status-hold {
+  background: #fff6e5;
+  color: #6b3e00;
+  border: 1px solid #e0a85c;
+}
+
+.afp-code-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  color: #2c434f;
+}
+
+/* 반응형 브레이크포인트 */
+@media (max-width: 1200px) {
+  .afp-kpi-grid,
+  .afp-bm-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .afp-sleeves-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 700px) {
+  .afp-panel {
+    padding: 15px;
+  }
+  .afp-rules-grid,
+  .afp-kpi-grid,
+  .afp-bm-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .afp-refresh-btn,
+  .afp-tier-tab {
+    min-height: 44px;
+  }
+}
