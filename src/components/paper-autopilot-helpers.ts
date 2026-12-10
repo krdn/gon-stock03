@@ -13,7 +13,7 @@ import {
   type PaperAutopilotWsMode,
   type VoteValue,
 } from '../../shared/paper-autopilot';
-import type { PaperRiskSnapshot, State, StateSnapshot } from '../../shared/model';
+import { won, type PaperRiskSnapshot, type State, type StateSnapshot } from '../../shared/model';
 
 /** 관제판 시각 톤 구분. */
 export type CockpitTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
@@ -739,4 +739,70 @@ export function formatAutopilotActionError(error: unknown, fallback: string): st
     return `${raw} 최신 상태로 새로고침했으니 변경 내용을 확인한 뒤 다시 시도하세요.`;
   }
   return raw;
+}
+
+/** `/paper` 하단 자율 모의매매 운용 정책 설정 `<details>` 안정적 앵커 ID. */
+export const AUTOPILOT_POLICY_ANCHOR_ID = 'paper-autopilot-policy';
+
+/** 설정 화면 등에서 자율 모의매매 운용 정책 설정으로 직행하는 경로. */
+export const AUTOPILOT_POLICY_ROUTE = `/paper#${AUTOPILOT_POLICY_ANCHOR_ID}`;
+
+/** 자율 모의매매 실행 모드(`executionMode`) 한국어 라벨 매핑. */
+export const AUTOPILOT_EXECUTION_MODE_LABELS: Record<PaperAutopilotPolicy['executionMode'], string> = {
+  live_paper: 'KIS 모의 자동발주',
+  shadow: 'Shadow 관찰',
+};
+
+/** 설정 화면·HUD 공용 자율 모의매매 정책 한도 읽기 전용 요약 모델. */
+export interface AutopilotLimitsSummary {
+  revision: number;
+  title: string;
+  armed: boolean;
+  armedLabel: string;
+  executionMode: PaperAutopilotPolicy['executionMode'];
+  executionModeLabel: string;
+  effectiveMaxOrderAmount: number;
+  policyMaxOrderAmount: number;
+  effectiveMaxPositionAmount: number;
+  policyMaxPositionAmount: number;
+  effectiveDailyLossLimit: number;
+  policyDailyLossLimit: number;
+  hudOrderLimitText: string;
+  guidance: string;
+  policyHref: string;
+}
+
+/**
+ * URL 해시가 자율 모의매매 운용 정책 설정 앵커(`#paper-autopilot-policy`)인지 판별한다.
+ */
+export function isAutopilotPolicyHash(hash: string | null | undefined): boolean {
+  return hash === `#${AUTOPILOT_POLICY_ANCHOR_ID}`;
+}
+
+/**
+ * `PaperAutopilotSnapshot`에서 설정 화면 요약 카드 및 `/paper` 상단 HUD 병기 문구를 생성한다.
+ * 스냅샷이 없으면 `null`을 반환한다.
+ */
+export function summarizeAutopilotLimits(
+  autopilot: PaperAutopilotSnapshot | undefined,
+): AutopilotLimitsSummary | null {
+  if (!autopilot) return null;
+  const executionMode = autopilot.policy.executionMode;
+  return {
+    revision: autopilot.revision,
+    title: `자율 모의매매 정책 한도 (현재 r${autopilot.revision})`,
+    armed: autopilot.armed,
+    armedLabel: autopilot.armed ? '가동 중' : '비가동 대기',
+    executionMode,
+    executionModeLabel: AUTOPILOT_EXECUTION_MODE_LABELS[executionMode],
+    effectiveMaxOrderAmount: autopilot.effectiveLimits.maxOrderAmount,
+    policyMaxOrderAmount: autopilot.policy.maxOrderAmount,
+    effectiveMaxPositionAmount: autopilot.effectiveLimits.maxPositionAmount,
+    policyMaxPositionAmount: autopilot.policy.maxPositionAmount,
+    effectiveDailyLossLimit: autopilot.effectiveLimits.dailyLossLimit,
+    policyDailyLossLimit: autopilot.policy.dailyLossLimit,
+    hudOrderLimitText: `자율 1회 ${won(autopilot.effectiveLimits.maxOrderAmount)}원`,
+    guidance: '실효 한도 = 전역 공통 한도와 자율 정책 중 작은 값 적용',
+    policyHref: AUTOPILOT_POLICY_ROUTE,
+  };
 }
