@@ -5956,6 +5956,7 @@ export class PaperAutopilot {
         expectedPolicyRevision: plannedRevision,
         managedSellCap: rawAutopilotOwnerQty,
         baselineSellFills,
+        ...(plan.singleShareLiquidationOverride ? { singleShareLiquidationOverride: true } : {}),
         exchangeNotice: this.effectiveNoticeFor(day),
         bestBid1: plan.bestBid1,
         bestMidPrice: plan.bestMidPrice,
