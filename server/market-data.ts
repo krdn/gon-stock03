@@ -41,24 +41,26 @@ export class MarketDataClosedError extends Error {
 /**
  * 표준 업종코드(`bstp_medm_div_code` · `bstp_larg_div_code`)가 `'0000'`/미매핑인 비-ETF 종목에 한해
  * 보조 폴백으로 사용하는 유효 KRX 섹터지수 플래그(`KOSPI tail[26..39]`, `KOSDAQ tail[21..34]`).
- * 구 `krx_car_yn` 자리였던 슬롯 0(`KOSPI tail[25]`, `KOSDAQ tail[20]`)은 원천 마스터에서
- * 저PBR 150개사 플래그로 전용되어 비자동차 오분류를 일으키므로 제외한다.
+ * - 표준 업종코드 매핑 종목과 KRX 플래그 폴백 종목 사이의 섹터 노출 한도·필터 버킷 분리를 방지하기 위해
+ *   모든 유효 폴백 라벨을 `idxcode.mst` 공식 표준 업종명 체계로 일원화한다(`#417 M2`).
+ * - 구 `krx_car_yn` 자리였던 슬롯 0(`KOSPI tail[25]`, `KOSDAQ tail[20]`)은 원천 마스터에서
+ *   저PBR 150개사 플래그로 전용되어 비자동차 오분류를 일으키므로 제외한다.
  */
-const VALID_KRX_SECTOR_FLAGS = [
-  '반도체',
-  '바이오',
-  '은행',
+export const VALID_KRX_SECTOR_FLAGS = [
+  '전기·전자', // krx_semi_yn (반도체 → 전기·전자)
+  '제약', // krx_bio_yn (바이오 → 제약)
+  '금융', // krx_bank_yn (은행 → 금융)
   '',
-  '에너지·화학',
-  '철강',
+  '화학', // krx_enrg_chms_yn (에너지·화학 → 화학)
+  '금속', // krx_stel_yn (철강 → 금속)
   '',
-  '미디어·통신',
-  '건설',
+  '통신', // krx_medi_cmnc_yn (미디어·통신 → 통신)
+  '건설', // krx_cnst_yn
   '',
-  '증권',
-  '선박',
-  '보험',
-  '운송',
+  '증권', // krx_scrt_yn
+  '운송장비·부품', // krx_ship_yn (선박 → 운송장비·부품)
+  '보험', // krx_insu_yn
+  '운송·창고', // krx_trnp_yn (운송 → 운송·창고)
 ] as const;
 
 /**
@@ -272,7 +274,7 @@ export class MarketData {
   async step(id: string, sync?: {
     syncId:string;
     source: 'post_close_sync'|'manual_sync';
-    calendar: (page: DailyPrice[]) => DailyInput['calendar'];
+    calendar: (bars: DailyPrice[], coverageComplete: boolean) => DailyInput['calendar'];
   }) {
     this.assertWritable('서버가 종료 중이라 일봉 수집을 진행할 수 없습니다.');
     const run = this.store.dailyRun(id);
@@ -297,12 +299,33 @@ export class MarketData {
           duplicates++;
         } else unique.set(row.date, row);
       }
+      const existingBars = this.store.dailyBars(id);
+      const existingByDate = new Map(existingBars.map(bar => [bar.date, bar]));
       const now = new Date().toISOString();
-      const bars = [...unique.values()].sort((a, b) => a.date.localeCompare(b.date)).map(row => ({ ...row, code: run.code, adjustment: run.adjustment, source: 'kis-rest' as const, collectedAt: now }));
+      const newRows: DailyPrice[] = [];
+      for (const row of [...unique.values()].sort((a, b) => a.date.localeCompare(b.date))) {
+        const prior = existingByDate.get(row.date);
+        if (prior) {
+          if (
+            prior.open !== row.open ||
+            prior.high !== row.high ||
+            prior.low !== row.low ||
+            prior.close !== row.close ||
+            prior.volume !== row.volume
+          ) {
+            throw new KisDataError('contract', '같은 거래일에 서로 다른 일봉이 반환되었습니다.');
+          }
+          duplicates++;
+        } else {
+          newRows.push(row);
+        }
+      }
+      const bars = newRows.map(row => ({ ...row, code: run.code, adjustment: run.adjustment, source: 'kis-rest' as const, collectedAt: now }));
+      const allBars = [...existingBars, ...bars].sort((a, b) => a.date.localeCompare(b.date));
       const next: DailyRun = { ...run, nextDate: to === run.to ? null : addDays(to, 1), coverageComplete: to === run.to,
-        quality: { ...run.quality, duplicates: run.quality.duplicates + duplicates, emptyWindows: bars.length ? run.quality.emptyWindows : [...run.quality.emptyWindows, { from, to }] } };
-      if (sync) next.calendar = sync.calendar([...unique.values()]);
-      next.quality = quality(next, [...this.store.dailyBars(id).map(bar => bar.date), ...bars.map(bar => bar.date)]);
+        quality: { ...run.quality, duplicates: run.quality.duplicates + duplicates, emptyWindows: unique.size ? run.quality.emptyWindows : [...run.quality.emptyWindows, { from, to }] } };
+      if (sync) next.calendar = sync.calendar(allBars, next.coverageComplete);
+      next.quality = quality(next, allBars.map(bar => bar.date));
       const complete = next.coverageComplete && next.quality.state === 'passed';
       next.status = { ...run.status, phase: complete ? 'ready' : 'partial', complete, observedAt: now, lastSuccessAt: complete ? now : null, error: null, pages: run.status.pages + 1 };
       this.assertWritable('서버가 종료 중이라 일봉 저장을 중단했습니다.');

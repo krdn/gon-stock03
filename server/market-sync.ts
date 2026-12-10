@@ -1,16 +1,58 @@
 import { randomUUID } from 'node:crypto';
 import { instrumentSeeds } from '../shared/fixtures.ts';
 import { calendarSource, isoDay, krxTradingDates, verifyCalendar } from '../shared/krx-calendar.ts';
-import { addDays, scopeNotice, syncInput, type DailyInput, type SyncRun } from '../shared/market-data.ts';
+import {
+  addDays,
+  DEFAULT_SYNC_UNIVERSE_CODES,
+  scopeNotice,
+  syncInput,
+  type DailyInput,
+  type DailyPrice,
+  type DailyRun,
+  type SyncRun,
+} from '../shared/market-data.ts';
 import type { SyncInventory } from '../shared/data-inventory.ts';
 import { afterCloseBuffer } from '../shared/trading-policy.ts';
 import { koreaDate, type KisClient } from './kis.ts';
 import type { Store } from './store.ts';
 import { MarketDataClosedError, type MarketData } from './market-data.ts';
 
+/** 일봉 동기화 완료 후 비치명적 후속 훅(`onPostSync`)의 최대 벽시계 대기 시간 상한 (`30,000ms`). */
+export const DEFAULT_POST_SYNC_HOOK_TIMEOUT_MS = 30_000;
+/** `-135일` 다중 페이지 일봉 동기화 수집 시작 오프셋(약 90~93거래일 → 10개 전략 규칙 45~80봉 warmup 100% 활성). */
+export const SYNC_DAILY_LOOKBACK_DAYS = 135;
+/** 종목당 다중 페이지 일봉 수집 하드 페이지 캡(`<= 3`). */
+export const MAX_SYNC_DAILY_PAGES = 3;
+
+/**
+ * 다중 페이지 일봉 배열에서 동일 거래일 중복 봉을 제거하고 거래일 오름차순 정렬 불변을 보장한다.
+ * 동일 거래일에 상이한 OHLCV가 감지되면 즉시 예외를 던져 Fail-Closed 처리한다.
+ */
+export function deduplicateDailyBars<T extends DailyPrice>(bars: readonly T[]): T[] {
+  const byDate = new Map<string, T>();
+  for (const bar of bars) {
+    const prev = byDate.get(bar.date);
+    if (prev) {
+      if (
+        prev.open !== bar.open ||
+        prev.high !== bar.high ||
+        prev.low !== bar.low ||
+        prev.close !== bar.close ||
+        prev.volume !== bar.volume
+      ) {
+        throw new Error(`동일 거래일(${bar.date}) 상이 OHLCV 일봉 충돌이 감지되었습니다.`);
+      }
+      continue;
+    }
+    byDate.set(bar.date, bar);
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
 export class MarketDataSync {
   private active: SyncRun | null = null;
   private activeJob: Promise<void> | null = null;
+  private persistedFinalRunId: string | null = null;
   private closed = false;
   get running() {
     return !this.closed && this.active !== null;
@@ -39,7 +81,26 @@ export class MarketDataSync {
     private kis: KisClient,
     private market: MarketData,
     private scanning: () => boolean,
+    private onPostSync?: (ctx: {
+      runId: string;
+      targetDate: string;
+      trigger: 'manual' | 'post_close';
+    }) => Promise<void> | void,
+    private postSyncTimeoutMs = DEFAULT_POST_SYNC_HOOK_TIMEOUT_MS,
   ) {}
+  setPostSyncHook(
+    hook: (ctx: {
+      runId: string;
+      targetDate: string;
+      trigger: 'manual' | 'post_close';
+    }) => Promise<void> | void,
+    timeoutMs?: number,
+  ): void {
+    this.onPostSync = hook;
+    if (timeoutMs !== undefined) {
+      this.postSyncTimeoutMs = timeoutMs;
+    }
+  }
   private canWriteStore(): boolean {
     return !this.closed && this.store.isOpen;
   }
@@ -48,11 +109,14 @@ export class MarketDataSync {
       this.active = null;
       return;
     }
-    if (this.active?.finishedAt) {
-      try {
-        this.store.saveSync(this.active);
-      } catch {
-        // 종료 경계에서 저장소가 이미 닫힌 경우 쓰기 예외를 격리한다.
+    if (this.active?.finishedAt && this.activeJob === null) {
+      if (this.persistedFinalRunId !== this.active.runId) {
+        try {
+          this.store.saveSync(this.active);
+          this.persistedFinalRunId = this.active.runId;
+        } catch {
+          // 종료 경계에서 저장소가 이미 닫힌 경우 쓰기 예외를 격리한다.
+        }
       }
       this.active = null;
     }
@@ -131,18 +195,17 @@ export class MarketDataSync {
         run.reasonCode ??= error instanceof MarketDataClosedError ? error.code : 'COLLECTION_FAILED';
       })
       .finally(() => {
+        if (this.activeJob === job) this.activeJob = null;
         if (!this.canWriteStore()) {
           this.active = null;
-          if (this.activeJob === job) this.activeJob = null;
           return;
         }
         if (run.status === 'running') {
           run.status = run.succeededSymbols ? 'partial' : 'failed';
           run.reasonCode ??= 'COLLECTION_INCOMPLETE';
         }
-        run.finishedAt = new Date().toISOString();
+        run.finishedAt ??= new Date().toISOString();
         this.persistFinished();
-        if (this.activeJob === job) this.activeJob = null;
       })
       .catch(() => {
         if (this.canWriteStore()) {
@@ -187,6 +250,7 @@ export class MarketDataSync {
         ...tier1,
         ...state.watchlist,
         ...strategies.map((s) => s.code),
+        ...DEFAULT_SYNC_UNIVERSE_CODES,
         ...instrumentSeeds.map((i) => i.code),
       ]),
     ]
@@ -215,37 +279,116 @@ export class MarketDataSync {
       throw Error();
     }
     const to = run.targetDate,
-      from = addDays(to, -60);
+      from = addDays(to, -SYNC_DAILY_LOOKBACK_DAYS);
     let calendar: DailyInput['calendar'];
     for (const code of symbols) {
       if (!this.canWriteStore()) return;
       const source = run.trigger === 'manual' ? 'manual_sync' : 'post_close_sync';
-      const daily = this.market.start({ id: randomUUID(), code, from, to, adjustment: 'raw' },
-        { triggerSource: source, syncRunId: run.runId });
-      const result = await this.market.step(daily.id, {
-        syncId: run.runId,
-        source,
-        calendar: (page) => {
-          if (code === '069500') {
-            const check = verifyCalendar(from, to, page, (day) => this.market.noticeFor(day));
-            run.summary.mismatch = check.mismatch;
-            run.calendarVerified = check.verified;
-            if (check.verified) calendar = { source: calendarSource, dates: check.dates };
+      let result: DailyRun = this.market.start(
+        { id: randomUUID(), code, from, to, adjustment: 'raw' },
+        { triggerSource: source, syncRunId: run.runId },
+      );
+      let pagesFetched = 0;
+      let guardFailureReason: string | null = null;
+      while (result.nextDate !== null) {
+        if (!this.canWriteStore()) return;
+        const currentCursor = result.nextDate;
+        // 가드 2(사전): 수집 구간 하한(nextDate < from) 또는 상한(nextDate > to) 이탈 시 즉시 중단
+        if (currentCursor < from || currentCursor > to) {
+          guardFailureReason = currentCursor < from ? 'CURSOR_BELOW_FROM' : 'CURSOR_ABOVE_TO';
+          break;
+        }
+        // 가드 3(사전): maxPages <= 3 하드 페이지 캡
+        if (pagesFetched >= MAX_SYNC_DAILY_PAGES) {
+          guardFailureReason = 'MAX_PAGES_EXCEEDED';
+          break;
+        }
+        result = await this.market.step(result.id, {
+          syncId: run.runId,
+          source,
+          calendar: (allBars, coverageComplete) => {
+            if (!coverageComplete) return undefined;
+            if (code === '069500') {
+              const deduped = deduplicateDailyBars(allBars);
+              const check = verifyCalendar(from, to, deduped, (day) => this.market.noticeFor(day));
+              run.summary.mismatch = check.mismatch;
+              run.calendarVerified = check.verified;
+              if (check.verified) calendar = { source: calendarSource, dates: check.dates };
+            }
+            return calendar;
+          },
+        });
+        pagesFetched += 1;
+        if (!this.canWriteStore()) return;
+        if (result.status.error) {
+          break;
+        }
+        if (result.nextDate !== null) {
+          // 가드 2: 하한 도달/이탈(nextDate < from) 또는 상한 이탈(nextDate > to) 즉시 중단
+          if (result.nextDate < from || result.nextDate > to) {
+            guardFailureReason = result.nextDate < from ? 'CURSOR_BELOW_FROM' : 'CURSOR_ABOVE_TO';
+            break;
           }
-          return calendar;
-        },
-      });
+          // 가드 1: 잔여 수집 구간([nextDate, to]) 단조 감소 위반(커서 정체·역행 nextDate <= currentCursor) 즉시 중단(무한 루프 차단)
+          if (result.nextDate <= currentCursor) {
+            guardFailureReason = 'CURSOR_NON_MONOTONIC';
+            break;
+          }
+          // 가드 3: maxPages <= 3 하드 페이지 캡 도달 시 미완료 상태로 즉시 중단
+          if (pagesFetched >= MAX_SYNC_DAILY_PAGES) {
+            guardFailureReason = 'MAX_PAGES_EXCEEDED';
+            break;
+          }
+        }
+      }
       if (!this.canWriteStore()) return;
-      if (result.quality.state === 'passed') run.succeededSymbols++;
+      // 부분 실패·종료 가드 중단 Fail-Closed: 미완성 DailyRun이 최신 완료 run으로 잘못 승격되지 않도록 complete=false 고정
+      if (guardFailureReason !== null || !result.coverageComplete || result.nextDate !== null) {
+        const persisted = this.store.dailyRun(result.id);
+        if (persisted && (persisted.status.complete || persisted.quality.state === 'passed')) {
+          const downgraded: DailyRun = {
+            ...persisted,
+            coverageComplete: false,
+            quality: {
+              ...persisted.quality,
+              state: persisted.quality.state === 'passed' ? 'failed' : persisted.quality.state,
+            },
+            status: {
+              ...persisted.status,
+              phase: 'partial',
+              complete: false,
+              error: persisted.status.error ?? guardFailureReason ?? 'COLLECTION_INCOMPLETE',
+            },
+          };
+          this.store.saveDaily(downgraded);
+          result = downgraded;
+        }
+      }
+      const symbolSucceeded =
+        guardFailureReason === null &&
+        !result.status.error &&
+        result.coverageComplete &&
+        result.nextDate === null &&
+        result.status.complete &&
+        result.quality.state === 'passed';
+      if (symbolSucceeded) run.succeededSymbols++;
       else {
         run.failedSymbols++;
         run.summary.failures.push({
           code,
-          reason: result.status.error ? 'DAILY_FAILED' : result.quality.state,
+          reason:
+            guardFailureReason ?? (result.status.error ? 'DAILY_FAILED' : result.quality.state),
         });
       }
       this.store.saveSync(run);
-      if (code === '069500' && (!result.coverageComplete || result.quality.state === 'failed')) {
+      if (
+        code === '069500' &&
+        (guardFailureReason !== null ||
+          !result.coverageComplete ||
+          result.nextDate !== null ||
+          Boolean(result.status.error) ||
+          result.quality.state === 'failed')
+      ) {
         run.reasonCode = 'REFERENCE_UNAVAILABLE';
         throw Error();
       }
@@ -253,5 +396,31 @@ export class MarketDataSync {
     if (!this.canWriteStore()) return;
     run.status = run.failedSymbols ? (run.succeededSymbols ? 'partial' : 'failed') : 'succeeded';
     if (!run.calendarVerified) run.reasonCode = 'CALENDAR_UNVERIFIED';
+    run.finishedAt = new Date().toISOString();
+    this.store.saveSync(run);
+    this.persistedFinalRunId = run.runId;
+    if (this.onPostSync && this.canWriteStore()) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const boundedTimeoutMs = Math.max(1, Math.trunc(this.postSyncTimeoutMs));
+        await Promise.race([
+          Promise.resolve(
+            this.onPostSync({
+              runId: run.runId,
+              targetDate: run.targetDate,
+              trigger: run.trigger,
+            }),
+          ),
+          new Promise<void>((resolveTimeout) => {
+            timer = setTimeout(resolveTimeout, boundedTimeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } catch {
+        // 비치명적 후속 연계: ETF PDF 수집 예외·시간 초과가 이미 저장된 일봉 동기화(SyncRun) 완료 상태를 실패시키지 않는다.
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    }
   }
 }

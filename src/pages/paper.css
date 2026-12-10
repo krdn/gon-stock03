@@ -348,6 +348,13 @@
   font-weight: 600;
 }
 
+.paper-hud-autopilot {
+  padding-top: 4px;
+  border-top: 1px dashed #d6e4e0;
+  color: #15564d;
+  font-weight: 600;
+}
+
 /* 종목 조회 + 주문 티켓 2열 레이아웃 */
 .paper-entry {
   display: grid;

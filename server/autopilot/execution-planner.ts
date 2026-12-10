@@ -12,6 +12,34 @@ import {
 
 export const MAX_ORDERBOOK_AGE_MS = 2_000;
 
+/** 보유 포지션 청산 매도(`side === 'sell'`)에서 직렬 KIS 페이싱(`1,100ms`) 하의 호가창 연속 조회 시 허용하는 현재가(`quote.receivedAt`) 최대 유효기간(ms). */
+export const MAX_SELL_QUOTE_AGE_MS = 10_000;
+
+/**
+ * 체결 현재가(`quote.price`)가 해당 가격대의 KRX 정규 호가단위(`expectedTick`) 또는
+ * KRX/NXT 중간가호가 체결 단위(짝수 호가단위의 `1/2` 틱 및 `5원` 구간의 원 미만 절사 `+2원`)와 일치하는지 판정한다.
+ * - `1원` 구간(`expectedTick === 1`)은 `halfTick = 0`이므로 정규 `1원` 정수만 허용한다.
+ * - 비정규 오염값(소수점, 0 이하, `5원` 구간의 `+1/+3/+4원`, 가격대 경계 횡단 비정합 중간가 `500,250원`·`5,002원` 등)은 `false`로 차단한다.
+ * - 본 함수는 오직 체결 관측가(`quote.price`) 검증에만 사용하며, 호가창 레벨(`asks`/`bids`)·`quote.tickSize`·주문 지정가(`limitPrice`)에는 절대 사용하지 않는다.
+ */
+export function isValidKrxExecutedQuotePrice(price: number, expectedTick: number): boolean {
+  if (
+    !Number.isSafeInteger(price) ||
+    price <= 0 ||
+    !Number.isSafeInteger(expectedTick) ||
+    expectedTick <= 0
+  ) {
+    return false;
+  }
+  if (price % expectedTick === 0) return true;
+  const halfTick = Math.floor(expectedTick / 2);
+  return halfTick > 0 && price % expectedTick === halfTick;
+}
+
+/** 1주 단가가 1회 주문 한도를 초과하는 보유 포지션 청산 매도(`qty === 1`)에 기록하는 고정 감사 사유. */
+export const SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE =
+  '1주 보유 청산 예외 적용 (단가 > 1회 주문 한도)';
+
 /**
  * 고정 구분자(`\x1f`)로 결합한 결정론적 `signal_key` 해시를 생성한다.
  */
@@ -56,8 +84,8 @@ export type OrderbookValidationResult =
     };
 
 /**
- * 호가창(`KisOrderbook`)과 현재가(`KisQuote`)의 신선도(2초 이내), 양방향 1호가 존재·양수 잔량,
- * 단조성, KRX 호가단위 정합성, 스프레드(`<= maxSpreadBps`), 상한가 근접 여부를 검증한다.
+ * 호가창(`KisOrderbook`)과 현재가(`KisQuote`)의 신선도(기본 2초 이내, 매도 명시 지정 시 `maxQuoteAgeMs` 이내),
+ * 양방향 1호가 존재·양수 잔량, 단조성, KRX 호가단위 정합성(현재가 중간가 허용 포함), 스프레드(`<= maxSpreadBps`), 상한가 근접 여부를 검증한다.
  */
 export function validateOrderbookForExecution(params: {
   orderbook: KisOrderbook;
@@ -66,8 +94,10 @@ export function validateOrderbookForExecution(params: {
   policy: PaperAutopilotPolicy;
   nowMs: number;
   side: 'buy' | 'sell';
+  /** 청산 매도(`side === 'sell'`)에서 명시 지정된 경우에만 현재가(`quote.receivedAt`) 유효기간(ms)을 오버라이드한다(미지정·비정상 값·매수 시 기본 2초 Fail-Closed). */
+  maxQuoteAgeMs?: number;
 }): OrderbookValidationResult {
-  const { orderbook, quote, kind, policy, nowMs, side } = params;
+  const { orderbook, quote, kind, policy, nowMs, side, maxQuoteAgeMs } = params;
 
   if (quote.stopped) {
     return { ok: false, reasonCode: 'TRADING_HALTED', reason: '거래정지 종목은 자율 주문을 보류합니다.' };
@@ -91,7 +121,7 @@ export function validateOrderbookForExecution(params: {
     !Number.isSafeInteger(quote.tickSize) ||
     quote.tickSize <= 0 ||
     quote.tickSize !== expectedQuoteTick ||
-    quote.price % expectedQuoteTick !== 0
+    !isValidKrxExecutedQuotePrice(quote.price, expectedQuoteTick)
   ) {
     return {
       ok: false,
@@ -100,9 +130,25 @@ export function validateOrderbookForExecution(params: {
     };
   }
 
+  const validRequestedQuoteAgeMs =
+    typeof maxQuoteAgeMs === 'number' && Number.isFinite(maxQuoteAgeMs) && maxQuoteAgeMs > 0
+      ? maxQuoteAgeMs
+      : MAX_ORDERBOOK_AGE_MS;
+  const effectiveMaxQuoteAgeMs =
+    side === 'sell'
+      ? validRequestedQuoteAgeMs
+      : Math.min(validRequestedQuoteAgeMs, MAX_ORDERBOOK_AGE_MS);
   const quoteAgeMs = nowMs - Date.parse(quote.receivedAt);
-  if (!Number.isFinite(quoteAgeMs) || quoteAgeMs < -500 || quoteAgeMs > MAX_ORDERBOOK_AGE_MS) {
-    return { ok: false, reasonCode: 'QUOTE_STALE_OR_INVALID', reason: '현재가 수신 시각이 2초 유효기간을 초과했습니다.' };
+  if (!Number.isFinite(quoteAgeMs) || quoteAgeMs < -500 || quoteAgeMs > effectiveMaxQuoteAgeMs) {
+    const ttlSecondsLabel =
+      effectiveMaxQuoteAgeMs === MAX_ORDERBOOK_AGE_MS
+        ? '2'
+        : String(effectiveMaxQuoteAgeMs / 1_000);
+    return {
+      ok: false,
+      reasonCode: 'QUOTE_STALE_OR_INVALID',
+      reason: `현재가 수신 시각이 ${ttlSecondsLabel}초 유효기간을 초과했습니다.`,
+    };
   }
 
   const bookAgeMs = nowMs - Date.parse(orderbook.observedAt);
@@ -217,6 +263,8 @@ export type PlannedExecutionResult =
       bestMidPrice?: number;
       tranche: boolean;
       remainingAfterOrder: number;
+      /** 1주 단가가 `effectiveMaxOrder`를 초과하여 1주 보유 청산 전용 상한 예외가 적용되었는지 여부(매수는 항상 미적용). */
+      singleShareLiquidationOverride?: boolean;
       reason: string;
     }
   | {
@@ -503,6 +551,13 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
   }
 
   const effectiveMaxOrder = Math.min(policy.maxOrderAmount, risk.maxOrder);
+  if (!Number.isFinite(effectiveMaxOrder) || effectiveMaxOrder <= 0) {
+    return {
+      ok: false,
+      reasonCode: 'INVALID_MAX_ORDER',
+      reason: '1회 주문 한도가 유효하지 않아 자율 매도를 보류합니다.',
+    };
+  }
 
   // 1) 보호 매도(손절 · ATR 추적손절): 시장가(orderType: 'market', price: 0) 기본 + 한도 초과 시 분할 청산(Tranche Sell)
   if (intent === 'protective_exit') {
@@ -562,32 +617,28 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       };
     }
 
-    // 1주 상한가 평가액이 effectiveMaxOrder를 초과하는 극단 케이스에서도 전역 한도를 넓히지 않고 현재가/매수1호가 기준 1주 지정가가 한도 이내면 허용
-    const fallbackPrice = quote.price;
-    const tick = krxTickSize(fallbackPrice, kind);
-    if (fallbackPrice <= effectiveMaxOrder && fallbackPrice % tick === 0) {
-      return {
-        ok: true,
-        order: {
-          code,
-          side: 'sell',
-          qty: 1,
-          price: fallbackPrice,
-          requestId: randomUUID(),
-        },
-        valuationPrice: fallbackPrice,
-        ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
-        ...(validProtectiveMidPrice !== undefined ? { bestMidPrice: validProtectiveMidPrice } : {}),
-        tranche: sellableQty > 1,
-        remainingAfterOrder: sellableQty - 1,
-        reason: `보호매도 지정가 1주 분할 청산(${fallbackPrice}원 · 상한가 1회 한도 초과 폴백)`,
-      };
-    }
-
+    // 1주 상한가 평가액이 effectiveMaxOrder를 초과하여 분할 매도가 불가능한 고가주는
+    // 지정가 호가 게이트(bid1 < quote.price / 스프레드 확대)로 손절이 불발되지 않도록 정확히 1주씩 시장가 청산을 허용한다.
+    const tranche = sellableQty > 1;
     return {
-      ok: false,
-      reasonCode: 'SINGLE_SHARE_EXCEEDS_MAX_ORDER',
-      reason: '1주 평가금액이 1회 주문 한도를 초과하여 전역 한도 확장 없이 보호매도를 보류합니다.',
+      ok: true,
+      order: {
+        code,
+        side: 'sell',
+        qty: 1,
+        price: 0,
+        orderType: 'market',
+        requestId: randomUUID(),
+      },
+      valuationPrice,
+      ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
+      ...(validProtectiveMidPrice !== undefined ? { bestMidPrice: validProtectiveMidPrice } : {}),
+      tranche,
+      remainingAfterOrder: sellableQty - 1,
+      singleShareLiquidationOverride: true,
+      reason: tranche
+        ? `보호매도 시장가 분할 청산(1/${sellableQty}주 · 상한가 평가 ${valuationPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`
+        : `보호매도 시장가 전량 청산(1주 · 상한가 평가 ${valuationPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`,
     };
   }
 
@@ -602,6 +653,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
     policy,
     nowMs,
     side: 'sell',
+    maxQuoteAgeMs: MAX_SELL_QUOTE_AGE_MS,
   });
   if (!check.ok) {
     return { ok: false, reasonCode: check.reasonCode, reason: check.reason };
@@ -610,7 +662,8 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
   const minSlippagePrice = stepDownKrxTicks(check.bid1.price, policy.maxSlippageTicks, kind);
   const minAllowedBidPrice = Math.max(quote.lower, minSlippagePrice);
   const eligibleBids = orderbook.bids.filter((l) => l.price >= minAllowedBidPrice && l.qty > 0);
-  if (eligibleBids.length === 0) {
+  const displayedBidQty = eligibleBids.reduce((sum, l) => sum + l.qty, 0);
+  if (eligibleBids.length === 0 || displayedBidQty < 1) {
     return {
       ok: false,
       reasonCode: 'NO_ELIGIBLE_BID_DEPTH',
@@ -618,17 +671,17 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
     };
   }
 
-  const displayedBidQty = eligibleBids.reduce((sum, l) => sum + l.qty, 0);
   const maxByOrderCap = Math.floor(effectiveMaxOrder / check.bid1.price);
-  if (maxByOrderCap < 1) {
+  const singleShareCapExempt = maxByOrderCap < 1;
+  const targetQty = singleShareCapExempt ? 1 : Math.min(sellableQty, displayedBidQty, maxByOrderCap);
+  if (!Number.isSafeInteger(targetQty) || targetQty < 1) {
     return {
       ok: false,
-      reasonCode: 'SINGLE_SHARE_EXCEEDS_MAX_ORDER',
-      reason: '매수1호가 1주 금액이 1회 주문 한도를 초과합니다.',
+      reasonCode: 'INVALID_TARGET_QTY',
+      reason: '산출된 청산 주문 수량이 1주 미만이어서 자율 매도를 보류합니다.',
     };
   }
 
-  const targetQty = Math.min(sellableQty, displayedBidQty, maxByOrderCap);
   let cumQty = 0;
   let limitPrice = eligibleBids[0].price;
   for (const level of eligibleBids) {
@@ -653,8 +706,13 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       : {}),
     tranche,
     remainingAfterOrder: sellableQty - targetQty,
-    reason: tranche
-      ? `즉시체결 지정가 분할 매도(${targetQty}/${sellableQty}주 @ ${limitPrice}원)`
-      : `즉시체결 지정가 전량 매도(${targetQty}주 @ ${limitPrice}원)`,
+    ...(singleShareCapExempt ? { singleShareLiquidationOverride: true } : {}),
+    reason: singleShareCapExempt
+      ? tranche
+        ? `즉시체결 지정가 분할 매도(1/${sellableQty}주 @ ${limitPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`
+        : `즉시체결 지정가 전량 매도(1주 @ ${limitPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`
+      : tranche
+        ? `즉시체결 지정가 분할 매도(${targetQty}/${sellableQty}주 @ ${limitPrice}원)`
+        : `즉시체결 지정가 전량 매도(${targetQty}주 @ ${limitPrice}원)`,
   };
 }

@@ -9,11 +9,26 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dailyRunSchema } from '../shared/data-inventory.ts';
-import type { DailyRun } from '../shared/market-data.ts';
+import * as sharedMarketData from '../shared/market-data.ts';
+import {
+  addDays,
+  DEFAULT_SYNC_SYMBOL_LIMIT,
+  MAX_SYNC_SYMBOL_LIMIT,
+  type DailyRun,
+  type MasterInstrument,
+} from '../shared/market-data.ts';
+import { MAX_AUTOPILOT_WS_SUBSCRIPTIONS } from '../shared/paper-autopilot.ts';
+import { STRATEGY_CATALOG, evaluateClose, warmup } from '../shared/strategy-rules.ts';
 import { Store } from '../server/store.ts';
-import { MarketDataSync } from '../server/market-sync.ts';
+import { MarketDataSync, deduplicateDailyBars } from '../server/market-sync.ts';
 import { MarketData } from '../server/market-data.ts';
 import { KisClient } from '../server/kis.ts';
+import { EtfPdfSyncService } from '../server/etf-pdf-sync.ts';
+import { PaperBroker } from '../server/paper.ts';
+import { Realtime, assertPaperKisWsEndpoint } from '../server/realtime.ts';
+import { PaperAutopilot } from '../server/autopilot/service.ts';
+import { buildAutopilotSignalBook, loadConfirmedPriorBars } from '../server/autopilot/signal-book.ts';
+import { EventEmitter } from 'node:events';
 import { startTestServer } from './test-server.ts';
 import { defaultOncePolicy } from '../shared/trading-policy.ts';
 import { saveTradingDraft, fixTradingDraft, readPreparedRun } from '../server/trading-plans.ts';
@@ -119,10 +134,15 @@ test('concurrent HTTP calls share one serial run with stale configured credentia
       assert.equal(Reflect.get(kis, 'pending'), 1);
       try {
         await gate;
-        assert.equal(q.get('FID_INPUT_DATE_1'), '20260927');
-        assert.equal(q.get('FID_INPUT_DATE_2'), '20261126');
+        const fromParam = q.get('FID_INPUT_DATE_1')!;
+        const toParam = q.get('FID_INPUT_DATE_2')!;
+        assert.ok(
+          (fromParam === '20260714' && toParam === '20261011') ||
+            (fromParam === '20261012' && toParam === '20261126'),
+          `unexpected daily page window: ${fromParam}..${toParam}`,
+        );
         assert.equal(q.get('FID_ORG_ADJ_PRC'), '1');
-        const dates = krxTradingDates('20260927', '20261126');
+        const dates = krxTradingDates(fromParam, toParam);
         return Response.json({
           rt_cd: '0',
           output2: dates.map((d, i) => ({
@@ -195,8 +215,10 @@ test('concurrent HTTP calls share one serial run with stale configured credentia
     assert.equal(result.status, 'succeeded');
     assert.equal(result.succeededSymbols, 3);
     assert.equal(peak, 1);
-    assert.deepEqual(codes, ['069500', '229200', '005930']);
-    assert.ok(store.morningRecentBars('20260927', '20261127', '2100-01-01').size === 3);
+    assert.deepEqual(codes, ['069500', '069500', '229200', '229200', '005930', '005930']);
+    const projectedMorning = store.morningRecentBars('20260714', '20261127', '2100-01-01');
+    assert.equal(projectedMorning.size, 3);
+    assert.equal(projectedMorning.get('069500')?.length, krxTradingDates('20260714', '20261126').length);
     assert.deepEqual((await (await fetch(url)).json()).morningScan, {
       source: 'morning_scan', targetDate: '20261125', checkedAt: lastMorningCheck,
       targetCount: 2, passedCount: 1, incompleteCount: 1,
@@ -550,5 +572,949 @@ test('completed sync retention preserves usable bars, resumable runs, snapshot r
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM daily_bars').get()?.n, protectedIds.length + 2);
   } finally {
     db.close(); store.close(); rmSync(directory, { recursive: true });
+  }
+});
+
+const EXPECTED_CORE_28_UNIVERSE: ReadonlyArray<{
+  code: string;
+  name: string;
+  kind: 'stock' | 'etf';
+  sector?: string;
+  isin: string;
+}> = [
+  // 패시브 ETF 6종
+  { code: '069500', name: 'KODEX 200', kind: 'etf', isin: 'KR7069500007' },
+  { code: '229200', name: 'KODEX 코스닥150', kind: 'etf', isin: 'KR7229200001' },
+  { code: '102110', name: 'TIGER 200', kind: 'etf', isin: 'KR7102110004' },
+  { code: '091160', name: 'KODEX 반도체', kind: 'etf', isin: 'KR7091160002' },
+  { code: '091170', name: 'KODEX 은행', kind: 'etf', isin: 'KR7091170001' },
+  { code: '143860', name: 'TIGER 헬스케어', kind: 'etf', isin: 'KR7143860005' },
+  // 전기·전자 3종
+  { code: '005930', name: '삼성전자', kind: 'stock', sector: '전기·전자', isin: 'KR7005930003' },
+  { code: '000660', name: 'SK하이닉스', kind: 'stock', sector: '전기·전자', isin: 'KR7000660001' },
+  { code: '373220', name: 'LG에너지솔루션', kind: 'stock', sector: '전기·전자', isin: 'KR7373220003' },
+  // 운송장비·부품 4종
+  { code: '005380', name: '현대차', kind: 'stock', sector: '운송장비·부품', isin: 'KR7005380001' },
+  { code: '000270', name: '기아', kind: 'stock', sector: '운송장비·부품', isin: 'KR7000270009' },
+  { code: '012450', name: '한화에어로스페이스', kind: 'stock', sector: '운송장비·부품', isin: 'KR7012450003' },
+  { code: '329180', name: 'HD현대중공업', kind: 'stock', sector: '운송장비·부품', isin: 'KR7329180004' },
+  // 금융·증권·보험 4종
+  { code: '105560', name: 'KB금융', kind: 'stock', sector: '금융', isin: 'KR7105560007' },
+  { code: '055550', name: '신한지주', kind: 'stock', sector: '금융', isin: 'KR7055550008' },
+  { code: '006800', name: '미래에셋증권', kind: 'stock', sector: '증권', isin: 'KR7006800007' },
+  { code: '000810', name: '삼성화재', kind: 'stock', sector: '보험', isin: 'KR7000810002' },
+  // 제약 2종
+  { code: '207940', name: '삼성바이오로직스', kind: 'stock', sector: '제약', isin: 'KR7207940008' },
+  { code: '068270', name: '셀트리온', kind: 'stock', sector: '제약', isin: 'KR7068270008' },
+  // IT 서비스·통신 3종
+  { code: '035420', name: 'NAVER', kind: 'stock', sector: 'IT 서비스', isin: 'KR7035420009' },
+  { code: '035720', name: '카카오', kind: 'stock', sector: 'IT 서비스', isin: 'KR7035720002' },
+  { code: '017670', name: 'SK텔레콤', kind: 'stock', sector: '통신', isin: 'KR7017670001' },
+  // 기계·장비 1종
+  { code: '034020', name: '두산에너빌리티', kind: 'stock', sector: '기계·장비', isin: 'KR7034020008' },
+  // 화학·금속 2종
+  { code: '051910', name: 'LG화학', kind: 'stock', sector: '화학', isin: 'KR7051910008' },
+  { code: '005490', name: 'POSCO홀딩스', kind: 'stock', sector: '금속', isin: 'KR7005490008' },
+  // 유통·음식료·전기·가스 3종
+  { code: '028260', name: '삼성물산', kind: 'stock', sector: '유통', isin: 'KR7028260008' },
+  { code: '003230', name: '삼양식품', kind: 'stock', sector: '음식료·담배', isin: 'KR7003230000' },
+  { code: '015760', name: '한국전력', kind: 'stock', sector: '전기·가스', isin: 'KR7015760002' },
+];
+
+test('item 535 PR-1 [1]: empty daily_bars DB + 28 core symbols -> 1 sync loads >= 80 bars for all 28, 0 <20-bar vetoes, and activates 10/10 strategy rules', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T18:00:00+09:00') });
+  const universeCodes = (sharedMarketData as Record<string, unknown>).DEFAULT_SYNC_UNIVERSE_CODES as
+    | readonly string[]
+    | undefined;
+  assert.ok(Array.isArray(universeCodes), 'DEFAULT_SYNC_UNIVERSE_CODES must be exported');
+  assert.equal(Object.isFrozen(universeCodes), true, 'DEFAULT_SYNC_UNIVERSE_CODES must be readonly frozen');
+  assert.deepEqual(
+    [...universeCodes],
+    EXPECTED_CORE_28_UNIVERSE.map((u) => u.code),
+  );
+  assert.equal(new Set(universeCodes).size, 28);
+  assert.equal(DEFAULT_SYNC_SYMBOL_LIMIT, 35);
+  assert.equal(MAX_SYNC_SYMBOL_LIMIT, 50);
+
+  const store = new Store(':memory:');
+  try {
+    const masterRows: MasterInstrument[] = EXPECTED_CORE_28_UNIVERSE.map((u) => ({
+      code: u.code,
+      isin: u.isin,
+      name: u.name,
+      exchange: 'KOSPI',
+      kind: u.kind,
+      group: u.kind === 'etf' ? 'EF' : 'ST',
+      ...(u.sector ? { sector: u.sector } : {}),
+      tradingHalted: false,
+      liquidation: false,
+    }));
+    store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        sha256: 'c'.repeat(64),
+        collectedAt: '2026-12-08T08:00:00.000Z',
+        rows: masterRows,
+      },
+    ]);
+
+    assert.equal(store.dailyRuns().length, 0, 'daily_runs starts empty');
+
+    const kis = new KisClient(
+      creds,
+      async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/tokenP')) {
+          return Response.json({ access_token: 'tok-535', expires_in: 86_400 });
+        }
+        if (u.pathname.endsWith('/inquire-daily-itemchartprice')) {
+          const fromParam = u.searchParams.get('FID_INPUT_DATE_1')!;
+          const toParam = u.searchParams.get('FID_INPUT_DATE_2')!;
+          const dates = krxTradingDates(fromParam, toParam);
+          return Response.json({
+            rt_cd: '0',
+            output2: dates.map((d, idx) => {
+              const base = 50_000 + idx * 150;
+              return {
+                stck_bsop_date: d,
+                stck_oprc: String(base - 100),
+                stck_hgpr: String(base + 300),
+                stck_lwpr: String(base - 300),
+                stck_clpr: String(base + 100),
+                acml_vol: String(1_000_000 + idx * 5_000),
+              };
+            }),
+          });
+        }
+        if (u.pathname.endsWith('/inquire-component-stock-price')) {
+          return Response.json({
+            rt_cd: '0',
+            output2: [
+              { stck_shrn_iscd: '005930', etf_cnfg_issu_rlim: '50' },
+              { stck_shrn_iscd: '000660', etf_cnfg_issu_rlim: '50' },
+            ],
+          });
+        }
+        throw new Error(`unexpected URL: ${u.pathname}`);
+      },
+      0,
+    );
+
+    const market = new MarketData(store, kis);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    const started = sync.start({ trigger: 'post_close', targetDate: '20261208', includeMaster: false });
+    assert.equal(started.code, 202);
+    await sync.waitForIdle();
+
+    const latestSync = sync.inventory(1).latest!;
+    assert.equal(latestSync.status, 'succeeded');
+    assert.equal(latestSync.scopeLimit, 35);
+    assert.equal(latestSync.totalSymbols, 28);
+    assert.equal(latestSync.succeededSymbols, 28);
+    assert.equal(latestSync.failedSymbols, 0);
+
+    const confirmedByCode = loadConfirmedPriorBars(store, '20261209');
+    const morningByCode = store.morningRecentBars('20260701', '20261209', '2100-01-01');
+    assert.equal(confirmedByCode.size, 28);
+    assert.equal(morningByCode.size, 28);
+
+    const tenRules = [
+      STRATEGY_CATALOG.ma_crossover.presets.basic,
+      STRATEGY_CATALOG.macd_momentum.presets.basic,
+      STRATEGY_CATALOG.adx_dmi_trend.presets.basic,
+      STRATEGY_CATALOG.bollinger_squeeze.presets.basic,
+      STRATEGY_CATALOG.ttm_squeeze.presets.basic,
+      STRATEGY_CATALOG.bollinger_percent_b.presets.basic,
+      STRATEGY_CATALOG.rsi2_pullback.presets.aggressive,
+      STRATEGY_CATALOG.low_volume_pullback.presets.basic,
+      STRATEGY_CATALOG.disparity_reversion.presets.basic,
+      STRATEGY_CATALOG.donchian_breakout.presets.basic,
+    ];
+
+    for (const entry of EXPECTED_CORE_28_UNIVERSE) {
+      const bars = confirmedByCode.get(entry.code);
+      assert.ok(bars, `missing confirmed bars for ${entry.code}`);
+      assert.ok(bars.length >= 80, `${entry.code} expected >= 80 bars, got ${bars.length}`);
+      const mBars = morningByCode.get(entry.code);
+      assert.ok(mBars && mBars.length === bars.length, `${entry.code} morning projection must match full multi-page bar count`);
+      for (const rule of tenRules) {
+        assert.ok(bars.length >= warmup(rule), `${entry.code} insufficient bars for ${rule.kind}`);
+        const evaluated = evaluateClose(bars, rule);
+        assert.notEqual(evaluated.reason, '준비 봉 부족', `${entry.code}:${rule.kind} must be warmed up`);
+      }
+    }
+
+    const confirmedConn = {
+      ...kis.connection(),
+      configured: true,
+      status: { ...kis.connection().status, phase: 'ready' as const, complete: true, observedAt: '2026-12-09T08:30:00.000Z', lastSuccessAt: '2026-12-09T08:30:00.000Z', error: null },
+      balance: { cash: 50_000_000, totalEquity: 50_000_000, positions: [] },
+    };
+    const book = await buildAutopilotSignalBook({
+      store,
+      kis,
+      account: kis.accountFingerprint(),
+      day: '2026-12-09',
+      nowMs: Date.parse('2026-12-09T08:30:00+09:00'),
+      openTime: '09:00',
+      policy: store.autopilotConfig().policy,
+      connection: confirmedConn,
+    });
+    assert.equal(book.candidates.length, 28);
+    const shortBarVetoes = book.candidates.filter((c) =>
+      c.vetoReasons.some((r) => r.includes('20봉 미만')),
+    );
+    assert.equal(shortBarVetoes.length, 0, '0 symbols should be vetoed for < 20 bars');
+    assert.ok(book.subscribedCodes.length <= MAX_AUTOPILOT_WS_SUBSCRIPTIONS);
+
+    // symbols(run) 우선순위 검증: tier1(기준 ETF·보유·이월·장전 후보) -> watchlist -> strategies -> DEFAULT_SYNC_UNIVERSE_CODES -> instrumentSeeds
+    store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        sha256: 'c'.repeat(64),
+        collectedAt: '2026-12-08T08:00:00.000Z',
+        rows: [
+          ...masterRows,
+          { code: '000100', isin: 'KR7000100008', name: '유한양행', exchange: 'KOSPI', kind: 'stock', group: 'ST', sector: '제약', tradingHalted: false, liquidation: false },
+          { code: '000120', isin: 'KR7000120006', name: 'CJ대한통운', exchange: 'KOSPI', kind: 'stock', group: 'ST', sector: '운송·창고', tradingHalted: false, liquidation: false },
+          { code: '000150', isin: 'KR7000150003', name: '두산', exchange: 'KOSPI', kind: 'stock', group: 'ST', sector: '일반서비스', tradingHalted: false, liquidation: false },
+          { code: '247540', isin: 'KR7247540008', name: '에코프로비엠', exchange: 'KOSDAQ', kind: 'stock', group: 'ST', sector: '전기·전자', tradingHalted: false, liquidation: false },
+          { code: '999999', isin: 'KR7999999001', name: '정지종목', exchange: 'KOSPI', kind: 'stock', group: 'ST', sector: '제조', tradingHalted: true, liquidation: false },
+        ],
+      },
+    ]);
+    store.saveMorning(kis.accountFingerprint(), {
+      id: randomUUID(),
+      day: '2026-12-08',
+      createdAt: '2026-12-08T08:20:00+09:00',
+      cutoff: '2026-12-08T08:20:00+09:00',
+      cash: 10_000_000,
+      equity: 10_000_000,
+      holdings: [],
+      conclusion: 'fixture',
+      exposureComplete: true,
+      universe: 1,
+      evaluated: 1,
+      watch: [],
+      candidates: [{ code: '000150', name: '두산', held: 0, closes: [100, 100], asOf: '20261208', reference: 100, exit: 95, limit: 100_000, relativeVolume: 1 }],
+      retainedCash: 10_000_000,
+      dailyLoss: 300_000,
+      indicators: [],
+      news: [],
+      gaps: [],
+      approvedAt: null,
+    });
+    store.update((s) => {
+      s.watchlist = ['000100', '999999'];
+      s.strategies = [{ id: 'st-535', name: '전략종목', code: '000120', fast: 5, slow: 20, qty: 1, active: false, lastSignal: 'hold', lastTick: -1 }];
+    });
+    const observedOrder: string[] = [];
+    const orderKis = new KisClient(creds, async () => { throw new Error('unexpected'); });
+    t.mock.method(orderKis, 'dailyPage', async (input: { code: string }, fp: string, tp: string) => {
+      if (!observedOrder.includes(input.code)) observedOrder.push(input.code);
+      return krxTradingDates(fp, tp).map((date) => ({ date, open: 100, high: 100, low: 100, close: 100, volume: 1 }));
+    });
+    const orderMarket = new MarketData(store, orderKis);
+    const orderSync = new MarketDataSync(store, orderKis, orderMarket, () => false);
+    assert.equal(orderSync.start({ targetDate: '20261208', includeMaster: false }).code, 202);
+    await orderSync.waitForIdle();
+    // tier1(069500, 229200, 000150) -> watchlist(000100) -> strategies(000120) -> 나머지 DEFAULT_SYNC_UNIVERSE_CODES(26종) -> instrumentSeeds(247540) = 32종목 (<= scopeLimit 35), 정지종목 999999 제외
+    assert.deepEqual(observedOrder.slice(0, 5), ['069500', '229200', '000150', '000100', '000120']);
+    assert.equal(observedOrder.at(-1), '247540');
+    assert.equal(observedOrder.includes('999999'), false);
+    assert.equal(observedOrder.length, 32);
+  } finally {
+    store.close();
+  }
+});
+
+test('item 535 PR-1 [2]: multi-page 3-way termination guards (non-monotonic cursor, < from lower bound, maxPages=3 cap, duplicate bar dedup) & Page-2 failure Fail-Closed', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T18:00:00+09:00') });
+
+  // (A) Page-2 실패 시 부분 DailyRun이 최신 완료 run으로 승격되지 않고 기존 준비 봉 부족 Fail-Closed 보존
+  {
+    const store = new Store(':memory:');
+    try {
+      store.saveMasters([
+        {
+          exchange: 'KOSPI',
+          source: 'fixture',
+          collectedAt: new Date().toISOString(),
+          sha256: 'd'.repeat(64),
+          rows: [
+            { code: '069500', isin: 'KR7069500007', name: 'KODEX 200', exchange: 'KOSPI', kind: 'etf', group: 'EF', tradingHalted: false, liquidation: false },
+            { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST', sector: '전기·전자', tradingHalted: false, liquidation: false },
+          ],
+        },
+      ]);
+
+      // 기존에 12봉짜리 완료 run(20봉 미만 -> SignalBook veto 대상)이 있었다고 가정
+      const priorDates = krxTradingDates('20261120', '20261207');
+      assert.ok(priorDates.length > 0 && priorDates.length < 20);
+      const priorRunId = randomUUID();
+      store.saveDaily(
+        {
+          id: priorRunId,
+          code: '005930',
+          from: '20261120',
+          to: '20261207',
+          adjustment: 'raw',
+          triggerSource: 'post_close_sync',
+          syncRunId: randomUUID(),
+          source: 'kis-rest',
+          exchange: 'KRX',
+          endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+          startedAt: '2026-12-07T08:00:00.000Z',
+          captureDate: '20261207',
+          nextDate: null,
+          coverageComplete: true,
+          calendar: { source: 'https://open.krx.co.kr', dates: priorDates },
+          status: { environment: 'kis-paper', phase: 'ready', source: 'kis-rest', complete: true, observedAt: '2026-12-07T08:00:00.000Z', lastSuccessAt: '2026-12-07T08:00:00.000Z', staleAfterMs: 86400000, error: null, pages: 1 },
+          quality: { state: 'passed', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
+        },
+        priorDates.map((date) => ({
+          code: '005930',
+          date,
+          open: 70_000,
+          high: 70_500,
+          low: 69_500,
+          close: 70_100,
+          volume: 500_000,
+          adjustment: 'raw',
+          source: 'kis-rest',
+          collectedAt: '2026-12-07T08:00:00.000Z',
+        })),
+      );
+
+      let samsungPageCalls = 0;
+      const kis = new KisClient(
+        creds,
+        async (url) => {
+          const u = new URL(String(url));
+          if (u.pathname.endsWith('/tokenP')) {
+            return Response.json({ access_token: 'tok-p2', expires_in: 86_400 });
+          }
+          if (u.pathname.endsWith('/inquire-component-stock-price')) {
+            return Response.json({
+              rt_cd: '0',
+              output2: [{ stck_shrn_iscd: '005930', etf_cnfg_issu_rlim: '100' }],
+            });
+          }
+          const code = u.searchParams.get('FID_INPUT_ISCD')!;
+          const fromParam = u.searchParams.get('FID_INPUT_DATE_1')!;
+          const toParam = u.searchParams.get('FID_INPUT_DATE_2')!;
+          if (code === '005930') {
+            samsungPageCalls += 1;
+            if (fromParam > '20260726') {
+              return new Response('upstream 503 on page 2', { status: 503 });
+            }
+          }
+          const dates = krxTradingDates(fromParam, toParam);
+          return Response.json({
+            rt_cd: '0',
+            output2: dates.map((d) => ({
+              stck_bsop_date: d,
+              stck_oprc: '70000',
+              stck_hgpr: '70500',
+              stck_lwpr: '69500',
+              stck_clpr: '70200',
+              acml_vol: '100000',
+            })),
+          });
+        },
+        0,
+        undefined,
+        undefined,
+        { retryBackoffMinMs: 0, retryBackoffMaxMs: 0 },
+      );
+
+      const market = new MarketData(store, kis);
+      const sync = new MarketDataSync(store, kis, market, () => false);
+      assert.equal(sync.start({ targetDate: '20261208', includeMaster: false, limit: 2 }).code, 202);
+      await sync.waitForIdle();
+
+      const latest = sync.inventory(1).latest!;
+      assert.ok(samsungPageCalls >= 2, 'Page 1 succeeded (~60 bars) and Page 2 failed');
+      assert.equal(latest.status, 'partial');
+      assert.equal(latest.succeededSymbols, 1);
+      assert.equal(latest.failedSymbols, 1);
+      assert.deepEqual(latest.summary.failures, [{ code: '005930', reason: 'DAILY_FAILED' }]);
+
+      // Page 1에서 수집된 ~60봉 부분 DailyRun이 승격되지 않고 기존 12봉(및 기준일 불일치/표본 부족 Fail-Closed)이 유지되어야 함
+      const loaded = loadConfirmedPriorBars(store, '20261209');
+      assert.equal(loaded.get('005930')?.length, priorDates.length);
+      assert.equal(loaded.get('005930')?.at(-1)?.date, '20261207');
+    } finally {
+      store.close();
+    }
+  }
+
+  // (B) 3중 종료 가드(비단조 커서 즉시 중단 · nextDate < from 하한 이탈 즉시 중단 · maxPages=3 하드 캡) & 중복 거래일 봉 제거(정렬 불변)
+  for (const mode of ['non_monotonic_stall', 'below_from', 'exceed_max_pages', 'duplicate_bars'] as const) {
+    const store = new Store(':memory:');
+    try {
+      store.saveMasters([
+        {
+          exchange: 'KOSPI',
+          source: 'fixture',
+          collectedAt: new Date().toISOString(),
+          sha256: 'e'.repeat(64),
+          rows: [
+            { code: '069500', isin: 'KR7069500007', name: 'KODEX 200', exchange: 'KOSPI', kind: 'etf', group: 'EF', tradingHalted: false, liquidation: false },
+            { code: '005930', isin: 'KR7005930003', name: '삼성전자', exchange: 'KOSPI', kind: 'stock', group: 'ST', sector: '전기·전자', tradingHalted: false, liquidation: false },
+          ],
+        },
+      ]);
+      const kis = new KisClient(creds, async () => {
+        throw new Error('unexpected raw transport');
+      });
+      t.mock.method(kis, 'dailyPage', async (_input: unknown, fromParam: string, toParam: string) => {
+        const dates = krxTradingDates(fromParam, toParam);
+        const rows = dates.map((date) => ({ date, open: 100, high: 110, low: 90, close: 105, volume: 10 }));
+        if (mode === 'duplicate_bars' && rows.length > 0) {
+          return [rows[0]!, ...rows, rows.at(-1)!];
+        }
+        return rows;
+      });
+      const market = new MarketData(store, kis);
+      const origStep = market.step.bind(market);
+      let samsungSteps = 0;
+      t.mock.method(market, 'step', async (id: string, syncOpt?: Parameters<MarketData['step']>[1]) => {
+        const runBefore = store.dailyRun(id)!;
+        if (runBefore.code !== '005930') {
+          return origStep(id, syncOpt);
+        }
+        samsungSteps += 1;
+        if (mode === 'duplicate_bars') {
+          if (samsungSteps === 2) {
+            // 이전 페이지 마지막 봉과 동일한 거래일 봉이 중복 유입되는 상황 시뮬레이션
+            const prevBar = store.dailyBars(id).at(-1)!;
+            const res = await origStep(id, syncOpt);
+            const allBars = store.dailyBars(id);
+            assert.ok(allBars.some((b) => b.date === prevBar.date));
+            return res;
+          }
+          return origStep(id, syncOpt);
+        }
+        if (mode === 'non_monotonic_stall') {
+          const res = await origStep(id, syncOpt);
+          // 커서가 전진하지 않고 동일/역행 커서를 반환 (잔여 구간 단조 감소 위반)
+          const stalled: DailyRun = { ...res, nextDate: runBefore.nextDate, coverageComplete: false };
+          store.saveDaily(stalled);
+          return stalled;
+        }
+        if (mode === 'below_from') {
+          const res = await origStep(id, syncOpt);
+          // nextDate < from 하한 이탈 반환
+          const below: DailyRun = { ...res, nextDate: addDays(runBefore.from, -1), coverageComplete: false };
+          store.saveDaily(below);
+          return below;
+        }
+        // mode === 'exceed_max_pages': 매 페이지마다 10일씩만 전진해 3페이지 후에도 미완료 상태 유지
+        const res = await origStep(id, syncOpt);
+        const slowNext = addDays(runBefore.nextDate!, 10);
+        const slow: DailyRun = {
+          ...res,
+          nextDate: slowNext,
+          coverageComplete: false,
+          quality: { ...res.quality, state: 'pending' },
+          status: { ...res.status, phase: 'partial', complete: false },
+        };
+        store.saveDaily(slow);
+        return slow;
+      });
+
+      const sync = new MarketDataSync(store, kis, market, () => false);
+      assert.equal(sync.start({ targetDate: '20261208', includeMaster: false, limit: 2 }).code, 202);
+      await sync.waitForIdle();
+      const latest = sync.inventory(1).latest!;
+
+      if (mode === 'duplicate_bars') {
+        assert.equal(latest.status, 'succeeded');
+        const samsungRun = store.dailyRuns().find((r) => r.code === '005930')!;
+        const storedBars = store.dailyBars(samsungRun.id);
+        const dates = storedBars.map((b) => b.date);
+        assert.equal(new Set(dates).size, dates.length, '중복 거래일 봉이 제거되어야 함');
+        assert.deepEqual(dates, [...dates].sort(), '거래일 오름차순 정렬 불변');
+      } else {
+        const expectedSteps = mode === 'exceed_max_pages' ? 3 : 1;
+        assert.equal(samsungSteps, expectedSteps, `${mode}: expected ${expectedSteps} steps, got ${samsungSteps}`);
+        assert.equal(latest.status, 'partial', `${mode}: must mark symbol failed`);
+        assert.equal(latest.failedSymbols, 1);
+        assert.equal(loadConfirmedPriorBars(store, '20261209').has('005930'), false, `${mode}: partial run must not be promoted`);
+      }
+    } finally {
+      store.close();
+    }
+  }
+
+  // deduplicateDailyBars 순수 헬퍼: 비정렬·중복 봉 오름차순 정렬 불변 및 동일 거래일 상이 OHLCV 충돌 거부
+  const deduped = deduplicateDailyBars([
+    { date: '20261208', open: 10, high: 12, low: 9, close: 11, volume: 100 },
+    { date: '20261204', open: 8, high: 10, low: 7, close: 9, volume: 80 },
+    { date: '20261208', open: 10, high: 12, low: 9, close: 11, volume: 100 },
+  ]);
+  assert.deepEqual(deduped.map((b) => b.date), ['20261204', '20261208']);
+  assert.throws(() =>
+    deduplicateDailyBars([
+      { date: '20261208', open: 10, high: 12, low: 9, close: 11, volume: 100 },
+      { date: '20261208', open: 10, high: 12, low: 9, close: 12, volume: 100 },
+    ]),
+  );
+});
+
+test('item 535 PR-1 [3]: EtfPdfSyncService.selectAutoSyncEtfCodes places all 6 core universe ETFs at top of priority-2 ahead of 50-code truncation', () => {
+  const store = new Store(':memory:');
+  try {
+    const core6Etfs = EXPECTED_CORE_28_UNIVERSE.filter((u) => u.kind === 'etf');
+    assert.deepEqual(
+      core6Etfs.map((e) => e.code),
+      ['069500', '229200', '102110', '091160', '091170', '143860'],
+    );
+    const heldEtf: MasterInstrument = {
+      code: '300055',
+      isin: 'KR7300055008',
+      name: 'KODEX 보유우선',
+      exchange: 'KOSPI',
+      kind: 'etf',
+      group: 'EF',
+      tradingHalted: false,
+      liquidation: false,
+    };
+    const watchEtf: MasterInstrument = {
+      code: '300060',
+      isin: 'KR7300060008',
+      name: 'TIGER 관심종목',
+      exchange: 'KOSPI',
+      kind: 'etf',
+      group: 'EF',
+      tradingHalted: false,
+      liquidation: false,
+    };
+    const fillerEtfs: MasterInstrument[] = Array.from({ length: 55 }, (_, i) => {
+      const code = String(300100 + i);
+      return {
+        code,
+        isin: `KR7${code}001`,
+        name: `KODEX 기타${i}`,
+        exchange: 'KOSPI',
+        kind: 'etf',
+        group: 'EF',
+        tradingHalted: false,
+        liquidation: false,
+      };
+    });
+    store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'fixture',
+        collectedAt: '2026-12-08T08:00:00.000Z',
+        sha256: 'f'.repeat(64),
+        rows: [
+          heldEtf,
+          watchEtf,
+          ...EXPECTED_CORE_28_UNIVERSE.map((u) => ({
+            code: u.code,
+            isin: u.isin,
+            name: u.name,
+            exchange: 'KOSPI' as const,
+            kind: u.kind,
+            group: u.kind === 'etf' ? 'EF' : 'ST',
+            ...(u.sector ? { sector: u.sector } : {}),
+            tradingHalted: false,
+            liquidation: false,
+          })),
+          ...fillerEtfs,
+        ],
+      },
+    ]);
+    store.update((s) => {
+      s.watchlist = ['300060'];
+    });
+
+    const svc = new EtfPdfSyncService({
+      store,
+      getHeldCodes: () => ['300055'],
+    });
+    const selected = svc.selectAutoSyncEtfCodes('20261209');
+    assert.equal(selected.length, 50);
+    assert.equal(selected[0], '300055', '1순위 보유 ETF 최우선');
+    assert.deepEqual(
+      selected.slice(1, 7),
+      ['069500', '229200', '102110', '091160', '091170', '143860'],
+      '2순위 최상단에 코어 6종 ETF가 순서대로 배치되어야 함',
+    );
+    assert.equal(selected[7], '300060', '코어 6종 ETF 다음 관심종목 ETF 배치');
+  } finally {
+    store.close();
+  }
+});
+
+class FakeWs535Socket extends EventEmitter {
+  sent: string[] = [];
+  closed = false;
+  send(raw: string) {
+    this.sent.push(raw);
+  }
+  pong() {}
+  ping() {}
+  terminate() {
+    this.closed = true;
+    this.emit('close');
+  }
+  frame(raw: string) {
+    this.emit('message', Buffer.from(raw), false);
+  }
+  acknowledgeAll(codes: readonly string[], htsId: string) {
+    for (const code of codes) {
+      this.frame(
+        JSON.stringify({
+          header: { tr_id: 'H0STCNT0', tr_key: code },
+          body: { rt_cd: '0' },
+        }),
+      );
+    }
+    this.frame(
+      JSON.stringify({
+        header: { tr_id: 'H0STCNI9', tr_key: htsId },
+        body: {
+          rt_cd: '0',
+          output: { key: '0123456789abcdef0123456789abcdef', iv: '0123456789abcdef' },
+        },
+      }),
+    );
+  }
+}
+
+function makeWsTickFrame535(code: string, price: number, volume: number, hms: string, ymd: string): string {
+  const row = Array(47).fill('0');
+  row[0] = code;
+  row[1] = hms;
+  row[2] = String(price);
+  row[13] = String(volume);
+  row[33] = ymd;
+  row[35] = 'N';
+  return `0|H0STCNT0|001|${row.join('^')}`;
+}
+
+test('item 535 PR-1 [4]: WS cap 18 preserved; reclampSignalBook recomputes subscribedCodes & triggers WS resubscription, blocking entry without <5s fresh tick (Fail-Closed)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'item535-ws18-'));
+  const store = new Store(join(dir, 'test.sqlite'));
+  let nowMs = Date.parse('2026-12-09T10:00:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  const setClock = (ms: number) => {
+    nowMs = ms;
+    t.mock.timers.setTime(ms);
+  };
+  const htsId = 'HTS_ITEM535_TEST';
+  const sockets: FakeWs535Socket[] = [];
+  const orderCashCalls: Array<Record<string, string>> = [];
+  let buyingPowerDelayMs = 0;
+
+  try {
+    assert.equal(MAX_AUTOPILOT_WS_SUBSCRIPTIONS, 18);
+
+    // 19개 전기·전자 종목(1개 기보유 4,500,000원 + 18개 후보) + 1개 제약 후보(207940) = 20종목(> 18 WS cap)
+    // 초기 maxPositions=2, risk.maxPosition=5,000,000원:
+    // - 전기·전자 섹터 잔여 한도 500,000원은 1순위 전기·전자 후보 1개가 소진하며 신규 슬롯(2-1=1개)도 소진 -> 207940은 초기 allocatedBudget=0이고 순위 20위여서 초기 subscribedCodes(18개)에서 제외됨!
+    // - 이후 updatePolicy({ maxPositions: 5 })로 재클램프 시 전기·전자 나머지 17개 후보는 섹터 한도 포화(exposureRoom=0)로 여전히 budget=0인 반면,
+    //   제약 섹터인 207940은 allocatedBudget > 0을 배정받아 subscribedCodes(18개 상한 유지)로 진입하고 WS 재구독을 트리거해야 함!
+    const semiCodes = [
+      '005930',
+      '000660',
+      '373220',
+      ...Array.from({ length: 16 }, (_, i) => String(910001 + i)),
+    ];
+    const targetBioCode = '207940';
+    const allCodes = [...semiCodes, targetBioCode];
+
+    store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        sha256: '1'.repeat(64),
+        collectedAt: '2026-12-08T08:00:00.000Z',
+        rows: [
+          { code: '069500', isin: 'KR7069500007', name: 'KODEX 200', exchange: 'KOSPI', kind: 'etf', group: 'EF', tradingHalted: false, liquidation: false },
+          ...semiCodes.map((code, idx) => ({
+            code,
+            isin: `KR7${code}003`,
+            name: `반도체종목${idx}`,
+            exchange: 'KOSPI' as const,
+            kind: 'stock' as const,
+            group: 'ST',
+            sector: '전기·전자',
+            tradingHalted: false,
+            liquidation: false,
+          })),
+          {
+            code: targetBioCode,
+            isin: 'KR7207940008',
+            name: '삼성바이오로직스',
+            exchange: 'KOSPI',
+            kind: 'stock',
+            group: 'ST',
+            sector: '제약',
+            tradingHalted: false,
+            liquidation: false,
+          },
+        ],
+      },
+    ]);
+
+    const tradingDates = krxTradingDates('20260726', '20261208');
+    assert.ok(tradingDates.length >= 80);
+    for (let idx = 0; idx < allCodes.length; idx++) {
+      const code = allCodes[idx]!;
+      // targetBioCode의 상대 거래량(1.8x)을 반도체 후보(3.0x)보다 낮게 설정해 초기 후보 정렬 순위 20위로 배치
+      const volBase = 1_000_000;
+      const lastVolMult = code === targetBioCode ? 1.8 : 3.0;
+      const bars = tradingDates.map((date, bIdx) => {
+        const isLast = bIdx === tradingDates.length - 1;
+        const close = 50_000 + bIdx * 100 + (isLast ? 2_500 : 0);
+        return {
+          code,
+          date,
+          open: close - 200,
+          high: close + 200,
+          low: close - 300,
+          close,
+          volume: isLast ? Math.round(volBase * lastVolMult) : volBase,
+          adjustment: 'raw' as const,
+          source: 'kis-rest' as const,
+          collectedAt: '2026-12-08T08:00:00.000Z',
+        };
+      });
+      store.saveMorningScanSymbol(code, '20261208', 'hash-535', 'passed', bars);
+    }
+
+    store.update((s) => {
+      s.risk.maxPosition = 15_000_000;
+      s.risk.maxOrder = 1_000_000;
+      s.risk.dailyLoss = 500_000;
+    });
+
+    let approvalSeq = 0;
+    const kis = new KisClient(
+      { key: 'K535', secret: 'S535', account: '12345678', product: '01' },
+      async (input, init) => {
+        const u = new URL(String(input));
+        const tr = new Headers(init?.headers).get('tr_id');
+        if (u.pathname === '/oauth2/tokenP') {
+          return Response.json({ access_token: 'TOK_535', expires_in: 86_400 });
+        }
+        if (u.pathname === '/oauth2/Approval') {
+          approvalSeq += 1;
+          return Response.json({ approval_key: `APP_535_${approvalSeq}` });
+        }
+        if (u.pathname.endsWith('/inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '20000000', tot_evlu_amt: '20000000' }],
+          });
+        }
+        if (u.pathname.endsWith('/inquire-daily-ccld')) {
+          return Response.json({ rt_cd: '0', output1: [] });
+        }
+        if (u.pathname.endsWith('/inquire-price')) {
+          const sym = u.searchParams.get('FID_INPUT_ISCD') ?? targetBioCode;
+          return Response.json({
+            rt_cd: '0',
+            output: {
+              stck_prpr: '62000',
+              prdy_ctrt: '0.65',
+              stck_mxpr: '80000',
+              stck_llam: '43200',
+              aspr_unit: '100',
+              temp_stop_yn: 'N',
+              acml_vol: '900000',
+              bstp_kor_isnm: '제약',
+              sltr_yn: 'N',
+              stck_shrn_iscd: sym,
+            },
+          });
+        }
+        if (u.pathname.endsWith('/inquire-asking-price-exp-ccn')) {
+          const hms = new Date(nowMs + 9 * 3_600_000).toISOString().slice(11, 19).replaceAll(':', '');
+          const output1: Record<string, string> = { aspr_acpt_hour: hms };
+          for (let i = 1; i <= 10; i++) {
+            output1[`askp${i}`] = String(62_000 + (i - 1) * 100);
+            output1[`askp_rsqn${i}`] = '100';
+            output1[`bidp${i}`] = String(62_000 - i * 100);
+            output1[`bidp_rsqn${i}`] = '100';
+          }
+          return Response.json({ rt_cd: '0', output1 });
+        }
+        if (u.pathname.endsWith('/inquire-psbl-order')) {
+          if (buyingPowerDelayMs > 0) {
+            setClock(nowMs + buyingPowerDelayMs);
+          }
+          return Response.json({
+            rt_cd: '0',
+            output: { nrcvb_buy_qty: '500', nrcvb_buy_amt: '20000000', ord_psbl_cash: '20000000' },
+          });
+        }
+        if (u.pathname.endsWith('/order-cash') && tr === 'VTTC0012U') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, string>;
+          orderCashCalls.push(body);
+          return Response.json({
+            rt_cd: '0',
+            output: { ODNO: String(90_000 + orderCashCalls.length).padStart(8, '0'), KRX_FWDG_ORD_ORGNO: '01234' },
+          });
+        }
+        throw new Error(`unexpected mock endpoint: ${u.pathname}`);
+      },
+      0,
+      undefined,
+      () => nowMs,
+      { ipc: false },
+    );
+
+    const account = kis.accountFingerprint();
+    store.saveMorning(account, {
+      id: `morning-535-${randomUUID().slice(0, 8)}`,
+      day: '2026-12-09',
+      createdAt: '2026-12-09T08:30:00.000+09:00',
+      cutoff: '2026-12-09T08:30:00.000+09:00',
+      cash: 20_000_000,
+      equity: 20_000_000,
+      holdings: [],
+      conclusion: 'fixture',
+      exposureComplete: true,
+      universe: 20,
+      evaluated: 20,
+      watch: [],
+      candidates: [],
+      retainedCash: 20_000_000,
+      dailyLoss: 500_000,
+      indicators: [],
+      news: [],
+      gaps: [],
+      approvedAt: null,
+    });
+
+    const paper = new PaperBroker(store, kis);
+    const realtime = new Realtime(
+      store,
+      paper,
+      {
+        approvalKey: '',
+        htsId,
+        session: { date: '2026-12-09', open: '09:00', close: '15:30', verified: true },
+      },
+      ((url: string) => {
+        assertPaperKisWsEndpoint(url);
+        const sock = new FakeWs535Socket();
+        sockets.push(sock);
+        return sock;
+      }) as unknown as ConstructorParameters<typeof Realtime>[3],
+      () => nowMs,
+    );
+    const market = new MarketData(store, kis);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store,
+      kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: () => nowMs,
+    });
+
+    try {
+      autopilot.updatePolicy({
+        expectedRevision: 1,
+        policy: {
+          executionMode: 'live_paper',
+          maxPositions: 10,
+          maxPositionAmount: 2_250_000,
+          maxOrderAmount: 250_000,
+        },
+      });
+
+      const armedSnap = await autopilot.arm({});
+      const initialSub = armedSnap.signalBook!.subscribedCodes;
+      assert.equal(initialSub.length, 18, '초기 WS 구독 상한 18 유지');
+      assert.equal(initialSub.includes(targetBioCode), true, '초기 maxPositions=10에서 10번째 슬롯을 배정받은 20위 제약 후보는 구독 포함');
+      assert.equal(sockets.length, 1);
+
+      sockets[0]!.emit('open');
+      sockets[0]!.acknowledgeAll(initialSub, htsId);
+      await delay(20);
+      assert.equal(autopilot.snapshot().phase, 'live_ws');
+
+      // 1차 재클램프 (maxPositions 10 -> 5): 20위 제약 후보(207940) 예산이 0으로 축소되어 18개 구독 슬롯 밖으로 밀려나고 WS 재구독 트리거
+      const tightenedSnap = autopilot.updatePolicy({
+        expectedRevision: autopilot.snapshot().revision,
+        policy: { maxPositions: 5 },
+      });
+      const tightenedSub = tightenedSnap.signalBook!.subscribedCodes;
+      assert.equal(tightenedSub.length, 18);
+      assert.equal(tightenedSub.includes(targetBioCode), false, '예산 0으로 축소된 20위 후보는 subscribedCodes에서 제외되어야 함');
+      assert.equal(sockets.length, 2, '구독 집합 축소·교체 시 WS 재구독 트리거');
+      sockets[1]!.emit('open');
+      sockets[1]!.acknowledgeAll(tightenedSub, htsId);
+      await delay(20);
+      assert.equal(autopilot.snapshot().phase, 'live_ws');
+
+      // 2차 재클램프 (maxPositions 5 -> 10 복원): 207940이 originalAllocatedBudget(500,000) 범위 내에서 예산을 회복해 subscribedCodes로 재승격 및 WS 재구독 트리거!
+      const updatedSnap = autopilot.updatePolicy({
+        expectedRevision: autopilot.snapshot().revision,
+        policy: { maxPositions: 10 },
+      });
+      const nextSub = updatedSnap.signalBook!.subscribedCodes;
+      assert.equal(nextSub.length, 18, '재클램프 후에도 WS 구독 상한 18 유지');
+      assert.equal(nextSub.includes(targetBioCode), true, '예산이 복원된 207940이 subscribedCodes로 재승격');
+      assert.equal(sockets.length, 3, '구독 집합 변경 시 새 WS 재구독이 트리거되어야 함');
+      assert.equal(sockets[1]!.closed, true, '이전 소켓 분리');
+      assert.equal(realtime.autopilotSubscribedCodes().includes(targetBioCode), true);
+
+      const ws2 = sockets[2]!;
+      ws2.emit('open');
+      ws2.acknowledgeAll(nextSub, htsId);
+      await delay(20);
+      assert.equal(autopilot.snapshot().phase, 'live_ws');
+
+      // 구독 집합이 동일하게 유지되는 정책 변경(takeProfitPct 변경)에서는 불필요한 WS 재연결을 발생시키지 않음
+      autopilot.updatePolicy({
+        expectedRevision: autopilot.snapshot().revision,
+        policy: { takeProfitPct: 9 },
+      });
+      assert.equal(sockets.length, 3, 'subscribedCodes 집합 불변 시 기존 소켓 유지');
+
+      // 1) < 5초 신선 틱 부재(6초 지연 틱: 09:59:54 체결 vs 현재 10:00:00) 시 신규 진입 Fail-Closed 차단
+      ws2.frame(makeWsTickFrame535(targetBioCode, 62_000, 500_000, '095954', '20261209'));
+      await delay(20);
+      assert.equal(orderCashCalls.length, 0, '> 5초 지연 WS 틱에서는 신규 진입이 차단되어야 함');
+
+      // 2) 진입 직전(buyingPower 조회 중 6초 경과로 원 틱이 > 5초 만료)에도 전송 직전 가드가 미전송 차단
+      setClock(Date.parse('2026-12-09T10:00:10+09:00'));
+      buyingPowerDelayMs = 6_000;
+      ws2.frame(makeWsTickFrame535(targetBioCode, 62_000, 510_000, '100010', '20261209'));
+      await delay(30);
+      assert.equal(orderCashCalls.length, 0, '주문 전송 직전 WS 틱 > 5초 만료 시 /order-cash 전송 0건이어야 함');
+      assert.ok(
+        autopilot.snapshot().events.some((ev) => ev.code === targetBioCode && ev.detail.includes('실시간 WS 시세가 만료')),
+        '전송 직전 < 5초 신선 틱 만료 차단 이벤트가 기록되어야 함',
+      );
+
+      // 3) 신선한 < 5초 WS 틱 수신 시 정상 진입 허용 확인
+      buyingPowerDelayMs = 0;
+      setClock(Date.parse('2026-12-09T10:05:00+09:00'));
+      ws2.frame(makeWsTickFrame535(targetBioCode, 62_000, 520_000, '100500', '20261209'));
+      await delay(30);
+      assert.equal(orderCashCalls.length, 1, '< 5초 신선 틱에서는 재구독된 207940 신규 매수가 정상 접수되어야 함');
+      assert.equal(orderCashCalls[0]!.PDNO, targetBioCode);
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

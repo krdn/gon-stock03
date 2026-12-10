@@ -13,6 +13,10 @@ export interface NewsFeedDefinition {
 }
 
 const KST_OFFSET_MS = 9 * 3600000;
+/** 피드 서버와 수집 서버 간 미세 시계 오차(NTP/CMS 드리프트) 허용치(5분). */
+export const FEED_KST_OFFSET_CLOCK_SKEW_MS = 5 * 60_000;
+/** 오류·중단 경로에서 비정상 응답 스트림의 `reader.cancel()`이 무한 대기하지 않도록 하는 상한(ms). */
+export const STREAM_CANCEL_TIMEOUT_MS = 500;
 const UTC_TIMEZONE_SUFFIX = /(?:\s(?:GMT|UTC)|(?:\s|\d)[+-]00:?00|\dZ)$/i;
 export const FRED_RESPONSE_MAX_BYTES = 16 * 1024;
 const RSS_FEED_MAX_BYTES = 1024 * 1024;
@@ -97,10 +101,10 @@ interface RawParsedFeedCandidate {
 
 /**
  * 피드 단위로 KST-as-UTC 오표기 여부를 일관 판정한다.
- * - `feed.fixUtcLabeledKst` 대상 피드에서 기준 관측 시각(`referenceTime = Math.max(cutoff, observedAt)`)보다 미래이면서
- *   +9시간 이내(`referenceTime < rawPublished <= referenceTime + 9h`)인 UTC 접미사 항목이 1건이라도 감지되면
- *   해당 피드 응답 전체를 KST-as-UTC 피드로 판별해 모든 UTC 접미사 항목에 동일하게 `-9시간` 오프셋을 적용한다.
- * - 피드가 향후 정상 `+0900` 또는 실제 UTC로 전환되면 미래 오표기 항목이 없으므로 오보정이 0건으로 유지된다.
+ * - `feed.fixUtcLabeledKst` 대상 피드에서 미세 시계 오차(`FEED_KST_OFFSET_CLOCK_SKEW_MS`, 5분)를 넘어서는 미래 시각이면서
+ *   `+9시간 + 미세 시계 오차` 이내(`referenceTime + skew < rawPublished <= referenceTime + 9h + skew`)인 UTC 접미사 항목이
+ *   1건이라도 감지되면 해당 피드 응답 전체를 KST-as-UTC 피드로 판별해 모든 UTC 접미사 항목에 동일하게 `-9시간` 오프셋을 적용한다.
+ * - 피드가 향후 정상 `+0900` 또는 실제 UTC로 전환되더라도 발행 서버 시계가 수 분 앞서 있는 정도의 드리프트로는 오보정이 발생하지 않는다(`#417`).
  */
 function shouldApplyFeedWideKstOffset(
   candidates: readonly RawParsedFeedCandidate[],
@@ -108,11 +112,12 @@ function shouldApplyFeedWideKstOffset(
   referenceTime: number,
 ): boolean {
   if (!feed.fixUtcLabeledKst) return false;
+  const skewCeiling = referenceTime + FEED_KST_OFFSET_CLOCK_SKEW_MS;
   return candidates.some(
     (entry) =>
       entry.hasUtcSuffix &&
-      entry.rawPublished > referenceTime &&
-      entry.rawPublished - KST_OFFSET_MS <= referenceTime,
+      entry.rawPublished > skewCeiling &&
+      entry.rawPublished - KST_OFFSET_MS <= skewCeiling,
   );
 }
 
@@ -205,6 +210,25 @@ async function readLimitedText(
   }
 }
 
+async function cancelReaderWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array> | undefined,
+  timeoutMs = STREAM_CANCEL_TIMEOUT_MS,
+): Promise<void> {
+  if (!reader) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      reader.cancel().catch(() => {}),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function readFeed(url: URL, transport: typeof fetch, signal: AbortSignal, maxBytes = RSS_FEED_MAX_BYTES) {
   signal.throwIfAborted();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -219,7 +243,7 @@ async function readFeed(url: URL, transport: typeof fetch, signal: AbortSignal, 
     if (!res.ok || !reader) throw new Error();
     return await Promise.race([readLimitedText(reader, signal, maxBytes), cancelled]);
   } catch {
-    await reader?.cancel().catch(() => {});
+    await cancelReaderWithTimeout(reader);
     // Transport errors may contain the full request URL.
     throw new Error('수집 실패' + maskedCredential(url));
   } finally {

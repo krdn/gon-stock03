@@ -1,4 +1,17 @@
 import { addDays, type DailyRun, type MasterInstrument, type MasterSnapshot, type MasterState, type RemovedInstrument, type StoredBar, type SyncRun } from '../shared/market-data.ts';
+import {
+  ETF_PDF_MAX_SYNC_CODES,
+  ETF_SYMBOL_CODE_REGEX,
+  KODEX_FID_REGEX,
+  TIGER_KR7_ISIN_REGEX,
+  normalizeEtfAsOfDate,
+  verifyEtfBasketInvariants,
+  type EtfPdfAdapterSourceKind,
+  type EtfPdfSnapshotStatus,
+  type EtfPdfSourceKind,
+  type VerifiedEtfConstituent,
+} from '../shared/etf-pdf.ts';
+import { redactSensitive } from './redact.ts';
 import { checkCalendarFreshness, isKrxTradingDay, isoDay } from '../shared/krx-calendar.ts';
 import { AFTER_OPEN_BLOCK_REASON, type MorningReport } from '../shared/morning.ts';
 import {
@@ -29,7 +42,7 @@ import type { PaperKrxSession } from './paper.ts';
 import type { PlanKind, PlanRecord } from '../shared/trading-plan.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { displayOrders } from './order-history.ts';
-import { closeSync, constants, fchmodSync, fstatSync, openSync } from 'node:fs';
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, openSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { initialState } from '../shared/fixtures.ts';
 import type {
@@ -188,6 +201,16 @@ export type BrokerExecutionReconcileResult =
     };
 const SETTLED_PAPER_STATUSES = new Set<PaperOrder['status']>(['filled', 'cancelled', 'rejected']);
 
+const SAVE_SYNC_ATTEMPT_BUSY_CAP_MS = 200;
+const SAVE_SYNC_MAX_BUSY_ELAPSED_MS = 1_200;
+const SAVE_SYNC_RETRY_DELAYS_MS = [15, 35, 70] as const;
+const DAILY_CLOSE_ALLOWED_TOP_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(paperAutopilotDailyCloseSchema.shape),
+);
+const DAILY_CLOSE_ALLOWED_CARRIED_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(paperAutopilotDailyCloseSchema.shape.carriedPositions.element.shape),
+);
+
 /**
  * SQLite 잠금 경합(`SQLITE_BUSY` / `SQLITE_LOCKED` / `database is locked`) 예외 여부를 판별한다.
  */
@@ -260,6 +283,77 @@ export interface PositionOwnerReanchorEntry {
     readonly total: number;
   };
 }
+
+/** SQLite `etf_constituent_snapshots` 메타데이터 DTO (#415). */
+export interface StoredEtfConstituentSnapshotMeta {
+  readonly id: number;
+  readonly etfCode: string;
+  readonly asOfDate: string;
+  readonly sourceKind: EtfPdfSourceKind;
+  readonly status: EtfPdfSnapshotStatus;
+  readonly constituentCount: number;
+  readonly excludedZeroRowCount: number;
+  readonly equityWeight: number;
+  readonly cashWeight: number;
+  readonly nonEquityWeight: number;
+  readonly totalEvalAmount: number | null;
+  readonly reportedRatioSum: number | null;
+  readonly payloadSha256: string;
+  readonly rejectReason: string | null;
+  readonly syncRunId: string | null;
+  readonly fetchedAt: string;
+}
+
+/** 구성종목 배열까지 포함한 SQLite `verified` ETF 스냅샷 DTO (#415). */
+export interface StoredEtfConstituentSnapshot extends StoredEtfConstituentSnapshotMeta {
+  readonly constituents: readonly VerifiedEtfConstituent[];
+}
+
+/** SQLite `etf_source_mappings` 원천 식별자(`fId` / `ISIN`) 매핑 DTO (#415). */
+export interface StoredEtfSourceMapping {
+  readonly etfCode: string;
+  readonly sourceKind: EtfPdfAdapterSourceKind;
+  readonly externalId: string;
+  readonly isin: string | null;
+  readonly etfName: string | null;
+  readonly verifiedAt: string;
+  readonly updatedAt: string;
+}
+
+/** `Store.saveEtfConstituentSnapshot` 원자 적재 입력 DTO (#415). */
+export type SaveEtfConstituentSnapshotInput =
+  | {
+      readonly status: 'verified';
+      readonly etfCode: string;
+      readonly asOfDate: string;
+      readonly sourceKind: EtfPdfSourceKind;
+      readonly constituents: readonly VerifiedEtfConstituent[];
+      readonly excludedZeroRowCount?: number;
+      readonly equityWeight: number;
+      readonly cashWeight: number;
+      readonly nonEquityWeight: number;
+      readonly totalEvalAmount?: number | null;
+      readonly reportedRatioSum?: number | null;
+      readonly payloadSha256: string;
+      readonly syncRunId?: string | null;
+      readonly fetchedAt: string;
+    }
+  | {
+      readonly status: 'rejected';
+      readonly etfCode: string;
+      readonly asOfDate: string;
+      readonly sourceKind: EtfPdfSourceKind;
+      readonly excludedZeroRowCount?: number;
+      readonly equityWeight?: number;
+      readonly cashWeight?: number;
+      readonly nonEquityWeight?: number;
+      readonly totalEvalAmount?: number | null;
+      readonly reportedRatioSum?: number | null;
+      readonly payloadSha256: string;
+      readonly rejectReason: string;
+      readonly syncRunId?: string | null;
+      readonly fetchedAt: string;
+    };
 
 interface PositionOwnerSyncCursorSnapshot {
   readonly sellFills: Record<string, number>;
@@ -575,7 +669,55 @@ export class Store {
         restarted_at TEXT NOT NULL,
         session_id TEXT
       );
-      CREATE INDEX IF NOT EXISTS idx_process_restart_log_ms ON process_restart_log(restarted_at_ms DESC);`);
+      CREATE INDEX IF NOT EXISTS idx_process_restart_log_ms ON process_restart_log(restarted_at_ms DESC);
+      CREATE TABLE IF NOT EXISTS etf_constituent_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        etf_code TEXT NOT NULL,
+        as_of_date TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('kodex_api', 'tiger_ajax', 'kis_api')),
+        status TEXT NOT NULL CHECK(status IN ('verified', 'rejected')),
+        constituent_count INTEGER NOT NULL CHECK(constituent_count >= 0),
+        excluded_zero_row_count INTEGER NOT NULL DEFAULT 0 CHECK(excluded_zero_row_count >= 0),
+        equity_weight REAL NOT NULL DEFAULT 0,
+        cash_weight REAL NOT NULL DEFAULT 0,
+        non_equity_weight REAL NOT NULL DEFAULT 0,
+        total_eval_amount REAL,
+        reported_ratio_sum REAL,
+        payload_sha256 TEXT NOT NULL,
+        reject_reason TEXT,
+        sync_run_id TEXT,
+        fetched_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_etf_snapshots_verified_unique
+        ON etf_constituent_snapshots(etf_code, as_of_date, source_kind)
+        WHERE status = 'verified';
+      CREATE INDEX IF NOT EXISTS idx_etf_snapshots_lookup
+        ON etf_constituent_snapshots(etf_code, status, as_of_date DESC, fetched_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_etf_snapshots_prune
+        ON etf_constituent_snapshots(etf_code, source_kind, status, as_of_date DESC, fetched_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS etf_constituents (
+        snapshot_id INTEGER NOT NULL,
+        constituent_code TEXT NOT NULL,
+        constituent_name TEXT NOT NULL,
+        weight REAL NOT NULL CHECK(weight > 0 AND weight <= 1),
+        shares REAL,
+        eval_amount REAL,
+        reported_ratio REAL,
+        PRIMARY KEY(snapshot_id, constituent_code),
+        FOREIGN KEY(snapshot_id) REFERENCES etf_constituent_snapshots(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_etf_constituents_code
+        ON etf_constituents(constituent_code);
+      CREATE TABLE IF NOT EXISTS etf_source_mappings (
+        etf_code TEXT NOT NULL,
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('kodex_api', 'tiger_ajax')),
+        external_id TEXT NOT NULL,
+        isin TEXT,
+        etf_name TEXT,
+        verified_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(etf_code, source_kind)
+      );`);
     this.backfillLegacyContradictionGuardAccounts();
     this.migrateLegacyPositionOwners();
     this.accountLease = new AccountLeaseManager(path, startup?.leaseOptions);
@@ -718,6 +860,12 @@ export class Store {
       summary: JSON.parse(String(r.summary_json)),
     };
   }
+  /**
+   * `market_sync_runs` 진행·확정 상태 및 연동된 `autopilot_daily_close` 마감 동기화 메타데이터를 원자적으로 저장한다.
+   * - 최외곽 호출(`!this.db.isTransaction`)에서 쓰기 잠금 경합(`SQLITE_BUSY`)이 발생하면 시도당 `PRAGMA busy_timeout`을
+   *   짧은 상한(`200ms`, 호출자가 더 낮게 설정한 경우 그 값 유지)으로 캡핑하고 단조 시계 총 경과 상한(`1,200ms`) 안에서만
+   *   짧은 지터 백오프(`15ms → 35ms → 70ms`)로 재시도한 뒤 `finally`에서 기존 `busy_timeout`(`5,000ms`)을 복원한다(`#417 n9`, `PR #418 m1`).
+   */
   saveSync(r: SyncRun) {
     const apply = () => {
       this.db.prepare(`INSERT INTO market_sync_runs
@@ -740,10 +888,71 @@ export class Store {
         }
       }
     };
-    if (r.status !== 'running') {
+    if (this.db.isTransaction) {
       this.runInImmediateTx(apply);
-    } else {
-      apply();
+      return;
+    }
+    let prevTimeoutMs = 5_000;
+    let mutatedBusyTimeout = false;
+    try {
+      const row = this.db.prepare('PRAGMA busy_timeout').get() as { timeout?: unknown } | undefined;
+      if (typeof row?.timeout === 'number' && Number.isFinite(row.timeout)) {
+        prevTimeoutMs = Math.max(0, Math.trunc(row.timeout));
+      }
+    } catch {
+      prevTimeoutMs = 5_000;
+    }
+    const baseAttemptCapMs = Math.min(prevTimeoutMs, SAVE_SYNC_ATTEMPT_BUSY_CAP_MS);
+    const startedMs = performance.now();
+    const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const elapsedBeforeMs = Math.max(0, performance.now() - startedMs);
+        const remainingBeforeMs = SAVE_SYNC_MAX_BUSY_ELAPSED_MS - elapsedBeforeMs;
+        const attemptCapMs =
+          attempt === 0
+            ? baseAttemptCapMs
+            : Math.min(baseAttemptCapMs, Math.max(1, Math.floor(remainingBeforeMs)));
+        if (prevTimeoutMs > attemptCapMs) {
+          try {
+            this.db.exec(`PRAGMA busy_timeout = ${attemptCapMs}`);
+            mutatedBusyTimeout = true;
+          } catch {
+            // PRAGMA 적용 실패 시 기존 설정으로 계속 진행한다.
+          }
+        }
+        try {
+          this.runInImmediateTx(apply);
+          return;
+        } catch (err) {
+          const elapsedAfterMs = Math.max(0, performance.now() - startedMs);
+          const remainingAfterMs = SAVE_SYNC_MAX_BUSY_ELAPSED_MS - elapsedAfterMs;
+          if (
+            this.closed ||
+            !isSqliteBusyError(err) ||
+            attempt >= SAVE_SYNC_RETRY_DELAYS_MS.length ||
+            remainingAfterMs <= 0
+          ) {
+            throw err;
+          }
+          const jitterMs = Math.floor(Math.random() * 6);
+          const waitMs = Math.min(
+            Math.ceil(remainingAfterMs),
+            SAVE_SYNC_RETRY_DELAYS_MS[attempt]! + jitterMs,
+          );
+          if (waitMs > 0) {
+            Atomics.wait(waitBuf, 0, 0, waitMs);
+          }
+        }
+      }
+    } finally {
+      if (mutatedBusyTimeout && !this.closed) {
+        try {
+          this.db.exec(`PRAGMA busy_timeout = ${prevTimeoutMs}`);
+        } catch {
+          // 연결이 이미 닫힌 경우 복원 오류는 무시한다.
+        }
+      }
     }
   }
   syncRunById(runId: string): SyncRun | null {
@@ -759,11 +968,55 @@ export class Store {
     return row ? this.mapSyncRunRow(row) : null;
   }
   /**
-   * `syncRunId`가 없는 레거시 `autopilot_daily_close`(`syncStatus === 'running'`) 대조용:
+   * `syncRunId`가 없는 레거시 `autopilot_daily_close`(`syncStatus === 'running'`) 대조용(`#417 n8`):
    * - `KIS_UNCONFIGURED`·`BEFORE_CLOSE_BUFFER` 등 처음부터 `running`에 진입하지 않은 `skipped` 실행은 제외한다.
-   * - `trigger = 'post_close'` 장후 동기화 실행을 최우선 매칭하고, 없을 때만 마감 시각(`closeCompletedAt`)에 실제 진행 중이던 중복 결합 실행을 매칭한다.
+   * - `closeCompletedAt`이 유효할 때는 ① 마감 시각 구간에 실행·기동된 `trigger = 'post_close'` 실행 →
+   *   ② 마감 시각에 실제 진행 중이던 중복 결합(`manual`) 실행 → ③ 동일 `targetDate`의 최근접 `trigger = 'post_close'` 실행
+   *   순으로 결정론적 우선순위 정렬하여, 후행 무관 실행에 의한 오매칭을 차단하고 `post_close` 우선권을 보장한다.
    */
   findLegacyPostCloseSyncRun(targetDate: string, closeCompletedAt?: string | null): SyncRun | null {
+    const parsedCloseMs =
+      typeof closeCompletedAt === 'string' && closeCompletedAt.length > 0
+        ? Date.parse(closeCompletedAt)
+        : Number.NaN;
+    if (Number.isFinite(parsedCloseMs)) {
+      const closeIso = new Date(parsedCloseMs).toISOString();
+      const closeLaunchCeilingIso = new Date(parsedCloseMs + 5_000).toISOString();
+      const row = this.db
+        .prepare(
+          `SELECT * FROM market_sync_runs
+           WHERE target_date = ? AND status != 'skipped'
+             AND (
+               trigger = 'post_close'
+               OR (started_at <= ? AND (finished_at IS NULL OR finished_at >= ?))
+             )
+           ORDER BY
+             CASE
+               WHEN trigger = 'post_close'
+                 AND started_at <= ?
+                 AND (finished_at IS NULL OR finished_at >= ?) THEN 0
+               WHEN started_at <= ?
+                 AND (finished_at IS NULL OR finished_at >= ?) THEN 1
+               ELSE 2
+             END ASC,
+             CASE WHEN trigger = 'post_close' THEN 0 ELSE 1 END ASC,
+             ABS(COALESCE(julianday(started_at) - julianday(?), 0)) ASC,
+             started_at DESC,
+             rowid DESC
+           LIMIT 1`,
+        )
+        .get(
+          targetDate,
+          closeIso,
+          closeIso,
+          closeLaunchCeilingIso,
+          closeIso,
+          closeIso,
+          closeIso,
+          closeIso,
+        ) as Record<string, unknown> | undefined;
+      return row ? this.mapSyncRunRow(row) : null;
+    }
     const postCloseRow = this.db
       .prepare(
         `SELECT * FROM market_sync_runs
@@ -771,23 +1024,7 @@ export class Store {
          ORDER BY started_at DESC, rowid DESC LIMIT 1`,
       )
       .get(targetDate) as Record<string, unknown> | undefined;
-    if (postCloseRow) {
-      return this.mapSyncRunRow(postCloseRow);
-    }
-    if (typeof closeCompletedAt === 'string' && closeCompletedAt.length > 0) {
-      const overlappingRow = this.db
-        .prepare(
-          `SELECT * FROM market_sync_runs
-           WHERE target_date = ? AND status != 'skipped'
-             AND started_at <= ? AND (finished_at IS NULL OR finished_at >= ?)
-           ORDER BY started_at DESC, rowid DESC LIMIT 1`,
-        )
-        .get(targetDate, closeCompletedAt, closeCompletedAt) as Record<string, unknown> | undefined;
-      if (overlappingRow) {
-        return this.mapSyncRunRow(overlappingRow);
-      }
-    }
-    return null;
+    return postCloseRow ? this.mapSyncRunRow(postCloseRow) : null;
   }
   syncRuns(limit:number, finishedOnly=false): SyncRun[] {
     return (
@@ -1249,7 +1486,7 @@ export class Store {
       if (projection && run.quality.state === 'passed') {
         this.db.prepare('UPDATE market_sync_runs SET succeeded_symbols=succeeded_symbols+1 WHERE id=?').run(projection.syncId);
         const existing = this.db.prepare('SELECT to_date FROM morning_scan_meta WHERE code=?').get(run.code);
-        if (!existing || String(existing.to_date) <= run.to) this.writeMorningBars(run.code,run.to,projection.hash,'passed',bars,projection.source);
+        if (!existing || String(existing.to_date) <= run.to) this.writeMorningBars(run.code,run.to,projection.hash,'passed',this.dailyBars(run.id),projection.source);
       }
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
@@ -1934,8 +2171,8 @@ export class Store {
       }
     }
     this.pendingTxWorkspaceWrite = false;
-    this.inManagedImmediateTx = true;
     this.db.exec('BEGIN IMMEDIATE');
+    this.inManagedImmediateTx = true;
     try {
       const out = fn();
       this.db.exec('COMMIT');
@@ -5456,11 +5693,52 @@ export class Store {
       .all(account, capped)
       .map((row) => paperAutopilotEventSchema.parse(JSON.parse(String(row.body))));
   }
+  /**
+   * SQLite `autopilot_daily_close.body` JSON을 역직렬화하고 `paperAutopilotDailyCloseSchema`(`z.strictObject`)로 검증한다.
+   *
+   * [롤백 시 `strictObject` 호환 메모 (`#417 n3` · `PR #418 m3, n2`)]
+   * - 쓰기·외부 계약 경계(`saveAutopilotDailyClose*`, `updateAutopilotDailyCloseSync`, `paperAutopilotSnapshotSchema`)는
+   *   `z.strictObject`를 그대로 유지하여 미선언 키 유입을 Fail-Closed로 거부한다.
+   * - 저장소 읽기 경계에서는 `shared/paper-autopilot.ts`의 `paperAutopilotDailyCloseSchema.shape` 및
+   *   `carriedPositions.element.shape`에서 직접 파생한 선언 키 집합만 투영한 뒤 엄격 타입 검증을 수행하여,
+   *   스키마 드리프트 없이 코드 롤백(`prod:ctl rollback`) 후 `unrecognized_keys` 기동·조회 실패를 방지한다.
+   * - 투영 읽기를 거친 레코드가 이후 동기화 상태 갱신(`updateAutopilotDailyCloseSync`, `saveSync` 대조, 기동 복구)으로
+   *   재저장(`UPDATE autopilot_daily_close`)될 때는 현행 선언 필드만 직렬화되어 저장되고 차기 버전의 미선언 선택 필드는 함께 정리된다.
+   * - 단, PR #411(`37ad38db`) 이전 구 바이너리는 읽기 투영 없이 구 `z.strictObject`를 직접 호출하므로,
+   *   `syncRunId`·`syncCompletedAt`·`syncReasonCode`가 영속화된 뒤 `#411` 이전 릴리스로 되돌릴 때는 사전 백업 스냅샷 복원(`prod:ctl restore`)을 병행한다.
+   */
+  private parseStoredAutopilotDailyClose(rawBody: string): PaperAutopilotDailyClose {
+    const parsed: unknown = JSON.parse(rawBody);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return paperAutopilotDailyCloseSchema.parse(parsed);
+    }
+    const direct = paperAutopilotDailyCloseSchema.safeParse(parsed);
+    if (direct.success) {
+      return direct.data;
+    }
+    const projected: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!DAILY_CLOSE_ALLOWED_TOP_KEYS.has(key)) continue;
+      if (key === 'carriedPositions' && Array.isArray(value)) {
+        projected[key] = value.map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+          const cleanItem: Record<string, unknown> = {};
+          for (const [itemKey, itemVal] of Object.entries(item as Record<string, unknown>)) {
+            if (DAILY_CLOSE_ALLOWED_CARRIED_KEYS.has(itemKey)) cleanItem[itemKey] = itemVal;
+          }
+          return cleanItem;
+        });
+      } else {
+        projected[key] = value;
+      }
+    }
+    return paperAutopilotDailyCloseSchema.parse(projected);
+  }
   autopilotDailyClose(account: string, day: string): PaperAutopilotDailyClose | null {
     const row = this.db
       .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day=?')
       .get(account, day);
-    return row ? paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body))) : null;
+    return row ? this.parseStoredAutopilotDailyClose(String(row.body)) : null;
   }
   latestPriorAutopilotDailyClose(account: string, currentDay: string): PaperAutopilotDailyClose | null {
     const prevTradingDay = previousKrxTradingDay(currentDay);
@@ -5469,7 +5747,7 @@ export class Store {
       .prepare('SELECT body FROM autopilot_daily_close WHERE account=? AND day=?')
       .get(account, prevTradingDay);
     if (!row) return null;
-    const parsed = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+    const parsed = this.parseStoredAutopilotDailyClose(String(row.body));
     return parsed.completeness === 'complete' ? parsed : null;
   }
   saveAutopilotDailyClose(account: string, day: string, close: PaperAutopilotDailyClose, createdAt: string): boolean {
@@ -5574,31 +5852,39 @@ export class Store {
       const rowSp = `sp_reconcile_close_row_${randomUUID().replaceAll('-', '')}`;
       this.db.exec(`SAVEPOINT ${rowSp}`);
       try {
-        const existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+        const existing = this.parseStoredAutopilotDailyClose(String(row.body));
         const exactRunMatch = existing.syncRunId === r.runId;
-        const legacyEligibleRun =
-          r.status !== 'skipped' &&
-          (r.trigger === 'post_close' ||
-            (r.startedAt <= existing.completedAt &&
-              (r.finishedAt === null || r.finishedAt >= existing.completedAt)));
-        const sameDayLegacyRunningMatch =
+        if (exactRunMatch && existing.syncStatus !== 'running' && existing.syncCompletedAt) {
+          this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
+          continue;
+        }
+        let resolvedRun: SyncRun | null = null;
+        if (exactRunMatch) {
+          resolvedRun = r;
+        } else if (
           !existing.syncRunId &&
           existing.day === targetIsoDay &&
-          existing.syncStatus === 'running' &&
-          legacyEligibleRun;
-        if ((!exactRunMatch && !sameDayLegacyRunningMatch) || (existing.syncStatus !== 'running' && existing.syncCompletedAt)) {
+          existing.syncStatus === 'running'
+        ) {
+          // [PR #418 m2] 레거시 행(syncRunId == null)은 findLegacyPostCloseSyncRun과 동일한 0 > 1 > 2 버킷 우선순위로 확정 대상을 선택한다.
+          const preferred = this.findLegacyPostCloseSyncRun(r.targetDate, existing.completedAt);
+          if (preferred && preferred.status !== 'running') {
+            resolvedRun = preferred;
+          }
+        }
+        if (!resolvedRun) {
           this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
           continue;
         }
         const safeCompletedAt =
-          typeof r.finishedAt === 'string' && !Number.isNaN(Date.parse(r.finishedAt))
-            ? new Date(Date.parse(r.finishedAt)).toISOString()
+          typeof resolvedRun.finishedAt === 'string' && !Number.isNaN(Date.parse(resolvedRun.finishedAt))
+            ? new Date(Date.parse(resolvedRun.finishedAt)).toISOString()
             : fallbackIso;
-        const safeRunId = (existing.syncRunId ?? r.runId).slice(0, 80) || null;
-        const safeReason = r.reasonCode ? r.reasonCode.slice(0, 80) : null;
+        const safeRunId = (existing.syncRunId ?? resolvedRun.runId).slice(0, 80) || null;
+        const safeReason = resolvedRun.reasonCode ? resolvedRun.reasonCode.slice(0, 80) : null;
         const updated = paperAutopilotDailyCloseSchema.parse({
           ...existing,
-          syncStatus: r.status,
+          syncStatus: resolvedRun.status,
           syncRunId: safeRunId,
           syncCompletedAt: safeCompletedAt,
           syncReasonCode: safeReason,
@@ -5632,7 +5918,7 @@ export class Store {
           const rowSp = `sp_recover_close_row_${randomUUID().replaceAll('-', '')}`;
           this.db.exec(`SAVEPOINT ${rowSp}`);
           try {
-            const existing = paperAutopilotDailyCloseSchema.parse(JSON.parse(String(row.body)));
+            const existing = this.parseStoredAutopilotDailyClose(String(row.body));
             if (existing.syncStatus !== 'running') {
               this.db.exec(`RELEASE SAVEPOINT ${rowSp}`);
               continue;
@@ -7407,6 +7693,589 @@ export class Store {
     };
 
     return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
+  private mapEtfSnapshotMetaRow(row: Record<string, unknown>): StoredEtfConstituentSnapshotMeta {
+    return {
+      id: Number(row.id),
+      etfCode: String(row.etf_code),
+      asOfDate: String(row.as_of_date),
+      sourceKind: String(row.source_kind) as EtfPdfSourceKind,
+      status: String(row.status) as EtfPdfSnapshotStatus,
+      constituentCount: Number(row.constituent_count),
+      excludedZeroRowCount: Number(row.excluded_zero_row_count ?? 0),
+      equityWeight: Number(row.equity_weight),
+      cashWeight: Number(row.cash_weight),
+      nonEquityWeight: Number(row.non_equity_weight),
+      totalEvalAmount:
+        row.total_eval_amount === null || row.total_eval_amount === undefined
+          ? null
+          : Number(row.total_eval_amount),
+      reportedRatioSum:
+        row.reported_ratio_sum === null || row.reported_ratio_sum === undefined
+          ? null
+          : Number(row.reported_ratio_sum),
+      payloadSha256: String(row.payload_sha256),
+      rejectReason:
+        row.reject_reason === null || row.reject_reason === undefined
+          ? null
+          : String(row.reject_reason),
+      syncRunId:
+        row.sync_run_id === null || row.sync_run_id === undefined ? null : String(row.sync_run_id),
+      fetchedAt: String(row.fetched_at),
+    };
+  }
+
+  /**
+   * `PRAGMA foreign_keys` 설정값에 의존하지 않고 항상
+   * ① `etf_constituents` 자식 `DELETE` → ② `etf_constituent_snapshots` 부모 `DELETE` 순서로 삭제한다.
+   */
+  private deleteEtfSnapshotsByIdsInTx(ids: readonly number[]): void {
+    if (ids.length === 0) return;
+    const deleteChildren = this.db.prepare('DELETE FROM etf_constituents WHERE snapshot_id = ?');
+    const deleteParent = this.db.prepare('DELETE FROM etf_constituent_snapshots WHERE id = ?');
+    for (const id of ids) {
+      deleteChildren.run(id);
+      deleteParent.run(id);
+    }
+  }
+
+  private selectLatestVerifiedEtfSnapshotRow(
+    etfCode: string,
+  ): Record<string, unknown> | undefined {
+    return this.db
+      .prepare(
+        `SELECT *
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ? AND status = 'verified'
+         ORDER BY
+           as_of_date DESC,
+           CASE source_kind
+             WHEN 'kodex_api' THEN 0
+             WHEN 'tiger_ajax' THEN 0
+             WHEN 'kis_api' THEN 1
+             ELSE 2
+           END ASC,
+           fetched_at DESC,
+           id DESC
+         LIMIT 1`,
+      )
+      .get(etfCode) as Record<string, unknown> | undefined;
+  }
+
+  /**
+   * `(etf_code, source_kind)` 단위로 `verified` 최대 10건 · `rejected` 최대 5건을 보존하고 초과분을 정리한다.
+   * 현재 결정론적 최신 선택되는 `verified` 스냅샷(`selectedId`)은 어떠한 경우에도 삭제하지 않는다.
+   */
+  private pruneEtfSnapshotsInTx(
+    etfCode: string,
+    sourceKind: EtfPdfSourceKind,
+  ): { deletedVerified: number; deletedRejected: number } {
+    const selectedRow = this.selectLatestVerifiedEtfSnapshotRow(etfCode);
+    const selectedId = selectedRow ? Number(selectedRow.id) : null;
+
+    const verifiedRows = this.db
+      .prepare(
+        `SELECT id
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ? AND source_kind = ? AND status = 'verified'
+         ORDER BY as_of_date DESC, fetched_at DESC, id DESC`,
+      )
+      .all(etfCode, sourceKind) as Array<{ id: number | bigint }>;
+
+    const keptVerifiedIds = new Set<number>();
+    if (selectedId !== null && verifiedRows.some((r) => Number(r.id) === selectedId)) {
+      keptVerifiedIds.add(selectedId);
+    }
+    for (const row of verifiedRows) {
+      if (keptVerifiedIds.size >= 10) break;
+      keptVerifiedIds.add(Number(row.id));
+    }
+    const verifiedIdsToDelete = verifiedRows
+      .map((r) => Number(r.id))
+      .filter((id) => !keptVerifiedIds.has(id));
+
+    const rejectedRows = this.db
+      .prepare(
+        `SELECT id
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ? AND source_kind = ? AND status = 'rejected'
+         ORDER BY fetched_at DESC, id DESC`,
+      )
+      .all(etfCode, sourceKind) as Array<{ id: number | bigint }>;
+
+    const rejectedIdsToDelete = rejectedRows.slice(5).map((r) => Number(r.id));
+
+    this.deleteEtfSnapshotsByIdsInTx(verifiedIdsToDelete);
+    this.deleteEtfSnapshotsByIdsInTx(rejectedIdsToDelete);
+
+    return {
+      deletedVerified: verifiedIdsToDelete.length,
+      deletedRejected: rejectedIdsToDelete.length,
+    };
+  }
+
+  /**
+   * 외부 HTTP·파싱·검증이 완료된 단일 ETF 구성종목 스냅샷을 짧은 독립 `BEGIN IMMEDIATE`로 원자 적재한다.
+   * - `status = 'rejected'` 기록 시 직전 `verified` 스냅샷은 절대 삭제·훼손하지 않는다.
+   * - 동일 `(etf_code, as_of_date, source_kind)` `verified` 재적재 시 `payload_sha256`이 같으면
+   *   `etf_constituents` 재기록 없이 `fetched_at`·`sync_run_id`만 원자 갱신한다.
+   */
+  saveEtfConstituentSnapshot(input: SaveEtfConstituentSnapshotInput): {
+    action: 'inserted' | 'refreshed_unchanged' | 'replaced_verified' | 'recorded_rejected';
+    snapshot: StoredEtfConstituentSnapshotMeta;
+  } {
+    if (!ETF_SYMBOL_CODE_REGEX.test(input.etfCode)) {
+      throw new Error('유효하지 않은 ETF 종목코드입니다.');
+    }
+    const normalizedAsOf = normalizeEtfAsOfDate(input.asOfDate);
+    if (!normalizedAsOf) {
+      throw new Error('유효하지 않은 ETF 스냅샷 기준일(as_of_date)입니다.');
+    }
+    if (!/^[0-9a-f]{64}$/.test(input.payloadSha256)) {
+      throw new Error('유효하지 않은 ETF 스냅샷 payload_sha256입니다.');
+    }
+    const parsedFetchedAtMs = Date.parse(input.fetchedAt);
+    if (!Number.isFinite(parsedFetchedAtMs)) {
+      throw new Error('유효하지 않은 ETF 스냅샷 수집 시각(fetched_at)입니다.');
+    }
+    const canonicalFetchedAt = new Date(parsedFetchedAtMs).toISOString();
+
+    if (input.status === 'verified') {
+      const check = verifyEtfBasketInvariants({
+        constituents: input.constituents,
+        equityWeight: input.equityWeight,
+        cashWeight: input.cashWeight,
+        nonEquityWeight: input.nonEquityWeight,
+      });
+      if (!check.ok) {
+        throw new Error(`검증 미통과 ETF 바스켓은 verified로 저장할 수 없습니다(${check.reasonCode}).`);
+      }
+    }
+
+    const runBody = (): {
+      action: 'inserted' | 'refreshed_unchanged' | 'replaced_verified' | 'recorded_rejected';
+      snapshot: StoredEtfConstituentSnapshotMeta;
+    } => {
+      if (input.status === 'rejected') {
+        const safeReason = redactSensitive(input.rejectReason.trim() || 'REJECTED', [], process.env, 160);
+        const res = this.db
+          .prepare(
+            `INSERT INTO etf_constituent_snapshots (
+               etf_code, as_of_date, source_kind, status,
+               constituent_count, excluded_zero_row_count,
+               equity_weight, cash_weight, non_equity_weight,
+               total_eval_amount, reported_ratio_sum,
+               payload_sha256, reject_reason, sync_run_id, fetched_at
+             ) VALUES (?, ?, ?, 'rejected', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.etfCode,
+            normalizedAsOf,
+            input.sourceKind,
+            Math.max(0, Math.trunc(input.excludedZeroRowCount ?? 0)),
+            Number.isFinite(input.equityWeight ?? 0) ? (input.equityWeight ?? 0) : 0,
+            Number.isFinite(input.cashWeight ?? 0) ? (input.cashWeight ?? 0) : 0,
+            Number.isFinite(input.nonEquityWeight ?? 0) ? (input.nonEquityWeight ?? 0) : 0,
+            input.totalEvalAmount ?? null,
+            input.reportedRatioSum ?? null,
+            input.payloadSha256,
+            safeReason,
+            input.syncRunId ?? null,
+            canonicalFetchedAt,
+          );
+        const insertedId = Number(res.lastInsertRowid);
+        const row = this.db
+          .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
+          .get(insertedId) as Record<string, unknown>;
+        const snapshotMeta = this.mapEtfSnapshotMetaRow(row);
+        this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
+        return {
+          action: 'recorded_rejected',
+          snapshot: snapshotMeta,
+        };
+      }
+
+      const existing = this.db
+        .prepare(
+          `SELECT id, payload_sha256
+           FROM etf_constituent_snapshots
+           WHERE etf_code = ? AND as_of_date = ? AND source_kind = ? AND status = 'verified'`,
+        )
+        .get(input.etfCode, normalizedAsOf, input.sourceKind) as
+        | { id: number | bigint; payload_sha256: string }
+        | undefined;
+
+      if (existing && String(existing.payload_sha256) === input.payloadSha256) {
+        const existingId = Number(existing.id);
+        this.db
+          .prepare(
+            `UPDATE etf_constituent_snapshots
+             SET fetched_at = ?, sync_run_id = COALESCE(?, sync_run_id)
+             WHERE id = ?`,
+          )
+          .run(canonicalFetchedAt, input.syncRunId ?? null, existingId);
+        const updatedRow = this.db
+          .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
+          .get(existingId) as Record<string, unknown>;
+        const snapshotMeta = this.mapEtfSnapshotMetaRow(updatedRow);
+        this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
+        return {
+          action: 'refreshed_unchanged',
+          snapshot: snapshotMeta,
+        };
+      }
+
+      let action: 'inserted' | 'replaced_verified' = 'inserted';
+      if (existing) {
+        this.deleteEtfSnapshotsByIdsInTx([Number(existing.id)]);
+        action = 'replaced_verified';
+      }
+
+      const res = this.db
+        .prepare(
+          `INSERT INTO etf_constituent_snapshots (
+             etf_code, as_of_date, source_kind, status,
+             constituent_count, excluded_zero_row_count,
+             equity_weight, cash_weight, non_equity_weight,
+             total_eval_amount, reported_ratio_sum,
+             payload_sha256, reject_reason, sync_run_id, fetched_at
+           ) VALUES (?, ?, ?, 'verified', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        )
+        .run(
+          input.etfCode,
+          normalizedAsOf,
+          input.sourceKind,
+          input.constituents.length,
+          Math.max(0, Math.trunc(input.excludedZeroRowCount ?? 0)),
+          input.equityWeight,
+          input.cashWeight,
+          input.nonEquityWeight,
+          input.totalEvalAmount ?? null,
+          input.reportedRatioSum ?? null,
+          input.payloadSha256,
+          input.syncRunId ?? null,
+          canonicalFetchedAt,
+        );
+      const snapshotId = Number(res.lastInsertRowid);
+      const insertConstituent = this.db.prepare(
+        `INSERT INTO etf_constituents (
+           snapshot_id, constituent_code, constituent_name, weight, shares, eval_amount, reported_ratio
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const c of input.constituents) {
+        insertConstituent.run(
+          snapshotId,
+          c.code,
+          c.name,
+          c.weight,
+          c.shares,
+          c.evalAmount,
+          c.reportedRatio,
+        );
+      }
+
+      const row = this.db
+        .prepare('SELECT * FROM etf_constituent_snapshots WHERE id = ?')
+        .get(snapshotId) as Record<string, unknown>;
+      const snapshotMeta = this.mapEtfSnapshotMetaRow(row);
+      this.pruneEtfSnapshotsInTx(input.etfCode, input.sourceKind);
+      return {
+        action,
+        snapshot: snapshotMeta,
+      };
+    };
+
+    return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
+  /** `(etf_code, source_kind)` 단위로 `verified 10`·`rejected 5` 보관 상한을 수동 강제한다. */
+  pruneEtfSnapshots(
+    etfCode: string,
+    sourceKind: EtfPdfSourceKind,
+  ): { deletedVerified: number; deletedRejected: number } {
+    return this.db.isTransaction
+      ? this.pruneEtfSnapshotsInTx(etfCode, sourceKind)
+      : this.runInImmediateTx(() => this.pruneEtfSnapshotsInTx(etfCode, sourceKind));
+  }
+
+  /** 지정 스냅샷 ID의 구성종목 목록을 코드 오름차순으로 동기 조회한다. */
+  getEtfConstituents(snapshotId: number): VerifiedEtfConstituent[] {
+    const rows = this.db
+      .prepare(
+        `SELECT constituent_code, constituent_name, weight, shares, eval_amount, reported_ratio
+         FROM etf_constituents
+         WHERE snapshot_id = ?
+         ORDER BY constituent_code ASC`,
+      )
+      .all(snapshotId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      code: String(r.constituent_code),
+      name: String(r.constituent_name),
+      weight: Number(r.weight),
+      shares: r.shares === null || r.shares === undefined ? null : Number(r.shares),
+      evalAmount:
+        r.eval_amount === null || r.eval_amount === undefined ? null : Number(r.eval_amount),
+      reportedRatio:
+        r.reported_ratio === null || r.reported_ratio === undefined
+          ? null
+          : Number(r.reported_ratio),
+    }));
+  }
+
+  /**
+   * 지정 ETF의 결정론적 최신 `verified` 스냅샷(`as_of_date DESC` → 공식 원천 우선 → `fetched_at DESC` → `id DESC`)과
+   * 전체 구성종목을 동기 조회한다.
+   */
+  getLatestVerifiedEtfSnapshot(etfCode: string): StoredEtfConstituentSnapshot | null {
+    if (!ETF_SYMBOL_CODE_REGEX.test(etfCode)) return null;
+    const row = this.selectLatestVerifiedEtfSnapshotRow(etfCode);
+    if (!row) return null;
+    const meta = this.mapEtfSnapshotMetaRow(row);
+    return {
+      ...meta,
+      constituents: this.getEtfConstituents(meta.id),
+    };
+  }
+
+  /** 지정 ETF의 최신 `rejected` 스냅샷 메타데이터를 동기 조회한다. */
+  getLatestRejectedEtfSnapshotMeta(etfCode: string): StoredEtfConstituentSnapshotMeta | null {
+    if (!ETF_SYMBOL_CODE_REGEX.test(etfCode)) return null;
+    const row = this.db
+      .prepare(
+        `SELECT *
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ? AND status = 'rejected'
+         ORDER BY fetched_at DESC, id DESC
+         LIMIT 1`,
+      )
+      .get(etfCode) as Record<string, unknown> | undefined;
+    return row ? this.mapEtfSnapshotMetaRow(row) : null;
+  }
+
+  /**
+   * 지정 `verified` 스냅샷보다 `as_of_date`가 더 최신이거나, 동일 `as_of_date`에서 더 뒤에 적재된
+   * 모든 `rejected` 스냅샷 메타데이터를 최신순으로 동기 조회한다(내용 검증 거부에 의한 과거 `verified` 무효화 판정용).
+   */
+  listEtfRejectedSnapshotsNewerThan(params: {
+    readonly etfCode: string;
+    readonly asOfDate: string;
+    readonly fetchedAt: string;
+    readonly id: number;
+  }): StoredEtfConstituentSnapshotMeta[] {
+    if (!ETF_SYMBOL_CODE_REGEX.test(params.etfCode)) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT *
+         FROM etf_constituent_snapshots
+         WHERE etf_code = ?
+           AND status = 'rejected'
+           AND (
+             as_of_date > ?
+             OR (
+               as_of_date = ?
+               AND (
+                 fetched_at > ?
+                 OR (fetched_at = ? AND id > ?)
+               )
+             )
+           )
+         ORDER BY as_of_date DESC, fetched_at DESC, id DESC`,
+      )
+      .all(
+        params.etfCode,
+        params.asOfDate,
+        params.asOfDate,
+        params.fetchedAt,
+        params.fetchedAt,
+        params.id,
+      ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapEtfSnapshotMetaRow(r));
+  }
+
+  /**
+   * 저장된 ETF별 최신 `verified`·`rejected` 스냅샷 요약을 조회한다 (`GET /api/data/etf-pdf`용).
+   * - `codes`가 명시되면(`[]` 포함) 해당 코드만 조회하고, 생략(`undefined`) 시 `defaultLimit`(기본 `50`)까지만 조회한다.
+   */
+  listEtfSnapshotSummaries(
+    codes?: readonly string[],
+    defaultLimit = ETF_PDF_MAX_SYNC_CODES,
+  ): Array<{
+    etfCode: string;
+    latestVerified: StoredEtfConstituentSnapshotMeta | null;
+    latestRejected: StoredEtfConstituentSnapshotMeta | null;
+  }> {
+    let targetCodes: string[];
+    if (codes !== undefined) {
+      targetCodes = [...new Set(codes.filter((c) => ETF_SYMBOL_CODE_REGEX.test(c)))];
+    } else {
+      const safeLimit = Math.max(1, Math.min(500, Math.trunc(defaultLimit)));
+      const rows = this.db
+        .prepare(
+          'SELECT DISTINCT etf_code FROM etf_constituent_snapshots ORDER BY etf_code ASC LIMIT ?',
+        )
+        .all(safeLimit) as Array<{ etf_code: string }>;
+      targetCodes = rows.map((r) => String(r.etf_code));
+    }
+    return targetCodes.map((etfCode) => {
+      const vRow = this.selectLatestVerifiedEtfSnapshotRow(etfCode);
+      return {
+        etfCode,
+        latestVerified: vRow ? this.mapEtfSnapshotMetaRow(vRow) : null,
+        latestRejected: this.getLatestRejectedEtfSnapshotMeta(etfCode),
+      };
+    });
+  }
+
+  /** 부모 스냅샷이 없는 고아 `etf_constituents` 행 수를 반환한다(불변식 검증용 · 항상 `0`). */
+  countOrphanEtfConstituents(): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM etf_constituents c
+         WHERE NOT EXISTS (
+           SELECT 1 FROM etf_constituent_snapshots s WHERE s.id = c.snapshot_id
+         )`,
+      )
+      .get() as { cnt?: number | bigint } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  /** 원천 식별자(`fId` / `ISIN`) 캐시 매핑을 조회한다. */
+  getEtfSourceMapping(
+    etfCode: string,
+    sourceKind: EtfPdfAdapterSourceKind,
+  ): StoredEtfSourceMapping | null {
+    if (!ETF_SYMBOL_CODE_REGEX.test(etfCode)) return null;
+    const row = this.db
+      .prepare('SELECT * FROM etf_source_mappings WHERE etf_code = ? AND source_kind = ?')
+      .get(etfCode, sourceKind) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      etfCode: String(row.etf_code),
+      sourceKind: String(row.source_kind) as EtfPdfAdapterSourceKind,
+      externalId: String(row.external_id),
+      isin: row.isin === null || row.isin === undefined ? null : String(row.isin),
+      etfName: row.etf_name === null || row.etf_name === undefined ? null : String(row.etf_name),
+      verifiedAt: String(row.verified_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  /** 원천 식별자(`fId` / `ISIN`) 캐시 매핑을 검증 후 원자 업서트한다. */
+  saveEtfSourceMapping(input: {
+    etfCode: string;
+    sourceKind: EtfPdfAdapterSourceKind;
+    externalId: string;
+    isin?: string | null;
+    etfName?: string | null;
+    nowIso: string;
+  }): StoredEtfSourceMapping {
+    if (!ETF_SYMBOL_CODE_REGEX.test(input.etfCode)) {
+      throw new Error('유효하지 않은 ETF 종목코드입니다.');
+    }
+    if (input.sourceKind === 'kodex_api' && !KODEX_FID_REGEX.test(input.externalId)) {
+      throw new Error('유효하지 않은 KODEX fId 형식입니다.');
+    }
+    if (input.sourceKind === 'tiger_ajax' && !TIGER_KR7_ISIN_REGEX.test(input.externalId)) {
+      throw new Error('유효하지 않은 TIGER KR7 ISIN 형식입니다.');
+    }
+    const runBody = (): StoredEtfSourceMapping => {
+      this.db
+        .prepare(
+          `INSERT INTO etf_source_mappings (
+             etf_code, source_kind, external_id, isin, etf_name, verified_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(etf_code, source_kind) DO UPDATE SET
+             external_id = excluded.external_id,
+             isin = excluded.isin,
+             etf_name = excluded.etf_name,
+             verified_at = excluded.verified_at,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.etfCode,
+          input.sourceKind,
+          input.externalId,
+          input.isin ?? null,
+          input.etfName ?? null,
+          input.nowIso,
+          input.nowIso,
+        );
+      return this.getEtfSourceMapping(input.etfCode, input.sourceKind)!;
+    };
+    return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
+  /** 원천 매핑이 무효(`404` 또는 결속 불일치)일 때 캐시 행을 즉시 삭제한다. */
+  deleteEtfSourceMapping(etfCode: string, sourceKind: EtfPdfAdapterSourceKind): boolean {
+    const runBody = (): boolean => {
+      const res = this.db
+        .prepare('DELETE FROM etf_source_mappings WHERE etf_code = ? AND source_kind = ?')
+        .run(etfCode, sourceKind);
+      return Number(res.changes ?? 0) > 0;
+    };
+    return this.db.isTransaction ? runBody() : this.runInImmediateTx(runBody);
+  }
+
+  /**
+   * `--dry-run` 전용 비변이 메모리 스냅샷 로더:
+   * - 대상 DB 파일이 존재하지 않으면 디스크에 빈 파일·디렉터리·WAL/SHM을 일절 생성하지 않고 순수 `:memory:` `Store`를 반환한다.
+   * - 대상 DB 파일이 존재하면 `SQLITE_OPEN_READONLY`로만 열어 DDL·재시작 상태 변이 없이 자동 수집 대상 선정에 필요한 읽기 전용 테이블만 `:memory:`로 복제한다.
+   */
+  static openInMemoryDryRunSnapshot(sourceDbPath: string): Store {
+    const memStore = new Store(':memory:');
+    if (sourceDbPath === ':memory:' || !existsSync(sourceDbPath)) {
+      return memStore;
+    }
+    const roDb = new DatabaseSync(sourceDbPath, { open: true, readOnly: true });
+    try {
+      const tablesToMirror = [
+        'workspace',
+        'market_master',
+        'market_instruments',
+        'market_removed',
+        'morning_reports',
+        'morning_carry',
+      ] as const;
+      for (const tbl of tablesToMirror) {
+        const hasTable = roDb
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+          .get(tbl);
+        if (!hasTable) continue;
+        const srcCols = new Set(
+          (roDb.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name?: unknown }>).map((c) =>
+            String(c.name),
+          ),
+        );
+        const dstCols = (
+          memStore.db.prepare(`PRAGMA table_info(${tbl})`).all() as Array<{ name?: unknown }>
+        )
+          .map((c) => String(c.name))
+          .filter((name) => srcCols.has(name));
+        if (dstCols.length === 0) continue;
+        const colCsv = dstCols.join(', ');
+        const placeholders = dstCols.map(() => '?').join(', ');
+        const rows = roDb.prepare(`SELECT ${colCsv} FROM ${tbl}`).all() as Array<
+          Record<string, unknown>
+        >;
+        memStore.db.exec(`DELETE FROM ${tbl}`);
+        const ins = memStore.db.prepare(
+          `INSERT INTO ${tbl} (${colCsv}) VALUES (${placeholders})`,
+        );
+        for (const r of rows) {
+          const vals = dstCols.map((col) => {
+            const v = r[col];
+            return v === undefined ? null : (v as string | number | bigint | Uint8Array | null);
+          });
+          ins.run(...vals);
+        }
+      }
+      memStore.workspaceCache = null;
+      return memStore;
+    } finally {
+      roDb.close();
+    }
   }
 
   private readDataVersion(): number {

@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   fast:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       # actions/checkout v7.0.1 (tests/infisical-dev.test.ts 정규식 계약 유지)
@@ -108,8 +108,8 @@ jobs:
 
   e2e:
     needs: [fast]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -137,12 +137,51 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.os-info.outputs.version }}-${{ hashFiles('package-lock.json') }}
-      - name: Install Playwright system dependencies (cache hit)
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
-      - name: Install Playwright browsers and dependencies (cache miss)
+      - name: Configure APT mirror timeout and retry resilience
+        run: |
+          set -euo pipefail
+          printf '%s\n' \
+            'Acquire::Retries "3";' \
+            'Acquire::http::Timeout "20";' \
+            'Acquire::https::Timeout "20";' \
+            'Acquire::http::Pipeline-Depth "0";' \
+            'Acquire::Languages "none";' \
+            'DPkg::Lock::Timeout "60";' \
+            | sudo tee /etc/apt/apt.conf.d/99-playwright-ci-resilience.conf > /dev/null
+      - name: Install Playwright browser binary (cache miss)
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install chromium
+      - name: Install Playwright system dependencies
+        run: |
+          set -euo pipefail
+          if ! timeout -k 10s 180s npx playwright install-deps chromium; then
+            echo "::warning::Ubuntu APT 미러 지연(180초 초과 또는 일시 오류) 감지 — 잔존 APT 프로세스를 정리하고 공식 아카이브 미러로 재시도합니다."
+            sudo pkill -TERM -x apt-get 2>/dev/null || true
+            sudo pkill -TERM -x apt 2>/dev/null || true
+            for _ in 1 2 3 4 5; do
+              if ! pgrep -x apt-get >/dev/null 2>&1 && ! pgrep -x apt >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+            sudo pkill -KILL -x apt-get 2>/dev/null || true
+            sudo pkill -KILL -x apt 2>/dev/null || true
+            for _ in 1 2 3 4 5; do
+              if ! pgrep -x dpkg >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
+            sudo dpkg --configure -a || true
+            if [ -f /etc/apt/apt-mirrors.txt ] && grep -Eq '(ec2|azure)\.archive\.ubuntu\.com' /etc/apt/apt-mirrors.txt; then
+              awk '/(ec2|azure)\.archive\.ubuntu\.com/ { gsub(/priority:[0-9]+/, "priority:99"); print; next } /^https?:\/\// && !/priority:/ { print $0 "\tpriority:1"; next } { print }' /etc/apt/apt-mirrors.txt > /tmp/apt-mirrors.reordered.txt
+              if [ -s /tmp/apt-mirrors.reordered.txt ]; then
+                sudo install -m 0644 /tmp/apt-mirrors.reordered.txt /etc/apt/apt-mirrors.txt
+              fi
+              rm -f /tmp/apt-mirrors.reordered.txt
+            fi
+            timeout -k 10s 240s npx playwright install-deps chromium
+          fi
       - name: Run Playwright shard
         run: npx playwright test --shard=${{ matrix.shard }}
       - name: Upload Playwright test results on failure
@@ -157,7 +196,7 @@ jobs:
   application:
     needs: [fast, e2e]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify upstream jobs succeeded

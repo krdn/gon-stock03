@@ -98,6 +98,7 @@ export function isSensitiveFieldName(rawKey: string): boolean {
     normalized.endsWith('clientsecret') ||
     normalized.endsWith('webhookurl') ||
     normalized.endsWith('password') ||
+    normalized.endsWith('passwd') ||
     normalized.endsWith('passphrase') ||
     normalized.endsWith('acctpw')
   );
@@ -197,10 +198,6 @@ const AUTH_MULTI_EXTRA_TOKEN_STEP_REGEX = new RegExp(
 export const MAX_REDACT_INPUT_LENGTH = 8_192;
 export const REDACT_BOUNDARY_SLACK_LENGTH = 1_024;
 
-const QUOTED_SENSITIVE_KEY_ANCHOR_REGEX = new RegExp(
-  `(["'])(${SENSITIVE_FIELD_PATTERN})`,
-  'gi',
-);
 const SENSITIVE_FIELD_ANCHOR_REGEX = new RegExp(SENSITIVE_FIELD_PATTERN, 'gi');
 const JSON_NUMBER_PRIMITIVE_STEP_REGEX = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const ABS_URL_PREFIX_REGEX = /https?:(?:\/\/|\\+\/\\+\/)/gi;
@@ -2133,28 +2130,59 @@ function isJsonClosingBoundaryAfterQuote(text: string, afterQuotePos: number): b
   return false;
 }
 
+function isJsonKeyIdentCode(ch: number): boolean {
+  return (
+    isAsciiWordCode(ch) ||
+    ch === 45 /* '-' */ ||
+    ch === 46 /* '.' */
+  );
+}
+
 /**
  * 4) 모든 직렬화 깊이(`qDepth >= 0`: `"key"`, `\"key\"`, `\\\"key\\\"`, ...)의 JSON 문자열·미닫힘 문자열·숫자 원시값 및
- * 단일 따옴표(`'key': '...'`) 민감 키-값을 단방향 O(N) 선형 스캔으로 마스킹한다(#404).
+ * 단일 따옴표(`'key': '...'`) 민감 키-값(접미 민감 키 `"acct_password"` 등 포함)을 단방향 O(N) 선형 스캔으로 마스킹한다(#404 · #417).
+ * - 정규식에 선행 와일드카드 접두어를 두지 않고, 닫는 따옴표+`:`가 확인된 매칭에서만 역방향으로 식별자 구간을 최대 1회 순회해
+ *   정규식 백트래킹 위험 0건 및 엄격한 O(N) 시간을 보장한다.
  */
 function replaceJsonSensitiveKvLinear(text: string): string {
-  QUOTED_SENSITIVE_KEY_ANCHOR_REGEX.lastIndex = 0;
+  SENSITIVE_FIELD_ANCHOR_REGEX.lastIndex = 0;
   const depthCursor = new JsonDepthCursor(text);
   let out = '';
   let lastWritten = 0;
   let cursor = 0;
 
   while (cursor < text.length) {
-    QUOTED_SENSITIVE_KEY_ANCHOR_REGEX.lastIndex = cursor;
-    const m = QUOTED_SENSITIVE_KEY_ANCHOR_REGEX.exec(text);
+    SENSITIVE_FIELD_ANCHOR_REGEX.lastIndex = cursor;
+    const m = SENSITIVE_FIELD_ANCHOR_REGEX.exec(text);
     if (!m) break;
 
-    const quotePos = m.index;
-    const quoteCh = m[1]!;
-    const key = m[2]!;
-    const keyNameEnd = QUOTED_SENSITIVE_KEY_ANCHOR_REGEX.lastIndex;
+    const matchStart = m.index;
+    const matchedSuffix = m[0]!;
+    const keyNameEnd = SENSITIVE_FIELD_ANCHOR_REGEX.lastIndex;
+    if (keyNameEnd >= text.length) break;
 
-    if (quoteCh === '"') {
+    const nextAfterName = text.charCodeAt(keyNameEnd);
+    if (nextAfterName !== 34 /* '"' */ && nextAfterName !== 92 /* '\\' */ && nextAfterName !== 39 /* '\'' */) {
+      cursor = keyNameEnd;
+      continue;
+    }
+
+    if (nextAfterName === 34 /* '"' */ || nextAfterName === 92 /* '\\' */) {
+      let idStart = matchStart;
+      while (idStart > lastWritten && isJsonKeyIdentCode(text.charCodeAt(idStart - 1))) {
+        idStart -= 1;
+      }
+      if (idStart <= lastWritten || text.charCodeAt(idStart - 1) !== 34 /* '"' */) {
+        cursor = keyNameEnd;
+        continue;
+      }
+      const quotePos = idStart - 1;
+      const key = idStart === matchStart ? matchedSuffix : text.slice(idStart, keyNameEnd);
+      if (idStart < matchStart && !isSensitiveFieldName(key)) {
+        cursor = keyNameEnd;
+        continue;
+      }
+
       const leadBs = countPrecedingBackslashes(text, quotePos);
       const qDepth = quoteDepthFromBackslashes(leadBs);
       const keyQuoteBs = exactQuoteBackslashes(qDepth);
@@ -2213,6 +2241,21 @@ function replaceJsonSensitiveKvLinear(text: string): string {
     }
 
     // 4c) 단일 따옴표 키-값 ('key': '...') — 직렬화 깊이 0/1/2 이스케이프 아포스트로피 및 외곽 JSON 경계 인식
+    let idStart = matchStart;
+    while (idStart > lastWritten && isJsonKeyIdentCode(text.charCodeAt(idStart - 1))) {
+      idStart -= 1;
+    }
+    if (idStart <= lastWritten || text.charCodeAt(idStart - 1) !== 39 /* '\'' */) {
+      cursor = keyNameEnd;
+      continue;
+    }
+    const quotePos = idStart - 1;
+    const key = idStart === matchStart ? matchedSuffix : text.slice(idStart, keyNameEnd);
+    if (idStart < matchStart && !isSensitiveFieldName(key)) {
+      cursor = keyNameEnd;
+      continue;
+    }
+
     const jsonDepth = depthCursor.depthAt(quotePos);
     const leadBs = countPrecedingBackslashes(text, quotePos);
     const isEscapedSingleQuote =
@@ -2373,10 +2416,67 @@ function scanPlainKvQuotedValue(
 }
 
 /**
- * `k=v` / `k:v` 비인용 민감 값을 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404 · R2-n1).
- * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`)와 검증된 JSON 이스케이프 개행·탭(`tz < jsonDepth`: d0/d1의 `\n`·`\t`, d2의 `\n`·`\\n`·`\\t`) 직전에서 정지한다.
- * - 다중 직렬화(d2/d3) 내부의 리터럴 백슬래시+`n`/`r`/`t`(`\\\\n`, `\\\\t` 등 `tz >= jsonDepth`)에서는 조기 정지하지 않고
- *   끝까지 소비해 리터럴 `\n`/`\t` 뒤 시크릿 꼬리 잔류를 Fail-Closed로 원천 차단한다.
+ * 비인용 민감 값 내부 쉼표(`,`) 직후 위치 `afterComma`가 값 종료 경계(공백·구분자·따옴표·이스케이프 JSON 키/닫는 따옴표·개행)인지 O(1)로 판정한다(#417 · R1-m1).
+ */
+function isPlainUnquotedBoundaryAfterComma(
+  text: string,
+  afterComma: number,
+  jsonDepth: JsonDepth,
+): boolean {
+  const len = text.length;
+  if (afterComma >= len) return true;
+  const ch = text.charCodeAt(afterComma);
+  if (
+    ch === 32 /* ' ' */ ||
+    ch === 9 /* '\t' */ ||
+    ch === 13 /* '\r' */ ||
+    ch === 10 /* '\n' */ ||
+    ch === 44 /* ',' */ ||
+    ch === 59 /* ';' */ ||
+    ch === 39 /* '\'' */ ||
+    ch === 34 /* '"' */ ||
+    ch === 38 /* '&' */ ||
+    ch === 125 /* '}' */ ||
+    ch === 93 /* ']' */ ||
+    ch === 41 /* ')' */
+  ) {
+    return true;
+  }
+  if (ch === 92 /* '\\' */) {
+    let bsEnd = afterComma;
+    while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+    const bs = bsEnd - afterComma;
+    if (bsEnd >= len) return true;
+    const after = text.charCodeAt(bsEnd);
+    if (after === 34 /* '"' */) {
+      const r = quoteDepthFromBackslashes(bs);
+      const outerQuoteBs = exactQuoteBackslashes(r);
+      // 홀수 이스케이프 따옴표(`\"`, `\\\"`, `\\\\\\\"`: bs === 2^r - 1)는 외곽 닫는 따옴표이거나
+      // d1/d2/d3 이스케이프 JSON 후속 키(`\"next\":1`)의 여는 따옴표이므로 쉼표 직전에서 정지하고,
+      // 짝수 백슬래시(`\\"`: 값 말미 리터럴 `\` + 외곽 `"`)만 값의 일부로 계속 소비한다.
+      return bs === outerQuoteBs;
+    }
+    if (after === 39 /* '\'' */) {
+      return bs % 2 === 1;
+    }
+    if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
+      const tz = countFactorsOfTwo(bs);
+      return tz < jsonDepth && bs === 2 ** tz;
+    }
+    if (after === 13 /* '\r' */ || after === 10 /* '\n' */) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * `k=v` / `k:v` 비인용 민감 값을 직렬화 깊이(`jsonDepth`)에 맞춰 단방향 O(k)으로 스캔한다(#404 · R2-n1 · #417 · R1-m1).
+ * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`)와 검증된 외곽 직렬화 계층의 JSON 이스케이프 개행·탭(`tz < jsonDepth`: d1의 `\n`·`\t`, d2의 `\n`·`\\n`·`\\t`) 직전에서 정지한다.
+ * - 평문(`d0`, `jsonDepth === 0`)의 리터럴 `\n`·`\r`·`\t` 및 다중 직렬화(d1/d2/d3) 내부의 리터럴 백슬래시+`n`/`r`/`t`(`tz >= jsonDepth`)에서는
+ *   조기 정지하지 않고 끝까지 소비해 리터럴 `\n`/`\t` 뒤 시크릿 꼬리 잔류를 Fail-Closed로 원천 차단한다.
+ * - 비인용 값 내부의 쉼표(`password: Abc=12,3xyz`)는 계속 소비하되, 쉼표 직후 새 `key=val`/`key:val`(`password=abc,user=bob`) 또는
+ *   이스케이프 JSON 키(`{"msg":"password=abc,\"next\":1"}`)가 시작되면 소비를 중단해 후속 구조를 보존한다(재스캔 없는 엄격한 O(N)).
  * - 값 내부의 리터럴 이스케이프 따옴표(`foo\"bar_secret`) 및 말미 리터럴 백슬래시(`SECRET\\"` -> `\\`)는 빠짐없이 소비한다.
  */
 function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: JsonDepth): number {
@@ -2395,12 +2495,58 @@ function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: Jso
         continue;
       }
     }
+    if (ch === 44 /* ',' */) {
+      if (i === valStart || isPlainUnquotedBoundaryAfterComma(text, i + 1, jsonDepth)) {
+        return i;
+      }
+      const afterComma = i + 1;
+      PARAM_KEY_STEP_REGEX.lastIndex = afterComma;
+      if (PARAM_KEY_STEP_REGEX.exec(text)) {
+        const rhsKeyEnd = PARAM_KEY_STEP_REGEX.lastIndex;
+        const rhsSepPos = skipSensitiveKvHws(text, rhsKeyEnd, jsonDepth);
+        if (rhsSepPos < len) {
+          const rhsSep = text.charCodeAt(rhsSepPos);
+          if (rhsSep === 58 /* ':' */) {
+            // `,https://...` / `,https:\/\/...` 같은 URL 스킴 접두는 key:val이 아니므로 값의 일부로 계속 소비한다.
+            const isUrlScheme =
+              (rhsSepPos + 2 < len &&
+                text.charCodeAt(rhsSepPos + 1) === 47 /* '/' */ &&
+                text.charCodeAt(rhsSepPos + 2) === 47 /* '/' */) ||
+              (rhsSepPos + 2 < len &&
+                text.charCodeAt(rhsSepPos + 1) === 92 /* '\\' */ &&
+                text.charCodeAt(rhsSepPos + 2) === 47 /* '/' */);
+            if (!isUrlScheme) {
+              return i;
+            }
+          } else if (rhsSep === 61 /* '=' */) {
+            const immediateAfterEq = rhsSepPos + 1;
+            // `,YWJjZA==` 또는 말미 단일 패딩 `,YWJjZGU=` 같은 Base64 패딩 조각만 시크릿 일부로 계속 소비하고,
+            // 새 `key=val`(`password=abc,user=bob`, `appkey=k1,token=t2`)은 쉼표 직전에서 정지해 구조를 보존한다.
+            const isTrailingBase64Padding =
+              rhsSepPos === rhsKeyEnd &&
+              ((immediateAfterEq < len &&
+                text.charCodeAt(immediateAfterEq) === 61 /* '=' */ &&
+                (immediateAfterEq + 1 >= len ||
+                  isPlainUnquotedBoundaryAfterComma(text, immediateAfterEq + 1, jsonDepth))) ||
+                ((immediateAfterEq >= len ||
+                  isPlainUnquotedBoundaryAfterComma(text, immediateAfterEq, jsonDepth)) &&
+                  isLikelyBase64PaddedSingleToken(text.slice(afterComma, rhsKeyEnd))));
+            if (!isTrailingBase64Padding) {
+              return i;
+            }
+          }
+        }
+        i = rhsKeyEnd;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
     if (
       ch === 32 /* ' ' */ ||
       ch === 9 /* '\t' */ ||
       ch === 13 /* '\r' */ ||
       ch === 10 /* '\n' */ ||
-      ch === 44 /* ',' */ ||
       ch === 59 /* ';' */ ||
       ch === 39 /* '\'' */ ||
       ch === 34 /* '"' */ ||
@@ -2440,10 +2586,9 @@ function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: Jso
       }
       if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
         const tz = countFactorsOfTwo(bs);
-        // R2-n1 Fail-Closed: d2/d3 리터럴 `\n`/`\t`(`bs >= 4`, `tz >= jsonDepth`)에서 조기 정지하면 후행 시크릿이 잔류하므로
-        // 오직 외곽 직렬화 계층의 실제 제어문자 이스케이프(`tz < jsonDepth`, d0는 `tz === 0`)에서만 정지한다.
-        const isEscapedWs = jsonDepth <= 1 ? tz === 0 : tz < jsonDepth;
-        if (isEscapedWs) {
+        // R2-n1 · #417 Fail-Closed: 평문(d0, jsonDepth === 0) 및 d1/d2/d3 리터럴 `\n`/`\r`/`\t`(`tz >= jsonDepth`)에서는
+        // 조기 정지하지 않고 오직 외곽 직렬화 계층의 실제 제어문자 이스케이프(`tz < jsonDepth`)에서만 정지한다.
+        if (tz < jsonDepth) {
           return bsEnd - 2 ** tz;
         }
         i = bsEnd + 1;
@@ -2567,21 +2712,53 @@ function isSeparateFollowingKvAt(
   const rhsKey = m[0];
   const rhsKeyEnd = PARAM_KEY_STEP_REGEX.lastIndex;
   const eqPos = skipSensitiveKvHws(text, rhsKeyEnd, jsonDepth);
-  if (eqPos >= text.length || text.charCodeAt(eqPos) !== 61 /* '=' */) {
+  if (eqPos >= text.length) {
+    return false;
+  }
+  const rhsSepCh = text.charCodeAt(eqPos);
+  if (rhsSepCh !== 61 /* '=' */ && rhsSepCh !== 58 /* ':' */) {
     return false;
   }
   if (isSensitiveFieldName(rhsKey)) {
     return true;
   }
-  if (sepCh !== 61 /* '=' */ || eqPos !== rhsKeyEnd) {
+  if (rhsSepCh !== 61 /* '=' */ || sepCh !== 61 /* '=' */ || eqPos !== rhsKeyEnd) {
     return false;
   }
   return isSafeFollowingLogMetadataValue(text, rhsKey.toLowerCase(), eqPos + 1);
 }
 
 /**
- * 7) 일반 및 다중 직렬화 JSON 문자열 내부의 `key=value` / `key:value` (인용 `"`·`\"`·`\\\"`·`'...'`·미닫힘·비인용 모두 포함)를
- * 깊이 인식 단방향 O(N) 선형 스캔으로 Fail-Closed 마스킹한다(#404).
+ * 평문(`d0`, `jsonDepth === 0`)에서 구분자(`:`/`=`) 직후 수평 공백 및 리터럴 `\r`·`\n`·`\t`(2문자 `\`+`r`/`n`/`t`)를 단방향으로 건너뛴다(#417).
+ * - `password:\n"SYNTH"`·`password: \nSYNTH` 같은 평문 리터럴 개행 뒤 인용/비인용 값을 빠짐없이 포착하면서도
+ *   `appsecret=\nacct_password=SYNTH`처럼 다음 민감 키가 바로 이어질 때는 `isSeparateFollowingKvAt`가 분리 처리할 수 있게 한다.
+ */
+function skipPlainKvValueLeadWs(text: string, pos: number, jsonDepth: JsonDepth): number {
+  let i = skipSensitiveKvHws(text, pos, jsonDepth);
+  if (jsonDepth !== 0) return i;
+  const len = text.length;
+  while (i < len) {
+    if (text.charCodeAt(i) === 92 /* '\\' */) {
+      let bsEnd = i;
+      while (bsEnd < len && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+      const bs = bsEnd - i;
+      if (bs === 1 && bsEnd < len) {
+        const after = text.charCodeAt(bsEnd);
+        if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
+          i = skipSensitiveKvHws(text, bsEnd + 1, 0);
+          continue;
+        }
+      }
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * 7) 일반 및 다중 직렬화 JSON 문자열 내부의 `key=value` / `key:value` (접미 민감 키 `acct_password=` 등,
+ * 인용 `"`·`\"`·`\\\"`·`'...'`·미닫힘·비인용·쉼표 내장·`= ` 공백 분절 모두 포함)를
+ * 깊이 인식 단방향 O(N) 선형 스캔으로 Fail-Closed 마스킹한다(#404 · #417).
  */
 function replacePlainSensitiveKvLinear(text: string): string {
   SENSITIVE_FIELD_ANCHOR_REGEX.lastIndex = 0;
@@ -2596,14 +2773,9 @@ function replacePlainSensitiveKvLinear(text: string): string {
     if (!m) break;
 
     const matchStart = m.index;
-    const key = m[0]!;
+    const matchedSuffix = m[0]!;
     const keyEnd = SENSITIVE_FIELD_ANCHOR_REGEX.lastIndex;
     const jsonDepth = depthCursor.depthAt(matchStart);
-
-    if (!isSensitiveFieldStartBoundary(text, matchStart, jsonDepth)) {
-      cursor = keyEnd;
-      continue;
-    }
 
     const sepPos = skipSensitiveKvHws(text, keyEnd, jsonDepth);
     if (sepPos >= text.length) {
@@ -2616,7 +2788,37 @@ function replacePlainSensitiveKvLinear(text: string): string {
       continue;
     }
 
-    const valStart = skipSensitiveKvHws(text, sepPos + 1, jsonDepth);
+    let effectiveStart = matchStart;
+    let key = matchedSuffix;
+    if (!isSensitiveFieldStartBoundary(text, matchStart, jsonDepth)) {
+      let idStart = matchStart;
+      while (idStart > lastWritten && isAsciiWordCode(text.charCodeAt(idStart - 1))) {
+        const prevCh = text.charCodeAt(idStart - 1);
+        if (
+          (prevCh === 110 /* 'n' */ || prevCh === 114 /* 'r' */ || prevCh === 116 /* 't' */) &&
+          isSensitiveFieldStartBoundary(text, idStart, jsonDepth)
+        ) {
+          break;
+        }
+        idStart -= 1;
+      }
+      if (idStart < lastWritten || !isSensitiveFieldStartBoundary(text, idStart, jsonDepth)) {
+        cursor = keyEnd;
+        continue;
+      }
+      const fullKey = text.slice(idStart, keyEnd);
+      if (!isSensitiveFieldName(fullKey)) {
+        cursor = keyEnd;
+        continue;
+      }
+      effectiveStart = idStart;
+      key = fullKey;
+    } else if (matchStart < lastWritten) {
+      cursor = keyEnd;
+      continue;
+    }
+
+    const valStart = skipPlainKvValueLeadWs(text, sepPos + 1, jsonDepth);
     if (valStart >= text.length) {
       cursor = valStart;
       continue;
@@ -2629,7 +2831,7 @@ function replacePlainSensitiveKvLinear(text: string): string {
 
     if (text.startsWith('[REDACTED]', valStart)) {
       const valEnd = valStart + 10;
-      out += text.slice(lastWritten, matchStart);
+      out += text.slice(lastWritten, effectiveStart);
       out += `${key}=[REDACTED]`;
       lastWritten = valEnd;
       cursor = valEnd;
@@ -2639,7 +2841,7 @@ function replacePlainSensitiveKvLinear(text: string): string {
     const quotedEnd = scanPlainKvQuotedValue(text, valStart, jsonDepth);
     if (quotedEnd !== undefined) {
       if (quotedEnd !== null && quotedEnd > valStart) {
-        out += text.slice(lastWritten, matchStart);
+        out += text.slice(lastWritten, effectiveStart);
         out += `${key}=[REDACTED]`;
         lastWritten = quotedEnd;
         cursor = quotedEnd;
@@ -2651,27 +2853,86 @@ function replacePlainSensitiveKvLinear(text: string): string {
 
     let unquotedEnd = scanPlainKvUnquotedValue(text, valStart, jsonDepth);
     if (unquotedEnd > valStart) {
-      // `password: abc = def`처럼 값 직후 공백으로 분리된 단독 `=` 대입 꼬리가 이어지면 함께 Fail-Closed 마스킹한다(#404 R2 M1).
-      const afterTokHws = skipSensitiveKvHws(text, unquotedEnd, jsonDepth);
-      if (
-        afterTokHws > unquotedEnd &&
-        afterTokHws < text.length &&
-        text.charCodeAt(afterTokHws) === 61 /* '=' */
-      ) {
-        const rhsValStart = skipSensitiveKvHws(text, afterTokHws + 1, jsonDepth);
-        const rhsQuoted = scanPlainKvQuotedValue(text, rhsValStart, jsonDepth);
-        if (rhsQuoted !== undefined) {
-          if (rhsQuoted !== null && rhsQuoted > rhsValStart) {
-            unquotedEnd = rhsQuoted;
-          }
-        } else {
-          const rhsUnquoted = scanPlainKvUnquotedValue(text, rhsValStart, jsonDepth);
-          if (rhsUnquoted > rhsValStart) {
-            unquotedEnd = rhsUnquoted;
-          }
+      // `password: abc = def` 및 `password: abc= defpw`처럼 공백으로 분절된 `=` 값 조각을 단방향 O(N)으로 함께 Fail-Closed 마스킹한다(#404 R2 M1 · #417).
+      let segStart = valStart;
+      while (unquotedEnd < text.length) {
+        const afterTokHws = skipSensitiveKvHws(text, unquotedEnd, jsonDepth);
+        if (afterTokHws <= unquotedEnd || afterTokHws >= text.length) {
+          break;
         }
+        if (text.charCodeAt(afterTokHws) === 61 /* '=' */) {
+          const rhsValStart = skipSensitiveKvHws(text, afterTokHws + 1, jsonDepth);
+          const rhsQuoted = scanPlainKvQuotedValue(text, rhsValStart, jsonDepth);
+          let nextEnd = -1;
+          if (rhsQuoted !== undefined) {
+            if (rhsQuoted !== null && rhsQuoted > rhsValStart) {
+              nextEnd = rhsQuoted;
+            }
+          } else {
+            const rhsUnquoted = scanPlainKvUnquotedValue(text, rhsValStart, jsonDepth);
+            if (rhsUnquoted > rhsValStart) {
+              nextEnd = rhsUnquoted;
+            }
+          }
+          if (nextEnd > unquotedEnd) {
+            segStart = rhsValStart;
+            unquotedEnd = nextEnd;
+            continue;
+          }
+          break;
+        }
+
+        if (text.charCodeAt(unquotedEnd - 1) === 61 /* '=' */) {
+          if (
+            text.charCodeAt(afterTokHws) === 124 /* '|' */ ||
+            isSeparateFollowingKvAt(text, 61 /* '=' */, afterTokHws, jsonDepth)
+          ) {
+            break;
+          }
+          const lhsSlice = text.slice(segStart, unquotedEnd);
+          const lastCommaIdx = lhsSlice.lastIndexOf(',');
+          const tailToken = lastCommaIdx >= 0 ? lhsSlice.slice(lastCommaIdx + 1) : lhsSlice;
+          const [lhsNoPad, eqPad] = splitTrailingChars(tailToken, '=');
+          if (
+            eqPad.length === 2 &&
+            lhsNoPad.length >= 2 &&
+            (lhsNoPad.length + 2) % 4 === 0 &&
+            /^[A-Za-z0-9+/_-]+$/.test(lhsNoPad)
+          ) {
+            break;
+          }
+          const rhsQuoted = scanPlainKvQuotedValue(text, afterTokHws, jsonDepth);
+          if (rhsQuoted !== undefined) {
+            if (rhsQuoted !== null && rhsQuoted > afterTokHws) {
+              segStart = afterTokHws;
+              unquotedEnd = rhsQuoted;
+              continue;
+            }
+            break;
+          }
+          const rhsUnquoted = scanPlainKvUnquotedValue(text, afterTokHws, jsonDepth);
+          if (rhsUnquoted <= afterTokHws) {
+            break;
+          }
+          const rhsRaw = text.slice(afterTokHws, rhsUnquoted);
+          const isVerifiedBase64LogTail =
+            eqPad.length === 1 &&
+            isLikelyBase64PaddedSingleToken(lhsNoPad) &&
+            (/^[A-Za-z][A-Za-z0-9_.-]*=.+/.test(rhsRaw) ||
+              (rhsRaw === rhsRaw.toLowerCase() &&
+                MULTI_TOKEN_LOG_TERMINATORS.has(rhsRaw) &&
+                hasVerifiedLogTailAfterWord(text, rhsUnquoted, jsonDepth)));
+          if (isVerifiedBase64LogTail) {
+            break;
+          }
+          segStart = afterTokHws;
+          unquotedEnd = rhsUnquoted;
+          continue;
+        }
+
+        break;
       }
-      out += text.slice(lastWritten, matchStart);
+      out += text.slice(lastWritten, effectiveStart);
       out += `${key}=[REDACTED]`;
       lastWritten = unquotedEnd;
       cursor = unquotedEnd;
@@ -2757,10 +3018,9 @@ function scanUrlQueryEnd(text: string, qMarkPos: number, jsonDepth: JsonDepth): 
       }
       if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
         const tz = countFactorsOfTwo(bs);
-        // R2-n1 Fail-Closed: d2/d3 리터럴 `\n`/`\t`(`bs >= 4`, `tz >= jsonDepth`)에서 조기 정지하면 후행 시크릿이 잔류하므로
-        // 오직 외곽 직렬화 계층의 실제 제어문자 이스케이프(`tz < jsonDepth`, d0는 `tz === 0`)에서만 정지한다.
-        const isEscapedWs = jsonDepth <= 1 ? tz === 0 : tz < jsonDepth;
-        if (isEscapedWs) {
+        // R2-n1 · #417 Fail-Closed: 평문(d0, jsonDepth === 0) 및 d1/d2/d3 리터럴 `\n`/`\r`/`\t`(`tz >= jsonDepth`)에서는
+        // 조기 정지하지 않고 오직 외곽 직렬화 계층의 실제 제어문자 이스케이프(`tz < jsonDepth`)에서만 정지한다.
+        if (tz < jsonDepth) {
           return bsEnd - 2 ** tz;
         }
         i = bsEnd + 1;

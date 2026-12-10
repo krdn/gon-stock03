@@ -3,6 +3,7 @@ import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react
 import {
   AlertTriangle,
   BookOpen,
+  Bot,
   Check,
   CheckCircle2,
   ChevronRight,
@@ -32,6 +33,11 @@ import {
 } from '../../shared/trading-plan';
 import { defaultOncePolicy, defaultStrategyPolicy, krxHours, validOncePolicy } from '../../shared/trading-policy';
 import { Panel } from '../components/ui';
+import {
+  readAutopilotSnapshot,
+  summarizeAutopilotLimits,
+  type AutopilotLimitsSummary,
+} from '../components/paper-autopilot-helpers';
 import { PaperQuantitySetting } from '../components/PaperQuantitySetting';
 import { RiskLimitSettings } from '../components/RiskLimitSettings';
 import { TradingSettingsHelpPanel } from '../components/TradingSettingsHelpPanel';
@@ -494,6 +500,69 @@ function TradingToolsBar({
       </div>
       {helpOpen && <TradingSettingsHelpPanel panelId={helpPanelId} onClose={onCloseHelp} />}
     </>
+  );
+}
+
+/** 자율 모의매매 정책 한도 읽기 전용 요약 카드(`/settings/trading` 허브·`/general` 공용). */
+function AutopilotLimitsSummaryCard({
+  id,
+  summary,
+}: {
+  id: string;
+  summary: AutopilotLimitsSummary;
+}) {
+  return (
+    <section
+      id={id}
+      className="panel ts-autopilot-summary ts-anchor"
+      aria-label="자율 모의매매 정책 한도 요약"
+      data-testid="trading-settings-autopilot-limits"
+      tabIndex={-1}
+    >
+      <div className="ts-autopilot-head">
+        <div className="ts-autopilot-title-row">
+          <Bot size={16} aria-hidden="true" />
+          <h3>{summary.title}</h3>
+          <span className={`ts-card-badge ${summary.executionMode === 'shadow' ? 'tone-info' : 'tone-warn'}`}>
+            {summary.executionModeLabel}
+          </span>
+        </div>
+        <Link className="text-link ts-autopilot-link" to={summary.policyHref}>
+          자율매매 정책 설정 열기 ↗
+        </Link>
+      </div>
+      <dl className="ts-autopilot-grid">
+        <div>
+          <dt>1회 최대 주문금액</dt>
+          <dd>
+            실효 {won(summary.effectiveMaxOrderAmount)}원
+            <small>정책 {won(summary.policyMaxOrderAmount)}원</small>
+          </dd>
+        </div>
+        <div>
+          <dt>종목당 최대 금액</dt>
+          <dd>
+            실효 {won(summary.effectiveMaxPositionAmount)}원
+            <small>정책 {won(summary.policyMaxPositionAmount)}원</small>
+          </dd>
+        </div>
+        <div>
+          <dt>일일 손실 한도</dt>
+          <dd>
+            실효 {won(summary.effectiveDailyLossLimit)}원
+            <small>정책 {won(summary.policyDailyLossLimit)}원</small>
+          </dd>
+        </div>
+        <div>
+          <dt>실행 모드</dt>
+          <dd>
+            {summary.executionModeLabel}
+            <small>{summary.armedLabel}</small>
+          </dd>
+        </div>
+      </dl>
+      <p className="ts-autopilot-note">{summary.guidance}</p>
+    </section>
   );
 }
 
@@ -1659,6 +1728,7 @@ export function TradingSettings() {
       connection.status.lastSuccessAt !== null ||
       connection.status.observedAt !== null,
   );
+  const autopilotSummary = summarizeAutopilotLimits(readAutopilotSnapshot(state));
 
   function currentViewKind(): 'menu' | 'general' | 'once' | 'strategy' | 'active' {
     if (data?.active) return 'active';
@@ -1979,6 +2049,7 @@ export function TradingSettings() {
         <TradingToolsBar
           quickNav={[
             { type: 'hash', hash: '#ts-hud', label: '건전성 HUD' },
+            ...(autopilotSummary ? [{ type: 'hash' as const, hash: '#ts-hub-autopilot', label: '자율 한도' }] : []),
             { type: 'hash', hash: '#ts-workflows', label: '설정 메뉴' },
             { type: 'hash', hash: '#ts-troubleshoot', label: '중단·백업' },
             { type: 'route', to: '/data', label: '데이터 상태' },
@@ -2055,6 +2126,8 @@ export function TradingSettings() {
             </p>
           </article>
         </section>
+
+        {autopilotSummary && <AutopilotLimitsSummaryCard id="ts-hub-autopilot" summary={autopilotSummary} />}
 
         <div id="ts-workflows" className="plan-menu ts-anchor" tabIndex={-1}>
           {(['general', 'once', 'strategy'] as const).map((k, i) => {
@@ -2165,6 +2238,7 @@ export function TradingSettings() {
           { type: 'route', to: home, label: '← 매매 설정 목차' },
           { type: 'hash', hash: '#ts-general-qty', label: '수량 한도' },
           { type: 'hash', hash: '#ts-general-risk', label: '금액 한도' },
+          ...(autopilotSummary ? [{ type: 'hash' as const, hash: '#ts-general-autopilot', label: '자율 한도' }] : []),
           ...(cascade?.hasUnfixedDraft ? [{ type: 'hash' as const, hash: '#ts-general-cascade', label: '초안 영향' }] : []),
         ]
       : [
@@ -2209,6 +2283,7 @@ export function TradingSettings() {
                 위험관리로 돌아가기
               </Link>
             )}
+            {autopilotSummary && <AutopilotLimitsSummaryCard id="ts-general-autopilot" summary={autopilotSummary} />}
             {cascade?.hasUnfixedDraft && (
               <section
                 id="ts-general-cascade"

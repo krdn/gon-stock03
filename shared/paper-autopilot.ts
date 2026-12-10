@@ -131,6 +131,9 @@ export const paperAutopilotArmInputSchema = z
   .strictObject({
     expectedRevision: z.int().nonnegative().optional(),
     adoptExistingHoldings: z.array(stockCodeSchema).max(50).optional().default([]),
+    requirePaperAccount: z.literal(true).optional(),
+    expectedExecutionMode: paperAutopilotExecutionModeSchema.optional(),
+    requirePreOpenWindow: z.boolean().optional(),
   })
   .default({ adoptExistingHoldings: [] });
 export type PaperAutopilotArmInput = z.infer<typeof paperAutopilotArmInputSchema>;
@@ -205,6 +208,10 @@ export const paperAutopilotSignalBookSchema = z.strictObject({
   etfBaskets: z
     .record(stockCodeSchema, z.record(etfComponentCodeSchema, z.number().positive().max(1)))
     .optional(),
+  /** SignalBook 생성 시점의 ETF별 원화 현금 비중 스냅샷(0~0.20, 노출 0원 처리 및 바스켓 합계 검증용). */
+  etfCashWeights: z.record(etfComponentCodeSchema, z.number().min(0).max(0.2)).optional(),
+  /** SignalBook 생성 시점의 ETF별 비주식 잔여 비중 스냅샷(0~0.005, 노출 0 은닉 금지·보수 상한 차감용). */
+  etfNonEquityWeights: z.record(etfComponentCodeSchema, z.number().min(0).max(0.005)).optional(),
   /** SignalBook 생성 시점의 미평가 보유 ETF 존재 여부(true 시 보수적 최대 노출 차단). */
   unvaluedHeldEtf: z.boolean().optional(),
   /** SignalBook 생성 시점의 ETF 기초자산·종목별 업종 매핑 스냅샷. */
