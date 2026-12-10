@@ -21,6 +21,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -30,6 +31,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { compareAsciiLex } from '../quant/corporate-actions.ts';
 import {
   FORWARD_ACTUAL_PORTFOLIO_IDS,
   FORWARD_CHAIN_GENESIS_PREV_SHA256,
@@ -47,6 +49,7 @@ import {
   type ForwardRunLifecycleStatus,
   type FrozenAlphaForwardPaperConfig,
   type IntentSealedPayload,
+  type PendingCorporateActionHold,
 } from './alpha-forward-paper-types.ts';
 
 export const FORWARD_CHAIN_FILENAME = 'alpha-ab-v1-chain.jsonl';
@@ -88,7 +91,12 @@ export interface ReconstructedForwardChainState {
     readonly payload: IntentSealedPayload;
   } | null;
   readonly settledExecDates: ReadonlySet<string>;
+  readonly lastSettledExecDate: string | null;
   readonly sealedSignalDates: ReadonlySet<string>;
+  readonly pendingCorporateActionHolds: ReadonlyMap<string, PendingCorporateActionHold>;
+  readonly appliedCorporateActionEventIds: ReadonlySet<string>;
+  readonly uncommittedPreSettlementRecords: readonly ForwardChainRecord[];
+  readonly orphanPreSettlementWarnings: readonly string[];
   readonly latestGateSummary: ForwardGateEvaluationSummary | null;
   readonly witnessByIntentSeq: ReadonlyMap<
     number,
@@ -106,8 +114,23 @@ export interface ForwardChainVerificationReport {
   readonly configFreezeSha256: string | null;
   readonly chainTailRecovery: TailRecoveryResult;
   readonly snapshotTailRecovery: TailRecoveryResult;
+  readonly corruptTailFiles: readonly string[];
   readonly state: ReconstructedForwardChainState | null;
   readonly records: readonly ForwardChainRecord[];
+}
+
+export interface ExternalWitnessReceiptRecord {
+  readonly witnessReceiptId: string;
+  readonly intentSealSha256: string;
+  readonly signalDate?: string;
+  readonly targetExecDate?: string;
+}
+
+export interface WitnessChainAuditReport {
+  readonly valid: boolean;
+  readonly missingFromChainReceipts: readonly ExternalWitnessReceiptRecord[];
+  readonly corruptTailFiles: readonly string[];
+  readonly detail: string;
 }
 
 function isPathInsideOrEqual(targetPath: string, baseDir: string): boolean {
@@ -310,6 +333,81 @@ export function recoverTruncatedJsonlTail(
   };
 }
 
+function listCorruptTailFiles(ledgerDirAbs: string): readonly string[] {
+  if (!existsSync(ledgerDirAbs)) return [];
+  const found = readdirSync(ledgerDirAbs)
+    .filter((name) => /\.corrupt-tail\.[0-9a-f]{12}$/.test(name))
+    .sort(compareAsciiLex);
+  return Object.freeze(found);
+}
+
+/**
+ * m5: 명시적 복구 명령 전용 — 정본 체인 및 일봉 스냅샷 JSONL의 미완결 절단 꼬리 바이트를 `.corrupt-tail.*`로 검역 분리한다.
+ * (`verify-chain` 기본값 및 `rebuild-sqlite`는 읽기 전용을 유지하며 본 함수를 자동 호출하지 않는다.)
+ */
+export function recoverForwardPaperTruncatedTails(ledgerDir: string): {
+  readonly chainTailRecovery: TailRecoveryResult;
+  readonly snapshotTailRecovery: TailRecoveryResult;
+  readonly corruptTailFiles: readonly string[];
+} {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
+  const chainTailRecovery = recoverTruncatedJsonlTail(paths.chainPath, {
+    dryRunReadOnly: false,
+  });
+  const snapshotTailRecovery = recoverTruncatedJsonlTail(paths.barSnapshotsPath, {
+    dryRunReadOnly: false,
+  });
+  return {
+    chainTailRecovery,
+    snapshotTailRecovery,
+    corruptTailFiles: listCorruptTailFiles(paths.ledgerDir),
+  };
+}
+
+/**
+ * m5: 외부 타임스탬프 증인 영수증 목록의 모든 `intentSealSha256`이 정본 체인의 `INTENT_SEALED` 집합에 100% 포함되는지와
+ * `.corrupt-tail.*` 검역 파일이 0건인지 최종 감사 대조한다(불리한 INTENT 꼬리 삭제 후 MISSED_SEAL_HOLD 유도 공격 검출).
+ */
+export function verifyWitnessReceiptsAgainstChain(params: {
+  readonly records: readonly ForwardChainRecord[];
+  readonly externalReceipts: readonly ExternalWitnessReceiptRecord[];
+  readonly corruptTailFiles?: readonly string[];
+}): WitnessChainAuditReport {
+  const sealedIntentShas = new Set<string>();
+  for (const rec of params.records) {
+    if (rec.recordType === 'INTENT_SEALED') {
+      sealedIntentShas.add(rec.recordSha256);
+    }
+  }
+  const missingFromChainReceipts = params.externalReceipts.filter(
+    (r) => !sealedIntentShas.has(r.intentSealSha256),
+  );
+  const corruptTailFiles = [...(params.corruptTailFiles ?? [])].sort(compareAsciiLex);
+
+  if (missingFromChainReceipts.length > 0) {
+    return {
+      valid: false,
+      missingFromChainReceipts,
+      corruptTailFiles,
+      detail: `외부 증인 영수증 ${missingFromChainReceipts.length}건의 intentSealSha256이 로컬 정본 체인에서 누락되었습니다(INTENT 꼬리 삭제 의심).`,
+    };
+  }
+  if (corruptTailFiles.length > 0) {
+    return {
+      valid: false,
+      missingFromChainReceipts: [],
+      corruptTailFiles,
+      detail: `원장 디렉터리에 절단 꼬리 검역 파일(${corruptTailFiles.join(', ')})이 존재하여 수동 감사가 필요합니다.`,
+    };
+  }
+  return {
+    valid: true,
+    missingFromChainReceipts: [],
+    corruptTailFiles: [],
+    detail: 'WITNESS_AND_TAIL_AUDIT_OK',
+  };
+}
+
 const VALID_RECORD_TYPES: ReadonlySet<string> = new Set<ForwardChainRecordType>([
   'RUN_BOOTSTRAPPED',
   'CORP_ACTION_APPLIED',
@@ -359,7 +457,12 @@ export function reconstructForwardChainState(
     readonly payload: IntentSealedPayload;
   } | null = null;
   const settledExecDates = new Set<string>();
+  let lastSettledExecDate: string | null = null;
   const sealedSignalDates = new Set<string>();
+  let pendingCorporateActionHolds = new Map<string, PendingCorporateActionHold>();
+  const committedAppliedEventIds = new Set<string>();
+  const stagedPreSettlementEventIds = new Set<string>();
+  const trailingPreSettlementRecords: ForwardChainRecord[] = [];
   let latestGateSummary: ForwardGateEvaluationSummary | null = null;
   const witnessByIntentSeq = new Map<
     number,
@@ -369,9 +472,25 @@ export function reconstructForwardChainState(
   for (const rec of records) {
     switch (rec.recordType) {
       case 'MISSED_SEAL_HOLD': {
-        const p = rec.payload as ForwardChainPayloadByType['MISSED_SEAL_HOLD'];
-        missedSealCount = p.missedSealCount;
-        latestStepIndex = Math.max(latestStepIndex, p.stepIndex);
+        // m4: SETTLEMENT_SEALED 확정 전 크래시 시 missedSealCount 이중 계상을 막기 위해
+        // 카운트는 오직 SETTLEMENT_SEALED에서만 채택하고 미확정 레코드는 고아 후보 버퍼에 기록한다.
+        trailingPreSettlementRecords.push(rec);
+        break;
+      }
+      case 'CORP_ACTION_APPLIED': {
+        const p = rec.payload as ForwardChainPayloadByType['CORP_ACTION_APPLIED'];
+        stagedPreSettlementEventIds.add(p.eventId);
+        trailingPreSettlementRecords.push(rec);
+        break;
+      }
+      case 'DIVIDEND_ACCRUED': {
+        const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_ACCRUED'];
+        stagedPreSettlementEventIds.add(p.eventId);
+        trailingPreSettlementRecords.push(rec);
+        break;
+      }
+      case 'DIVIDEND_PAID': {
+        trailingPreSettlementRecords.push(rec);
         break;
       }
       case 'SETTLEMENT_SEALED': {
@@ -379,10 +498,29 @@ export function reconstructForwardChainState(
         portfolios5bp = p.portfolios5bp;
         portfolios10bp = p.portfolios10bp;
         settledExecDates.add(p.execDate);
+        if (lastSettledExecDate === null || compareAsciiLex(lastSettledExecDate, p.execDate) < 0) {
+          lastSettledExecDate = p.execDate;
+        }
         settledTradingDays = settledExecDates.size;
         missedSealCount = p.missedSealCount;
         latestStepIndex = Math.max(latestStepIndex, p.stepIndex);
         latestGateSummary = p.gateSummary;
+
+        const nextHolds = new Map<string, PendingCorporateActionHold>();
+        for (const h of p.pendingCorporateActionHolds ?? []) {
+          nextHolds.set(h.code, h);
+        }
+        pendingCorporateActionHolds = nextHolds;
+
+        for (const eid of stagedPreSettlementEventIds) {
+          committedAppliedEventIds.add(eid);
+        }
+        stagedPreSettlementEventIds.clear();
+        for (const eid of p.appliedCorporateActionEventIds ?? []) {
+          committedAppliedEventIds.add(eid);
+        }
+        trailingPreSettlementRecords.length = 0;
+
         if (
           latestUnsettledIntent &&
           latestUnsettledIntent.payload.targetExecDate <= p.execDate
@@ -462,6 +600,23 @@ export function reconstructForwardChainState(
         }
       : null;
 
+  const orphanPreSettlementWarnings: string[] = trailingPreSettlementRecords.map((rec) => {
+    if (rec.recordType === 'MISSED_SEAL_HOLD') {
+      const p = rec.payload as ForwardChainPayloadByType['MISSED_SEAL_HOLD'];
+      return `seq=${rec.seq} 미완결 MISSED_SEAL_HOLD(execDate=${p.missedTargetExecDate}, count=${p.missedSealCount})가 SETTLEMENT_SEALED 없이 남아 있습니다.`;
+    }
+    if (rec.recordType === 'CORP_ACTION_APPLIED') {
+      const p = rec.payload as ForwardChainPayloadByType['CORP_ACTION_APPLIED'];
+      return `seq=${rec.seq} 미완결 CORP_ACTION_APPLIED(execDate=${p.execDate}, eventId=${p.eventId})가 SETTLEMENT_SEALED 없이 남아 있습니다.`;
+    }
+    if (rec.recordType === 'DIVIDEND_ACCRUED') {
+      const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_ACCRUED'];
+      return `seq=${rec.seq} 미완결 DIVIDEND_ACCRUED(exDate=${p.exDate}, eventId=${p.eventId})가 SETTLEMENT_SEALED 없이 남아 있습니다.`;
+    }
+    const p = rec.payload as ForwardChainPayloadByType['DIVIDEND_PAID'];
+    return `seq=${rec.seq} 미완결 DIVIDEND_PAID(payExecDate=${p.payExecDate}, eventId=${p.eventId})가 SETTLEMENT_SEALED 없이 남아 있습니다.`;
+  });
+
   const head = records[records.length - 1]!;
   return {
     runId,
@@ -481,14 +636,21 @@ export function reconstructForwardChainState(
     portfolios10bp,
     latestUnsettledIntent,
     settledExecDates,
+    lastSettledExecDate,
     sealedSignalDates,
+    pendingCorporateActionHolds,
+    appliedCorporateActionEventIds: committedAppliedEventIds,
+    uncommittedPreSettlementRecords: Object.freeze([...trailingPreSettlementRecords]),
+    orphanPreSettlementWarnings: Object.freeze(orphanPreSettlementWarnings),
     latestGateSummary: syncedGateSummary,
     witnessByIntentSeq,
   };
 }
 
 /**
- * 정본 JSONL 체인을 읽고 절단 꼬리 복구(`m3`), `configFreezeSha256` 대조, `prevRecordSha256 -> recordSha256` 해시 체인 검증을 수행한다.
+ * 정본 JSONL 체인을 읽고 `configFreezeSha256` 대조 및 `prevRecordSha256 -> recordSha256` 해시 체인 검증을 수행한다.
+ * - `m5`: 기본값(`quarantineTruncatedTail: false`)은 정본 JSONL 파일을 단 1바이트도 수정하지 않는 완전 읽기 전용이며,
+ *   미완결 절단 꼬리 발견 시 조용히 무시하지 않고 `TRUNCATED_TAIL_DETECTED`를 반환한다(명시적 `quarantineTruncatedTail: true` 또는 `recoverForwardPaperTruncatedTails`에서만 검역 복구).
  */
 export function verifyForwardPaperChain(
   ledgerDir: string,
@@ -498,7 +660,7 @@ export function verifyForwardPaperChain(
   },
 ): ForwardChainVerificationReport {
   const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
-  const quarantine = options?.quarantineTruncatedTail ?? true;
+  const quarantine = options?.quarantineTruncatedTail ?? false;
 
   const chainTailRecovery = recoverTruncatedJsonlTail(paths.chainPath, {
     dryRunReadOnly: !quarantine,
@@ -506,6 +668,24 @@ export function verifyForwardPaperChain(
   const snapshotTailRecovery = recoverTruncatedJsonlTail(paths.barSnapshotsPath, {
     dryRunReadOnly: !quarantine,
   });
+  const corruptTailFiles = listCorruptTailFiles(paths.ledgerDir);
+
+  if (!quarantine && (chainTailRecovery.recovered || snapshotTailRecovery.recovered)) {
+    return {
+      valid: false,
+      errorCode: 'TRUNCATED_TAIL_DETECTED',
+      tamperedSeq: null,
+      detail: `정본 JSONL 말단에 개행(\\n) 이전 절단된 미완결 바이트(chain=${chainTailRecovery.quarantinedBytes}B, snapshots=${snapshotTailRecovery.quarantinedBytes}B)가 존재합니다. 읽기 전용 검증에서는 정본을 수정하지 않으므로 명시적 복구(recover-tail) 후 재검증하세요.`,
+      recordCount: 0,
+      headSha256: null,
+      configFreezeSha256: null,
+      chainTailRecovery,
+      snapshotTailRecovery,
+      corruptTailFiles,
+      state: null,
+      records: [],
+    };
+  }
 
   if (!existsSync(paths.chainPath)) {
     return {
@@ -518,16 +698,13 @@ export function verifyForwardPaperChain(
       configFreezeSha256: null,
       chainTailRecovery,
       snapshotTailRecovery,
+      corruptTailFiles,
       state: null,
       records: [],
     };
   }
 
-  let rawContent = readFileSync(paths.chainPath, 'utf8');
-  if (chainTailRecovery.recovered && !quarantine) {
-    const lastNl = rawContent.lastIndexOf('\n');
-    rawContent = lastNl >= 0 ? rawContent.slice(0, lastNl + 1) : '';
-  }
+  const rawContent = readFileSync(paths.chainPath, 'utf8');
 
   if (rawContent.length === 0) {
     return {
@@ -540,6 +717,7 @@ export function verifyForwardPaperChain(
       configFreezeSha256: null,
       chainTailRecovery,
       snapshotTailRecovery,
+      corruptTailFiles,
       state: null,
       records: [],
     };
@@ -565,6 +743,7 @@ export function verifyForwardPaperChain(
         configFreezeSha256: chainConfigSha,
         chainTailRecovery,
         snapshotTailRecovery,
+        corruptTailFiles,
         state: null,
         records: parsedRecords,
       };
@@ -584,6 +763,7 @@ export function verifyForwardPaperChain(
         configFreezeSha256: chainConfigSha,
         chainTailRecovery,
         snapshotTailRecovery,
+        corruptTailFiles,
         state: null,
         records: parsedRecords,
       };
@@ -600,6 +780,7 @@ export function verifyForwardPaperChain(
         configFreezeSha256: chainConfigSha,
         chainTailRecovery,
         snapshotTailRecovery,
+        corruptTailFiles,
         state: null,
         records: parsedRecords,
       };
@@ -629,6 +810,7 @@ export function verifyForwardPaperChain(
         configFreezeSha256: chainConfigSha,
         chainTailRecovery,
         snapshotTailRecovery,
+        corruptTailFiles,
         state: null,
         records: parsedRecords,
       };
@@ -646,6 +828,7 @@ export function verifyForwardPaperChain(
           configFreezeSha256: null,
           chainTailRecovery,
           snapshotTailRecovery,
+          corruptTailFiles,
           state: null,
           records: [],
         };
@@ -666,6 +849,7 @@ export function verifyForwardPaperChain(
           configFreezeSha256: chainConfigSha,
           chainTailRecovery,
           snapshotTailRecovery,
+          corruptTailFiles,
           state: null,
           records: [],
         };
@@ -682,6 +866,7 @@ export function verifyForwardPaperChain(
           configFreezeSha256: chainConfigSha,
           chainTailRecovery,
           snapshotTailRecovery,
+          corruptTailFiles,
           state: null,
           records: parsedRecords,
         };
@@ -697,6 +882,7 @@ export function verifyForwardPaperChain(
           configFreezeSha256: chainConfigSha,
           chainTailRecovery,
           snapshotTailRecovery,
+          corruptTailFiles,
           state: null,
           records: parsedRecords,
         };
@@ -714,6 +900,7 @@ export function verifyForwardPaperChain(
         configFreezeSha256: chainConfigSha,
         chainTailRecovery,
         snapshotTailRecovery,
+        corruptTailFiles,
         state: null,
         records: parsedRecords,
       };
@@ -741,6 +928,7 @@ export function verifyForwardPaperChain(
         configFreezeSha256: chainConfigSha,
         chainTailRecovery,
         snapshotTailRecovery,
+        corruptTailFiles,
         state: null,
         records: parsedRecords,
       };
@@ -765,6 +953,7 @@ export function verifyForwardPaperChain(
           configFreezeSha256: chainConfigSha,
           chainTailRecovery,
           snapshotTailRecovery,
+          corruptTailFiles,
           state: null,
           records: parsedRecords,
         };
@@ -784,6 +973,7 @@ export function verifyForwardPaperChain(
     configFreezeSha256: state.configFreezeSha256,
     chainTailRecovery,
     snapshotTailRecovery,
+    corruptTailFiles,
     state,
     records: parsedRecords,
   };
@@ -834,7 +1024,7 @@ export function rebuildForwardPaperSqliteView(
   const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: true });
   const verified = loadVerifiedForwardChainOrThrow(ledgerDir, {
     expectedConfigFreezeSha256: options?.expectedConfigFreezeSha256,
-    quarantineTruncatedTail: true,
+    quarantineTruncatedTail: false,
   });
 
   const tmpPath = join(dirname(paths.sqlitePath), `${FORWARD_SQLITE_FILENAME}.tmp`);

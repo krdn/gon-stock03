@@ -251,6 +251,8 @@ export const FROZEN_FULL_1X_110_ETF_CODES: readonly string[] = Object.freeze(
 export type ForwardPaperErrorCode =
   | 'CONFIG_FREEZE_MISMATCH'
   | 'HASH_TAMPER_DETECTED'
+  | 'TRUNCATED_TAIL_DETECTED'
+  | 'OUT_OF_ORDER_EVAL_DATE'
   | 'CORP_ACTION_PENDING'
   | 'ENGINE_INVARIANT_BUG_OR_TAMPER'
   | 'UNSAFE_LEDGER_PATH'
@@ -495,6 +497,15 @@ export interface UnverifiedCorporateActionSuspect {
   readonly prevAdjOverRaw: number | null;
   readonly currAdjOverRaw: number | null;
   readonly detail: string;
+}
+
+/** B-2: 마감 초과 후 사후 verified 기업행위 큐레이션 완료 전까지 원장에 영속 봉인되는 종목별 매매 차단·종가 동결 상태. */
+export interface PendingCorporateActionHold {
+  readonly code: string;
+  readonly detectedDate: string; // 'YYYY-MM-DD'
+  readonly frozenRawClose: number;
+  readonly trigger: UnverifiedCorporateActionSuspect['trigger'];
+  readonly reason: string;
 }
 
 // ============================================================================
@@ -780,6 +791,8 @@ export interface IntentSealedPayload {
   readonly targets: IntentPortfolioTargets;
   readonly pendingExits5bp: Readonly<Record<ForwardActualPortfolioId, readonly string[]>>;
   readonly pendingExits10bp: Readonly<Record<ForwardActualPortfolioId, readonly string[]>>;
+  /** m8: 당일 비보유·비매수 후보 중 미검증 이상치로 익일 매수 후보에서 자동 격리 제외된 종목 목록. */
+  readonly quarantinedUniverseCodes?: readonly string[];
 }
 
 export interface SettlementSealedPayload {
@@ -795,6 +808,12 @@ export interface SettlementSealedPayload {
   readonly summaries10bp: readonly ForwardPortfolioSettlementSummary[];
   readonly trades: readonly ForwardTradeRecord[];
   readonly gateSummary: ForwardGateEvaluationSummary;
+  /** B-2: 마감 초과 강제 보류로 원장에 영속 봉인된 미검증 기업행위 동결 종목 목록. */
+  readonly pendingCorporateActionHolds: readonly PendingCorporateActionHold[];
+  /** B-1: 누락 구간 및 사후 큐레이션 대조용 누적 적용 완료 기업행위/배당 eventId 정렬 목록. */
+  readonly appliedCorporateActionEventIds: readonly string[];
+  /** m8: 비보유·비매수 후보 유니버스에서 당일 격리된 미검증 시세 이상치 감사 경고 목록. */
+  readonly quarantinedUniverseSuspects: readonly UnverifiedCorporateActionSuspect[];
 }
 
 export interface MissedSealHoldPayload {
@@ -829,6 +848,15 @@ export interface PausedOpsInspectionPayload {
   readonly missedSealCount: number;
   readonly consecutiveWitnessMissing: number;
   readonly detail: string;
+}
+
+/** B-2: 마감 초과 후 사후 verified 기업행위 큐레이션 완료 전까지 원장에 영속 봉인되는 종목별 매매 차단·종가 동결 상태. */
+export interface PendingCorporateActionHold {
+  readonly code: string;
+  readonly detectedDate: string; // 'YYYY-MM-DD'
+  readonly frozenRawClose: number;
+  readonly trigger: UnverifiedCorporateActionSuspect['trigger'];
+  readonly reason: string;
 }
 
 export interface HaltedKillSwitchPayload {
@@ -980,6 +1008,27 @@ export function freezeAlphaForwardPaperConfig(
     ),
   });
 
+  const rawTiers = input.slippageTiersBps ?? FORWARD_SLIPPAGE_TIERS;
+  if (!Array.isArray(rawTiers) || rawTiers.length === 0) {
+    throw new ForwardPaperError(
+      'ENGINE_INVARIANT_BUG_OR_TAMPER',
+      'slippageTiersBps는 최소 1개 이상의 유효 슬리피지 티어(5 또는 10)를 포함해야 합니다.',
+    );
+  }
+  const normalizedTiers: ForwardSlippageBps[] = [];
+  for (const tier of rawTiers) {
+    if (tier !== 5 && tier !== 10) {
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        `지원되지 않는 슬리피지 티어(${String(tier)})입니다(5 또는 10만 허용).`,
+      );
+    }
+    if (!normalizedTiers.includes(tier)) {
+      normalizedTiers.push(tier);
+    }
+  }
+  normalizedTiers.sort((a, b) => a - b);
+
   const config: FrozenAlphaForwardPaperConfig = Object.freeze({
     versionId: (input.versionId ?? ALPHA_FORWARD_PAPER_VERSION_ID).trim(),
     rebalanceEveryTradingDays: rebDays,
@@ -995,7 +1044,7 @@ export function freezeAlphaForwardPaperConfig(
     feeBps: input.feeBps ?? 2,
     stockSellTransactionTaxBps: input.stockSellTransactionTaxBps ?? 20,
     etfSellTransactionTaxBps: input.etfSellTransactionTaxBps ?? 0,
-    slippageTiersBps: Object.freeze([...(input.slippageTiersBps ?? FORWARD_SLIPPAGE_TIERS)]),
+    slippageTiersBps: Object.freeze(normalizedTiers),
     minEntry60dMedianAdvWon: Math.round(input.minEntry60dMedianAdvWon ?? 2_000_000_000),
     maxDailyOrderPctOf20dMedianAdv: input.maxDailyOrderPctOf20dMedianAdv ?? 1.0,
     generalDividendWithholdingRate: input.generalDividendWithholdingRate ?? 0.154,

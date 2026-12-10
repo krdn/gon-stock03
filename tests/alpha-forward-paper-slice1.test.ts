@@ -32,7 +32,9 @@ import {
   type CorporateActionEventRecord,
 } from '../shared/quant/corporate-actions.ts';
 import {
+  UNCONFIRMED_SHARE_LISTING_SENTINEL_DATE,
   bootstrapForwardPaperRun,
+  catchUpForwardPaperThroughDate,
   computeForwardKrxStepClock,
   computeKrxPriceLimits,
   recordForwardWitnessResult,
@@ -41,15 +43,21 @@ import {
 } from '../shared/research/alpha-forward-paper-engine.ts';
 import {
   FORWARD_CHAIN_FILENAME,
+  appendForwardChainRecord,
+  buildSignedChainRecord,
   rebuildForwardPaperSqliteView,
+  recoverForwardPaperTruncatedTails,
   resolveSafeForwardLedgerPaths,
   verifyForwardPaperChain,
+  verifyWitnessReceiptsAgainstChain,
 } from '../shared/research/alpha-forward-paper-ledger.ts';
 import {
   FORWARD_PREDICTION_BAND_CAVEAT_NOTE,
   ForwardPaperError,
   freezeAlphaForwardPaperConfig,
   type AlphaForwardPaperConfigInput,
+  type CorpActionAppliedPayload,
+  type ForwardChainRecord,
   type ForwardCorporateActionBundle,
   type ForwardPaperAuxEvent,
   type ForwardSymbolBarBundle,
@@ -315,48 +323,125 @@ function resolveNextAfterWindow(lastYmd: string, allDatesYmd: readonly string[])
 }
 
 // ============================================================================
-// 픽스처 ② (B2 & m3): MISSED_SEAL_HOLD 무거래 복구 vs HASH_TAMPER_DETECTED 영구 중단 + 절단 꼬리 검역
+// 픽스처 ② (B2 · B-1 · m4 · m5): 단조 연속성·순차 Catch-Up(누락일 기업행위 보존) · 크래시 멱등성 · 읽기전용/꼬리복구 분리 · HASH_TAMPER_DETECTED
 // ============================================================================
 
-test('픽스처 ② [B2·m3]: 배치 누락 마감 초과 시 MISSED_SEAL_HOLD로 무거래 이월(>5회 점검 전환)하고, 절단 꼬리는 검역 복구하되 완결 줄 1바이트 변조는 HASH_TAMPER_DETECTED로 영구 차단한다', () => {
-  // 2-1) MISSED_SEAL_HOLD 무거래 보유 유지 및 >5회 누적 시 PAUSED_OPS_INSPECTION 전환 검증
+test('픽스처 ② [B2·B-1·m4·m5]: 건너뛰기·역순 호출은 OUT_OF_ORDER_EVAL_DATE로 차단하고, 순차 catch-up 시 누락일 1:50 분할이 정상 반영되며, 크래시 재실행 멱등성·읽기 전용 검증·1바이트 변조 차단을 모두 만족한다', () => {
+  // 2-1) B-1 & B2: 005930 실제 보유 중 d2(verified 1:50 분할일) 배치 누락 후 d3 순차 catch-up 시 분할 정상 적용(허위 MDD 0건) 및 건너뛰기/역순 거부 검증
   withTempLedgerDir((ledgerDir) => {
-    const { allDatesYmd, evalStartIdx, symbols } = createStandard2026FixtureUniverse();
+    const allDatesYmd = krxTradingDates('2026-01-02', '2026-10-30');
+    const evalStartIdx = 135;
+    const splitIdx = evalStartIdx + 2;
     const d0 = allDatesYmd[evalStartIdx]!;
     const d1 = allDatesYmd[evalStartIdx + 1]!;
-    const d2 = allDatesYmd[evalStartIdx + 2]!;
+    const d2 = allDatesYmd[evalStartIdx + 2]!; // verified 1:50 액면분할일 (이날 장후 배치가 정전으로 누락!)
     const d3 = allDatesYmd[evalStartIdx + 3]!;
+    const d5 = allDatesYmd[evalStartIdx + 5]!;
+
+    const { symbols } = createStandard2026FixtureUniverse({
+      overrideSymbol: (code, dates) => {
+        if (code === '005930') {
+          const rawBars = buildSyntheticBars(dates, (idx) => {
+            const pre = makeBullTrendPrice(2_000_000, idx, 0.0034);
+            const p = idx < splitIdx ? pre : Math.round(pre / 50 / 100) * 100;
+            return { open: p, close: p, tradingValue: 500_000_000_000 };
+          });
+          return {
+            code,
+            name: '삼성전자',
+            instrumentKind: 'stock',
+            rawBars,
+            adjustedBars: rawBars,
+          };
+        }
+        return null;
+      },
+    });
+
+    const getPitSymbols = (curYmd: string): Map<string, ForwardSymbolBarBundle> => {
+      const base = sliceBundlesAtYmd(symbols, curYmd);
+      if (curYmd >= d2) {
+        const s = base.get('005930')!;
+        base.set('005930', {
+          ...s,
+          adjustedBars: s.rawBars.map((b) =>
+            b.date < d2
+              ? { ...b, open: b.open / 50, high: b.high / 50, low: b.low / 50, close: b.close / 50 }
+              : b,
+          ),
+        });
+      }
+      return base;
+    };
+
+    const splitEventD2: CorporateActionEventRecord = {
+      eventId: 'ca-f2-005930-split-1to50',
+      code: '005930',
+      eventType: 'split',
+      announceDate: toIsoCalendarDate(d0),
+      exDate: toIsoCalendarDate(d2),
+      ratioNum: 1,
+      ratioDen: 50,
+      sourceKind: 'dart',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
 
     bootstrapForwardPaperRun({
       ledgerDir,
-      runId: 'fixture2-missed-seal',
+      runId: 'fixture2-b1-missed-catchup',
       startedDate: toIsoCalendarDate(d0),
       recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
       configInput: {
         killSwitchThresholds: { maxMissedSealCount: 1 }, // > 1회(즉 2회째) 누락 시 운영 점검 전환 테스트
       },
-      initialSymbolsByCode: sliceBundlesAtYmd(symbols, d0),
+      initialSymbolsByCode: getPitSymbols(d0),
+      corporateActions: { verifiedEvents: [splitEventD2] },
     });
 
-    // d1 정상 정산(초기 포지션 매수 체결) 및 d2 주문서 봉인
+    // d1 정상 정산(005930 포함 초기 포지션 매수 체결) 및 d2 주문서 봉인
     const r1 = stepForwardPaperDay({
       ledgerDir,
       evalDate: toIsoCalendarDate(d1),
       recordedAtIso: `${toIsoCalendarDate(d1)}T18:15:00+09:00`,
-      symbolsByCode: sliceBundlesAtYmd(symbols, d1),
+      symbolsByCode: getPitSymbols(d1),
+      corporateActions: { verifiedEvents: [splitEventD2] },
     });
     assert.equal(r1.settlementMode, 'normal');
     const heldAfterD1 = r1.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions;
-    assert.ok(Object.keys(heldAfterD1).length > 0, 'd1 시가에 슬리브 A 매수가 체결되어야 합니다.');
+    assert.ok(
+      heldAfterD1['005930'] && heldAfterD1['005930'].qty > 0,
+      'd1 시가에 005930이 실제로 매수·보유되어야 합니다.',
+    );
+    const qty005930D1 = heldAfterD1['005930']!.qty;
+    const cost005930D1 = heldAfterD1['005930']!.totalCostBasisWon;
 
-    // d2 장후 배치가 정전으로 미실행되어 d2 정산/d3 봉인을 건너뛰고 d3 장후에 도달한 상황 시뮬레이션!
-    // (d2에 봉인된 targetExecDate===d3 주문서가 없으므로 d3는 MISSED_SEAL_HOLD로 복구되어야 함)
-    const r3 = stepForwardPaperDay({
+    // [B-1 가드 1] d2를 건너뛰고 stepForwardPaperDay(d3)를 직접 호출하면 OUT_OF_ORDER_EVAL_DATE로 즉시 거부!
+    assert.throws(
+      () =>
+        stepForwardPaperDay({
+          ledgerDir,
+          evalDate: toIsoCalendarDate(d3),
+          recordedAtIso: `${toIsoCalendarDate(d3)}T18:15:00+09:00`,
+          symbolsByCode: getPitSymbols(d3),
+          corporateActions: { verifiedEvents: [splitEventD2] },
+        }),
+      (err: unknown) =>
+        err instanceof ForwardPaperError && err.code === 'OUT_OF_ORDER_EVAL_DATE',
+    );
+
+    // [B-1 순차 Catch-Up] d2 장후 배치 미실행 후 d3 장후에 catchUpForwardPaperThroughDate로 복구 실행:
+    // -> d2(skipIntentSeal:true)에서 verified 1:50 분할이 정확히 적용되고, d3는 d2 봉인 부재로 MISSED_SEAL_HOLD 처리!
+    const catchUpD3 = catchUpForwardPaperThroughDate({
       ledgerDir,
-      evalDate: toIsoCalendarDate(d3),
+      targetEvalDate: toIsoCalendarDate(d3),
       recordedAtIso: `${toIsoCalendarDate(d3)}T18:15:00+09:00`,
-      symbolsByCode: sliceBundlesAtYmd(symbols, d3),
+      symbolsByCode: getPitSymbols(d3),
+      corporateActions: { verifiedEvents: [splitEventD2] },
     });
+    assert.deepEqual(catchUpD3.caughtUpIntermediateDates, [toIsoCalendarDate(d2)]);
+    const r3 = catchUpD3.finalStep;
     assert.equal(r3.status, 'SETTLED_AND_SEALED');
     assert.equal(r3.settlementMode, 'missed_seal_hold');
     assert.equal(r3.settlementRecord!.payload.missedSealCount, 1);
@@ -366,34 +451,53 @@ test('픽스처 ② [B2·m3]: 배치 누락 마감 초과 시 MISSED_SEAL_HOLD�
       'MISSED_SEAL_HOLD 당일에는 자발적 매수·매도가 0건이어야 합니다.',
     );
 
-    // 보유 좌수와 취득원가가 d1 상태 그대로 100% 보존되었는지 확인
     const heldAfterD3 = r3.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions;
-    for (const [code, pos1] of Object.entries(heldAfterD1)) {
-      assert.equal(heldAfterD3[code]?.qty, pos1.qty);
-      assert.equal(heldAfterD3[code]?.totalCostBasisWon, pos1.totalCostBasisWon);
-    }
+    assert.equal(
+      heldAfterD3['005930']?.qty,
+      qty005930D1 * 50,
+      '누락일(d2)에 걸린 1:50 액면분할이 순차 catch-up에서 유실 없이 정확히 좌수×50으로 반영되어야 합니다.',
+    );
+    assert.equal(heldAfterD3['005930']?.totalCostBasisWon, cost005930D1);
+    assert.ok(
+      (r3.gateSummary?.mdd10bpByPortfolioPct.sleeveA ?? 100) < 5.0,
+      '누락일 액면분할 유실로 인한 허위 MDD 폭락(18%+)이 절대 발생해서는 안 됩니다.',
+    );
 
-    // 다시 d4를 건너뛰고 d5에 도달해 누적 missedSealCount === 2 (> maxMissedSealCount 1) 초과 유발 -> PAUSED_OPS_INSPECTION
-    const d5 = allDatesYmd[evalStartIdx + 5]!;
-    const r5 = stepForwardPaperDay({
+    // [B-1 가드 2] d3 정산 완료 후 과거 날짜(d2)를 역순 호출하면 OUT_OF_ORDER_EVAL_DATE로 즉시 거부!
+    assert.throws(
+      () =>
+        stepForwardPaperDay({
+          ledgerDir,
+          evalDate: toIsoCalendarDate(d2),
+          recordedAtIso: `${toIsoCalendarDate(d3)}T19:00:00+09:00`,
+          symbolsByCode: getPitSymbols(d2),
+          corporateActions: { verifiedEvents: [splitEventD2] },
+        }),
+      (err: unknown) =>
+        err instanceof ForwardPaperError && err.code === 'OUT_OF_ORDER_EVAL_DATE',
+    );
+
+    // 다시 d4 배치를 건너뛰고 d5에 catch-up 실행 -> 누적 missedSealCount === 2 (> maxMissedSealCount 1) 초과 -> PAUSED_OPS_INSPECTION
+    const catchUpD5 = catchUpForwardPaperThroughDate({
       ledgerDir,
-      evalDate: toIsoCalendarDate(d5),
+      targetEvalDate: toIsoCalendarDate(d5),
       recordedAtIso: `${toIsoCalendarDate(d5)}T18:15:00+09:00`,
-      symbolsByCode: sliceBundlesAtYmd(symbols, d5),
+      symbolsByCode: getPitSymbols(d5),
+      corporateActions: { verifiedEvents: [splitEventD2] },
     });
-    assert.equal(r5.status, 'SETTLED_AND_PAUSED');
+    assert.equal(catchUpD5.finalStep.status, 'SETTLED_AND_PAUSED');
     const verifiedPaused = verifyForwardPaperChain(ledgerDir);
     assert.equal(verifiedPaused.valid, true);
     assert.equal(verifiedPaused.state?.status, 'paused_ops_inspection');
   });
 
-  // 2-2) m3 개행 전 절단 꼬리(.corrupt-tail) 자동 검역 복구 vs 완결 줄 1바이트 변조 시 HASH_TAMPER_DETECTED 영구 중단
+  // 2-2) m5 읽기 전용 verify-chain/rebuild-sqlite 분리 + 명시적 recover-tail + 증인 영수증 꼬리삭제 감사 + 완결 줄 1바이트 변조 차단
   withTempLedgerDir((ledgerDir) => {
     const { allDatesYmd, evalStartIdx, symbols } = createStandard2026FixtureUniverse();
     const d0 = allDatesYmd[evalStartIdx]!;
     const d1 = allDatesYmd[evalStartIdx + 1]!;
 
-    bootstrapForwardPaperRun({
+    const boot = bootstrapForwardPaperRun({
       ledgerDir,
       runId: 'fixture2-tamper-vs-tail',
       startedDate: toIsoCalendarDate(d0),
@@ -403,17 +507,70 @@ test('픽스처 ② [B2·m3]: 배치 누락 마감 초과 시 MISSED_SEAL_HOLD�
 
     const chainPath = join(ledgerDir, FORWARD_CHAIN_FILENAME);
 
-    // (a) 프로세스 강제 종료로 개행(\n) 없이 반쯤 쓰인 절단 꼬리 바이트 주입 -> 검역 파일 분리 후 정상 복구
+    // (a) 개행(\n) 없이 반쯤 쓰인 절단 꼬리 바이트 주입
     appendFileSync(chainPath, '{"seq":3,"runId":"fixture2-tamper-vs-tail","truncated":', 'utf8');
-    const recoveredReport = verifyForwardPaperChain(ledgerDir, { quarantineTruncatedTail: true });
-    assert.equal(recoveredReport.valid, true);
-    assert.equal(recoveredReport.chainTailRecovery.recovered, true);
-    assert.ok(recoveredReport.chainTailRecovery.quarantinedBytes > 10);
+    const rawWithTruncatedTail = readFileSync(chainPath, 'utf8');
+
+    // m5: 기본 verifyForwardPaperChain 및 rebuildForwardPaperSqliteView는 정본 JSONL을 절대 수정·절단하지 않고 TRUNCATED_TAIL_DETECTED를 보고해야 함!
+    const roReport = verifyForwardPaperChain(ledgerDir);
+    assert.equal(roReport.valid, false);
+    assert.equal(roReport.errorCode, 'TRUNCATED_TAIL_DETECTED');
+    assert.equal(
+      readFileSync(chainPath, 'utf8'),
+      rawWithTruncatedTail,
+      '기본 verifyForwardPaperChain은 읽기 전용이어야 하며 정본 JSONL을 1바이트도 수정하면 안 됩니다.',
+    );
+    assert.throws(
+      () => rebuildForwardPaperSqliteView(ledgerDir),
+      (err: unknown) =>
+        err instanceof ForwardPaperError && err.code === 'TRUNCATED_TAIL_DETECTED',
+    );
+    assert.equal(
+      readFileSync(chainPath, 'utf8'),
+      rawWithTruncatedTail,
+      'rebuildForwardPaperSqliteView 역시 정본 JSONL을 절단 복구해서는 안 됩니다.',
+    );
+
+    // 명시적 recoverForwardPaperTruncatedTails(또는 CLI recover-tail) 실행 시에만 .corrupt-tail.* 검역 분리 복구 수행
+    const explicitRec = recoverForwardPaperTruncatedTails(ledgerDir);
+    assert.equal(explicitRec.chainTailRecovery.recovered, true);
+    assert.ok(explicitRec.chainTailRecovery.quarantinedBytes > 10);
+    assert.equal(explicitRec.corruptTailFiles.length, 1);
     assert.ok(
-      recoveredReport.chainTailRecovery.quarantinePath &&
-        existsSync(recoveredReport.chainTailRecovery.quarantinePath),
+      explicitRec.chainTailRecovery.quarantinePath &&
+        existsSync(explicitRec.chainTailRecovery.quarantinePath),
       '.corrupt-tail 검역 파일이 디스크에 보존되어야 합니다.',
     );
+
+    const afterRecoverReport = verifyForwardPaperChain(ledgerDir);
+    assert.equal(afterRecoverReport.valid, true);
+    assert.equal(afterRecoverReport.corruptTailFiles.length, 1);
+
+    // m5 감사 헬퍼: .corrupt-tail 파일이 존재하거나 외부 증인 영수증의 intentSealSha256이 체인에서 삭제된 경우 즉시 검출
+    const auditWithCorruptTail = verifyWitnessReceiptsAgainstChain({
+      records: afterRecoverReport.records,
+      externalReceipts: [
+        {
+          witnessReceiptId: 'gh-witness-1',
+          intentSealSha256: boot.initialIntentRecord!.recordSha256,
+        },
+      ],
+      corruptTailFiles: afterRecoverReport.corruptTailFiles,
+    });
+    assert.equal(auditWithCorruptTail.valid, false);
+
+    const auditDeletedIntent = verifyWitnessReceiptsAgainstChain({
+      records: afterRecoverReport.records,
+      externalReceipts: [
+        {
+          witnessReceiptId: 'gh-witness-deleted-tail',
+          intentSealSha256: 'f'.repeat(64),
+        },
+      ],
+      corruptTailFiles: [],
+    });
+    assert.equal(auditDeletedIntent.valid, false);
+    assert.equal(auditDeletedIntent.missingFromChainReceipts.length, 1);
 
     // 복구 직후 d1 정상 정산·봉인이 문제없이 이어짐
     const r1 = stepForwardPaperDay({
@@ -424,10 +581,10 @@ test('픽스처 ② [B2·m3]: 배치 누락 마감 초과 시 MISSED_SEAL_HOLD�
     });
     assert.equal(r1.status, 'SETTLED_AND_SEALED');
 
-    // (b) 완결된 JSONL 레코드 1바이트 변조(runId 문자 1개 수정) -> HASH_TAMPER_DETECTED 영구 중단!
+    // (b) 완결된 JSONL 레코드 1바이트 변조 -> HASH_TAMPER_DETECTED 영구 중단!
     const lines = readFileSync(chainPath, 'utf8').split('\n');
     const parsedLine2 = JSON.parse(lines[1]!) as Record<string, unknown>;
-    parsedLine2.recordedAtIso = '2026-07-99T99:99:99+09:00'; // 단 1필드 사후 변조
+    parsedLine2.recordedAtIso = '2026-07-99T99:99:99+09:00';
     lines[1] = JSON.stringify(parsedLine2);
     writeFileSync(chainPath, lines.join('\n'), 'utf8');
 
@@ -448,6 +605,64 @@ test('픽스처 ② [B2·m3]: 배치 누락 마감 초과 시 MISSED_SEAL_HOLD�
       (err: unknown) =>
         err instanceof ForwardPaperError && err.code === 'HASH_TAMPER_DETECTED',
     );
+  });
+
+  // 2-3) m4 크래시 멱등성: MISSED_SEAL_HOLD 기록 직후 SETTLEMENT_SEALED 이전 크래시 후 재실행 시 missedSealCount가 1->2로 이중 계상되지 않고 중복 레코드가 0건임 증명
+  withTempLedgerDir((ledgerDir) => {
+    const { allDatesYmd, evalStartIdx, symbols } = createStandard2026FixtureUniverse();
+    const d0 = allDatesYmd[evalStartIdx]!;
+    const d1 = allDatesYmd[evalStartIdx + 1]!;
+
+    // initialSymbolsByCode 없이 T_0 부트스트랩만 수행 -> T_1에 사전 봉인 INTENT가 없으므로 T_1은 MISSED_SEAL_HOLD 대상
+    const boot = bootstrapForwardPaperRun({
+      ledgerDir,
+      runId: 'fixture2-m4-crash-idempotency',
+      startedDate: toIsoCalendarDate(d0),
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+    });
+
+    // T_1 실행 도중 MISSED_SEAL_HOLD만 기록되고 SETTLEMENT_SEALED 기록 전에 프로세스가 죽은 크래시 상태 재현
+    const orphanMissedRec = buildSignedChainRecord({
+      seq: 2,
+      runId: boot.runId,
+      recordType: 'MISSED_SEAL_HOLD',
+      recordedAtIso: `${toIsoCalendarDate(d1)}T18:15:00+09:00`,
+      configFreezeSha256: boot.configFreezeSha256,
+      prevRecordSha256: boot.bootstrapRecord.recordSha256,
+      payload: {
+        stepIndex: 0,
+        missedTargetExecDate: toIsoCalendarDate(d1),
+        missedSealCount: 1,
+        reason: 'simulated crash right after MISSED_SEAL_HOLD before SETTLEMENT_SEALED',
+      },
+    });
+    appendForwardChainRecord(boot.paths, orphanMissedRec);
+
+    const beforeRetry = verifyForwardPaperChain(ledgerDir);
+    assert.equal(beforeRetry.valid, true);
+    assert.equal(
+      beforeRetry.state?.missedSealCount,
+      0,
+      'SETTLEMENT_SEALED 확정 전 고아 MISSED_SEAL_HOLD의 카운트를 선반영하면 안 됩니다.',
+    );
+    assert.equal(beforeRetry.state?.orphanPreSettlementWarnings.length, 1);
+
+    // 크래시 후 d1 재시도 슬롯 실행 -> missedSealCount는 정확히 1(2가 아님!), MISSED_SEAL_HOLD 중복 기록도 0건!
+    const retriedD1 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d1),
+      recordedAtIso: `${toIsoCalendarDate(d1)}T19:30:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d1),
+    });
+    assert.equal(retriedD1.status, 'SETTLED_AND_SEALED');
+    assert.equal(retriedD1.settlementRecord!.payload.missedSealCount, 1);
+
+    const afterRetry = verifyForwardPaperChain(ledgerDir);
+    assert.equal(afterRetry.valid, true);
+    assert.equal(afterRetry.state?.missedSealCount, 1);
+    assert.equal(afterRetry.state?.orphanPreSettlementWarnings.length, 0);
+    const missedRecs = afterRetry.records.filter((r) => r.recordType === 'MISSED_SEAL_HOLD');
+    assert.equal(missedRecs.length, 1, '재실행 시 중복 MISSED_SEAL_HOLD가 기록되면 안 됩니다.');
   });
 });
 
@@ -1274,26 +1489,29 @@ test('픽스처 ⑤ [ADV·세금·마찰]: 일간 <=1.0% 사전 20일 ADV 부분
 });
 
 // ============================================================================
-// 픽스처 ⑥ (C1 필수!): 미등록 1:50 액면분할 발생 시 CORP_ACTION_PENDING 즉시 보류 및 MDD 킬스위치 오발동 0건 증명
+// 픽스처 ⑥ (C1 · M-1 · B-2 필수!): 실제 보유 중 미등록 1:50 분할 CORP_ACTION_PENDING 보류, 다일 영속 종가 동결(pendingCorporateActionHolds) 및 뒤늦은 사후 큐레이션(qty×50) 증명
 // ============================================================================
 
-test('픽스처 ⑥ [C1 필수]: 미등록 1:50 액면분할(Open_raw -98% 급변 및 adj/raw 계수 변동, verified 이벤트 부재) 시 CORP_ACTION_PENDING으로 정산·봉인을 즉시 보류하고 MDD 킬스위치가 절대 오발동하지 않는다', () => {
-  withTempLedgerDir((ledgerDir) => {
-    const allDatesYmd = krxTradingDates('2026-01-02', '2026-10-30');
-    const evalStartIdx = 135;
-    const d0 = allDatesYmd[evalStartIdx]!;
-    const d1 = allDatesYmd[evalStartIdx + 1]!;
-    const d2 = allDatesYmd[evalStartIdx + 2]!; // 005930 1:50 액면분할일 (초기에는 verified 이벤트 미등록!)
-    const d3 = allDatesYmd[evalStartIdx + 3]!; // 000660 10% 주식배당(-9.1%라 ±30% 이내지만 adj/raw 계수가 20/22 변동, 미등록!)
-    const splitIdx = evalStartIdx + 2;
-    const stockDivIdx = evalStartIdx + 3;
+test('픽스처 ⑥ [C1·M-1·B-2 필수]: 실제 보유 중인 005930의 미등록 1:50 액면분할 시 CORP_ACTION_PENDING 보류하고, 마감 초과 강제 보류 시 다음 날(d3) 일반 실행에서도 동결·MDD(<5%)가 유지되며 d4 사후 큐레이션 시 qty×50·원가 보존·보류 해제가 완료된다', () => {
+  const allDatesYmd = krxTradingDates('2026-01-02', '2026-10-30');
+  const evalStartIdx = 135;
+  const d0 = allDatesYmd[evalStartIdx]!;
+  const d1 = allDatesYmd[evalStartIdx + 1]!;
+  const d2 = allDatesYmd[evalStartIdx + 2]!; // 005930 1:50 액면분할일 (초기에는 verified 이벤트 미등록!)
+  const d3 = allDatesYmd[evalStartIdx + 3]!; // 000660 10% 주식배당(-9.1%라 ±30% 이내지만 adj/raw 계수 변동)
+  const d4 = allDatesYmd[evalStartIdx + 4]!;
+  const splitIdx = evalStartIdx + 2;
+  const stockDivIdx = evalStartIdx + 3;
 
+  // 6-A) 당일 재시도 슬롯(19:30 KST) 큐레이션 재개 및 C1 조건 ②(000660 ±30% 이내 adj/raw 괴리) 실보유 검증
+  withTempLedgerDir((ledgerDir) => {
     const { symbols } = createStandard2026FixtureUniverse({
       overrideSymbol: (code, dates) => {
         if (code === '005930') {
+          // M-1 수리: Vol20 > 1% 및 상위 모멘텀을 갖도록 makeBullTrendPrice로 생성해 d1 실제 보유(qty > 0) 보장!
           const rawBars = buildSyntheticBars(dates, (idx) => {
-            const pre = 2_650_000;
-            const p = idx < splitIdx ? pre + idx * 1_000 : 53_000; // 1:50 액면분할 (-98% 원주가 단가 변경)
+            const pre = makeBullTrendPrice(2_000_000, idx, 0.0035);
+            const p = idx < splitIdx ? pre : Math.round(pre / 50 / 100) * 100;
             return { open: p, close: p, tradingValue: 500_000_000_000 };
           });
           return {
@@ -1306,8 +1524,8 @@ test('픽스처 ⑥ [C1 필수]: 미등록 1:50 액면분할(Open_raw -98% 급�
         }
         if (code === '000660') {
           const rawBars = buildSyntheticBars(dates, (idx) => {
-            const base = makeBullTrendPrice(140_000, Math.min(idx, stockDivIdx - 1), 0.0029);
-            const p = idx < stockDivIdx ? base : Math.round((base * 10) / 11 / 100) * 100; // -9.1% (가격제한폭 ±30% 내부!)
+            const base = makeBullTrendPrice(140_000, idx, 0.0032);
+            const p = idx < stockDivIdx ? base : Math.round((base * 10) / 11 / 100) * 100; // -9.1% (±30% 내부!)
             return { open: p, close: p, tradingValue: 300_000_000_000 };
           });
           return {
@@ -1357,19 +1575,26 @@ test('픽스처 ⑥ [C1 필수]: 미등록 1:50 액면분할(Open_raw -98% 급�
 
     bootstrapForwardPaperRun({
       ledgerDir,
-      runId: 'fixture6-c1-unverified-split-guard',
+      runId: 'fixture6a-c1-same-day-curation',
       startedDate: toIsoCalendarDate(d0),
       recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
       initialSymbolsByCode: getPointInTimeSymbols(d0),
     });
 
-    // d1: 초기 매수 체결 (005930 보유 진입)
-    stepForwardPaperDay({
+    // d1: 초기 매수 체결 및 005930 / 000660 실제 보유(qty > 0) 명시 어설션 (M-1 허수 어설션 원천 제거!)
+    const r1 = stepForwardPaperDay({
       ledgerDir,
       evalDate: toIsoCalendarDate(d1),
       recordedAtIso: `${toIsoCalendarDate(d1)}T18:15:00+09:00`,
       symbolsByCode: getPointInTimeSymbols(d1),
     });
+    const pos005930D1 =
+      r1.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['005930'];
+    const pos000660D1 =
+      r1.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['000660'];
+    assert.ok(pos005930D1 && pos005930D1.qty > 0, 'd1 정산 후 005930을 실제로 보유 중이어야 합니다.');
+    assert.ok(pos000660D1 && pos000660D1.qty > 0, 'd1 정산 후 000660을 실제로 보유 중이어야 합니다.');
+
     const beforePendingChain = verifyForwardPaperChain(ledgerDir);
     const seqBeforeD2 = beforePendingChain.recordCount;
 
@@ -1388,16 +1613,14 @@ test('픽스처 ⑥ [C1 필수]: 미등록 1:50 액면분할(Open_raw -98% 급�
       pendingRes.pendingCorporateActions.some(
         (s) => s.code === '005930' && s.trigger === 'OPEN_OUTSIDE_KRX_PRICE_LIMIT',
       ),
-      '005930의 Open_raw -98% 이탈이 C1 조건 ①에 의해 정확히 탐지되어야 합니다.',
     );
 
-    // 정본 체인에 단 1줄도 오염 기록되지 않았고, MDD 킬스위치 오발동이 0건임을 확인!
     const afterPendingChain = verifyForwardPaperChain(ledgerDir);
     assert.equal(afterPendingChain.recordCount, seqBeforeD2);
     assert.equal(afterPendingChain.state?.status, 'active');
     assert.equal(afterPendingChain.state?.latestGateSummary?.killSwitchTriggered, false);
 
-    // 2) 당일 19:30 KST 재시도 슬롯 전 운영자가 DART 공시 대조 후 verified 1:50 이벤트를 큐레이션하여 재실행 -> 정상 정산·봉인!
+    // 2) 당일 19:30 KST 큐레이션 후 재실행 -> 실제 보유 좌수 × 50, 원가 보존, affectedLedgers 비어 있지 않음, MDD < 5%!
     const curatedSplitEvent: CorporateActionEventRecord = {
       eventId: 'ca-005930-curated-split-1to50',
       code: '005930',
@@ -1419,13 +1642,21 @@ test('픽스처 ⑥ [C1 필수]: 미등록 1:50 액면분할(Open_raw -98% 급�
       corporateActions: { verifiedEvents: [curatedSplitEvent] },
     });
     assert.equal(resumedD2.status, 'SETTLED_AND_SEALED');
-    assert.equal(resumedD2.gateSummary?.killSwitchTriggered, false);
-    assert.ok(
-      (resumedD2.gateSummary?.mdd10bpByPortfolioPct.sleeveA ?? 100) < 5.0,
-      '1:50 분할 큐레이션 후 MDD는 정상(< 5%)이어야 하며 -98% 폭락이 절대 발생하면 안 됩니다.',
-    );
+    const pos005930D2 =
+      resumedD2.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['005930']!;
+    assert.equal(pos005930D2.qty, pos005930D1.qty * 50);
+    assert.equal(pos005930D2.totalCostBasisWon, pos005930D1.totalCostBasisWon);
+    assert.ok((resumedD2.gateSummary?.mdd10bpByPortfolioPct.sleeveA ?? 100) < 5.0);
 
-    // 3) d3: ±30% 가격제한폭 이내(-9.1%)이지만 adjusted/raw 계수가 변동한 미등록 10% 주식배당 -> C1 조건 ②가 CORP_ACTION_PENDING으로 차단!
+    const chainAfterD2 = verifyForwardPaperChain(ledgerDir);
+    const splitAppliedRec = chainAfterD2.records.find(
+      (r): r is ForwardChainRecord<'CORP_ACTION_APPLIED'> =>
+        r.recordType === 'CORP_ACTION_APPLIED' &&
+        (r.payload as CorpActionAppliedPayload).eventId === 'ca-005930-curated-split-1to50',
+    );
+    assert.ok(splitAppliedRec && splitAppliedRec.payload.affectedLedgers.length > 0);
+
+    // 3) d3: 실제 보유 중인 000660의 ±30% 이내(-9.1%) 미등록 10% 주식배당 -> C1 조건 ② 차단!
     const driftPendingD3 = stepForwardPaperDay({
       ledgerDir,
       evalDate: toIsoCalendarDate(d3),
@@ -1440,21 +1671,184 @@ test('픽스처 ⑥ [C1 필수]: 미등록 1:50 액면분할(Open_raw -98% 급�
           s.code === '000660' &&
           s.trigger === 'RAW_ADJ_FACTOR_DRIFT_WITHOUT_VERIFIED_EVENT',
       ),
-      '±30% 이내라도 adjusted/raw 계수 변동에 대응하는 verified 이벤트가 없으면 C1 조건 ②가 차단해야 합니다.',
     );
+  });
 
-    // 4) 마감(targetExecDate 08:00 KST) 초과 시 MISSED_SEAL_HOLD 안전 전환에서도 의심 종목은 직전 종가로 동결되어 허위 MDD 폭락이 0건임을 증명
-    const deadlineHoldD3 = stepForwardPaperDay({
+  // 6-B) B-2 핵심 실증: d2 미등록 1:50 분할 마감 초과 강제 보류 -> d3 일반 실행에서도 영속 동결 유지(MDD < 5% 불변) -> d4 뒤늦은 exDate=d2 큐레이션 시 qty×50 적용 및 보류 해제!
+  withTempLedgerDir((ledgerDir) => {
+    const { symbols } = createStandard2026FixtureUniverse({
+      overrideSymbol: (code, dates) => {
+        if (code === '005930') {
+          const rawBars = buildSyntheticBars(dates, (idx) => {
+            const pre = makeBullTrendPrice(2_000_000, idx, 0.0035);
+            const p = idx < splitIdx ? pre : Math.round(pre / 50 / 100) * 100;
+            return { open: p, close: p, tradingValue: 500_000_000_000 };
+          });
+          return {
+            code,
+            name: '삼성전자',
+            instrumentKind: 'stock',
+            rawBars,
+            adjustedBars: rawBars,
+          };
+        }
+        return null;
+      },
+    });
+
+    const getPit005930SplitOnly = (curYmd: string): Map<string, ForwardSymbolBarBundle> => {
+      const base = sliceBundlesAtYmd(symbols, curYmd);
+      if (curYmd >= d2) {
+        const s = base.get('005930')!;
+        base.set('005930', {
+          ...s,
+          adjustedBars: s.rawBars.map((b) =>
+            b.date < d2
+              ? { ...b, open: b.open / 50, high: b.high / 50, low: b.low / 50, close: b.close / 50 }
+              : b,
+          ),
+        });
+      }
+      return base;
+    };
+
+    bootstrapForwardPaperRun({
+      ledgerDir,
+      runId: 'fixture6b-b2-persistent-hold-and-delayed-curation',
+      startedDate: toIsoCalendarDate(d0),
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+      initialSymbolsByCode: getPit005930SplitOnly(d0),
+    });
+
+    const r1 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d1),
+      recordedAtIso: `${toIsoCalendarDate(d1)}T18:15:00+09:00`,
+      symbolsByCode: getPit005930SplitOnly(d1),
+    });
+    const posD1 =
+      r1.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['005930']!;
+    assert.ok(posD1 && posD1.qty > 0, '005930 실제 보유 확인');
+    const frozenCloseExpected = posD1.lastTradableRawClose;
+
+    // ① d2 1차 일반 실행: CORP_ACTION_PENDING
+    const d2Pending = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d2),
+      recordedAtIso: `${toIsoCalendarDate(d2)}T18:15:00+09:00`,
+      symbolsByCode: getPit005930SplitOnly(d2),
+    });
+    assert.equal(d2Pending.status, 'CORP_ACTION_PENDING');
+
+    // ② d2 마감 초과 강제 보류 전환 -> pendingCorporateActionHolds 영속 봉인
+    const d2ForcedHold = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d2),
+      recordedAtIso: `${toIsoCalendarDate(d3)}T08:01:00+09:00`,
+      symbolsByCode: getPit005930SplitOnly(d2),
+      forceMissedSealHoldOnPendingDeadlineExceeded: true,
+    });
+    assert.equal(d2ForcedHold.status, 'SETTLED_AND_SEALED');
+    assert.equal(d2ForcedHold.settlementMode, 'missed_seal_hold');
+    assert.equal(d2ForcedHold.settlementRecord!.payload.pendingCorporateActionHolds.length, 1);
+    assert.equal(d2ForcedHold.settlementRecord!.payload.pendingCorporateActionHolds[0]?.code, '005930');
+    assert.equal(
+      d2ForcedHold.settlementRecord!.payload.pendingCorporateActionHolds[0]?.frozenRawClose,
+      frozenCloseExpected,
+    );
+    const mddAfterD2 = d2ForcedHold.gateSummary!.mdd10bpByPortfolioPct.sleeveA;
+    assert.ok(mddAfterD2 < 5.0);
+
+    // ③ d3 일반 실행(force 플래그 없음, 아직 미큐레이션!): 동결이 절대 풀리지 않고 frozenRawClose 및 MDD < 5% 유지!
+    const d3NormalWhileHeld = stepForwardPaperDay({
       ledgerDir,
       evalDate: toIsoCalendarDate(d3),
       recordedAtIso: `${toIsoCalendarDate(d3)}T18:15:00+09:00`,
-      symbolsByCode: getPointInTimeSymbols(d3),
-      corporateActions: { verifiedEvents: [curatedSplitEvent] },
-      forceMissedSealHoldOnPendingDeadlineExceeded: true,
+      symbolsByCode: getPit005930SplitOnly(d3),
     });
-    assert.equal(deadlineHoldD3.status, 'SETTLED_AND_SEALED');
-    assert.equal(deadlineHoldD3.settlementMode, 'missed_seal_hold');
-    assert.equal(deadlineHoldD3.gateSummary?.killSwitchTriggered, false);
+    assert.equal(d3NormalWhileHeld.status, 'SETTLED_AND_SEALED');
+    assert.equal(
+      d3NormalWhileHeld.settlementRecord!.payload.pendingCorporateActionHolds.length,
+      1,
+      'd3 일반 배치가 돌아도 미큐레이션 상태에서는 pendingCorporateActionHolds 동결이 해제되면 안 됩니다.',
+    );
+    const posD3 =
+      d3NormalWhileHeld.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['005930']!;
+    assert.equal(posD3.qty, posD1.qty);
+    assert.equal(posD3.lastTradableRawClose, frozenCloseExpected);
+    assert.ok(
+      (d3NormalWhileHeld.gateSummary?.mdd10bpByPortfolioPct.sleeveA ?? 100) < 5.0,
+      'd3 일반 실행에서 분할 전 좌수×분할 후 가격으로 평가되어 허위 폭락(18%+ MDD)이 봉인되면 안 됩니다.',
+    );
+
+    // ④-a d4에 잘못된 비율(1:10)을 큐레이션하면 VERIFIED_EVENT_FACTOR_MISMATCH로 CORP_ACTION_PENDING 거부!
+    const wrongRatioEvent: CorporateActionEventRecord = {
+      eventId: 'ca-005930-wrong-1to10',
+      code: '005930',
+      eventType: 'split',
+      announceDate: toIsoCalendarDate(d0),
+      exDate: toIsoCalendarDate(d2),
+      ratioNum: 1,
+      ratioDen: 10,
+      sourceKind: 'dart',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+    const d4WrongCuration = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d4),
+      recordedAtIso: `${toIsoCalendarDate(d4)}T18:15:00+09:00`,
+      symbolsByCode: getPit005930SplitOnly(d4),
+      corporateActions: { verifiedEvents: [wrongRatioEvent] },
+    });
+    assert.equal(d4WrongCuration.status, 'CORP_ACTION_PENDING');
+
+    // ④-b d4에 정확한 exDate=d2 verified 1:50 분할 이벤트 큐레이션 후 실행 -> qty×50, 원가 보존, affectedLedgers>0, 보류 완전 해제!
+    const delayedSplitEvent: CorporateActionEventRecord = {
+      eventId: 'ca-005930-delayed-curated-1to50',
+      code: '005930',
+      eventType: 'split',
+      announceDate: toIsoCalendarDate(d0),
+      exDate: toIsoCalendarDate(d2),
+      ratioNum: 1,
+      ratioDen: 50,
+      sourceKind: 'dart',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+    const d4Resolved = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d4),
+      recordedAtIso: `${toIsoCalendarDate(d4)}T19:30:00+09:00`,
+      symbolsByCode: getPit005930SplitOnly(d4),
+      corporateActions: { verifiedEvents: [delayedSplitEvent] },
+    });
+    assert.equal(d4Resolved.status, 'SETTLED_AND_SEALED');
+    assert.equal(
+      d4Resolved.settlementRecord!.payload.pendingCorporateActionHolds.length,
+      0,
+      '정확한 verified 이벤트 큐레이션 적용 직후 pendingCorporateActionHolds가 해제되어야 합니다.',
+    );
+    const posD4 =
+      d4Resolved.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['005930']!;
+    assert.equal(posD4.qty, posD1.qty * 50);
+    assert.equal(posD4.totalCostBasisWon, posD1.totalCostBasisWon);
+    assert.ok((d4Resolved.gateSummary?.mdd10bpByPortfolioPct.sleeveA ?? 100) < 5.0);
+
+    const verifiedFinal = verifyForwardPaperChain(ledgerDir);
+    assert.equal(verifiedFinal.valid, true);
+    assert.equal(verifiedFinal.state?.pendingCorporateActionHolds.size, 0);
+    const appliedRecD4 = verifiedFinal.records.find(
+      (r): r is ForwardChainRecord<'CORP_ACTION_APPLIED'> =>
+        r.recordType === 'CORP_ACTION_APPLIED' &&
+        (r.payload as CorpActionAppliedPayload).eventId === 'ca-005930-delayed-curated-1to50',
+    );
+    assert.ok(
+      appliedRecD4 && appliedRecD4.payload.affectedLedgers.length > 0,
+      '사후 큐레이션 CORP_ACTION_APPLIED의 affectedLedgers가 실제로 채워져야 합니다.',
+    );
   });
 });
 
@@ -2012,6 +2406,608 @@ test('보조 검증 [M4 킬스위치 양성 발동 · 흡수합병 · 연말 38.
     assert.ok(mddHaltRes !== null, 'MDD 상한 돌파 시 MDD_BREACH로 즉시 중단되어야 합니다.');
     assert.equal(mddHaltRes!.gateSummary?.killSwitchReason, 'MDD_BREACH');
     assert.equal(mddHaltRes!.gateSummary?.verdict, 'MODEL_FALSIFIED');
+  });
+});
+
+// ============================================================================
+// 적대적 감사 R2 회귀 테스트: M-2 · m8 · m1 · m2 · m3 · m7 · m9
+// ============================================================================
+
+test('R2 감사 회귀 [M-2·m8]: 비보유 유니버스 C1 이상치는 정산을 멈추지 않고 신호 후보에서만 자동 격리하며, 오프라인 수정주가 캐시 리플레이는 rawAdjustedConflated 경고와 함께 완주한다', () => {
+  // 1) m8: 비보유·비매수 대상 유니버스 종목(010950 S-Oil)의 미등록 시세 급변 시 전체 원장 정지 없이 quarantinedUniverseSuspects로 격리 제외!
+  withTempLedgerDir((ledgerDir) => {
+    const allDatesYmd = krxTradingDates('2026-01-02', '2026-10-30');
+    const evalStartIdx = 135;
+    const d0 = allDatesYmd[evalStartIdx]!;
+    const d1 = allDatesYmd[evalStartIdx + 1]!;
+    const d5 = allDatesYmd[evalStartIdx + 5]!; // stepIndex=5 리밸런싱 신호일
+
+    const { symbols } = createStandard2026FixtureUniverse();
+    // 비보유 후보 종목 010950 추가: d5에 미등록 -90% 급변 발생(유니버스에는 있으나 현재 미보유·당일 매수 대상 아님)
+    const soilBars = buildSyntheticBars(allDatesYmd, (idx) => {
+      const pre = makeBullTrendPrice(70_000, idx, 0.0045); // 높은 점수를 주어 격리되지 않으면 Top 4 후보에 침투하도록 설정
+      const p = idx < evalStartIdx + 5 ? pre : 7_000;
+      return { open: p, close: p, tradingValue: 300_000_000_000 };
+    });
+    symbols.set('010950', {
+      code: '010950',
+      name: 'S-Oil',
+      instrumentKind: 'stock',
+      rawBars: soilBars,
+      adjustedBars: soilBars,
+    });
+
+    bootstrapForwardPaperRun({
+      ledgerDir,
+      runId: 'r2-m8-nonheld-quarantine',
+      startedDate: toIsoCalendarDate(d0),
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+      // T_0에서는 010950 제외 후 d1..d5에서 유니버스 감시 동작 확인
+      configInput: {
+        stock2022Top40Codes: ['005930', '000660', '035420', '005380', '010950'],
+      },
+      initialSymbolsByCode: (() => {
+        const m = sliceBundlesAtYmd(symbols, d0);
+        m.delete('010950');
+        return m;
+      })(),
+    });
+
+    for (let idx = evalStartIdx + 1; idx <= evalStartIdx + 4; idx++) {
+      const ymd = allDatesYmd[idx]!;
+      const r = stepForwardPaperDay({
+        ledgerDir,
+        evalDate: toIsoCalendarDate(ymd),
+        recordedAtIso: `${toIsoCalendarDate(ymd)}T18:15:00+09:00`,
+        symbolsByCode: sliceBundlesAtYmd(symbols, ymd),
+      });
+      assert.equal(r.status, 'SETTLED_AND_SEALED');
+    }
+
+    // d5: 비보유 종목 010950에서 Open_raw -90% 미검증 급변 발생 -> CORP_ACTION_PENDING으로 멈추지 않고 격리 제외 후 정상 봉인!
+    const r5 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d5),
+      recordedAtIso: `${toIsoCalendarDate(d5)}T18:15:00+09:00`,
+      symbolsByCode: sliceBundlesAtYmd(symbols, d5),
+    });
+    assert.equal(r5.status, 'SETTLED_AND_SEALED');
+    assert.ok(
+      r5.settlementRecord!.payload.quarantinedUniverseSuspects.some(
+        (s) => s.code === '010950' && s.trigger === 'OPEN_OUTSIDE_KRX_PRICE_LIMIT',
+      ),
+      '비보유 이상치 종목은 quarantinedUniverseSuspects에 기록되어야 합니다.',
+    );
+    assert.deepEqual(r5.intentRecord!.payload.quarantinedUniverseCodes, ['010950']);
+    assert.equal(
+      r5.intentRecord!.payload.targets.sleeveA?.['010950'],
+      undefined,
+      '격리된 비보유 이상치 종목은 익일 매수 목표(targets.sleeveA)에서 자동 제외되어야 합니다.',
+    );
+  });
+
+  // 2) M-2: 수정주가 역산 정수 반올림(52418 -> 68144, 상한가 68140 대비 +4원) 호환 리플레이 + 로컬 동결 캐시 실제 리플레이 스모크
+  withTempLedgerDir((workDir) => {
+    const ledgerStrict = join(workDir, 'strict-ledger');
+    const ledgerConflated = join(workDir, 'conflated-ledger');
+    const fixturePath = join(workDir, 'conflated-rounding-fixture.json');
+
+    const { allDatesYmd, evalStartIdx, symbols } = createStandard2026FixtureUniverse();
+    const d0 = allDatesYmd[evalStartIdx]!;
+    const d1 = allDatesYmd[evalStartIdx + 1]!;
+    const d2 = allDatesYmd[evalStartIdx + 2]!;
+
+    // 보유 대상인 BM-1(069500)에 수정주가 역산 정수 반올림 시세(prevClose=52418 -> open=68144, ETF 상한가=68140 대비 +4원) 주입
+    const kodex = symbols.get('069500')!;
+    const roundedBars = kodex.rawBars.map((b) => {
+      if (b.date === d1) {
+        return { ...b, open: 52_418, high: 52_500, low: 52_000, close: 52_418 };
+      }
+      if (b.date === d2) {
+        return { ...b, open: 68_144, high: 68_200, low: 67_500, close: 68_000 };
+      }
+      return b;
+    });
+    symbols.set('069500', {
+      ...kodex,
+      rawBars: roundedBars,
+      adjustedBars: roundedBars,
+    });
+
+    const fixturePayload: ForwardOfflineFixturePayload = {
+      runId: 'm2-rounding-test',
+      startedDate: toIsoCalendarDate(d0),
+      evalDates: [d0, d1, d2].map((d) => toIsoCalendarDate(d)),
+      symbols: Array.from(symbols.values()),
+    };
+    writeFileSync(fixturePath, JSON.stringify(fixturePayload), 'utf8');
+
+    // 실전 엄격 모드(기본값)에서는 069500(보유/벤치마크) +4원 상한가 초과도 즉시 CORP_ACTION_PENDING으로 차단!
+    const strictLogs: string[] = [];
+    const strictRes = runForwardPaperCli(
+      ['replay', '--ledger-dir', ledgerStrict, '--fixture-file', fixturePath, '--json'],
+      (l) => strictLogs.push(l),
+    );
+    assert.equal(strictRes.exitCode, 1);
+    const strictJson = JSON.parse(strictLogs[0]!) as {
+      ok: boolean;
+      rawAdjustedConflated: boolean;
+      lifecycleStatus: string;
+    };
+    assert.equal(strictJson.ok, false);
+    assert.equal(strictJson.rawAdjustedConflated, false);
+    assert.equal(strictJson.lifecycleStatus, 'corp_action_pending');
+
+    // --allow-adjusted-conflated-replay 지정 시 1호가 반올림 오차를 허용하고 rawAdjustedConflated: true 경고와 함께 완주!
+    const conflatedLogs: string[] = [];
+    const conflatedRes = runForwardPaperCli(
+      [
+        'replay',
+        '--ledger-dir',
+        ledgerConflated,
+        '--fixture-file',
+        fixturePath,
+        '--allow-adjusted-conflated-replay',
+        '--json',
+      ],
+      (l) => conflatedLogs.push(l),
+    );
+    assert.equal(conflatedRes.exitCode, 0);
+    const conflatedJson = JSON.parse(conflatedLogs[0]!) as {
+      ok: boolean;
+      rawAdjustedConflated: boolean;
+      conflatedReplayWarning: string | null;
+      settledTradingDays: number;
+    };
+    assert.equal(conflatedJson.ok, true);
+    assert.equal(conflatedJson.rawAdjustedConflated, true);
+    assert.ok((conflatedJson.conflatedReplayWarning ?? '').includes('M-2'));
+    assert.equal(conflatedJson.settledTradingDays, 2);
+
+    // 로컬 오프라인 캐시(/tmp/gon-stock03-alpha-2024-2026-cache)가 존재하면 2026-03-05(277630 이슈일) 포함 구간 실캐시 리플레이 스모크 수행!
+    const localCacheDir = '/tmp/gon-stock03-alpha-2024-2026-cache';
+    if (existsSync(join(localCacheDir, 'manifest.json'))) {
+      const cacheLedger = join(workDir, 'real-cache-replay');
+      // --strict-dual-series 지정 시 단일 수정주가 캐시를 명시적으로 거부하는지 검증
+      assert.throws(() =>
+        runForwardPaperCli([
+          'replay',
+          '--ledger-dir',
+          join(workDir, 'strict-cache-reject'),
+          '--cache-dir',
+          localCacheDir,
+          '--from',
+          '2026-02-25',
+          '--to',
+          '2026-03-12',
+          '--strict-dual-series',
+          '--json',
+        ]),
+      );
+
+      const cacheLogs: string[] = [];
+      const cacheOut = runForwardPaperCli(
+        [
+          'replay',
+          '--ledger-dir',
+          cacheLedger,
+          '--cache-dir',
+          localCacheDir,
+          '--from',
+          '2026-02-25',
+          '--to',
+          '2026-03-12',
+          '--json',
+        ],
+        (l) => cacheLogs.push(l),
+      );
+      assert.equal(cacheOut.exitCode, 0, '2026-03-05(277630 포함) 구간 실캐시 리플레이가 완주해야 합니다.');
+      const cacheSummary = JSON.parse(cacheLogs[0]!) as {
+        ok: boolean;
+        rawAdjustedConflated: boolean;
+        chainVerified: boolean;
+        settledTradingDays: number;
+      };
+      assert.equal(cacheSummary.ok, true);
+      assert.equal(cacheSummary.rawAdjustedConflated, true);
+      assert.equal(cacheSummary.chainVerified, true);
+      assert.ok(cacheSummary.settledTradingDays >= 8);
+    }
+  });
+});
+
+test('R2 감사 회귀 [m1·m2·m3·m7·m9]: 이월 매도 분할 스케일/리밸런싱 초기화, 미등록 상장일 Fail-Closed 잠금, 현금배당일 C1 ② 비면제, 단일 슬리피지 티어 실행 및 합병 비율/기준가 Fail-Closed를 검증한다', () => {
+  // 1) m2 + m3: 무상증자 listingDate 미등록 시 센티넬('9999-12-31') Fail-Closed 잠금 & 현금배당일 미검증 무상증자 C1 ② 차단
+  withTempLedgerDir((ledgerDir) => {
+    const allDatesYmd = krxTradingDates('2026-01-02', '2026-10-30');
+    const evalStartIdx = 135;
+    const d0 = allDatesYmd[evalStartIdx]!;
+    const d1 = allDatesYmd[evalStartIdx + 1]!;
+    const d2 = allDatesYmd[evalStartIdx + 2]!;
+    const d3 = allDatesYmd[evalStartIdx + 3]!;
+    const bonusIdx = evalStartIdx + 2;
+
+    const { symbols } = createStandard2026FixtureUniverse({
+      overrideSymbol: (code, dates) => {
+        if (code === '005930') {
+          // d2에 10% 무상증자(10:11) -> 가격은 -9.1%(±30% 이내!)
+          const rawBars = buildSyntheticBars(dates, (idx) => {
+            const pre = makeBullTrendPrice(110_000, idx, 0.0035);
+            const p = idx < bonusIdx ? pre : Math.round((pre * 10) / 11 / 100) * 100;
+            return { open: p, close: p, tradingValue: 500_000_000_000 };
+          });
+          return {
+            code,
+            name: '삼성전자',
+            instrumentKind: 'stock',
+            rawBars,
+            adjustedBars: rawBars,
+          };
+        }
+        return null;
+      },
+    });
+
+    const getPit = (curYmd: string): Map<string, ForwardSymbolBarBundle> => {
+      const base = sliceBundlesAtYmd(symbols, curYmd);
+      if (curYmd >= d2) {
+        const s = base.get('005930')!;
+        base.set('005930', {
+          ...s,
+          adjustedBars: s.rawBars.map((b) =>
+            b.date < d2
+              ? {
+                  ...b,
+                  open: (b.open * 10) / 11,
+                  high: (b.high * 10) / 11,
+                  low: (b.low * 10) / 11,
+                  close: (b.close * 10) / 11,
+                }
+              : b,
+          ),
+        });
+      }
+      return base;
+    };
+
+    // m7: slippageTiersBps: [10] 단일 티어로 동결
+    bootstrapForwardPaperRun({
+      ledgerDir,
+      runId: 'r2-m2-m3-m7',
+      startedDate: toIsoCalendarDate(d0),
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+      configInput: { slippageTiersBps: [10] },
+      initialSymbolsByCode: getPit(d0),
+    });
+
+    const r1 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d1),
+      recordedAtIso: `${toIsoCalendarDate(d1)}T18:15:00+09:00`,
+      symbolsByCode: getPit(d1),
+    });
+    // m7 검증: 10bp만 실행되어 summaries5bp는 비어 있고 모든 체결은 slippageBps === 10
+    assert.equal(r1.settlementRecord!.payload.summaries5bp.length, 0);
+    assert.equal(r1.settlementRecord!.payload.summaries10bp.length, 10);
+    assert.ok(r1.settlementRecord!.payload.trades.length > 0);
+    assert.ok(r1.settlementRecord!.payload.trades.every((t) => t.slippageBps === 10));
+    const oldQty =
+      r1.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['005930']!.qty;
+    assert.ok(oldQty > 0);
+
+    // m3 검증: d2에 verified cash_dividend만 등록되어 있고 10% 무상증자가 미등록이면 면제되지 않고 CORP_ACTION_PENDING으로 차단!
+    const cashDivOnly: CorporateActionEventRecord = {
+      eventId: 'ca-m3-cash-div',
+      code: '005930',
+      eventType: 'cash_dividend',
+      announceDate: toIsoCalendarDate(d0),
+      exDate: toIsoCalendarDate(d2),
+      ratioNum: 1,
+      ratioDen: 1,
+      cashAmount: 500,
+      sourceKind: 'dart',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+    const m3Blocked = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d2),
+      recordedAtIso: `${toIsoCalendarDate(d2)}T18:15:00+09:00`,
+      symbolsByCode: getPit(d2),
+      corporateActions: { verifiedEvents: [cashDivOnly] },
+    });
+    assert.equal(m3Blocked.status, 'CORP_ACTION_PENDING');
+    assert.ok(
+      m3Blocked.pendingCorporateActions.some(
+        (s) =>
+          s.code === '005930' &&
+          s.trigger === 'RAW_ADJ_FACTOR_DRIFT_WITHOUT_VERIFIED_EVENT',
+      ),
+      '현금배당이 같은 날 있어도 가격 조정형 이벤트 없이 adj/raw가 변동하면 C1 ②가 반드시 차단해야 합니다.',
+    );
+
+    // m2 검증: listingDate 보조 일정 없이 bonus_issue만 큐레이션하면 신주가 Fail-Closed(9999-12-31)로 잠김!
+    const bonusEvent: CorporateActionEventRecord = {
+      eventId: 'ca-m2-bonus-no-schedule',
+      code: '005930',
+      eventType: 'bonus_issue',
+      announceDate: toIsoCalendarDate(d0),
+      exDate: toIsoCalendarDate(d2),
+      ratioNum: 10,
+      ratioDen: 11,
+      sourceKind: 'dart',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+    const r2 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d2),
+      recordedAtIso: `${toIsoCalendarDate(d2)}T19:30:00+09:00`,
+      symbolsByCode: getPit(d2),
+      corporateActions: { verifiedEvents: [cashDivOnly, bonusEvent] },
+    });
+    assert.equal(r2.status, 'SETTLED_AND_SEALED');
+    const posD2 =
+      r2.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['005930']!;
+    const expectedAdded = Math.floor((oldQty * 11) / 10) - oldQty;
+    assert.ok(expectedAdded > 0);
+    assert.equal(
+      posD2.unlistedLockedQty,
+      expectedAdded,
+      'listingDate 보조 일정 미등록 시 무상증자 신주는 즉시 매도 가능(Fail-Open)이 아니라 unlistedLockedQty로 잠겨야 합니다.',
+    );
+    assert.equal(posD2.unlistedLockedLots[0]?.listingDate, UNCONFIRMED_SHARE_LISTING_SENTINEL_DATE);
+
+    // d3에 listingDate=d3 보조 일정을 큐레이션하면 당일 자동 잠금 해제(unlistedLockedQty === 0) 확인!
+    const listingScheduleAux: ForwardPaperAuxEvent = {
+      eventId: 'aux-m2-schedule-d3',
+      code: '005930',
+      eventType: 'share_listing_or_pay_schedule',
+      relatedEventId: 'ca-m2-bonus-no-schedule',
+      announceDate: toIsoCalendarDate(d2),
+      exDate: toIsoCalendarDate(d2),
+      listingDate: toIsoCalendarDate(d3),
+      verified: true,
+      sourceKind: 'kind',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+    const r3 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d3),
+      recordedAtIso: `${toIsoCalendarDate(d3)}T18:15:00+09:00`,
+      symbolsByCode: getPit(d3),
+      corporateActions: {
+        verifiedEvents: [cashDivOnly, bonusEvent],
+        auxEvents: [listingScheduleAux],
+      },
+    });
+    assert.equal(r3.status, 'SETTLED_AND_SEALED');
+    const posD3 =
+      r3.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.positions['005930']!;
+    assert.equal(posD3.unlistedLockedQty, 0);
+  });
+
+  // 2) m1 + m9: 하한가 부분 매도 이월(deferredSellQtyByCode)의 액면분할 비례 스케일링 & 합병 ratioNum/ratioDen 정방향 및 존속법인 기준가 누락 Fail-Closed 검증
+  withTempLedgerDir((ledgerDir) => {
+    const allDatesYmd = krxTradingDates('2026-01-02', '2026-10-30');
+    const evalStartIdx = 135;
+    const d0 = allDatesYmd[evalStartIdx]!;
+    const d1 = allDatesYmd[evalStartIdx + 1]!;
+    const d2 = allDatesYmd[evalStartIdx + 2]!;
+    const d3 = allDatesYmd[evalStartIdx + 3]!;
+    const d4 = allDatesYmd[evalStartIdx + 4]!;
+    const d5 = allDatesYmd[evalStartIdx + 5]!; // stepIndex=5 리밸런싱 신호
+    const d6 = allDatesYmd[evalStartIdx + 6]!; // d6 시가 리밸런싱 부분 축소 매도 시 005930 하한가 잠금 유발!
+    const d7 = allDatesYmd[evalStartIdx + 7]!; // d7에 005930 1:10 액면분할 + 하한가 지속 -> deferredSellQty가 ×10 스케일 확인!
+
+    const { symbols } = createStandard2026FixtureUniverse({
+      overrideSymbol: (code, dates) => {
+        if (code === '005930') {
+          const bars: ResearchDailyBar[] = [];
+          for (let idx = 0; idx < dates.length; idx++) {
+            const ymd = dates[idx]!;
+            let openP: number;
+            let closeP: number;
+            if (idx < evalStartIdx + 2) {
+              openP = makeBullTrendPrice(100_000, idx, 0.0035);
+              closeP = openP;
+            } else if (idx <= evalStartIdx + 5) {
+              // d2..d5 급등(+20%/일)으로 비중이 25% -> 45%+로 커져 d5 리밸런싱에서 부분 비중 축소 매도(trimQty > 0) 발생 유도
+              const prevC = bars[idx - 1]!.close;
+              openP = Math.round((prevC * 1.18) / 100) * 100;
+              closeP = openP;
+            } else if (idx === evalStartIdx + 6) {
+              // d6 시가 정확히 KRX 하한가 잠금! -> trimQty가 deferredSellQtyByCode에 등록됨
+              const prevC = bars[idx - 1]!.close;
+              const { lowerLimit } = computeKrxPriceLimits(prevC, false);
+              openP = lowerLimit;
+              closeP = lowerLimit;
+            } else if (idx === evalStartIdx + 7) {
+              // d7: 1:10 액면분할 + 당일도 분할 기준가의 하한가로 잠가서 체결 전 스케일된 deferredSellQtyByCode를 원장 스냅샷에서 직접 검증!
+              const prevC = bars[idx - 1]!.close;
+              const { effectiveBasePrice } = {
+                effectiveBasePrice: Math.round(prevC / 10 / 50) * 50,
+              };
+              const { lowerLimit } = computeKrxPriceLimits(effectiveBasePrice, false);
+              openP = lowerLimit;
+              closeP = effectiveBasePrice;
+            } else {
+              // d8 이후: 하한가 지속(비리밸런싱 이월 체결 보류 유지) 후 d11(리밸런싱 체결일) 정상 거래로 구 이월량 정리 확인
+              const prevC = bars[idx - 1]!.close;
+              if (idx <= evalStartIdx + 10) {
+                const { lowerLimit } = computeKrxPriceLimits(prevC, false);
+                openP = lowerLimit;
+                closeP = prevC;
+              } else {
+                openP = prevC;
+                closeP = prevC;
+              }
+            }
+            bars.push({
+              date: ymd,
+              open: openP,
+              high: Math.max(openP, closeP),
+              low: Math.min(openP, closeP),
+              close: closeP,
+              volume: 500_000,
+              tradingValue: 500_000_000_000,
+            });
+          }
+          return {
+            code,
+            name: '삼성전자',
+            instrumentKind: 'stock',
+            rawBars: bars,
+            adjustedBars: bars,
+          };
+        }
+        return null;
+      },
+    });
+
+    const getPitM1 = (curYmd: string): Map<string, ForwardSymbolBarBundle> => {
+      const base = sliceBundlesAtYmd(symbols, curYmd);
+      if (curYmd >= d7) {
+        const s = base.get('005930')!;
+        base.set('005930', {
+          ...s,
+          adjustedBars: s.rawBars.map((b) =>
+            b.date < d7
+              ? { ...b, open: b.open / 10, high: b.high / 10, low: b.low / 10, close: b.close / 10 }
+              : b,
+          ),
+        });
+      }
+      return base;
+    };
+
+    const splitD7: CorporateActionEventRecord = {
+      eventId: 'ca-m1-split-1to10',
+      code: '005930',
+      eventType: 'split',
+      announceDate: toIsoCalendarDate(d0),
+      exDate: toIsoCalendarDate(d7),
+      ratioNum: 1,
+      ratioDen: 10,
+      sourceKind: 'dart',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+
+    bootstrapForwardPaperRun({
+      ledgerDir,
+      runId: 'r2-m1-m9-test',
+      startedDate: toIsoCalendarDate(d0),
+      recordedAtIso: `${toIsoCalendarDate(d0)}T18:15:00+09:00`,
+      configInput: { rebalanceBandAbs: 0.02 },
+      initialSymbolsByCode: getPitM1(d0),
+    });
+
+    for (const ymd of [d1, d2, d3, d4, d5]) {
+      stepForwardPaperDay({
+        ledgerDir,
+        evalDate: toIsoCalendarDate(ymd),
+        recordedAtIso: `${toIsoCalendarDate(ymd)}T18:15:00+09:00`,
+        symbolsByCode: getPitM1(ymd),
+      });
+    }
+
+    const r6 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d6),
+      recordedAtIso: `${toIsoCalendarDate(d6)}T18:15:00+09:00`,
+      symbolsByCode: getPitM1(d6),
+    });
+    const defBeforeSplit =
+      r6.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.deferredSellQtyByCode['005930'] ?? 0;
+    assert.ok(defBeforeSplit > 0, 'd6 하한가 잠금으로 부분 리밸런싱 매도 수량이 이월되어야 합니다.');
+
+    // m9 검증 1: 존속법인(999999) 시세·기준가가 전혀 없는 흡수합병 이벤트 유입 시 1원 폴백 대신 CORP_ACTION_PENDING(EX_DATE_BASE_PRICE_UNRESOLVED) 보류!
+    const missingBaseMerger: ForwardPaperAuxEvent = {
+      eventId: 'aux-m9-missing-base-merger',
+      code: '000660',
+      eventType: 'merger_terms',
+      announceDate: toIsoCalendarDate(d5),
+      exDate: toIsoCalendarDate(d7),
+      survivingCode: '999999', // 시세 번들에 없고 survivingBasePriceWon도 미지정!
+      survivingSharesPerOldNum: 1,
+      survivingSharesPerOldDen: 2,
+      verified: true,
+      sourceKind: 'dart',
+      sourceUrl: SAMPLE_SOURCE_URL,
+      sourceDocSha256: SAMPLE_DOC_SHA256,
+      ruleVersion: CORPORATE_ACTION_RULE_VERSION,
+    };
+    const r7MissingBase = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d7),
+      recordedAtIso: `${toIsoCalendarDate(d7)}T18:15:00+09:00`,
+      symbolsByCode: getPitM1(d7),
+      corporateActions: { verifiedEvents: [splitD7], auxEvents: [missingBaseMerger] },
+    });
+    assert.equal(r7MissingBase.status, 'CORP_ACTION_PENDING');
+    assert.ok(
+      r7MissingBase.pendingCorporateActions.some(
+        (s) => s.code === '000660' && s.trigger === 'EX_DATE_BASE_PRICE_UNRESOLVED',
+      ),
+      '존속법인 기준가 누락 시 1원 폴백이 아니라 EX_DATE_BASE_PRICE_UNRESOLVED로 보류되어야 합니다.',
+    );
+
+    // m9 검증 2 + m1 검증: survivingBasePriceWon 명시 후 정산 시 합병 ratioNum=1/ratioDen=2 정방향 기록 및 005930 deferredSellQty ×10 스케일 확인!
+    const validMerger: ForwardPaperAuxEvent = {
+      ...missingBaseMerger,
+      eventId: 'aux-m9-valid-merger-1to2',
+      survivingCode: '035420',
+      survivingBasePriceWon: 180_000,
+    };
+    const r7 = stepForwardPaperDay({
+      ledgerDir,
+      evalDate: toIsoCalendarDate(d7),
+      recordedAtIso: `${toIsoCalendarDate(d7)}T19:30:00+09:00`,
+      symbolsByCode: getPitM1(d7),
+      corporateActions: { verifiedEvents: [splitD7], auxEvents: [validMerger] },
+    });
+    assert.equal(r7.status, 'SETTLED_AND_SEALED');
+    const defAfterSplit =
+      r7.settlementRecord!.payload.portfolios10bp.sleeve_a_b5a_top4_fixed2022.deferredSellQtyByCode['005930'] ?? 0;
+    assert.equal(
+      defAfterSplit,
+      defBeforeSplit * 10,
+      '1:10 액면분할 시 하한가 이월 매도 수량(deferredSellQtyByCode)도 정확히 10배로 스케일되어야 합니다.',
+    );
+
+    const chainAfterR7 = verifyForwardPaperChain(ledgerDir);
+    const mergerRec = chainAfterR7.records.find(
+      (r): r is ForwardChainRecord<'CORP_ACTION_APPLIED'> =>
+        r.recordType === 'CORP_ACTION_APPLIED' &&
+        (r.payload as CorpActionAppliedPayload).eventId === 'aux-m9-valid-merger-1to2',
+    );
+    assert.ok(mergerRec);
+    assert.equal(mergerRec!.payload.ratioNum, 1);
+    assert.equal(mergerRec!.payload.ratioDen, 2);
+
+    // m1 추가 검증: 다음 정기 리밸런싱 체결일(d11, stepIndex=10 신호분 집행)에 정상 시가 체결되면 구 deferredSellQtyByCode가 이중 매도 없이 0으로 정리됨!
+    for (let idx = evalStartIdx + 8; idx <= evalStartIdx + 11; idx++) {
+      const ymd = allDatesYmd[idx]!;
+      stepForwardPaperDay({
+        ledgerDir,
+        evalDate: toIsoCalendarDate(ymd),
+        recordedAtIso: `${toIsoCalendarDate(ymd)}T18:15:00+09:00`,
+        symbolsByCode: getPitM1(ymd),
+        corporateActions: { verifiedEvents: [splitD7], auxEvents: [validMerger] },
+      });
+    }
+    const afterRebalanceChain = verifyForwardPaperChain(ledgerDir);
+    assert.equal(
+      afterRebalanceChain.state!.portfolios10bp.sleeve_a_b5a_top4_fixed2022.deferredSellQtyByCode['005930'],
+      undefined,
+      '정기 리밸런싱일(targetWeights !== null) 재산출 집행 후에는 낡은 deferredSellQtyByCode가 남아 이중 매도를 유발하면 안 됩니다.',
+    );
   });
 });
 

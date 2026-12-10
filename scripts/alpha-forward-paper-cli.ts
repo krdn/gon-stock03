@@ -13,21 +13,23 @@
  *   npx tsx scripts/alpha-forward-paper-cli.ts rebuild-sqlite --ledger-dir /tmp/fp-2026 --json
  *   npx tsx scripts/alpha-forward-paper-cli.ts status --ledger-dir /tmp/fp-2026 --json
  */
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compareAsciiLex, type CorporateActionEventRecord } from '../shared/quant/corporate-actions.ts';
 import {
   bootstrapForwardPaperRun,
-  stepForwardPaperDay,
+  catchUpForwardPaperThroughDate,
   toCompactYmd,
   toIsoCalendarDate,
 } from '../shared/research/alpha-forward-paper-engine.ts';
 import {
   rebuildForwardPaperSqliteView,
+  recoverForwardPaperTruncatedTails,
   verifyForwardPaperChain,
   type ForwardChainVerificationReport,
   type RebuildSqliteResult,
+  type TailRecoveryResult,
 } from '../shared/research/alpha-forward-paper-ledger.ts';
 import {
   ForwardPaperError,
@@ -47,6 +49,7 @@ export type ForwardPaperCliCommand =
   | 'replay'
   | 'verify-chain'
   | 'rebuild-sqlite'
+  | 'recover-tail'
   | 'status';
 
 export interface ParsedForwardPaperCliArgs {
@@ -60,6 +63,8 @@ export interface ParsedForwardPaperCliArgs {
   toDate?: string;
   expectedConfigSha256?: string;
   allowHistoricalYears: boolean;
+  allowAdjustedConflatedReplay: boolean;
+  strictDualSeries: boolean;
   quarantineTail: boolean;
   buildSqlite: boolean;
   json: boolean;
@@ -95,11 +100,20 @@ export interface ForwardCliReplaySummary {
   readonly recordCount: number;
   readonly headSha256: string | null;
   readonly lifecycleStatus: string;
+  readonly rawAdjustedConflated: boolean;
+  readonly conflatedReplayWarning: string | null;
   readonly pendingCorporateActions: readonly UnverifiedCorporateActionSuspect[];
   readonly sqlite: RebuildSqliteResult | null;
   readonly gateSummary: ForwardGateEvaluationSummary | null;
   readonly latestSummaries10bp: readonly ForwardPortfolioSettlementSummary[];
   readonly latestSummaries5bp: readonly ForwardPortfolioSettlementSummary[];
+}
+
+export interface ForwardCliRecoverTailResult {
+  readonly command: 'recover-tail';
+  readonly chainTailRecovery: TailRecoveryResult;
+  readonly snapshotTailRecovery: TailRecoveryResult;
+  readonly corruptTailFiles: readonly string[];
 }
 
 export function parseForwardPaperCliArgs(
@@ -115,6 +129,8 @@ export function parseForwardPaperCliArgs(
   let toDate: string | undefined;
   let expectedConfigSha256: string | undefined;
   let allowHistoricalYears = false;
+  let allowAdjustedConflatedReplay = false;
+  let strictDualSeries = false;
   let quarantineTail = false;
   let buildSqlite = true;
   let json = false;
@@ -133,6 +149,7 @@ export function parseForwardPaperCliArgs(
       arg === 'replay' ||
       arg === 'verify-chain' ||
       arg === 'rebuild-sqlite' ||
+      arg === 'recover-tail' ||
       arg === 'status'
     ) {
       command = arg;
@@ -142,6 +159,8 @@ export function parseForwardPaperCliArgs(
       command = 'verify-chain';
     } else if (arg === '--rebuild-sqlite') {
       command = 'rebuild-sqlite';
+    } else if (arg === '--recover-tail') {
+      command = 'recover-tail';
     } else if (arg === '--status') {
       command = 'status';
     } else if (arg === '--ledger-dir') {
@@ -162,6 +181,10 @@ export function parseForwardPaperCliArgs(
       expectedConfigSha256 = nextVal();
     } else if (arg === '--allow-historical-years') {
       allowHistoricalYears = true;
+    } else if (arg === '--allow-adjusted-conflated-replay') {
+      allowAdjustedConflatedReplay = true;
+    } else if (arg === '--strict-dual-series') {
+      strictDualSeries = true;
     } else if (arg === '--quarantine-tail') {
       quarantineTail = true;
     } else if (arg === '--no-sqlite') {
@@ -175,7 +198,7 @@ export function parseForwardPaperCliArgs(
 
   if (!command) {
     throw new Error(
-      '실행 명령(replay | verify-chain | rebuild-sqlite | status)을 지정해야 합니다.',
+      '실행 명령(replay | verify-chain | rebuild-sqlite | recover-tail | status)을 지정해야 합니다.',
     );
   }
   if (!ledgerDir) {
@@ -201,6 +224,8 @@ export function parseForwardPaperCliArgs(
     toDate,
     expectedConfigSha256,
     allowHistoricalYears,
+    allowAdjustedConflatedReplay,
+    strictDualSeries,
     quarantineTail,
     buildSqlite,
     json,
@@ -253,8 +278,26 @@ function loadReplayDatasetFromCacheDir(
   evalDates: string[];
   fullSymbols: Map<string, ForwardSymbolBarBundle>;
   allowHistoricalYears: boolean;
+  detectedAdjustedOnlyCache: boolean;
 } {
-  const s3 = loadStage3ExtendedResearchDataset(resolve(cacheDir));
+  const absCacheDir = resolve(cacheDir);
+  let detectedAdjustedOnlyCache = true;
+  const manifestPath = join(absCacheDir, 'manifest.json');
+  if (existsSync(manifestPath)) {
+    try {
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+        adjustment?: string;
+        hasRawDailySeries?: boolean;
+      };
+      detectedAdjustedOnlyCache =
+        manifest.hasRawDailySeries !== true &&
+        (manifest.adjustment === 'adjusted' || manifest.adjustment === undefined);
+    } catch {
+      detectedAdjustedOnlyCache = true;
+    }
+  }
+
+  const s3 = loadStage3ExtendedResearchDataset(absCacheDir);
   const allIsoDates = s3.calendarDates.map((d) => toIsoCalendarDate(d));
   const defaultFrom =
     allIsoDates.find((d) => d >= '2026-01-01') ?? allIsoDates[Math.max(0, allIsoDates.length - 60)]!;
@@ -292,11 +335,12 @@ function loadReplayDatasetFromCacheDir(
     evalDates,
     fullSymbols,
     allowHistoricalYears: minYear < 2026,
+    detectedAdjustedOnlyCache,
   };
 }
 
 /**
- * 오프라인 리플레이·검증·SQLite 빌드·상태 조회 CLI 본체를 실행한다.
+ * 오프라인 리플레이·검증·절단꼬리 복구·SQLite 빌드·상태 조회 CLI 본체를 실행한다.
  */
 export function runForwardPaperCli(
   argv: readonly string[],
@@ -308,9 +352,26 @@ export function runForwardPaperCli(
   readonly result:
     | ForwardCliReplaySummary
     | ForwardChainVerificationReport
-    | RebuildSqliteResult;
+    | RebuildSqliteResult
+    | ForwardCliRecoverTailResult;
 } {
   const args = parseForwardPaperCliArgs(argv);
+
+  if (args.command === 'recover-tail') {
+    const rec = recoverForwardPaperTruncatedTails(args.ledgerDir);
+    const out: ForwardCliRecoverTailResult = {
+      command: 'recover-tail',
+      ...rec,
+    };
+    if (args.json) {
+      writeLine(JSON.stringify(out));
+    } else {
+      writeLine(
+        `[recover-tail] chainRecovered=${rec.chainTailRecovery.recovered}(${rec.chainTailRecovery.quarantinedBytes}B) snapshotRecovered=${rec.snapshotTailRecovery.recovered}(${rec.snapshotTailRecovery.quarantinedBytes}B) corruptTailFiles=${rec.corruptTailFiles.length}`,
+      );
+    }
+    return { exitCode: 0, result: out };
+  }
 
   if (args.command === 'verify-chain' || args.command === 'status') {
     const report = verifyForwardPaperChain(args.ledgerDir, {
@@ -329,18 +390,23 @@ export function runForwardPaperCli(
           headSha256: report.headSha256,
           configFreezeSha256: report.configFreezeSha256,
           chainTailRecovery: report.chainTailRecovery,
+          corruptTailFiles: report.corruptTailFiles,
           status: report.state?.status ?? 'empty',
           startedDate: report.state?.startedDate ?? null,
           latestStepIndex: report.state?.latestStepIndex ?? null,
           settledTradingDays: report.state?.settledTradingDays ?? 0,
           missedSealCount: report.state?.missedSealCount ?? 0,
           consecutiveWitnessMissing: report.state?.consecutiveWitnessMissing ?? 0,
+          pendingCorporateActionHolds: report.state
+            ? Array.from(report.state.pendingCorporateActionHolds.values())
+            : [],
+          orphanPreSettlementWarnings: report.state?.orphanPreSettlementWarnings ?? [],
           latestGateSummary: report.state?.latestGateSummary ?? null,
         }),
       );
     } else {
       writeLine(
-        `[${args.command}] valid=${report.valid} records=${report.recordCount} status=${report.state?.status ?? 'empty'} step=${report.state?.latestStepIndex ?? -1} settledDays=${report.state?.settledTradingDays ?? 0} detail=${report.detail}`,
+        `[${args.command}] valid=${report.valid} records=${report.recordCount} status=${report.state?.status ?? 'empty'} step=${report.state?.latestStepIndex ?? -1} settledDays=${report.state?.settledTradingDays ?? 0} corruptTails=${report.corruptTailFiles.length} detail=${report.detail}`,
       );
     }
     return { exitCode: report.valid ? 0 : 1, result: report };
@@ -369,6 +435,7 @@ export function runForwardPaperCli(
   let corporateActions = loadCorporateActionsFromJsonFile(args.eventsFile);
   let skipDates = new Set<string>();
   let allowHist = args.allowHistoricalYears;
+  let rawAdjustedConflated = args.allowAdjustedConflatedReplay;
 
   if (args.fixtureFile) {
     const fixture = JSON.parse(
@@ -409,11 +476,23 @@ export function runForwardPaperCli(
       args.fromDate,
       args.toDate,
     );
+    if (loaded.detectedAdjustedOnlyCache) {
+      if (args.strictDualSeries && !args.allowAdjustedConflatedReplay) {
+        throw new Error(
+          `--strict-dual-series 모드 거부: 지정된 캐시('${args.cacheDir}')는 원시(raw) 일봉 없이 수정주가(adjusted) 단일 시계열만 포함합니다. 오프라인 수정주가 호환 리플레이를 허용하려면 --allow-adjusted-conflated-replay를 사용하세요.`,
+        );
+      }
+      rawAdjustedConflated = true;
+    }
     startedDate = loaded.startedDate;
     evalDates = loaded.evalDates;
     fullSymbols = loaded.fullSymbols;
     allowHist = allowHist || loaded.allowHistoricalYears;
   }
+
+  const conflatedReplayWarning = rawAdjustedConflated
+    ? '주의(M-2): 오프라인 백테스트 수정주가(adjusted) 단일 캐시를 raw/adjusted 겸용으로 리플레이했습니다(C1 ② adj/raw 괴리 탐지 비가시 및 역산 반올림 1호가 허용 오차 적용; 실전 Slice 3에서는 반드시 원시+수정 이중 스냅샷을 수집함).'
+    : null;
 
   const t0Symbols = sliceSymbolBundlesUpToDate(fullSymbols, startedDate);
   const boot = bootstrapForwardPaperRun({
@@ -437,18 +516,20 @@ export function runForwardPaperCli(
     if (skipDates.has(isoDate)) continue;
 
     const daySymbols = sliceSymbolBundlesUpToDate(fullSymbols, isoDate);
-    const stepRes = stepForwardPaperDay({
+    const catchUpRes = catchUpForwardPaperThroughDate({
       ledgerDir: args.ledgerDir,
-      evalDate: isoDate,
+      targetEvalDate: isoDate,
       recordedAtIso: `${isoDate}T18:15:00+09:00`,
       symbolsByCode: daySymbols,
       corporateActions,
       expectedConfig: boot.frozenConfig,
       allowHistoricalReplayYears: allowHist,
+      adjustedConflatedReplayTolerance: rawAdjustedConflated,
     });
+    const stepRes = catchUpRes.finalStep;
 
-    lastProcessedDate = isoDate;
-    processedStepCount += 1;
+    lastProcessedDate = stepRes.evalDate;
+    processedStepCount += catchUpRes.steps.length;
 
     if (stepRes.status === 'CORP_ACTION_PENDING') {
       pendingCorporateActions = stepRes.pendingCorporateActions;
@@ -500,6 +581,8 @@ export function runForwardPaperCli(
       pendingCorporateActions.length > 0
         ? 'corp_action_pending'
         : (verifiedAfter.state?.status ?? 'unknown'),
+    rawAdjustedConflated,
+    conflatedReplayWarning,
     pendingCorporateActions,
     sqlite,
     gateSummary: verifiedAfter.state?.latestGateSummary ?? null,
@@ -517,7 +600,7 @@ export function runForwardPaperCli(
       (s) => s.portfolioId === 'bm3_two_account_no_transfer',
     );
     writeLine(
-      `[replay] status=${summary.lifecycleStatus} chainVerified=${summary.chainVerified} settledDays=${summary.settledTradingDays} records=${summary.recordCount} AB_10bp_eq=${comb10?.equityWon ?? 100_000_000} BM3_10bp_eq=${bm3_10?.equityWon ?? 100_000_000} sqlite=${sqlite?.journalMode ?? 'skipped'}`,
+      `[replay] status=${summary.lifecycleStatus} chainVerified=${summary.chainVerified} settledDays=${summary.settledTradingDays} records=${summary.recordCount} rawAdjustedConflated=${summary.rawAdjustedConflated} AB_10bp_eq=${comb10?.equityWon ?? 100_000_000} BM3_10bp_eq=${bm3_10?.equityWon ?? 100_000_000} sqlite=${sqlite?.journalMode ?? 'skipped'}`,
     );
   }
 
