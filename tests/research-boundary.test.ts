@@ -3022,3 +3022,240 @@ test('scripts/import-corporate-actions.ts 음성(negative) 경계 테스트: fet
   assert.ok(violations.some((v) => v.includes(FORBIDDEN_FRONTEND_PORT_TOKEN)), `4303 차단 누락: ${violations.join('; ')}`);
   assert.ok(violations.some((v) => v.includes("'live'")), `'live' 차단 누락: ${violations.join('; ')}`);
 });
+
+// ============================================================================
+// Slice 1 모의 전진 검증 순수 코어(shared/research/alpha-forward-paper-*.ts) AST 경계 검사 (m9)
+// ============================================================================
+
+const SHARED_RESEARCH_DIR = resolve(REPO_ROOT, 'shared', 'research');
+const FORBIDDEN_LIVE_API_PORT_NUM = 4304;
+const FORBIDDEN_LIVE_API_PORT_TOKEN = ['43', '04'].join('');
+
+const ALLOWED_FORWARD_PAPER_PURE_NODE_BUILTINS = new Set(['node:crypto']);
+const ALLOWED_FORWARD_PAPER_LEDGER_NODE_BUILTINS = new Set([
+  'node:crypto',
+  'node:fs',
+  'node:os',
+  'node:path',
+  'node:sqlite',
+]);
+
+function collectForwardPaperCoreTsFiles(): string[] {
+  if (!existsSync(SHARED_RESEARCH_DIR)) return [];
+  return readdirSync(SHARED_RESEARCH_DIR)
+    .filter((entry) => entry.startsWith('alpha-forward-paper-') && entry.endsWith('.ts') && !entry.endsWith('.d.ts'))
+    .map((entry) => join(SHARED_RESEARCH_DIR, entry))
+    .sort();
+}
+
+/**
+ * `shared/research/alpha-forward-paper-*.ts` 전용 순수 결정론·무네트워크·무운영간섭 AST 경계 검사기:
+ * - `process`, `fetch`, `Date`(기기 시계 `Date.now`/`new Date`), `globalThis`, `eval`, `Function`, `WebSocket`, `Reflect` 전면 차단
+ * - 실전/모의 KIS 호스트·포트(`9443`, `29443`), 운영 포트(`4303`, `4304`), `'live'` 리터럴, 운영/브로커 모듈(`server/*`) 전면 차단
+ */
+function checkForwardPaperCoreModuleSource(
+  filePath: string,
+  source: string,
+  options: { isLedgerModule?: boolean; checkResolvedFileExists?: boolean } = {},
+): string[] {
+  const relFile = relative(REPO_ROOT, filePath).replaceAll('\\', '/');
+  const isLedger =
+    options.isLedgerModule ?? filePath.endsWith('alpha-forward-paper-ledger.ts');
+  const checkExists = options.checkResolvedFileExists ?? true;
+  const allowedBuiltins = isLedger
+    ? ALLOWED_FORWARD_PAPER_LEDGER_NODE_BUILTINS
+    : ALLOWED_FORWARD_PAPER_PURE_NODE_BUILTINS;
+
+  const analysis = analyzeSourceAst(source);
+  const violations: string[] = [];
+
+  if (analysis.nonTopLevelImports > 0) {
+    violations.push(`${relFile}: 정적 import 문은 파일 최상단에만 배치해야 합니다.`);
+  }
+  if (analysis.nonErasableFindings.length > 0) {
+    violations.push(`${relFile}: 비-erasable 문법 발견(${analysis.nonErasableFindings.join(', ')}).`);
+  }
+  for (const expr of analysis.forbiddenExpressions) {
+    violations.push(`${relFile}: ${expr}`);
+  }
+  for (const finding of analysis.liveHostFindings) {
+    violations.push(`${relFile}: ${finding}`);
+  }
+
+  const lower = source.toLowerCase();
+  if (lower.includes(PAPER_HOST_TOKEN)) {
+    violations.push(`${relFile}: KIS 모의 호스트 토큰('${PAPER_HOST_TOKEN}')이 포함되어 있습니다.`);
+  }
+  if (new RegExp(`(?:^|[^\\d])${PAPER_HOST_PORT}(?:$|[^\\d])`).test(source)) {
+    violations.push(`${relFile}: KIS 모의 포트('${PAPER_HOST_PORT}')가 포함되어 있습니다.`);
+  }
+  if (source.includes(FORBIDDEN_DRAFT_FN)) {
+    violations.push(`${relFile}: 금지된 운영 원장 쓰기 식별자('${FORBIDDEN_DRAFT_FN}')가 포함되어 있습니다.`);
+  }
+
+  const FORBIDDEN_FORWARD_CORE_IDENTIFIERS = new Set([
+    ...FORBIDDEN_QUANT_IDENTIFIERS,
+    'Date',
+    'http',
+    'https',
+    'net',
+    'tls',
+    'dns',
+    'child_process',
+    'Reflect',
+    'fromCharCode',
+    'fromCodePoint',
+    'getBuiltinModule',
+    FORBIDDEN_DRAFT_FN,
+  ]);
+
+  walkAst(analysis.ast, (node) => {
+    if (
+      node.type === 'Identifier' &&
+      typeof node.name === 'string' &&
+      FORBIDDEN_FORWARD_CORE_IDENTIFIERS.has(node.name)
+    ) {
+      violations.push(`${relFile}: 금지 식별자 '${node.name}'`);
+    }
+
+    if (node.type === 'Literal' || node.type === 'BinaryExpression' || node.type === 'UnaryExpression') {
+      const folded = tryEvalStaticNumber(node);
+      if (folded === FORBIDDEN_FRONTEND_PORT_NUM || folded === FORBIDDEN_LIVE_API_PORT_NUM) {
+        violations.push(`${relFile}: 상수 폴딩 결과 금지 운영 포트(${String(folded)})가 탐지되었습니다.`);
+      }
+    }
+
+    if (
+      node.type === 'Literal' ||
+      node.type === 'TemplateLiteral' ||
+      node.type === 'BinaryExpression' ||
+      node.type === 'CallExpression'
+    ) {
+      const staticVal = tryEvalStaticString(node);
+      if (staticVal !== null) {
+        if (staticVal === 'live') {
+          violations.push(`${relFile}: 금지된 문자열 리터럴 'live'가 발견되었습니다.`);
+        }
+        if (
+          staticVal.toLowerCase().includes(PAPER_HOST_TOKEN) ||
+          staticVal.includes(PAPER_HOST_PORT)
+        ) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 KIS 모의 호스트/포트가 포함되어 있습니다.`);
+        }
+        if (
+          staticVal.includes(FORBIDDEN_FRONTEND_PORT_TOKEN) ||
+          staticVal.includes(FORBIDDEN_LIVE_API_PORT_TOKEN)
+        ) {
+          violations.push(`${relFile}: 정적 문자열 표현식에 상시 운영 포트(4303/4304)가 포함되어 있습니다.`);
+        }
+      }
+    }
+  });
+
+  for (const entry of analysis.specifiers) {
+    if (entry.kind === 'dynamic_import') {
+      violations.push(`${relFile}: 동적 import()는 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.kind === 'require') {
+      violations.push(`${relFile}: require() 호출은 금지됩니다(${entry.specifier}).`);
+      continue;
+    }
+    if (entry.hasAttributes) {
+      violations.push(`${relFile}: import attributes는 금지됩니다(${entry.specifier}).`);
+    }
+    if (entry.specifier.startsWith('node:')) {
+      if (!allowedBuiltins.has(entry.specifier)) {
+        violations.push(
+          `${relFile}: 허용되지 않은 Node 내장 모듈('${entry.specifier}')입니다.`,
+        );
+      }
+      continue;
+    }
+    if (!entry.specifier.startsWith('./') && !entry.specifier.startsWith('../')) {
+      violations.push(`${relFile}: bare import가 금지됩니다('${entry.specifier}').`);
+      continue;
+    }
+    if (!entry.specifier.endsWith('.ts')) {
+      violations.push(`${relFile}: 상대 import에는 .ts 확장자를 명시해야 합니다('${entry.specifier}').`);
+    }
+
+    const cand = resolve(dirname(filePath), entry.specifier);
+    const sharedRootDir = resolve(REPO_ROOT, 'shared');
+    if (!isPathInsideDir(cand, sharedRootDir)) {
+      violations.push(
+        `${relFile}: shared/ 외부 경로를 참조할 수 없습니다('${entry.specifier}' -> ${relative(REPO_ROOT, cand)}).`,
+      );
+      continue;
+    }
+    if (checkExists) {
+      const resolved = resolveRelativeModuleStrict(filePath, entry.specifier);
+      if (resolved === null) {
+        violations.push(`${relFile}: 상대 모듈 해석 실패('${entry.specifier}').`);
+      } else if (!isPathInsideDir(resolved, sharedRootDir)) {
+        violations.push(`${relFile}: 해석된 모듈이 shared/ 외부입니다('${entry.specifier}').`);
+      }
+    }
+  }
+
+  return Array.from(new Set(violations));
+}
+
+test('shared/research/alpha-forward-paper-*.ts 순수 코어는 AST 금지 식별자(process·fetch·Date·globalThis 0건)·허용 내장 모듈·shared 경계·전이 그래프 무침범을 만족한다', () => {
+  const coreFiles = collectForwardPaperCoreTsFiles();
+  assert.ok(
+    coreFiles.length >= 3,
+    `shared/research/alpha-forward-paper-*.ts 모듈이 최소 3개 존재해야 합니다(현재 ${coreFiles.length}개).`,
+  );
+
+  for (const file of coreFiles) {
+    const source = readFileSync(file, 'utf8');
+    const violations = checkForwardPaperCoreModuleSource(file, source, {
+      checkResolvedFileExists: true,
+    });
+    assert.deepEqual(
+      violations,
+      [],
+      `${relative(REPO_ROOT, file)} AST 경계 위반:\n${violations.join('\n')}`,
+    );
+  }
+
+  const transitiveViolations = checkTransitiveImportGraph(coreFiles);
+  assert.deepEqual(
+    transitiveViolations,
+    [],
+    `alpha-forward-paper-*.ts 전이 import 그래프 위반: ${transitiveViolations.join(', ')}`,
+  );
+});
+
+test('shared/research/alpha-forward-paper-*.ts 음성(negative) AST 프로브: process·fetch·Date.now·new Date·node:https·server/kis·4303/4304·live 우회를 모두 거부한다', () => {
+  const dummyEngineFile = join(SHARED_RESEARCH_DIR, 'alpha-forward-paper-_probe.ts');
+  const adversarial = `
+    import https from 'node:https';
+    import { readFileSync } from 'node:fs';
+    import { KisClient } from '../../server/kis.ts';
+    const now1 = Date.now();
+    const now2 = new Date();
+    const env = process.env;
+    const p1 = 4300 + 3;
+    const p2 = 4300 + 4;
+    const st = 'li' + 've';
+    export async function bad(u: string) {
+      const r = await fetch(u);
+      return [https, readFileSync, KisClient, now1, now2, env, p1, p2, st, r];
+    }
+  `;
+  const violations = checkForwardPaperCoreModuleSource(dummyEngineFile, adversarial, {
+    isLedgerModule: false,
+    checkResolvedFileExists: false,
+  });
+  assert.ok(violations.some((v) => v.includes('node:https')), `node:https 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('node:fs')), `순수 엔진 모듈의 node:fs 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('shared/ 외부 경로')), `server/kis.ts 외부 참조 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'Date'")), `기기 시계 Date 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'process'")), `process 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'fetch'")), `fetch 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('4303')), `4303 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes('4304')), `4304 차단 누락: ${violations.join('; ')}`);
+  assert.ok(violations.some((v) => v.includes("'live'")), `'live' 차단 누락: ${violations.join('; ')}`);
+});
