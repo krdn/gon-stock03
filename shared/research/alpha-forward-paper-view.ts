@@ -10,6 +10,7 @@
 import { compareAsciiLex } from '../quant/corporate-actions.ts';
 import {
   hasForwardPaperLedgerArtifactsReadOnly,
+  readForwardPaperLedgerStatSignatureReadOnly,
   reconstructForwardChainState,
   resolveDefaultForwardPaperLedgerDir,
   verifyForwardPaperChain,
@@ -105,6 +106,14 @@ export interface AlphaForwardPaperFrozenRulesSummary {
   readonly killSwitchThresholds: ForwardKillSwitchThresholds;
   readonly startupProcedure: readonly string[];
 }
+
+export type AlphaForwardPaperLatestWitnessStatus =
+  | 'external_anchored'
+  | 'external_late_reanchored'
+  | 'local_only'
+  | 'missing'
+  | 'pending'
+  | 'none';
 
 export type AlphaForwardPaperHoldingStatus = 'NORMAL' | 'HALTED' | 'CORP_ACTION_HOLD';
 export type AlphaForwardPaperHoldingStatusLabel =
@@ -307,7 +316,9 @@ export interface AlphaForwardPaperInitializedView {
     readonly missedSealCount: number;
     readonly maxMissedSealCount: number;
     readonly consecutiveWitnessMissing: number;
-    readonly latestWitnessStatus: 'anchored' | 'missing' | 'pending' | 'none';
+    readonly latestWitnessStatus: AlphaForwardPaperLatestWitnessStatus;
+    readonly latestWitnessStatusLabel: string;
+    readonly latestWitnessLateReanchored: boolean;
     readonly latestWitnessReceiptId: string | null;
   };
   readonly tiers: {
@@ -1009,6 +1020,34 @@ function summarizeTimelineRecord(rec: ForwardChainRecord): AlphaForwardPaperTime
     }
     case 'WITNESS_ANCHORED': {
       const p = rec.payload as ForwardChainPayloadByType['WITNESS_ANCHORED'];
+      const isLocalOnly =
+        p.witnessKind === 'local_only' || p.witnessReceiptId.startsWith('local-');
+      if (isLocalOnly) {
+        return {
+          seq: rec.seq,
+          recordType: rec.recordType,
+          eventLabel: '로컬 기록 저장',
+          asOfDate: p.signalDate,
+          recordedAtIso: rec.recordedAtIso,
+          stepIndex: null,
+          summary: `주문서(#${p.intentSeq}) 로컬 전용 기록(외부 증인 미연결 · ${p.witnessReceiptId})`,
+          recordSha12: sha12,
+          inputSnapshotSha12: null,
+        };
+      }
+      if (p.lateReanchored === true) {
+        return {
+          seq: rec.seq,
+          recordType: rec.recordType,
+          eventLabel: '외부 증인 지연 고정',
+          asOfDate: p.signalDate,
+          recordedAtIso: rec.recordedAtIso,
+          stepIndex: null,
+          summary: `주문서(#${p.intentSeq}) 마감 후 지연 재고정 외부 증인 확인 (${p.witnessReceiptId})`,
+          recordSha12: sha12,
+          inputSnapshotSha12: null,
+        };
+      }
       return {
         seq: rec.seq,
         recordType: rec.recordType,
@@ -1148,17 +1187,31 @@ export function projectForwardPaperVerificationToView(
       ? effectiveState.latestUnsettledIntent.payload.targetExecDate
       : null;
 
-  let latestWitnessStatus: 'anchored' | 'missing' | 'pending' | 'none' = 'none';
+  let latestWitnessStatus: AlphaForwardPaperLatestWitnessStatus = 'none';
+  let latestWitnessLateReanchored = false;
   let latestWitnessReceiptId: string | null = null;
   if (latestIntent && effectiveState) {
     const w = effectiveState.witnessByIntentSeq.get(latestIntent.seq);
     if (w) {
       latestWitnessStatus = w.status;
       latestWitnessReceiptId = w.receiptId;
+      latestWitnessLateReanchored = w.lateReanchored;
     } else {
       latestWitnessStatus = 'pending';
     }
   }
+  const latestWitnessStatusLabel =
+    latestWitnessStatus === 'external_anchored'
+      ? '외부 증인 확인 완료'
+      : latestWitnessStatus === 'external_late_reanchored'
+        ? '외부 증인 지연 재고정(마감 초과)'
+        : latestWitnessStatus === 'local_only'
+          ? '로컬 전용 기록(외부 증인 미연결)'
+          : latestWitnessStatus === 'missing'
+            ? '외부 증인 마감 초과 누락'
+            : latestWitnessStatus === 'pending'
+              ? '외부 증인 게시 대기'
+              : '증인 기록 없음';
 
   const settledTradingDays = effectiveState?.settledTradingDays ?? 0;
   const targetTradingDays = activeCfg.evaluationGates.finalTradingDays;
@@ -1262,6 +1315,8 @@ export function projectForwardPaperVerificationToView(
       maxMissedSealCount: activeCfg.killSwitchThresholds.maxMissedSealCount,
       consecutiveWitnessMissing: effectiveState?.consecutiveWitnessMissing ?? 0,
       latestWitnessStatus,
+      latestWitnessStatusLabel,
+      latestWitnessLateReanchored,
       latestWitnessReceiptId,
     },
     tiers: {
@@ -1286,9 +1341,41 @@ export function projectForwardPaperVerificationToView(
   };
 }
 
+const MAX_DASHBOARD_VIEW_MEMO_ENTRIES = 16;
+const dashboardViewMemoByDir = new Map<
+  string,
+  {
+    readonly cacheKey: string;
+    readonly response: AlphaForwardPaperDashboardResponse;
+  }
+>();
+let dashboardViewCacheHits = 0;
+let dashboardViewCacheMisses = 0;
+
+/** S2-n1: 대시보드 뷰 메모이제이션 히트/미스 통계를 반환한다(테스트·진단용). */
+export function getAlphaForwardPaperViewCacheStats(): {
+  readonly hits: number;
+  readonly misses: number;
+  readonly entries: number;
+} {
+  return {
+    hits: dashboardViewCacheHits,
+    misses: dashboardViewCacheMisses,
+    entries: dashboardViewMemoByDir.size,
+  };
+}
+
+/** S2-n1: 대시보드 뷰 메모이제이션 캐시를 비운다. */
+export function clearAlphaForwardPaperViewCache(): void {
+  dashboardViewMemoByDir.clear();
+  dashboardViewCacheHits = 0;
+  dashboardViewCacheMisses = 0;
+}
+
 /**
  * 지정된(또는 기본 `~/.local/share/gon-stock03/paper-forward`) 원장 디렉터리를 완전 읽기 전용으로 조회해
  * 대시보드 응답 뷰를 반환한다(폴더·파일·SQLite 생성 0건).
+ * - S2-n1: 체인·스냅샷 파일의 `(dev, ino, size, mtimeMs)` 서명이 직전 조회와 완전히 동일하면 검증 완료된 불변 응답을 즉시 반환한다.
  */
 export function readAlphaForwardPaperDashboardView(
   customLedgerDir?: string,
@@ -1298,21 +1385,49 @@ export function readAlphaForwardPaperDashboardView(
       ? customLedgerDir.trim()
       : resolveDefaultForwardPaperLedgerDir();
 
+  const statSig = readForwardPaperLedgerStatSignatureReadOnly(targetDir);
+  if (statSig.cacheKey !== null) {
+    const existing = dashboardViewMemoByDir.get(statSig.ledgerDir);
+    if (existing && existing.cacheKey === statSig.cacheKey) {
+      dashboardViewCacheHits += 1;
+      dashboardViewMemoByDir.delete(statSig.ledgerDir);
+      dashboardViewMemoByDir.set(statSig.ledgerDir, existing);
+      return existing.response;
+    }
+  }
+
+  dashboardViewCacheMisses += 1;
   const hasArtifacts = hasForwardPaperLedgerArtifactsReadOnly(targetDir);
+  let response: AlphaForwardPaperDashboardResponse;
   if (!hasArtifacts) {
     const defaultFrozen = freezeAlphaForwardPaperConfig();
-    return {
+    response = Object.freeze({
       schemaVersion: ALPHA_FORWARD_PAPER_VIEW_SCHEMA,
-      initialized: false,
+      initialized: false as const,
       frozenRules: buildFrozenRulesSummary(
         defaultFrozen.config,
         defaultFrozen.configFreezeSha256,
       ),
-    };
+    });
+  } else {
+    const report = verifyForwardPaperChain(targetDir, {
+      quarantineTruncatedTail: false,
+    });
+    response = Object.freeze(projectForwardPaperVerificationToView(report, true));
   }
 
-  const report = verifyForwardPaperChain(targetDir, {
-    quarantineTruncatedTail: false,
-  });
-  return projectForwardPaperVerificationToView(report, true);
+  if (statSig.cacheKey !== null) {
+    if (dashboardViewMemoByDir.size >= MAX_DASHBOARD_VIEW_MEMO_ENTRIES) {
+      const oldestKey = dashboardViewMemoByDir.keys().next().value;
+      if (oldestKey !== undefined) {
+        dashboardViewMemoByDir.delete(oldestKey);
+      }
+    }
+    dashboardViewMemoByDir.set(statSig.ledgerDir, {
+      cacheKey: statSig.cacheKey,
+      response,
+    });
+  }
+
+  return response;
 }

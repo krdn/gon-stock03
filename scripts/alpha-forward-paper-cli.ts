@@ -13,7 +13,16 @@
  *   npx tsx scripts/alpha-forward-paper-cli.ts rebuild-sqlite --ledger-dir /tmp/fp-2026 --json
  *   npx tsx scripts/alpha-forward-paper-cli.ts status --ledger-dir /tmp/fp-2026 --json
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compareAsciiLex, type CorporateActionEventRecord } from '../shared/quant/corporate-actions.ts';
@@ -26,6 +35,7 @@ import {
 import {
   rebuildForwardPaperSqliteView,
   recoverForwardPaperTruncatedTails,
+  resolveSafeForwardLedgerPaths,
   verifyForwardPaperChain,
   type ForwardChainVerificationReport,
   type RebuildSqliteResult,
@@ -339,6 +349,114 @@ function loadReplayDatasetFromCacheDir(
   };
 }
 
+const WRITER_LOCK_CONFLICT_EXIT_CODE = 75;
+
+export class ForwardLedgerWriterBusyError extends Error {
+  readonly code = 'LEDGER_WRITER_BUSY' as const;
+
+  constructor(lockPath: string) {
+    super(
+      `LEDGER_WRITER_BUSY: 전진 원장 단일 기록자 잠금('${lockPath}')이 이미 다른 프로세스에 의해 점유 중입니다.`,
+    );
+    this.name = 'ForwardLedgerWriterBusyError';
+  }
+}
+
+export interface AcquiredLedgerWriterFlock {
+  readonly lockPath: string;
+  readonly fd: number;
+  readonly dev: number;
+  readonly ino: number;
+  release(): void;
+}
+
+/**
+ * S3-m5: 원장을 변경하는 모든 명령 진입 시 `paper-forward/.writer.lock`에 비차단 배타 `flock -x -n`을 획득한다.
+ * - 심볼릭 링크·특수 파일·타 UID 소유 파일을 즉시 거부하며, 이미 다른 기록자가 점유 중이면 대기 없이 `ForwardLedgerWriterBusyError`(`LEDGER_WRITER_BUSY`)를 던진다.
+ */
+export function acquireNonBlockingLedgerWriterFlockSync(
+  ledgerDir: string,
+): AcquiredLedgerWriterFlock {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: true });
+  const lockPath = paths.writerLockPath;
+  const noFollow =
+    typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+  const expectedUid =
+    typeof process.getuid === 'function' ? process.getuid() : null;
+
+  let fd: number;
+  try {
+    fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_RDONLY | noFollow, 0o600);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    throw new ForwardPaperError(
+      'UNSAFE_LEDGER_PATH',
+      `원장 단일 기록자 잠금 파일('${lockPath}') 열기에 실패했습니다(${code ?? 'OPEN_FAILED'}).`,
+    );
+  }
+
+  let transferred = false;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) {
+      throw new ForwardPaperError(
+        'UNSAFE_LEDGER_PATH',
+        `원장 단일 기록자 잠금 경로('${lockPath}')가 단일 일반 파일이 아닙니다.`,
+      );
+    }
+    if (expectedUid !== null && st.uid !== expectedUid) {
+      throw new ForwardPaperError(
+        'UNSAFE_LEDGER_PATH',
+        `원장 단일 기록자 잠금('${lockPath}') 소유자 UID(${st.uid})가 현재 UID(${expectedUid})와 일치하지 않습니다.`,
+      );
+    }
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {
+      // ignore chmod restriction if already 0600
+    }
+
+    const flockRes = spawnSync(
+      '/usr/bin/flock',
+      ['-x', '-n', '-E', String(WRITER_LOCK_CONFLICT_EXIT_CODE), '3'],
+      {
+        stdio: ['ignore', 'ignore', 'pipe', fd],
+        encoding: 'utf8',
+      },
+    );
+    if (flockRes.error || flockRes.status !== 0) {
+      throw new ForwardLedgerWriterBusyError(lockPath);
+    }
+
+    transferred = true;
+    let released = false;
+    return {
+      lockPath,
+      fd,
+      dev: Number(st.dev),
+      ino: Number(st.ino),
+      release: () => {
+        if (!released) {
+          released = true;
+          try {
+            closeSync(fd);
+          } catch {
+            // ignore duplicate close
+          }
+        }
+      },
+    };
+  } finally {
+    if (!transferred) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 /**
  * 오프라인 리플레이·검증·절단꼬리 복구·SQLite 빌드·상태 조회 CLI 본체를 실행한다.
  */
@@ -358,75 +476,94 @@ export function runForwardPaperCli(
   const args = parseForwardPaperCliArgs(argv);
 
   if (args.command === 'recover-tail') {
-    const rec = recoverForwardPaperTruncatedTails(args.ledgerDir);
-    const out: ForwardCliRecoverTailResult = {
-      command: 'recover-tail',
-      ...rec,
-    };
-    if (args.json) {
-      writeLine(JSON.stringify(out));
-    } else {
-      writeLine(
-        `[recover-tail] chainRecovered=${rec.chainTailRecovery.recovered}(${rec.chainTailRecovery.quarantinedBytes}B) snapshotRecovered=${rec.snapshotTailRecovery.recovered}(${rec.snapshotTailRecovery.quarantinedBytes}B) corruptTailFiles=${rec.corruptTailFiles.length}`,
-      );
+    const writerLock = acquireNonBlockingLedgerWriterFlockSync(args.ledgerDir);
+    try {
+      const rec = recoverForwardPaperTruncatedTails(args.ledgerDir);
+      const out: ForwardCliRecoverTailResult = {
+        command: 'recover-tail',
+        ...rec,
+      };
+      if (args.json) {
+        writeLine(JSON.stringify(out));
+      } else {
+        writeLine(
+          `[recover-tail] chainRecovered=${rec.chainTailRecovery.recovered}(${rec.chainTailRecovery.quarantinedBytes}B) snapshotRecovered=${rec.snapshotTailRecovery.recovered}(${rec.snapshotTailRecovery.quarantinedBytes}B) corruptTailFiles=${rec.corruptTailFiles.length}`,
+        );
+      }
+      return { exitCode: 0, result: out };
+    } finally {
+      writerLock.release();
     }
-    return { exitCode: 0, result: out };
   }
 
   if (args.command === 'verify-chain' || args.command === 'status') {
-    const report = verifyForwardPaperChain(args.ledgerDir, {
-      expectedConfigFreezeSha256: args.expectedConfigSha256,
-      quarantineTruncatedTail: args.quarantineTail,
-    });
-    if (args.json) {
-      writeLine(
-        JSON.stringify({
-          command: args.command,
-          valid: report.valid,
-          errorCode: report.errorCode,
-          tamperedSeq: report.tamperedSeq,
-          detail: report.detail,
-          recordCount: report.recordCount,
-          headSha256: report.headSha256,
-          configFreezeSha256: report.configFreezeSha256,
-          chainTailRecovery: report.chainTailRecovery,
-          corruptTailFiles: report.corruptTailFiles,
-          status: report.state?.status ?? 'empty',
-          startedDate: report.state?.startedDate ?? null,
-          latestStepIndex: report.state?.latestStepIndex ?? null,
-          settledTradingDays: report.state?.settledTradingDays ?? 0,
-          missedSealCount: report.state?.missedSealCount ?? 0,
-          consecutiveWitnessMissing: report.state?.consecutiveWitnessMissing ?? 0,
-          pendingCorporateActionHolds: report.state
-            ? Array.from(report.state.pendingCorporateActionHolds.values())
-            : [],
-          orphanPreSettlementWarnings: report.state?.orphanPreSettlementWarnings ?? [],
-          latestGateSummary: report.state?.latestGateSummary ?? null,
-        }),
-      );
-    } else {
-      writeLine(
-        `[${args.command}] valid=${report.valid} records=${report.recordCount} status=${report.state?.status ?? 'empty'} step=${report.state?.latestStepIndex ?? -1} settledDays=${report.state?.settledTradingDays ?? 0} corruptTails=${report.corruptTailFiles.length} detail=${report.detail}`,
-      );
+    const maybeLock = args.quarantineTail
+      ? acquireNonBlockingLedgerWriterFlockSync(args.ledgerDir)
+      : null;
+    try {
+      const report = verifyForwardPaperChain(args.ledgerDir, {
+        expectedConfigFreezeSha256: args.expectedConfigSha256,
+        quarantineTruncatedTail: args.quarantineTail,
+      });
+      if (args.json) {
+        writeLine(
+          JSON.stringify({
+            command: args.command,
+            valid: report.valid,
+            errorCode: report.errorCode,
+            tamperedSeq: report.tamperedSeq,
+            detail: report.detail,
+            recordCount: report.recordCount,
+            headSha256: report.headSha256,
+            configFreezeSha256: report.configFreezeSha256,
+            chainTailRecovery: report.chainTailRecovery,
+            corruptTailFiles: report.corruptTailFiles,
+            status: report.state?.status ?? 'empty',
+            startedDate: report.state?.startedDate ?? null,
+            latestStepIndex: report.state?.latestStepIndex ?? null,
+            settledTradingDays: report.state?.settledTradingDays ?? 0,
+            missedSealCount: report.state?.missedSealCount ?? 0,
+            consecutiveWitnessMissing: report.state?.consecutiveWitnessMissing ?? 0,
+            pendingCorporateActionHolds: report.state
+              ? Array.from(report.state.pendingCorporateActionHolds.values())
+              : [],
+            orphanPreSettlementWarnings: report.state?.orphanPreSettlementWarnings ?? [],
+            latestGateSummary: report.state?.latestGateSummary ?? null,
+          }),
+        );
+      } else {
+        writeLine(
+          `[${args.command}] valid=${report.valid} records=${report.recordCount} status=${report.state?.status ?? 'empty'} step=${report.state?.latestStepIndex ?? -1} settledDays=${report.state?.settledTradingDays ?? 0} corruptTails=${report.corruptTailFiles.length} detail=${report.detail}`,
+        );
+      }
+      return { exitCode: report.valid ? 0 : 1, result: report };
+    } finally {
+      maybeLock?.release();
     }
-    return { exitCode: report.valid ? 0 : 1, result: report };
   }
 
   if (args.command === 'rebuild-sqlite') {
-    const rebuilt = rebuildForwardPaperSqliteView(args.ledgerDir, {
-      expectedConfigFreezeSha256: args.expectedConfigSha256,
-    });
-    if (args.json) {
-      writeLine(JSON.stringify({ command: 'rebuild-sqlite', ...rebuilt }));
-    } else {
-      writeLine(
-        `[rebuild-sqlite] path=${rebuilt.sqlitePath} journal_mode=${rebuilt.journalMode} integrity=${rebuilt.integrityCheck} intents=${rebuilt.intentRowCount} settlements=${rebuilt.settlementRowCount} trades=${rebuilt.tradeRowCount}`,
-      );
+    const writerLock = acquireNonBlockingLedgerWriterFlockSync(args.ledgerDir);
+    try {
+      const rebuilt = rebuildForwardPaperSqliteView(args.ledgerDir, {
+        expectedConfigFreezeSha256: args.expectedConfigSha256,
+      });
+      if (args.json) {
+        writeLine(JSON.stringify({ command: 'rebuild-sqlite', ...rebuilt }));
+      } else {
+        writeLine(
+          `[rebuild-sqlite] path=${rebuilt.sqlitePath} journal_mode=${rebuilt.journalMode} integrity=${rebuilt.integrityCheck} intents=${rebuilt.intentRowCount} settlements=${rebuilt.settlementRowCount} trades=${rebuilt.tradeRowCount}`,
+        );
+      }
+      return { exitCode: 0, result: rebuilt };
+    } finally {
+      writerLock.release();
     }
-    return { exitCode: 0, result: rebuilt };
   }
 
   // command === 'replay'
+  const replayWriterLock = acquireNonBlockingLedgerWriterFlockSync(args.ledgerDir);
+  try {
   let runId = args.runId;
   let startedDate: string;
   let evalDates: string[];
@@ -608,6 +745,9 @@ export function runForwardPaperCli(
     exitCode: summary.ok ? 0 : 1,
     result: summary,
   };
+  } finally {
+    replayWriterLock.release();
+  }
 }
 
 const isDirectEntry = (() => {
@@ -625,7 +765,12 @@ if (isDirectEntry) {
     const { exitCode } = runForwardPaperCli(process.argv.slice(2));
     process.exitCode = exitCode;
   } catch (err) {
-    const code = err instanceof ForwardPaperError ? err.code : 'CLI_ERROR';
+    const code =
+      err instanceof ForwardPaperError
+        ? err.code
+        : err instanceof ForwardLedgerWriterBusyError
+          ? err.code
+          : 'CLI_ERROR';
     const message = err instanceof Error ? err.message : String(err);
     process.stderr.write(
       `${JSON.stringify({ ok: false, errorCode: code, message })}\n`,

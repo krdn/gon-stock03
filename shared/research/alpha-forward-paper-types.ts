@@ -860,6 +860,8 @@ export interface MissedSealHoldPayload {
   readonly reason: string;
 }
 
+export type ForwardWitnessChannelKind = 'external' | 'local_only';
+
 export interface WitnessAnchoredPayload {
   readonly intentSeq: number;
   readonly intentSealSha256: string;
@@ -867,6 +869,10 @@ export interface WitnessAnchoredPayload {
   readonly targetExecDate: string;
   readonly witnessReceiptId: string;
   readonly anchoredAtIso: string;
+  /** S3-m4: 증인 기록 채널 구분 ('external' = 외부 타임스탬프 증인, 'local_only' = 로컬 전용 기록/외부 증인 미연결). */
+  readonly witnessKind?: ForwardWitnessChannelKind;
+  /** S3-m4: 마감(targetExecDate 08:30 KST) 이후 --retry-witness로 지연 재고정되었는지 여부. */
+  readonly lateReanchored?: boolean;
 }
 
 export interface WitnessMissingPayload {

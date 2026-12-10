@@ -1,0 +1,17 @@
+# ~/.config/systemd/user/gon-stock03-alpha-forward-paper.timer
+# Alpha AB v1 모의 전진 검증 평일 장후 본 실행(18:15 KST) 및 멱등 보조 재시도(19:30, 21:00, 익일 07:10 KST) 타이머 (Opt-In · 자동 활성화 금지)
+
+[Unit]
+Description=Weekday Post-Close Dual-Bar Seal and Witness Retry Timer for GON Stock03 Alpha AB v1 (Opt-In)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 18:15:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 19:30:00 Asia/Seoul
+OnCalendar=Mon..Fri *-*-* 21:00:00 Asia/Seoul
+OnCalendar=Tue..Sat *-*-* 07:10:00 Asia/Seoul
+Persistent=true
+AccuracySec=1min
+Unit=gon-stock03-alpha-forward-paper.service
+
+[Install]
+WantedBy=timers.target
