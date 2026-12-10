@@ -1370,6 +1370,46 @@ export function allocateSignalBookBudgets(
   return allocations;
 }
 
+function selectSignalBookSubscribedCodes(
+  candidates: ReadonlyArray<
+    Pick<PaperAutopilotCandidate, 'code' | 'heldQty' | 'vetoed' | 'allocatedBudget' | 'votes'>
+  >,
+  heldCodeList?: readonly string[],
+): string[] {
+  const subscribedCodes: string[] = [];
+  const pushSub = (code: string) => {
+    if (
+      /^\d{6}$/.test(code) &&
+      subscribedCodes.length < MAX_AUTOPILOT_WS_SUBSCRIPTIONS &&
+      !subscribedCodes.includes(code)
+    ) {
+      subscribedCodes.push(code);
+    }
+  };
+  const explicitHeldSet =
+    heldCodeList !== undefined ? new Set(heldCodeList.filter((c) => /^\d{6}$/.test(c))) : null;
+  const isHeld = (cand: Pick<PaperAutopilotCandidate, 'code' | 'heldQty'>): boolean =>
+    explicitHeldSet !== null ? explicitHeldSet.has(cand.code) : cand.heldQty > 0;
+
+  for (const cand of candidates) {
+    if (isHeld(cand)) pushSub(cand.code);
+  }
+  if (explicitHeldSet !== null) {
+    for (const heldCode of explicitHeldSet) {
+      pushSub(heldCode);
+    }
+  }
+  for (const cand of candidates) {
+    if (!isHeld(cand) && !cand.vetoed && cand.allocatedBudget > 0 && cand.votes.totalScore >= 1) {
+      pushSub(cand.code);
+    }
+  }
+  for (const cand of candidates) {
+    if (!cand.vetoed) pushSub(cand.code);
+  }
+  return subscribedCodes;
+}
+
 export interface ReclampSignalBookOptions {
   policy: Pick<
     PaperAutopilotPolicy,
@@ -1450,14 +1490,24 @@ export function reclampSignalBook(
     downwardOnly,
   });
 
-  const nextCandidates = book.candidates.map((cand, idx) => ({
+  const rawNextCandidates = book.candidates.map((cand, idx) => ({
     ...cand,
     exposureRoom: allocations[idx].exposureRoom,
     allocatedBudget: allocations[idx].allocatedBudget,
   }));
+  const subscribedCodes = selectSignalBookSubscribedCodes(
+    rawNextCandidates,
+    normalizedHoldings.map((h) => h.code),
+  );
+  const subSet = new Set(subscribedCodes);
+  const nextCandidates = rawNextCandidates.map((cand) => ({
+    ...cand,
+    subscribed: subSet.has(cand.code),
+  }));
 
   return {
     ...book,
+    subscribedCodes,
     candidates: nextCandidates,
   };
 }
@@ -2008,23 +2058,10 @@ export async function buildAutopilotSignalBook(
   }
 
   // WS 구독 슬롯 최대 18종목 절삭(보유 종목 최우선 포함!)
-  const subscribedCodes: string[] = [];
-  const pushSub = (code: string) => {
-    if (subscribedCodes.length < MAX_AUTOPILOT_WS_SUBSCRIPTIONS && !subscribedCodes.includes(code)) {
-      subscribedCodes.push(code);
-    }
-  };
-  for (const cand of rawCandidates) {
-    if (cand.heldQty > 0) pushSub(cand.code);
-  }
-  for (const cand of rawCandidates) {
-    if (cand.heldQty === 0 && !cand.vetoed && cand.allocatedBudget > 0 && cand.votes.totalScore >= 1) {
-      pushSub(cand.code);
-    }
-  }
-  for (const cand of rawCandidates) {
-    if (!cand.vetoed) pushSub(cand.code);
-  }
+  const subscribedCodes = selectSignalBookSubscribedCodes(
+    rawCandidates,
+    holdings.map((h) => h.code),
+  );
   const subSet = new Set(subscribedCodes);
   for (const cand of rawCandidates) {
     cand.subscribed = subSet.has(cand.code);

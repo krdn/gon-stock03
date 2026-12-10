@@ -1650,7 +1650,7 @@ test(
       }
 
       // 4) MarketDataSync 완료 후 ETF PDF 후속 훅이 예외를 던져도 일봉 동기화(SyncRun)는 succeeded로 정상 완료됨을 검증
-      const bars069500 = makeKrxTradingBars('069500', '20261208', 60);
+      const bars069500 = makeKrxTradingBars('069500', '20261208', 120);
       const fakeKisForSync = new KisClient(
         { key: 'PS_KEY', secret: 'PS_SEC', account: '50123456', product: '01' },
         async (input) => {
@@ -2288,7 +2288,7 @@ test(
     seedMasters(store, [
       { code: '069500', name: 'KODEX 200', kind: 'etf', isin: 'KR7069500007' },
     ]);
-    const bars069500 = makeKrxTradingBars('069500', '20261208', 60);
+    const bars069500 = makeKrxTradingBars('069500', '20261208', 120);
     const syncKis = new KisClient(
       { key: 'M2_KEY', secret: 'M2_SEC', account: '50123456', product: '01' },
       async (input) => {

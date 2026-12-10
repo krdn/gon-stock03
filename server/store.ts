@@ -1486,7 +1486,7 @@ export class Store {
       if (projection && run.quality.state === 'passed') {
         this.db.prepare('UPDATE market_sync_runs SET succeeded_symbols=succeeded_symbols+1 WHERE id=?').run(projection.syncId);
         const existing = this.db.prepare('SELECT to_date FROM morning_scan_meta WHERE code=?').get(run.code);
-        if (!existing || String(existing.to_date) <= run.to) this.writeMorningBars(run.code,run.to,projection.hash,'passed',bars,projection.source);
+        if (!existing || String(existing.to_date) <= run.to) this.writeMorningBars(run.code,run.to,projection.hash,'passed',this.dailyBars(run.id),projection.source);
       }
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
