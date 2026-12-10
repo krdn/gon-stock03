@@ -67,7 +67,7 @@
 | --- | --- | --- |
 | **1. 정본 이벤트 로그 (유일한 진실 원천)** | `~/.local/share/gon-stock03/paper-forward/alpha-ab-v1-chain.jsonl`<br>`~/.local/share/gon-stock03/paper-forward/alpha-ab-v1-bar-snapshots.jsonl` | **유일한 정본(Canonical Source)**. 각 줄은 완결 JSON + `lineSha256` + `\n`이며 `O_APPEND` 후 즉시 `fsync`한다. 기본 체인 검증(`verify-chain`)과 파생 SQLite 재생성(`rebuild-sqlite`)은 정본 JSONL을 단 1바이트도 수정·절단하지 않는 **완전 읽기 전용**을 강제(미완결 절단 꼬리 발견 시 `TRUNCATED_TAIL_DETECTED` 보고)하며, 비정상 종료로 마지막 줄이 개행 전 절단된 경우에만 명시적 복구 명령(`recover-tail`)으로 미완결 바이트를 `.corrupt-tail.*` 검역 파일로 분리 보존한다(`m5`). 완결된 줄의 수정·삭제는 절대 금지한다. |
 | **2. 파생 읽기 전용 SQLite 투영 뷰** | `~/.local/share/gon-stock03/paper-forward/alpha-ab-v1.sqlite` | 정본 `alpha-ab-v1-chain.jsonl`로부터 100% 결정론적으로 재생성(`--rebuild-sqlite`)되는 **파생 조회 뷰**다. 웹 서버가 `{ readOnly: true }`로 열 때 `-wal`/`-shm` 파일 생성이나 쓰기 권한 오류가 발생하지 않도록 반드시 **`PRAGMA journal_mode = DELETE`**로 빌드하며, 스테이징 파일(`alpha-ab-v1.sqlite.tmp`)에 생성·무결성 검사(`PRAGMA integrity_check`) 완료 후 원자적 `rename`으로 교체한다. |
-| **3. 전용 일일 백업 보관소 (`m3`)** | `~/.local/state/gon-stock03/paper-forward-backups/YYYY-MM-DD/` | `paper-forward/`는 `FIXED_PROTECTED_LIVE_DIRS` 및 기존 `gon-stock03-backup.service`(`--data-dir .../data`) 대상 밖이므로 `prod:ctl`에 간섭이 `0바이트`인 대신 자동 백업되지 않는다. 따라서 전진 배치 스크립트가 매일 봉인 직후 정본 JSONL 2종과 SQLite 사본을 위 전용 백업 경로(`0700`, 최근 60거래일 롤링 보존)에 복사하고 SHA-256을 대조 검증한다. |
+| **3. 전용 일일 백업 보관소 (`m3`)** | `~/.local/share/gon-stock03/paper-forward/backups/YYYY-MM-DD/` | `paper-forward/`는 `FIXED_PROTECTED_LIVE_DIRS` 및 기존 `gon-stock03-backup.service`(`--data-dir .../data`) 대상 밖이므로 `prod:ctl`에 간섭이 `0바이트`인 대신 자동 백업되지 않는다. 따라서 전진 배치 스크립트(`scripts/run-alpha-forward-paper-daily.ts`)가 매일 봉인 직후 정본 JSONL 2종, 보조 이벤트(`aux-events.jsonl`), 증인 영수증(`witness-receipts.jsonl`), 파생 SQLite 사본과 SHA-256 매니페스트(`manifest.json`)를 전용 백업 경로(`0700`, 최근 60개 스냅샷 롤링 보존)에 원자적으로 복사·검증한다. |
 | **4. 연구 서버 경계 준수 (`m1`)** | `server/research/alpha-forward-paper-store.ts`<br>`server/research/routes.ts` | `tests/research-boundary.test.ts`가 `server/research/**` 내부의 `process`와 `fetch` 식별자를 AST 수준에서 금지하므로, 스토어는 `node:os`의 `homedir()` 또는 상위 라우터가 주입한 `paperForwardDir` 문자열만 사용한다. 또한 `GET /api/research/forward-paper/alpha-ab-v1`은 `routes.ts`의 **`ensureService()` 호출 이전(`0-a..0-c` 콜드 읽기 전용 구간)**에서 처리하여 조회 요청이 `research.sqlite`를 부수 생성하지 않음을 보장한다. |
 | **5. 격리 개발 런타임 (`4323/4324`)** | `<cwd>/.local/isolated-runtime/paper-forward/` | `dev:isolated`에서는 상위 서버 엔트리가 격리 경로를 주입하므로 호스트 정식 원장(`~/.local/share/...`)에는 읽기·쓰기 접촉이 `0건`이다. |
 
@@ -86,9 +86,9 @@ flowchart LR
 - **이중 시각 가드 (`M1` Fail-Closed)**:
   1. `resolveConfirmedKrxHours(T)`로 당일 확정 폐장 시각(`close`)을 조회한다. 공지 미등록 특수일(`KRX_REQUIRED_SESSION_NOTICE_DATES`)이면 즉시 `UNCONFIRMED_KRX_SESSION_NOTICE`로 종료하고 원장을 건드리지 않는다.
   2. 현재 시각이 **`max(18:15 KST, confirmedClose + 10분)` 이전**이거나 평일 장전·장중(`08:00-18:14 KST`) 또는 자정 경계(`23:50-00:10 KST`)이면 실행을 거부한다(단, 직전 거래일 미봉인 복구를 위한 익일 아침 `07:10 KST` 슬롯은 `07:00-07:50 KST` 창에서만 직전 거래일 `T` 기준 수집·봉인을 허용하며 봉인 마감 시각은 `target_exec_date 08:00 KST`다).
-- **`PrivateTmp=no` 및 커널 잠금 정합성 (`M2`)**:
-  - `deploy/systemd/gon-stock03-alpha-forward.service`는 반드시 **`PrivateTmp=no`**(`UMask=0077`, `NoNewPrivileges=yes` 유지)로 선언한다. 그래야 커널 마운트 네임스페이스 분리 환경에서도 호스트 `prod:ctl` 및 다른 KIS 배치 스크립트와 **동일한 `/tmp/gon-stock03-kis.lock` inode**를 공유해 상호 배제가 깨지지 않는다(Slice 3 자동 테스트로 inode 일치 검증).
-  - 일봉 수집 구간만 `flock -w 60 /tmp/gon-stock03-kis.lock`으로 최대 60초 대기 획득한 뒤 `createReadOnlyCollectorTransport`(주문·잔고·운영 포트 Fail-Closed 차단)로 읽기 전용 일봉만 조회하고 즉시 잠금을 해제한다.
+- **`PrivateTmp=no` 및 커널 잠금·원장 격리 정합성 (`M2`)**:
+  - `deploy/systemd/gon-stock03-alpha-forward-paper.service`는 반드시 **`PrivateTmp=no`**(`UMask=0077`, `NoNewPrivileges=yes`, `Type=oneshot`)로 선언하고, `InaccessiblePaths=-%h/.local/share/gon-stock03/data` 및 `InaccessiblePaths=-%h/srv/gon-stock03/active/data` 등으로 상시 운영 원장 접근을 커널 수준에서 원천 차단한다. 그래야 커널 마운트 네임스페이스 분리 환경에서도 호스트 `prod:ctl` 및 다른 KIS 배치 스크립트와 **동일한 `/tmp/gon-stock03-kis.lock` inode**를 공유해 상호 배제가 깨지지 않는다(Slice 3 자동 테스트로 inode 일치 및 유닛 정적 검증).
+  - 일봉 수집 구간만 `flock -x -w 60 /tmp/gon-stock03-kis.lock`으로 최대 60초 대기 획득(경합 타임아웃 시 원장 무오염 `KIS_LOCK_TIMEOUT_RETRY_LATER` 종료 후 차기 타이머 슬롯 재시도)한 뒤 `createReadOnlyCollectorTransport`(주문·잔고·운영 포트 Fail-Closed 차단)로 원시(`FID_ORG_ADJ_PRC="1"`) + 수정(`FID_ORG_ADJ_PRC="0"`) 이중 일봉만 조회하고 수집 직후 즉시 잠금을 해제한다.
 
 ---
 
@@ -221,7 +221,76 @@ flowchart LR
 | --- | --- | --- | --- |
 | **Slice 1 (Low · 순수 오프라인 코어)**<br>정본 JSONL 원장 · 기업행위/복구 엔진 · 리플레이 CLI | 서버 라우트·네트워크·타이머 접촉이 `0줄`인 순수 그림자 원장 코어(`process`·`fetch`·기기 시계 `0건`), JSONL 정본 -> `journal_mode=DELETE` SQLite 파생 투영기, 오프라인 결정론적 리플레이 CLI 및 **`B1-B3`·`C1`·`n1-n6` 6대 필수 픽스처 테스트** 구현 | - `shared/research/alpha-forward-paper-types.ts` (신규)<br>- `shared/research/alpha-forward-paper-ledger.ts` (신규)<br>- `shared/research/alpha-forward-paper-engine.ts` (신규)<br>- `shared/research/alpha-2024-2026-engine.ts` (`n6` 정규화 경계 1곳 보완)<br>- `scripts/alpha-forward-paper-cli.ts` (신규: `replay`, `verify-chain`, `rebuild-sqlite`, `status`)<br>- `tests/alpha-forward-paper-slice1.test.ts` (신규: **① 휴장·수능일 `stepIndex` 달력 연속성 및 재기동 오발동 0건, ② `MISSED_SEAL_HOLD` 무거래 이월 vs `HASH_TAMPER_DETECTED` 영구 중단 및 절단 꼬리 복구, ③ verified 1:50 액면분할 `CORP_ACTION_APPLIED` 및 `n4` 무상증자 `unlistedLockedQty` 매도 잠금, ④ 거래정지 `HALTED` 강제청산 0건·킬 #2 미산입 및 `n2` 상한가 매수 스킵/하한가 매도 이월, ⑤ 일간 `<=1.0% ADV` 부분 청산 이월·`5bp/10bp` 이중 원장·현금배당 `15.4%`·매도세 `20bp`, ⑥ `C1` 미등록 1:50 분할 시 `CORP_ACTION_PENDING` 즉시 보류 및 MDD 킬스위치 오발동 차단**) | `npm run typecheck`<br>`npx tsx --test tests/alpha-forward-paper-slice1.test.ts tests/research-boundary.test.ts`<br>`npm test` |
 | **Slice 2 (Medium · 읽기 전용 API + 분리 UI)**<br>`ensureService` 이전 GET 라우트 · `AlphaForwardPaperPanel` · E2E | 운영 타이머 접촉 `0줄`. `routes.ts`의 `ensureService()` 이전 콜드 읽기 전용 `GET` 1개 추가(`research.sqlite` 미생성 보장), 독립 컴포넌트 `AlphaForwardPaperPanel.tsx` 분리 및 `WilliamsResearch.tsx` 탭 브리지 연결, 격리 Playwright E2E 검증 | - `server/research/routes.ts` (`ensureService()` 이전 `GET` 1개)<br>- `src/pages/AlphaForwardPaperPanel.tsx` · `AlphaForwardPaperPanel.css` (신규)<br>- `src/pages/WilliamsResearch.tsx` (`?tab=forward-paper` 마운트 브리지 `25줄 이내`)<br>- `tests/browser/alpha-forward-paper.spec.ts` (신규: `POST 0건`, 안전 배지·예측 밴드·빈 원장/리플레이 원장 렌더링 검증) | `npm run typecheck`<br>`npx tsx --test tests/research-boundary.test.ts`<br>`npm run build`<br>`flock -o -w 1200 /tmp/orca-playwright-e2e.lock env -i PATH="$PATH" HOME="$HOME" E2E_PORT=4524 E2E_WORKERS=1 npm run test:e2e -- tests/browser/alpha-forward-paper.spec.ts` |
-| **Slice 3 (Ops Opt-In · 장후 배치 · 타이머 · 외부 증인)**<br>`18:15 KST` 읽기 전용 수집 · `PrivateTmp=no` 타이머 · `kis.lock` inode 검증 | `resolveConfirmedKrxHours` + `>= 18:15 KST` 이중 시간 가드, `flock -w 60 /tmp/gon-stock03-kis.lock` 읽기 전용 일봉 스냅샷 수집, 외부 타임스탬프 증인 다이제스트 게시기, 전용 일일 백업(`paper-forward-backups/`), 비활성 기본값(`opt-in`) `PrivateTmp=no` `systemd --user` 유닛 및 다중 재시도 타이머(`18:15/19:30/21:00/07:10`, `Persistent=true`) 추가 | - `scripts/run-alpha-forward-paper.ts` (`--post-close-seal`, `--anchor-witness`)<br>- `deploy/systemd/gon-stock03-alpha-forward.service` (`PrivateTmp=no`, 신규)<br>- `deploy/systemd/gon-stock03-alpha-forward.timer` (다중 `OnCalendar`, `Persistent=true`, 신규)<br>- `tests/alpha-forward-paper-batch.test.ts` (신규: 장중·미공지 특수일 Fail-Closed, **`PrivateTmp=no` `/tmp/gon-stock03-kis.lock` 동일 inode 검증**, `FIXED_PROTECTED_LIVE_DIRS` 무접촉, 전용 백업 해시 검증) | `npm run typecheck`<br>`npx tsx --test tests/alpha-forward-paper-batch.test.ts tests/step1-local-prod-separation.test.ts`<br>`npm run build` |
+| **Slice 3 (Ops Opt-In · 장후 배치 · 타이머 · 외부 증인)**<br>`18:15 KST` 읽기 전용 이중 수집 · `PrivateTmp=no` 타이머 · `kis.lock` inode 검증 | `resolveConfirmedKrxHours` + `>= 18:15 KST` 이중 시간 가드, 수집 구간 전용 `flock -w 60 /tmp/gon-stock03-kis.lock` 읽기 전용 원시(`raw`)+수정(`adjusted`) 일봉 스냅샷 수집 및 260봉 분할 재동기화, 물리 분리 외부 타임스탬프 증인 다이제스트 게시기(`witness-receipts.jsonl`), 전용 60일 롤링 백업(`paper-forward/backups/YYYY-MM-DD/`), 비활성 기본값(`opt-in`) `PrivateTmp=no` + `InaccessiblePaths` `systemd --user` 유닛 및 다중 재시도 타이머(`18:15/19:30/21:00/07:10`, `Persistent=true`), Slice 2 Nit `r2-n1` 반영 | - `shared/research/alpha-forward-paper-batch.ts` (신규)<br>- `shared/research/alpha-forward-paper-ledger.ts` (증인 영수증·보조 이벤트·60일 롤링 백업·이중 캐시 확장)<br>- `shared/research/alpha-forward-paper-engine.ts` (`r2-n1` 보완)<br>- `scripts/run-alpha-forward-paper-daily.ts` (`--bootstrap`, `--run`, `--retry-witness`, 신규)<br>- `deploy/systemd/gon-stock03-alpha-forward-paper.service` (`PrivateTmp=no`, `InaccessiblePaths`, 신규)<br>- `deploy/systemd/gon-stock03-alpha-forward-paper.timer` (다중 `OnCalendar`, `Persistent=true`, 신규)<br>- `tests/alpha-forward-paper-slice3.test.ts` (신규: `M1` 시간·달력 가드, `M2` `flock` 동일 inode·타임아웃·systemd 정적 파싱, 이중 시세·260봉 재동기화·60일 백업 로테이션, `M3/n3` 외부 증인 재시도·3회 보류, `r2-n1` 회귀) | `npm run typecheck`<br>`npx tsx --test tests/alpha-forward-paper-slice3.test.ts tests/research-boundary.test.ts`<br>`npm run build`<br>`npm test` |
+
+---
+
+## 7. Slice 3 Opt-In 운영 런북 (`systemd --user` 비자동 활성화 · 수동 설치 · 해제 절차)
+
+본 전진 검증 타이머는 코드 병합이나 `npm run prod:ctl -- deploy` 실행 시 **절대 자동으로 설치·활성화되지 않는다(기본 비활성 Opt-In)**. 소유자가 `T_0` 개시를 결정한 장후(`>= 18:15 KST`) 시간대에만 아래 순서로 수동 등록·해제한다.
+
+### 7.1 사전 조건 및 선택적 외부 증인 설정 (`0600`)
+
+1. **운영 시간대 확인**: 반드시 KRX 정규장 및 시간외 단일가가 모두 종료된 **평일 `18:15 KST` 이후**(또는 주말·휴장일 유닛 파일 복사만 선행)에 수행한다.
+2. **(선택) 외부 타임스탬프 증인 환경변수 파일 준비**:
+   - 기본값은 `FORWARD_WITNESS_MODE=disabled`이며, GitHub Issue 댓글 또는 Gist 단일 엔드포인트 증인을 사용할 때만 `~/.config/gon-stock03/alpha-forward-paper.env`(`0600`)에 설정한다.
+   ```bash
+   install -d -m 0700 ~/.config/gon-stock03
+   umask 077
+   cat <<'EOF' > ~/.config/gon-stock03/alpha-forward-paper.env
+   FORWARD_WITNESS_MODE=github-issue-comment
+   FORWARD_WITNESS_API_URL=https://api.github.com/repos/krdn/gon-stock03/issues/<WITNESS_ISSUE_NUMBER>/comments
+   FORWARD_WITNESS_GITHUB_TOKEN=<FINE_GRAINED_ISSUE_WRITE_ONLY_PAT>
+   EOF
+   chmod 0600 ~/.config/gon-stock03/alpha-forward-paper.env
+   ```
+
+### 7.2 `T_0` 초기 사전 등록 부트스트랩 (`1회`)
+
+첫 거래일 `T_0` 장후(`>= 18:15 KST`)에 `T_0` 설정 동결 해시(`configFreezeSha256`)와 `T_1` 첫 사전 주문서를 봉인한다(증권사 연금저축 매수 가능 종목 목록 대조본이 있으면 `--pension-whitelist-file`로 함께 영구 동결).
+
+```bash
+cd ~/srv/gon-stock03/active
+/usr/bin/node --import tsx scripts/run-alpha-forward-paper-daily.ts \
+  --bootstrap \
+  --t0 <YYYY-MM-DD> \
+  --ledger-dir ~/.local/share/gon-stock03/paper-forward \
+  --kis-lock-file /tmp/gon-stock03-kis.lock \
+  --lock-timeout-sec 60 \
+  --json
+```
+
+### 7.3 Opt-In `systemd --user` 유닛·타이머 설치 및 활성화
+
+```bash
+install -d -m 0700 ~/.config/systemd/user
+install -m 0644 ~/srv/gon-stock03/active/deploy/systemd/gon-stock03-alpha-forward-paper.service ~/.config/systemd/user/
+install -m 0644 ~/srv/gon-stock03/active/deploy/systemd/gon-stock03-alpha-forward-paper.timer ~/.config/systemd/user/
+
+systemctl --user daemon-reload
+systemctl --user enable --now gon-stock03-alpha-forward-paper.timer
+systemctl --user list-timers gon-stock03-alpha-forward-paper.timer
+```
+
+- **스케줄 슬롯 (KST)**:
+  - 주 실행: `Mon..Fri 18:15:00 Asia/Seoul`
+  - 멱등 보조 재시도(시세 잠금 경합·일시 네트워크·외부 증인 재전송 전용): `Mon..Fri 19:30:00, 21:00:00 Asia/Seoul` 및 `Tue..Sat 07:10:00 Asia/Seoul` (`Persistent=true`)
+  - `18:15`에 당일 `SETTLEMENT_SEALED`와 `WITNESS_ANCHORED`가 모두 완료된 날에는 `19:30 / 21:00 / 07:10` 보조 슬롯이 **KIS 호출 `0건`·잠금 획득 `0건`의 `IDEMPOTENT_NOOP`**으로 즉시 종료한다.
+
+### 7.4 상태 점검 · 체인 감사 · Opt-In 즉시 해제(비활성화) 절차
+
+- **실행 로그 및 정본 체인 무결성 점검**:
+  ```bash
+  journalctl --user -u gon-stock03-alpha-forward-paper.service -n 50 --no-pager
+  npx tsx scripts/alpha-forward-paper-cli.ts status --ledger-dir ~/.local/share/gon-stock03/paper-forward --json
+  ```
+- **타이머 즉시 중지 및 Opt-In 해제 (상시 운영 `gon-stock03.service` 및 라이브 원장 무영향)**:
+  ```bash
+  systemctl --user disable --now gon-stock03-alpha-forward-paper.timer
+  rm -f ~/.config/systemd/user/gon-stock03-alpha-forward-paper.timer \
+        ~/.config/systemd/user/gon-stock03-alpha-forward-paper.service
+  systemctl --user daemon-reload
+  ```
 
 ## 다음 행동
 

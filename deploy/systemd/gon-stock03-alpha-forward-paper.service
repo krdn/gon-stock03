@@ -1,0 +1,36 @@
+# ~/.config/systemd/user/gon-stock03-alpha-forward-paper.service
+# GON Stock03 Alpha AB v1 모의 전진 검증 장후 읽기 전용 이중 시세 수집·정산·봉인 단발 배치 유닛 (비루트 systemd --user · Opt-In)
+#
+# 운영 안전 및 격리 불변식:
+# 1. 호스트 /tmp/gon-stock03-kis.lock과 동일한 커널 inode를 공유해야 하므로 반드시 PrivateTmp=no를 명시합니다(M2).
+#    실제 잠금은 스크립트 내부의 KIS 시세 수집 구간에서만 최대 60초 대기 획득한 뒤 수집 직후 즉시 해제합니다.
+# 2. InaccessiblePaths로 라이브 운영 원장·백업·계좌 Lease 디렉터리에 대한 접근을 OS 커널 마운트 네임스페이스 수준에서 원천 차단합니다.
+# 3. 네트워크 리스너를 전혀 열지 않는 단발(Type=oneshot) 배치이며, 상시 운영 웹·API 루프백 서비스와 완전히 독립 실행됩니다.
+
+[Unit]
+Description=GON Stock03 Alpha AB v1 Post-Close Read-Only Forward Paper Seal Batch (User Service, Opt-In)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/srv/gon-stock03
+
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=no
+
+# 커널 수준 상시 운영 원장·백업·계좌 Lease 접근 원천 차단
+InaccessiblePaths=-%h/.local/share/gon-stock03/data
+InaccessiblePaths=-%h/srv/gon-stock03/active/data
+InaccessiblePaths=-%h/srv/gon-stock03/data
+InaccessiblePaths=-%h/.local/state/gon-stock03/backups
+InaccessiblePaths=-%h/.local/state/gon-stock03/account-leases
+
+# 선택 0600 외부 증인 설정 파일 (FORWARD_WITNESS_MODE, FORWARD_WITNESS_API_URL, FORWARD_WITNESS_GITHUB_TOKEN)
+EnvironmentFile=-%h/.config/gon-stock03/alpha-forward-paper.env
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Seoul
+Environment=XDG_STATE_HOME=%h/.local/state
+Environment=INFISICAL_AUTH_FILE=%h/.config/gon-stock03/infisical-auth.json
+Environment=FORWARD_PAPER_LEDGER_DIR=%h/.local/share/gon-stock03/paper-forward
+
+ExecStart=/usr/bin/env --chdir=%h/srv/gon-stock03/active /usr/bin/node --import tsx %h/srv/gon-stock03/active/scripts/run-alpha-forward-paper-daily.ts --run --ledger-dir %h/.local/share/gon-stock03/paper-forward --kis-lock-file /tmp/gon-stock03-kis.lock --lock-timeout-sec 60 --json

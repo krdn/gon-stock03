@@ -9,7 +9,7 @@
  *    `PRAGMA integrity_check` 통과 후 원자적 `rename`으로 교체한다 (`-wal`/`-shm` 부수 파일 0개).
  * 4. 상시 운영 원장 디렉터리(`~/.local/share/gon-stock03/data`) 및 심볼릭 링크 경로는 즉시 `UNSAFE_LEDGER_PATH`로 차단한다.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -27,6 +27,7 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -34,7 +35,18 @@ import {
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { compareAsciiLex } from '../quant/corporate-actions.ts';
+import {
+  CORPORATE_ACTION_EVENT_TYPES,
+  CORPORATE_ACTION_SOURCE_KINDS,
+  compareAsciiLex,
+  computeCorporateActionEventsSha256,
+  type CorporateActionEventRecord,
+  type CorporateActionEventType,
+  type CorporateActionSourceKind,
+} from '../quant/corporate-actions.ts';
+import type { ResearchDailyBar } from './alpha-2024-2026-types.ts';
+import type { ResearchInstrumentKind } from './alpha-2024-2026-universe.ts';
+import type { ForwardWitnessDigestPayload } from './alpha-forward-paper-batch.ts';
 import {
   FORWARD_ACTUAL_PORTFOLIO_IDS,
   FORWARD_CHAIN_GENESIS_PREV_SHA256,
@@ -47,7 +59,9 @@ import {
   type ForwardChainPayloadByType,
   type ForwardChainRecord,
   type ForwardChainRecordType,
+  type ForwardCorporateActionBundle,
   type ForwardGateEvaluationSummary,
+  type ForwardPaperAuxEvent,
   type ForwardPortfolioLedgerState,
   type ForwardRunLifecycleStatus,
   type FrozenAlphaForwardPaperConfig,
@@ -58,6 +72,11 @@ import {
 export const FORWARD_CHAIN_FILENAME = 'alpha-ab-v1-chain.jsonl';
 export const FORWARD_BAR_SNAPSHOTS_FILENAME = 'alpha-ab-v1-bar-snapshots.jsonl';
 export const FORWARD_SQLITE_FILENAME = 'alpha-ab-v1.sqlite';
+export const FORWARD_WITNESS_RECEIPTS_FILENAME = 'witness-receipts.jsonl';
+export const FORWARD_AUX_EVENTS_FILENAME = 'aux-events.jsonl';
+export const FORWARD_DUAL_BARS_SUBDIR = 'dual-bars';
+export const FORWARD_BACKUPS_SUBDIR = 'backups';
+export const DEFAULT_FORWARD_BACKUP_RETENTION_COUNT = 60;
 
 /** M-2: 콜드 패스 읽기 전용 조회 시 정본 체인 파일 최대 허용 크기 (32 MiB). */
 export const MAX_FORWARD_CHAIN_READ_BYTES = 32 * 1024 * 1024;
@@ -74,6 +93,10 @@ export interface ForwardLedgerPaths {
   readonly chainPath: string;
   readonly barSnapshotsPath: string;
   readonly sqlitePath: string;
+  readonly witnessReceiptsPath: string;
+  readonly auxEventsPath: string;
+  readonly dualBarsDir: string;
+  readonly defaultBackupsDir: string;
 }
 
 export interface TailRecoveryResult {
@@ -324,6 +347,35 @@ export function computePreSettlementOrphanIdentity(rec: {
   return null;
 }
 
+function getProtectedLiveDirsForHome(): readonly string[] {
+  const home = homedir();
+  return [
+    resolve(home, '.local', 'share', 'gon-stock03', 'data'),
+    resolve(home, '.local', 'state', 'gon-stock03', 'backups'),
+    resolve(home, '.local', 'state', 'gon-stock03', 'account-leases'),
+    resolve(home, 'srv', 'gon-stock03', 'data'),
+    resolve(home, 'srv', 'gon-stock03', 'active', 'data'),
+  ];
+}
+
+function assertNotOverlappingProtectedLiveDirs(absPath: string, label: string): void {
+  const canonicalTarget = resolveCanonicalTargetPath(absPath);
+  for (const protectedDir of getProtectedLiveDirsForHome()) {
+    const canonicalProtected = resolveCanonicalTargetPath(protectedDir);
+    if (
+      isPathInsideOrEqual(absPath, protectedDir) ||
+      isPathInsideOrEqual(protectedDir, absPath) ||
+      isPathInsideOrEqual(canonicalTarget, canonicalProtected) ||
+      isPathInsideOrEqual(canonicalProtected, canonicalTarget)
+    ) {
+      throw new ForwardPaperError(
+        'UNSAFE_LEDGER_PATH',
+        `${label} 경로('${absPath}')가 상시 운영 보호 경로('${protectedDir}')와 중첩되어 차단되었습니다.`,
+      );
+    }
+  }
+}
+
 /**
  * 전진 검증 원장 디렉터리가 상시 운영 원장(`~/.local/share/gon-stock03/data`) 및 KIS 락 파일과
  * 완전히 격리되어 있고 상위 조상까지 심볼릭 링크가 아닌지 검증한 뒤 표준 파일 경로 묶음을 반환한다.
@@ -337,21 +389,7 @@ export function resolveSafeForwardLedgerPaths(
   }
   const absDir = resolve(ledgerDir.trim());
   assertNoSymlinkAlongAncestors(absDir, '원장 디렉터리');
-
-  const protectedLiveDataDir = resolve(homedir(), '.local', 'share', 'gon-stock03', 'data');
-  const canonicalAbsDir = resolveCanonicalTargetPath(absDir);
-  const canonicalProtectedLiveDir = resolveCanonicalTargetPath(protectedLiveDataDir);
-  if (
-    isPathInsideOrEqual(absDir, protectedLiveDataDir) ||
-    isPathInsideOrEqual(protectedLiveDataDir, absDir) ||
-    isPathInsideOrEqual(canonicalAbsDir, canonicalProtectedLiveDir) ||
-    isPathInsideOrEqual(canonicalProtectedLiveDir, canonicalAbsDir)
-  ) {
-    throw new ForwardPaperError(
-      'UNSAFE_LEDGER_PATH',
-      `상시 운영 원장 보호 경로('${protectedLiveDataDir}') 내부 또는 상위 경로는 전진 검증 원장으로 사용할 수 없습니다.`,
-    );
-  }
+  assertNotOverlappingProtectedLiveDirs(absDir, '원장 디렉터리');
 
   if (options?.ensureDir) {
     if (!existsSync(absDir)) {
@@ -364,12 +402,29 @@ export function resolveSafeForwardLedgerPaths(
   const chainPath = join(absDir, FORWARD_CHAIN_FILENAME);
   const barSnapshotsPath = join(absDir, FORWARD_BAR_SNAPSHOTS_FILENAME);
   const sqlitePath = join(absDir, FORWARD_SQLITE_FILENAME);
+  const witnessReceiptsPath = join(absDir, FORWARD_WITNESS_RECEIPTS_FILENAME);
+  const auxEventsPath = join(absDir, FORWARD_AUX_EVENTS_FILENAME);
+  const dualBarsDir = join(absDir, FORWARD_DUAL_BARS_SUBDIR);
+  const defaultBackupsDir = join(absDir, FORWARD_BACKUPS_SUBDIR);
 
   assertNotSymlinkIfExists(chainPath, '정본 체인 JSONL');
   assertNotSymlinkIfExists(barSnapshotsPath, '일봉 스냅샷 JSONL');
   assertNotSymlinkIfExists(sqlitePath, '파생 SQLite 뷰');
+  assertNotSymlinkIfExists(witnessReceiptsPath, '외부 증인 영수증 JSONL');
+  assertNotSymlinkIfExists(auxEventsPath, '보조 기업행위 JSONL');
+  assertNotSymlinkIfExists(dualBarsDir, '이중 일봉 캐시 디렉터리');
+  assertNotSymlinkIfExists(defaultBackupsDir, '전용 백업 디렉터리');
 
-  return { ledgerDir: absDir, chainPath, barSnapshotsPath, sqlitePath };
+  return {
+    ledgerDir: absDir,
+    chainPath,
+    barSnapshotsPath,
+    sqlitePath,
+    witnessReceiptsPath,
+    auxEventsPath,
+    dualBarsDir,
+    defaultBackupsDir,
+  };
 }
 
 /**
@@ -1762,4 +1817,674 @@ export function rebuildForwardPaperSqliteView(
     settlementRowCount,
     tradeRowCount,
   };
+}
+
+// ============================================================================
+// Slice 3: 외부 타임스탬프 증인 영수증 JSONL · 보조 기업행위 로더 · 이중 시세 캐시 · 60일 롤링 백업
+// ============================================================================
+
+export interface PersistedWitnessReceiptLine extends ExternalWitnessReceiptRecord {
+  readonly witnessReceiptId: string;
+  readonly publishedAtIso: string;
+  readonly targetUrl: string;
+  readonly intentSeq: number;
+  readonly intentSealSha256: string;
+  readonly signalDate: string;
+  readonly targetExecDate: string;
+  readonly digest: ForwardWitnessDigestPayload;
+  readonly lineSha256: string;
+}
+
+/**
+ * 반환된 외부 증인 영수증을 `witness-receipts.jsonl`에 append-only(`O_APPEND` + `fsync`)로 기록한다.
+ */
+export function appendForwardWitnessReceipt(
+  ledgerDir: string,
+  entry: Omit<PersistedWitnessReceiptLine, 'lineSha256'>,
+): PersistedWitnessReceiptLine {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: true });
+  const unsigned = {
+    witnessReceiptId: entry.witnessReceiptId,
+    publishedAtIso: entry.publishedAtIso,
+    targetUrl: entry.targetUrl,
+    intentSeq: entry.intentSeq,
+    intentSealSha256: entry.intentSealSha256,
+    signalDate: entry.signalDate,
+    targetExecDate: entry.targetExecDate,
+    digest: entry.digest,
+  };
+  const lineSha256 = canonicalJsonSha256(unsigned);
+  const signed: PersistedWitnessReceiptLine = Object.freeze({
+    ...unsigned,
+    lineSha256,
+  });
+  appendJsonLineFsync(paths.witnessReceiptsPath, canonicalJsonStringify(signed));
+  return signed;
+}
+
+/**
+ * `witness-receipts.jsonl`의 모든 영수증을 말단 절단 및 `lineSha256` 무결성 검증과 함께 읽어 반환한다.
+ * - 반환 배열은 `verifyWitnessReceiptsAgainstChain({ records, externalReceipts })`에 그대로 전달할 수 있다.
+ */
+export function readForwardWitnessReceipts(
+  ledgerDir: string,
+): readonly PersistedWitnessReceiptLine[] {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
+  const tail = inspectJsonlTailReadOnly(paths.witnessReceiptsPath, '외부 증인 영수증 JSONL');
+  if (tail.recovered) {
+    throw new ForwardPaperError(
+      'TRUNCATED_TAIL_DETECTED',
+      `외부 증인 영수증 파일('${paths.witnessReceiptsPath}') 말단에 절단된 바이트(${tail.quarantinedBytes}B)가 존재합니다.`,
+    );
+  }
+  const buf = readBoundedRegularFileBuffer(
+    paths.witnessReceiptsPath,
+    MAX_FORWARD_CHAIN_READ_BYTES,
+    '외부 증인 영수증 JSONL',
+  );
+  if (!buf || buf.length === 0) {
+    return Object.freeze([]);
+  }
+  const lines = buf.toString('utf8').slice(0, -1).split('\n');
+  const out: PersistedWitnessReceiptLine[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]!;
+    if (rawLine.trim().length === 0) {
+      throw new ForwardPaperError(
+        'HASH_TAMPER_DETECTED',
+        `witness-receipts.jsonl 줄 #${i + 1}이 비어 있습니다.`,
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawLine);
+    } catch {
+      throw new ForwardPaperError(
+        'HASH_TAMPER_DETECTED',
+        `witness-receipts.jsonl 줄 #${i + 1}의 JSON 구문이 손상되었습니다.`,
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new ForwardPaperError(
+        'HASH_TAMPER_DETECTED',
+        `witness-receipts.jsonl 줄 #${i + 1}이 유효한 객체가 아닙니다.`,
+      );
+    }
+    const rec = parsed as Record<string, unknown>;
+    if (
+      typeof rec.witnessReceiptId !== 'string' ||
+      rec.witnessReceiptId.trim().length === 0 ||
+      typeof rec.publishedAtIso !== 'string' ||
+      typeof rec.targetUrl !== 'string' ||
+      typeof rec.intentSeq !== 'number' ||
+      !Number.isSafeInteger(rec.intentSeq) ||
+      typeof rec.intentSealSha256 !== 'string' ||
+      typeof rec.signalDate !== 'string' ||
+      typeof rec.targetExecDate !== 'string' ||
+      typeof rec.lineSha256 !== 'string' ||
+      !rec.digest ||
+      typeof rec.digest !== 'object'
+    ) {
+      throw new ForwardPaperError(
+        'HASH_TAMPER_DETECTED',
+        `witness-receipts.jsonl 줄 #${i + 1}의 필수 필드가 누락·변조되었습니다.`,
+      );
+    }
+    const expectedLineSha = canonicalJsonSha256({
+      witnessReceiptId: rec.witnessReceiptId,
+      publishedAtIso: rec.publishedAtIso,
+      targetUrl: rec.targetUrl,
+      intentSeq: rec.intentSeq,
+      intentSealSha256: rec.intentSealSha256,
+      signalDate: rec.signalDate,
+      targetExecDate: rec.targetExecDate,
+      digest: rec.digest,
+    });
+    if (rec.lineSha256 !== expectedLineSha) {
+      throw new ForwardPaperError(
+        'HASH_TAMPER_DETECTED',
+        `witness-receipts.jsonl 줄 #${i + 1}의 lineSha256 해시가 불일치합니다.`,
+      );
+    }
+    out.push(Object.freeze(rec as unknown as PersistedWitnessReceiptLine));
+  }
+  return Object.freeze(out);
+}
+
+const STD_CA_EVENT_TYPE_SET: ReadonlySet<string> = new Set(CORPORATE_ACTION_EVENT_TYPES);
+const STD_CA_SOURCE_KIND_SET: ReadonlySet<string> = new Set(CORPORATE_ACTION_SOURCE_KINDS);
+const AUX_CA_EVENT_TYPE_SET: ReadonlySet<string> = new Set([
+  'etf_distribution',
+  'delisting',
+  'merger_terms',
+  'share_listing_or_pay_schedule',
+  'no_corporate_action_verified',
+  'data_anomaly_cleared',
+]);
+
+/**
+ * `paper-forward/aux-events.jsonl`을 읽기 전용으로 파싱하여 verified 보조 기업행위(`auxEvents`)와
+ * (포함된 경우) verified 표준 기업행위(`verifiedEvents`)를 추출한다.
+ */
+export function readForwardAuxEventsJsonl(ledgerDir: string): ForwardCorporateActionBundle {
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
+  const tail = inspectJsonlTailReadOnly(paths.auxEventsPath, '보조 기업행위 JSONL');
+  if (tail.recovered) {
+    throw new ForwardPaperError(
+      'TRUNCATED_TAIL_DETECTED',
+      `보조 기업행위 파일('${paths.auxEventsPath}') 말단에 절단된 바이트(${tail.quarantinedBytes}B)가 존재합니다.`,
+    );
+  }
+  const buf = readBoundedRegularFileBuffer(
+    paths.auxEventsPath,
+    MAX_FORWARD_CHAIN_READ_BYTES,
+    '보조 기업행위 JSONL',
+  );
+  if (!buf || buf.length === 0) {
+    return { verifiedEvents: [], auxEvents: [] };
+  }
+
+  const lines = buf.toString('utf8').slice(0, -1).split('\n');
+  const verifiedEvents: CorporateActionEventRecord[] = [];
+  const auxEvents: ForwardPaperAuxEvent[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]!.trim();
+    if (raw.length === 0) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new ForwardPaperError(
+        'HASH_TAMPER_DETECTED',
+        `aux-events.jsonl 줄 #${i + 1}의 JSON 파싱에 실패했습니다.`,
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new ForwardPaperError(
+        'HASH_TAMPER_DETECTED',
+        `aux-events.jsonl 줄 #${i + 1}이 유효한 이벤트 객체가 아닙니다.`,
+      );
+    }
+    const obj = parsed as Record<string, unknown>;
+    const eventType = typeof obj.eventType === 'string' ? obj.eventType : '';
+    if (AUX_CA_EVENT_TYPE_SET.has(eventType)) {
+      if (obj.verified === true) {
+        auxEvents.push(obj as unknown as ForwardPaperAuxEvent);
+      }
+    } else if (STD_CA_EVENT_TYPE_SET.has(eventType)) {
+      if (obj.verified !== false && obj.status !== 'draft' && obj.status !== 'rejected') {
+        verifiedEvents.push(obj as unknown as CorporateActionEventRecord);
+      }
+    } else {
+      throw new ForwardPaperError(
+        'HASH_TAMPER_DETECTED',
+        `aux-events.jsonl 줄 #${i + 1}의 알 수 없는 eventType('${eventType}')입니다.`,
+      );
+    }
+  }
+
+  return { verifiedEvents, auxEvents };
+}
+
+/**
+ * 외부 읽기 전용 SQLite 파일에 `corporate_action_events` 및 `corporate_action_ledger_versions`가 존재하면
+ * 최신 `status = 'verified'` 버전의 해시 무결성을 대조한 뒤 verified 표준 기업행위 레코드만 추출한다.
+ * - 상시 운영 보호 경로(`~/.local/share/gon-stock03/data` 등)는 `UNSAFE_LEDGER_PATH`로 원천 차단한다.
+ */
+export function readVerifiedCorporateActionsFromSqliteReadOnly(
+  sqliteFilePath: string,
+): readonly CorporateActionEventRecord[] {
+  const absPath = resolve(sqliteFilePath.trim());
+  assertNoSymlinkAlongAncestors(absPath, '기업행위 읽기 전용 SQLite');
+  assertNotOverlappingProtectedLiveDirs(absPath, '기업행위 읽기 전용 SQLite');
+
+  const opened = openVerifiedRegularReadFd(absPath, '기업행위 읽기 전용 SQLite');
+  if (opened === null) {
+    return Object.freeze([]);
+  }
+  closeSync(opened.fd);
+
+  const db = new DatabaseSync(absPath, { readOnly: true });
+  try {
+    const tables = new Set(
+      (
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{
+          name: unknown;
+        }>
+      ).map((r) => String(r.name)),
+    );
+    if (!tables.has('corporate_action_events')) {
+      return Object.freeze([]);
+    }
+
+    if (tables.has('corporate_action_ledger_versions')) {
+      const verRow = db
+        .prepare(
+          "SELECT version, events_sha256 FROM corporate_action_ledger_versions WHERE status = 'verified' ORDER BY version DESC LIMIT 1",
+        )
+        .get() as { version?: unknown; events_sha256?: unknown } | undefined;
+      if (!verRow) {
+        return Object.freeze([]);
+      }
+      const verNum = Number(verRow.version);
+      const storedSha =
+        typeof verRow.events_sha256 === 'string' ? verRow.events_sha256 : '';
+      if (!Number.isSafeInteger(verNum) || verNum < 1 || !/^[0-9a-f]{64}$/.test(storedSha)) {
+        throw new ForwardPaperError(
+          'HASH_TAMPER_DETECTED',
+          `corporate_action_ledger_versions(version=${String(verRow.version)}) 헤더가 손상되었습니다.`,
+        );
+      }
+      const rows = db
+        .prepare(
+          'SELECT * FROM corporate_action_events WHERE ledger_version <= ? ORDER BY code ASC, ex_date ASC, event_id ASC',
+        )
+        .all(verNum) as Array<Record<string, unknown>>;
+
+      const events: CorporateActionEventRecord[] = rows.map((row) => {
+        const eventType = String(row.event_type);
+        const sourceKind = String(row.source_kind);
+        if (!STD_CA_EVENT_TYPE_SET.has(eventType) || !STD_CA_SOURCE_KIND_SET.has(sourceKind)) {
+          throw new ForwardPaperError(
+            'HASH_TAMPER_DETECTED',
+            `corporate_action_events 레코드('${String(row.event_id)}')의 event_type 또는 source_kind가 유효하지 않습니다.`,
+          );
+        }
+        return {
+          eventId: String(row.event_id),
+          code: String(row.code),
+          eventType: eventType as CorporateActionEventType,
+          announceDate: String(row.announce_date),
+          exDate: String(row.ex_date),
+          ratioNum: Number(row.ratio_num),
+          ratioDen: Number(row.ratio_den),
+          exBasePrice: row.ex_base_price === null ? null : Number(row.ex_base_price),
+          prevCloseRef: row.prev_close_ref === null ? null : Number(row.prev_close_ref),
+          cashAmount: row.cash_amount === null ? null : Number(row.cash_amount),
+          sourceKind: sourceKind as CorporateActionSourceKind,
+          sourceUrl: String(row.source_url),
+          sourceDocSha256: String(row.source_doc_sha256),
+          ruleVersion: String(row.rule_version),
+          supersedesEventId:
+            row.supersedes_event_id === null ? null : String(row.supersedes_event_id),
+          ledgerVersion: Number(row.ledger_version),
+          recordedAt: String(row.recorded_at),
+        };
+      });
+
+      const recomputed = computeCorporateActionEventsSha256(events, {
+        enforceAnnounceLeExDate: true,
+      });
+      if (recomputed.sha256 !== storedSha) {
+        throw new ForwardPaperError(
+          'HASH_TAMPER_DETECTED',
+          `corporate_action_events verified 해시(${recomputed.sha256.slice(0, 12)})가 버전 헤더(${storedSha.slice(0, 12)})와 불일치합니다.`,
+        );
+      }
+      return Object.freeze(events);
+    }
+
+    return Object.freeze([]);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * 읽기 전용 `corporate_action_events` SQLite(선택)와 `paper-forward/aux-events.jsonl`을 병합해 중복 없는 기업행위 번들을 반환한다.
+ */
+export function loadMergedForwardCorporateActionsReadOnly(params: {
+  readonly ledgerDir: string;
+  readonly corporateActionsSqlitePath?: string;
+}): ForwardCorporateActionBundle {
+  const fromAuxFile = readForwardAuxEventsJsonl(params.ledgerDir);
+  const fromSqlite =
+    params.corporateActionsSqlitePath && params.corporateActionsSqlitePath.trim().length > 0
+      ? readVerifiedCorporateActionsFromSqliteReadOnly(params.corporateActionsSqlitePath)
+      : [];
+
+  const stdById = new Map<string, CorporateActionEventRecord>();
+  for (const ev of fromSqlite) {
+    stdById.set(ev.eventId, ev);
+  }
+  for (const ev of fromAuxFile.verifiedEvents ?? []) {
+    stdById.set(ev.eventId, ev);
+  }
+  const auxById = new Map<string, ForwardPaperAuxEvent>();
+  for (const ev of fromAuxFile.auxEvents ?? []) {
+    auxById.set(ev.eventId, ev);
+  }
+
+  const verifiedEvents = Array.from(stdById.values()).sort(
+    (a, b) =>
+      compareAsciiLex(a.code, b.code) ||
+      compareAsciiLex(a.exDate, b.exDate) ||
+      compareAsciiLex(a.eventId, b.eventId),
+  );
+  const auxEvents = Array.from(auxById.values()).sort(
+    (a, b) =>
+      compareAsciiLex(a.code, b.code) ||
+      compareAsciiLex(a.exDate, b.exDate) ||
+      compareAsciiLex(a.eventId, b.eventId),
+  );
+
+  return { verifiedEvents, auxEvents };
+}
+
+export interface PersistedDualSymbolBarCache {
+  readonly schemaVersion: 1;
+  readonly code: string;
+  readonly name: string;
+  readonly instrumentKind: ResearchInstrumentKind;
+  readonly updatedAsOfDate: string;
+  readonly rawBars: readonly ResearchDailyBar[];
+  readonly adjustedBars: readonly ResearchDailyBar[];
+}
+
+/**
+ * 종목별 로컬 이중 시세(`raw` + `adjusted`) 캐시를 안전하게 읽는다(미존재·손상 시 `null` 반환으로 자동 260봉 재동기화 유도).
+ */
+export function readDualSymbolBarCache(
+  ledgerDir: string,
+  code: string,
+): PersistedDualSymbolBarCache | null {
+  if (!/^\d{6}$/.test(code)) return null;
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: false });
+  const filePath = join(paths.dualBarsDir, `${code}.json`);
+  const buf = readBoundedRegularFileBuffer(
+    filePath,
+    16 * 1024 * 1024,
+    `이중 일봉 캐시(${code})`,
+  );
+  if (!buf || buf.length === 0) return null;
+  try {
+    const parsed = JSON.parse(buf.toString('utf8')) as PersistedDualSymbolBarCache;
+    if (
+      parsed.schemaVersion !== 1 ||
+      parsed.code !== code ||
+      !Array.isArray(parsed.rawBars) ||
+      !Array.isArray(parsed.adjustedBars)
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 종목별 로컬 이중 시세(`raw` + `adjusted`) 캐시를 `0700`/`0600` 원자적 `tmp -> rename`으로 저장한다.
+ */
+export function writeDualSymbolBarCacheAtomic(
+  ledgerDir: string,
+  payload: PersistedDualSymbolBarCache,
+): void {
+  if (!/^\d{6}$/.test(payload.code)) {
+    throw new ForwardPaperError(
+      'ENGINE_INVARIANT_BUG_OR_TAMPER',
+      `유효하지 않은 캐시 종목코드('${payload.code}')입니다.`,
+    );
+  }
+  const paths = resolveSafeForwardLedgerPaths(ledgerDir, { ensureDir: true });
+  assertNoSymlinkAlongAncestors(paths.dualBarsDir, '이중 일봉 캐시 디렉터리');
+  if (!existsSync(paths.dualBarsDir)) {
+    mkdirSync(paths.dualBarsDir, { recursive: true, mode: 0o700 });
+  }
+  chmodSync(paths.dualBarsDir, 0o700);
+
+  const finalPath = join(paths.dualBarsDir, `${payload.code}.json`);
+  const tmpPath = join(
+    paths.dualBarsDir,
+    `.${payload.code}.json.tmp-${randomUUID().slice(0, 12)}`,
+  );
+  assertNotSymlinkIfExists(finalPath, '이중 일봉 캐시 파일');
+  assertNotSymlinkIfExists(tmpPath, '이중 일봉 캐시 임시 파일');
+
+  const rawText = `${canonicalJsonStringify(payload)}\n`;
+  writeFileSync(tmpPath, rawText, { encoding: 'utf8', mode: 0o600 });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, finalPath);
+  chmodSync(finalPath, 0o600);
+}
+
+export interface ForwardBackupFileEntry {
+  readonly fileName: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+}
+
+export interface ForwardBackupManifest {
+  readonly schemaVersion: 1;
+  readonly snapshotDate: string;
+  readonly createdAtIso: string;
+  readonly ledgerDir: string;
+  readonly retentionLimit: number;
+  readonly files: readonly ForwardBackupFileEntry[];
+  readonly manifestPayloadSha256: string;
+}
+
+export interface ForwardRollingBackupResult {
+  readonly backupRootDir: string;
+  readonly snapshotDir: string;
+  readonly manifestPath: string;
+  readonly manifest: ForwardBackupManifest;
+  readonly retainedSnapshots: readonly string[];
+  readonly prunedSnapshots: readonly string[];
+}
+
+const SNAPSHOT_DIR_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+function normalizeBackupSnapshotIsoDate(raw: string): string {
+  const trimmed = raw.trim();
+  const iso = /^\d{8}$/.test(trimmed)
+    ? `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}`
+    : trimmed;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!m) {
+    throw new ForwardPaperError(
+      'INVALID_CALENDAR_DAY',
+      `백업 스냅샷 날짜 형식('${raw}')이 올바르지 않습니다(YYYY-MM-DD 필수).`,
+    );
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDay =
+    month === 2
+      ? isLeap
+        ? 29
+        : 28
+      : month === 4 || month === 6 || month === 9 || month === 11
+        ? 30
+        : 31;
+  if (month < 1 || month > 12 || day < 1 || day > maxDay) {
+    throw new ForwardPaperError(
+      'INVALID_CALENDAR_DAY',
+      `백업 스냅샷 달력 날짜('${raw}')가 유효하지 않습니다.`,
+    );
+  }
+  return iso;
+}
+
+/**
+ * `m3`: 정산 성공 직후 `paper-forward/backups/YYYY-MM-DD/`(또는 지정 전용 백업 루트)에
+ * 정본 JSONL·보조 이벤트·증인 영수증·파생 SQLite와 SHA-256 매니페스트를 원자적으로 백업하고,
+ * 최근 `60`개(기본값) 스냅샷을 초과하는 오래된 백업만 로테이션 정리한다(운영 `--data-dir` 백업과 100% 독립).
+ */
+export function createForwardPaperRollingBackup(params: {
+  readonly ledgerDir: string;
+  readonly snapshotDate: string; // 'YYYY-MM-DD'
+  readonly createdAtIso: string;
+  readonly backupRootDir?: string;
+  readonly retentionCount?: number;
+}): ForwardRollingBackupResult {
+  const snapshotIso = normalizeBackupSnapshotIsoDate(params.snapshotDate);
+  const retentionLimit = Math.max(
+    1,
+    Math.trunc(params.retentionCount ?? DEFAULT_FORWARD_BACKUP_RETENTION_COUNT),
+  );
+  const paths = resolveSafeForwardLedgerPaths(params.ledgerDir, { ensureDir: false });
+  const backupRootDir = resolve(
+    params.backupRootDir && params.backupRootDir.trim().length > 0
+      ? params.backupRootDir.trim()
+      : paths.defaultBackupsDir,
+  );
+
+  assertNoSymlinkAlongAncestors(backupRootDir, '전진 검증 전용 백업 루트');
+  assertNotOverlappingProtectedLiveDirs(backupRootDir, '전진 검증 전용 백업 루트');
+  if (
+    isPathInsideOrEqual(paths.ledgerDir, backupRootDir) ||
+    isPathInsideOrEqual(backupRootDir, paths.dualBarsDir) ||
+    isPathInsideOrEqual(paths.dualBarsDir, backupRootDir)
+  ) {
+    throw new ForwardPaperError(
+      'UNSAFE_LEDGER_PATH',
+      `전용 백업 루트('${backupRootDir}')는 원장 상위 디렉터리이거나 이중 일봉 캐시 디렉터리와 중첩될 수 없습니다.`,
+    );
+  }
+
+  if (!existsSync(backupRootDir)) {
+    mkdirSync(backupRootDir, { recursive: true, mode: 0o700 });
+  }
+  chmodSync(backupRootDir, 0o700);
+
+  const candidateFiles: ReadonlyArray<{ readonly fileName: string; readonly srcPath: string; readonly required: boolean }> = [
+    { fileName: FORWARD_CHAIN_FILENAME, srcPath: paths.chainPath, required: true },
+    { fileName: FORWARD_BAR_SNAPSHOTS_FILENAME, srcPath: paths.barSnapshotsPath, required: true },
+    { fileName: FORWARD_AUX_EVENTS_FILENAME, srcPath: paths.auxEventsPath, required: false },
+    { fileName: FORWARD_WITNESS_RECEIPTS_FILENAME, srcPath: paths.witnessReceiptsPath, required: false },
+    { fileName: FORWARD_SQLITE_FILENAME, srcPath: paths.sqlitePath, required: false },
+  ];
+
+  const stagingDir = join(
+    backupRootDir,
+    `.staging-${snapshotIso}-${randomUUID().slice(0, 12)}`,
+  );
+  assertNotSymlinkIfExists(stagingDir, '백업 스테이징 디렉터리');
+  mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+  chmodSync(stagingDir, 0o700);
+
+  try {
+    const backedUpFiles: ForwardBackupFileEntry[] = [];
+    for (const item of candidateFiles) {
+      const buf = readBoundedRegularFileBuffer(
+        item.srcPath,
+        64 * 1024 * 1024,
+        `백업 원본(${item.fileName})`,
+      );
+      if (buf === null) {
+        if (item.required) {
+          throw new ForwardPaperError(
+            'ENGINE_INVARIANT_BUG_OR_TAMPER',
+            `필수 정본 파일('${item.srcPath}')이 존재하지 않아 백업을 생성할 수 없습니다.`,
+          );
+        }
+        continue;
+      }
+      const expectedSha = createHash('sha256').update(buf).digest('hex');
+      const dstPath = join(stagingDir, item.fileName);
+      writeFileSync(dstPath, buf, { mode: 0o600 });
+      chmodSync(dstPath, 0o600);
+
+      // 복사 직후 디스크 바이트를 재읽기해 SHA-256 일치 검증
+      const verifyBuf = readBoundedRegularFileBuffer(
+        dstPath,
+        64 * 1024 * 1024,
+        `백업 검증(${item.fileName})`,
+      );
+      const actualSha = verifyBuf
+        ? createHash('sha256').update(verifyBuf).digest('hex')
+        : '';
+      if (actualSha !== expectedSha || !verifyBuf || verifyBuf.length !== buf.length) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `백업 파일('${item.fileName}') SHA-256 사후 대조 검증에 실패했습니다.`,
+        );
+      }
+      backedUpFiles.push({
+        fileName: item.fileName,
+        sizeBytes: buf.length,
+        sha256: expectedSha,
+      });
+    }
+
+    const unsignedManifest = {
+      schemaVersion: 1 as const,
+      snapshotDate: snapshotIso,
+      createdAtIso: params.createdAtIso,
+      ledgerDir: paths.ledgerDir,
+      retentionLimit,
+      files: backedUpFiles,
+    };
+    const manifestPayloadSha256 = canonicalJsonSha256(unsignedManifest);
+    const manifest: ForwardBackupManifest = Object.freeze({
+      ...unsignedManifest,
+      manifestPayloadSha256,
+    });
+
+    const stagingManifestPath = join(stagingDir, 'manifest.json');
+    writeFileSync(
+      stagingManifestPath,
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    chmodSync(stagingManifestPath, 0o600);
+
+    const targetSnapshotDir = join(backupRootDir, snapshotIso);
+    assertNotSymlinkIfExists(targetSnapshotDir, '백업 스냅샷 디렉터리');
+    if (existsSync(targetSnapshotDir)) {
+      const oldTrash = join(
+        backupRootDir,
+        `.old-${snapshotIso}-${randomUUID().slice(0, 12)}`,
+      );
+      renameSync(targetSnapshotDir, oldTrash);
+      try {
+        renameSync(stagingDir, targetSnapshotDir);
+      } catch (swapErr) {
+        if (!existsSync(targetSnapshotDir) && existsSync(oldTrash)) {
+          renameSync(oldTrash, targetSnapshotDir);
+        }
+        throw swapErr;
+      }
+      rmSync(oldTrash, { recursive: true, force: true });
+    } else {
+      renameSync(stagingDir, targetSnapshotDir);
+    }
+    chmodSync(targetSnapshotDir, 0o700);
+
+    // 60개 초과 오래된 YYYY-MM-DD 스냅샷 로테이션 정리
+    const allSnapshotNames = readdirSync(backupRootDir)
+      .filter((name) => {
+        if (!SNAPSHOT_DIR_DATE_PATTERN.test(name)) return false;
+        const full = join(backupRootDir, name);
+        const st = lstatSync(full);
+        return !st.isSymbolicLink() && st.isDirectory();
+      })
+      .sort(compareAsciiLex);
+
+    const prunedSnapshots: string[] = [];
+    while (allSnapshotNames.length > retentionLimit) {
+      const oldest = allSnapshotNames.shift()!;
+      const oldestPath = join(backupRootDir, oldest);
+      assertNotSymlinkIfExists(oldestPath, '오래된 백업 삭제 대상');
+      rmSync(oldestPath, { recursive: true, force: true });
+      prunedSnapshots.push(oldest);
+    }
+
+    return {
+      backupRootDir,
+      snapshotDir: targetSnapshotDir,
+      manifestPath: join(targetSnapshotDir, 'manifest.json'),
+      manifest,
+      retainedSnapshots: Object.freeze([...allSnapshotNames]),
+      prunedSnapshots: Object.freeze(prunedSnapshots),
+    };
+  } finally {
+    if (existsSync(stagingDir)) {
+      rmSync(stagingDir, { recursive: true, force: true });
+    }
+  }
 }

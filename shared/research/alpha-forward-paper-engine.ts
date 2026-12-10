@@ -932,11 +932,38 @@ export function detectUnverifiedCorporateActions(params: {
         const maxDrift = Math.max(relDriftClose, relDriftOpen);
 
         if (maxDrift > CORPORATE_ACTION_CROSS_CHECK_REL_TOL) {
-          const hasPriceAdjustingStd = sameDayPriceStd.length > 0;
-          const hasPriceAdjustingMerger = sameDayMergers.length > 0;
-          const sameDayEtfDist = sameDayEtfDists[0] ?? null;
+          // C1 ②: prevRawBar는 직전 실제 거래 가능일(prevTradableIso)의 원시 봉이므로,
+          // 정지일(d5)에 이미 원장 좌수에 선반영된 이벤트(appliedIds 포함)라도 (prevTradableIso, evalIso] 구간에 속하면
+          // 원시 봉 시계열의 adjusted/raw 계수 점프를 설명하는 유효 verified 이벤트로 대조한다.
+          const isInBarDriftWindow = (exDate: string): boolean =>
+            exDate === evalIso ||
+            (prevTradableIso !== null &&
+              compareAsciiLex(prevTradableIso, exDate) < 0 &&
+              compareAsciiLex(exDate, evalIso) <= 0);
+          const barWindowPriceStd = activeStdEvents.filter(
+            (ev) =>
+              ev.code === code &&
+              ev.eventType !== 'cash_dividend' &&
+              isInBarDriftWindow(ev.exDate),
+          );
+          const barWindowMergers = activeAuxEvents.filter(
+            (ev): ev is ForwardMergerTermsAuxEvent =>
+              ev.code === code &&
+              ev.eventType === 'merger_terms' &&
+              isInBarDriftWindow(ev.exDate),
+          );
+          const barWindowEtfDists = activeAuxEvents.filter(
+            (ev): ev is ForwardEtfDistributionAuxEvent =>
+              ev.code === code &&
+              ev.eventType === 'etf_distribution' &&
+              isInBarDriftWindow(ev.exDate),
+          );
 
-          if (!hasPriceAdjustingStd && !hasPriceAdjustingMerger && !sameDayEtfDist) {
+          const hasPriceAdjustingStd = barWindowPriceStd.length > 0;
+          const hasPriceAdjustingMerger = barWindowMergers.length > 0;
+          const windowEtfDist = barWindowEtfDists[0] ?? null;
+
+          if (!hasPriceAdjustingStd && !hasPriceAdjustingMerger && !windowEtfDist) {
             suspects.push({
               code,
               evalDate: evalIso,
@@ -955,17 +982,17 @@ export function detectUnverifiedCorporateActions(params: {
           }
 
           let expectedRatio = 1;
-          for (const ev of sameDayPriceStd) {
+          for (const ev of barWindowPriceStd) {
             expectedRatio *= ev.ratioNum / ev.ratioDen;
           }
           if (!hasPriceAdjustingStd && hasPriceAdjustingMerger) {
-            for (const mg of sameDayMergers) {
+            for (const mg of barWindowMergers) {
               expectedRatio *= mg.survivingSharesPerOldDen / mg.survivingSharesPerOldNum;
             }
           }
-          if (!hasPriceAdjustingStd && !hasPriceAdjustingMerger && sameDayEtfDist) {
+          if (!hasPriceAdjustingStd && !hasPriceAdjustingMerger && windowEtfDist) {
             expectedRatio =
-              Math.max(1, prevRawBar.close - sameDayEtfDist.cashAmount) / prevRawBar.close;
+              Math.max(1, prevRawBar.close - windowEtfDist.cashAmount) / prevRawBar.close;
           }
 
           const observedBackwardCloseRatio = prevAdjOverRaw / currAdjOverRaw;
@@ -2094,6 +2121,7 @@ export function stepForwardPaperDay(
   const activeHolds = new Map<string, PendingCorporateActionHold>(
     state.pendingCorporateActionHolds,
   );
+  const preStepAppliedEventIds = new Set<string>(state.appliedCorporateActionEventIds);
   const appliedEventIds = new Set<string>(state.appliedCorporateActionEventIds);
   const releasingHoldCodes = new Set<string>();
   const releasingMergerExtinguishedCodes = new Set<string>();
@@ -3459,10 +3487,18 @@ export function stepForwardPaperDay(
         const todayRaw = findBarOnYmd(bundle.rawBars, evalYmd);
         const isTradable =
           !activeHolds.has(code) && isTradableDailyBar(todayRaw);
-        const prevRaw = findLastTradableBarStrictlyBeforeYmd(bundle.rawBars, evalYmd);
+        const skipAnomalyYmd = clearedAnomalyYmdByCode.get(code) ?? null;
+        const prevRaw = findLastTradableBarStrictlyBeforeYmd(
+          bundle.rawBars,
+          evalYmd,
+          skipAnomalyYmd,
+        );
+        const prevTradableIso = prevRaw ? toIsoCalendarDate(prevRaw.date) : null;
         const heldPrev = heldLastRawCloseByCode.get(code) ?? null;
         const prevRawClose =
-          prevRaw?.close ?? heldPrev ?? todayRaw?.open ?? todayRaw?.close ?? null;
+          heldPrev !== null && heldPrev > 0
+            ? heldPrev
+            : (prevRaw?.close ?? todayRaw?.open ?? todayRaw?.close ?? null);
         const isEtf = bundle.instrumentKind === 'etf';
 
         const activeDelisting = activeAuxEvents.find(
@@ -3473,23 +3509,69 @@ export function stepForwardPaperDay(
         );
         const isCleanupDelisting = Boolean(activeDelisting);
 
+        const isEffectiveMarketBaseEvent = (exDate: string, eventId: string): boolean => {
+          if (preStepAppliedEventIds.has(eventId)) return false;
+          if (deferredHaltedEligibleEventIds.has(eventId)) return true;
+          if (exDate === evalIso) return true;
+          return (
+            prevTradableIso !== null &&
+            compareAsciiLex(prevTradableIso, exDate) < 0 &&
+            compareAsciiLex(exDate, evalIso) <= 0
+          );
+        };
+
         let effectiveBase = prevRawClose ?? 0;
-        const sameDayPrice = activeStdEvents.filter(
+        const effectivePriceStd = activeStdEvents.filter(
           (ev) =>
             ev.code === code &&
-            ev.exDate === evalIso &&
-            ev.eventType !== 'cash_dividend',
+            ev.eventType !== 'cash_dividend' &&
+            isEffectiveMarketBaseEvent(ev.exDate, ev.eventId),
         );
-        if (sameDayPrice.length > 0 && effectiveBase > 0) {
-          const bRes = computeExDateBasePrice({
-            events: activeStdEvents,
-            code,
-            tradeDate: evalIso,
-            asOf: evalIso,
-            prevRawClose: effectiveBase,
-            isEtf,
-          });
-          if (bRes.ok) effectiveBase = bRes.effectiveBasePrice;
+        if (effectivePriceStd.length > 0 && effectiveBase > 0) {
+          const distinctExDates = Array.from(
+            new Set(effectivePriceStd.map((e) => e.exDate)),
+          ).sort(compareAsciiLex);
+          let runningBase = effectiveBase;
+          for (const exIso of distinctExDates) {
+            const bRes = computeExDateBasePrice({
+              events: effectivePriceStd,
+              code,
+              tradeDate: exIso,
+              asOf: evalIso,
+              prevRawClose: runningBase,
+              isEtf,
+            });
+            if (bRes.ok) {
+              runningBase = bRes.effectiveBasePrice;
+            }
+          }
+          effectiveBase = runningBase;
+        } else if (effectiveBase > 0) {
+          const sameDayEtfDist = activeAuxEvents.find(
+            (ev): ev is ForwardEtfDistributionAuxEvent =>
+              ev.code === code &&
+              ev.eventType === 'etf_distribution' &&
+              ev.exDate === evalIso &&
+              !preStepAppliedEventIds.has(ev.eventId),
+          );
+          const sameDayCashDiv = activeStdEvents.find(
+            (ev) =>
+              ev.code === code &&
+              ev.eventType === 'cash_dividend' &&
+              ev.exDate === evalIso &&
+              !preStepAppliedEventIds.has(ev.eventId),
+          );
+          if (sameDayEtfDist) {
+            effectiveBase =
+              sameDayEtfDist.exBasePrice ??
+              roundToKrxTick(
+                Math.max(1, effectiveBase - sameDayEtfDist.cashAmount),
+                true,
+                'nearest',
+              );
+          } else if (sameDayCashDiv?.exBasePrice) {
+            effectiveBase = sameDayCashDiv.exBasePrice;
+          }
         }
         const { lowerLimit, upperLimit } =
           effectiveBase > 0

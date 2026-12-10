@@ -163,7 +163,7 @@ function resolveCandidateAuthCwds(): string[] {
   return cwds;
 }
 
-async function resolveReadOnlyKisCredentials(): Promise<{
+export async function resolveReadOnlyKisCredentials(): Promise<{
   key: string;
   secret: string;
   account: string;
@@ -216,9 +216,11 @@ async function resolveReadOnlyKisCredentials(): Promise<{
 export function createReadOnlyCollectorTransport(baseTransport: typeof fetch = fetch): {
   transport: typeof fetch;
   tradingValueByCodeDate: Map<string, number>;
+  tradingValueBySeriesCodeDate: Map<string, number>;
   httpCallCounts: Record<string, number>;
 } {
   const tradingValueByCodeDate = new Map<string, number>();
+  const tradingValueBySeriesCodeDate = new Map<string, number>();
   const httpCallCounts: Record<string, number> = {};
 
   const transport: typeof fetch = async (input, init) => {
@@ -266,6 +268,8 @@ export function createReadOnlyCollectorTransport(baseTransport: typeof fetch = f
 
     if (isKisDailyChart && response.ok) {
       const code = parsed.searchParams.get('FID_INPUT_ISCD')?.trim() ?? '';
+      const adjSeries =
+        parsed.searchParams.get('FID_ORG_ADJ_PRC')?.trim() === '0' ? 'adjusted' : 'raw';
       if (code) {
         try {
           const clonedJson = (await response.clone().json()) as {
@@ -281,7 +285,10 @@ export function createReadOnlyCollectorTransport(baseTransport: typeof fetch = f
               if (/^\d{8}$/.test(d) && /^\d+$/.test(pbmn)) {
                 const val = Number(pbmn);
                 if (Number.isSafeInteger(val) && val >= 0) {
-                  tradingValueByCodeDate.set(`${code}:${d}`, val);
+                  tradingValueBySeriesCodeDate.set(`${adjSeries}:${code}:${d}`, val);
+                  if (adjSeries === 'raw' || !tradingValueByCodeDate.has(`${code}:${d}`)) {
+                    tradingValueByCodeDate.set(`${code}:${d}`, val);
+                  }
                 }
               }
             }
@@ -295,7 +302,12 @@ export function createReadOnlyCollectorTransport(baseTransport: typeof fetch = f
     return response;
   };
 
-  return { transport, tradingValueByCodeDate, httpCallCounts };
+  return {
+    transport,
+    tradingValueByCodeDate,
+    tradingValueBySeriesCodeDate,
+    httpCallCounts,
+  };
 }
 
 async function runBatchFreeze(cacheDir = DEFAULT_CACHE_DIR): Promise<void> {
