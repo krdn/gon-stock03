@@ -40,17 +40,73 @@ export interface AutopilotRealtimeTick {
   revision: number;
   reconciledRevision: number;
 }
+export type RealtimeRefreshResult = Awaited<ReturnType<PaperBroker['refresh']>>;
+
 export interface AutopilotRealtimeHooks {
   isArmed?: () => boolean;
   onTick?: (tick: AutopilotRealtimeTick) => void;
   onReady?: () => void;
-  onNotice?: () => void;
+  onNotice?: (reconcilePromise?: Promise<RealtimeRefreshResult | undefined>) => void;
   onDisconnected?: (reason: string) => void;
   onReconcileFailed?: () => void;
 }
-type Socket = Pick<WebSocket, 'on' | 'send' | 'pong' | 'terminate'> & { ping?: () => void };
+type Socket = Pick<WebSocket, 'on' | 'send' | 'pong' | 'terminate'> & {
+  ping?: () => void;
+  readyState?: number;
+};
 const CLIENT_WS_PING_INTERVAL_MS = 20_000;
 const CLIENT_WS_PONG_TIMEOUT_MS = 12_000;
+const MAX_AUTO_RECONCILE_ATTEMPTS = 3;
+
+type SafeWsTr = 'H0STCNT0' | 'H0STCNI9' | 'PINGPONG' | 'unknown';
+type WsContractReasonCode =
+  | 'binary_frame'
+  | 'frame_too_large'
+  | 'json_parse_failed'
+  | 'invalid_pingpong'
+  | 'unexpected_ack'
+  | 'duplicate_ack'
+  | 'invalid_ack_key'
+  | 'invalid_pipe_header'
+  | 'invalid_count'
+  | 'unexpected_tr'
+  | 'unencrypted_notice'
+  | 'invalid_base64'
+  | 'decrypt_failed'
+  | 'invalid_field_width'
+  | 'invalid_quote_record'
+  | 'invalid_notice_record'
+  | 'unexpected';
+
+function sanitizeWsTr(raw: unknown): SafeWsTr {
+  if (raw === PRICE || raw === NOTICE || raw === 'PINGPONG') {
+    return raw;
+  }
+  return 'unknown';
+}
+
+/**
+ * KIS WebSocket 프로토콜 계약 위반 전용 예외.
+ * 원시 프레임·암호문·복호화 평문·AES 키/IV·계좌번호·주문번호·종목코드를 절대 포함하지 않는다.
+ */
+class WsContractError extends Error {
+  readonly reasonCode: WsContractReasonCode;
+  readonly tr: SafeWsTr;
+  readonly count: number | null;
+  readonly fieldsLen: number | null;
+
+  constructor(
+    reasonCode: WsContractReasonCode,
+    meta: { tr?: SafeWsTr; count?: number | null; fieldsLen?: number | null } = {},
+  ) {
+    super('ws_contract_error');
+    this.name = 'WsContractError';
+    this.reasonCode = reasonCode;
+    this.tr = meta.tr ?? 'unknown';
+    this.count = meta.count ?? null;
+    this.fieldsLen = meta.fieldsLen ?? null;
+  }
+}
 export type SocketFactory = (url: string) => Socket;
 
 /**
@@ -199,23 +255,85 @@ export class Realtime {
   private ticks = new Map<string, { time: number; volume: number; price: number; stopped: boolean }>();
   private opening?: ReturnType<typeof setTimeout>;
   private autoReconciling = false;
-  private autoReconcile() {
+  private noticeRevision = 0;
+  private autoReconcilePromise: Promise<RealtimeRefreshResult | undefined> | null = null;
+
+  private isSocketOpen(): boolean {
+    return (
+      this.socket !== undefined &&
+      (this.socket.readyState === undefined || this.socket.readyState === WebSocket.OPEN)
+    );
+  }
+
+  /**
+   * 구독 확인 또는 신규 체결통보 수신 시 REST 원장 대조를 단일 루프로 수렴시킨다.
+   * - 대조 도중 신규 `H0STCNI9` 체결통보로 `noticeRevision`만 전진한 경우 최대 3회까지 최신 리비전으로 재수렴한다.
+   * - 실제 REST 오류, `unknown`/`sending` 미해결 주문, 소켓 단절, 세대 변경, 3회 상한 소진 시에는 즉시 Fail-Closed로 전환한다.
+   */
+  private autoReconcile(): Promise<RealtimeRefreshResult | undefined> {
     const isMorning = this.morningArmed && this.morningCodes.size > 0;
     const isAutopilot = this.owner === 'autopilot' && this.autopilotCodes.size > 0;
-    if ((!isMorning && !isAutopilot) || this.autoReconciling || this.acknowledgements.size !== 2)
-      return;
+    if ((!isMorning && !isAutopilot) || this.acknowledgements.size !== 2 || !this.isSocketOpen()) {
+      return Promise.resolve(undefined);
+    }
+    if (this.autoReconcilePromise !== null) {
+      return this.autoReconcilePromise;
+    }
     this.autoReconciling = true;
-    void this.reconcile()
-      .then(() => {
-        if (this.owner === 'autopilot') this.autopilotHooks?.onReady?.();
-      })
-      .catch(() => {
-        if (isMorning) this.morningArmed = false;
-        if (this.owner === 'autopilot') this.autopilotHooks?.onReconcileFailed?.();
-      })
-      .finally(() => {
+    const runLoop = async (): Promise<RealtimeRefreshResult | undefined> => {
+      try {
+        for (let attempt = 1; attempt <= MAX_AUTO_RECONCILE_ATTEMPTS; attempt++) {
+          const attemptedGen = this.generation;
+          const attemptedNoticeRev = this.noticeRevision;
+          const res = await this.reconcileInternal();
+          const sameActiveSocket =
+            this.generation === attemptedGen &&
+            this.acknowledgements.size === 2 &&
+            this.isSocketOpen();
+
+          if (
+            res.ok &&
+            sameActiveSocket &&
+            this.noticeRevision === attemptedNoticeRev &&
+            this.reconciledRevision === this.revision
+          ) {
+            if (this.owner === 'autopilot') {
+              this.autopilotHooks?.onReady?.();
+            }
+            return res.refreshed;
+          }
+
+          const advancedByNewNotice =
+            sameActiveSocket &&
+            this.noticeRevision > attemptedNoticeRev &&
+            (res.ok || res.kind === 'stale_revision');
+
+          if (advancedByNewNotice && attempt < MAX_AUTO_RECONCILE_ATTEMPTS) {
+            continue;
+          }
+
+          if (this.generation === attemptedGen && this.reconciledRevision === this.revision) {
+            this.invalidate('REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요');
+            this.pauseStrategies();
+          }
+          if (isMorning) {
+            this.morningArmed = false;
+          }
+          if (this.owner === 'autopilot') {
+            this.autopilotHooks?.onReconcileFailed?.();
+          }
+          return undefined;
+        }
+        return undefined;
+      } finally {
         this.autoReconciling = false;
-      });
+        this.autoReconcilePromise = null;
+      }
+    };
+
+    const promise = runLoop();
+    this.autoReconcilePromise = promise;
+    return promise;
   }
   morningPrice(code: string) {
     const tick = this.ticks.get(code);
@@ -761,8 +879,23 @@ export class Realtime {
     });
     socket.on('message', (data, binary) => {
       if (generation !== this.generation) return;
-      try { if (binary) throw new Error(); this.receive(data.toString()); }
-      catch { this.failed(generation, '실시간 응답 계약 오류 · REST 대조 필요'); }
+      try {
+        if (binary) throw new WsContractError('binary_frame');
+        this.receive(data.toString());
+      } catch (err) {
+        const safeErr = err instanceof WsContractError ? err : new WsContractError('unexpected');
+        console.warn(
+          JSON.stringify({
+            event: 'kis_ws_contract_error',
+            timestamp: new Date(this.now()).toISOString(),
+            reasonCode: safeErr.reasonCode,
+            tr: safeErr.tr,
+            count: safeErr.count,
+            fieldsLen: safeErr.fieldsLen,
+          }),
+        );
+        this.failed(generation, '실시간 응답 계약 오류 · REST 대조 필요');
+      }
     });
     // RFC 6455 제어 프레임(ping/pong)은 TCP 전송 응답(lastControlFrame·pendingPingAt) 확인에만 사용하며,
     // 앱 계층 무음 감시(lastFrame 45초 watchdog)와 시세 신선도(quoteTime 5초 가드)는 절대 갱신하지 않는다(좀비 세션 차단).
@@ -876,75 +1009,268 @@ export class Realtime {
     if (wasStarted) this.event('KIS 실시간 수신 정지', this.state.message);
   }
   private receive(raw: string) {
-    if (Buffer.byteLength(raw) > 65536) throw new Error();
+    if (Buffer.byteLength(raw) > 65536) throw new WsContractError('frame_too_large');
     const frameNow = this.now();
     this.lastFrame = frameNow;
     this.lastControlFrame = frameNow;
     this.pendingPingAt = null;
     if (raw.startsWith('{')) {
-      const message = JSON.parse(raw);
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(raw);
+      } catch {
+        throw new WsContractError('json_parse_failed');
+      }
+      if (!parsedJson || typeof parsedJson !== 'object') {
+        throw new WsContractError('json_parse_failed');
+      }
+      const message = parsedJson as {
+        header?: { tr_id?: unknown; tr_key?: unknown };
+        body?: { msg1?: unknown; rt_cd?: unknown; output?: { key?: unknown; iv?: unknown } };
+      };
       const tr = message.header?.tr_id;
-      if (tr === 'PINGPONG') { if (Buffer.byteLength(raw) > 125) throw new Error(); this.socket!.pong(raw); return; }
+      const safeTr = sanitizeWsTr(tr);
+      if (tr === 'PINGPONG') {
+        if (Buffer.byteLength(raw) > 125) {
+          throw new WsContractError('invalid_pingpong', { tr: 'PINGPONG' });
+        }
+        this.socket!.pong(raw);
+        return;
+      }
+      const trKey = typeof message.header?.tr_key === 'string' ? message.header.tr_key : '';
       const validPriceSymbol = this.autopilotCodes.size
-        ? this.autopilotCodes.has(message.header?.tr_key)
+        ? this.autopilotCodes.has(trKey)
         : this.morningCodes.size
-          ? this.morningCodes.has(message.header?.tr_key)
-          : this.state.code === message.header?.tr_key;
+          ? this.morningCodes.has(trKey)
+          : this.state.code === trKey;
       const expectedSymbolAcks = this.autopilotCodes.size
         ? this.autopilotCodes.size
         : Math.max(1, this.morningCodes.size);
-      if (String(message.body?.msg1 ?? '').startsWith('UNSUB') || ![PRICE, NOTICE].includes(tr) || message.body?.rt_cd !== '0' || (tr===PRICE ? !validPriceSymbol : message.header?.tr_key!==this.config!.htsId)) throw new Error();
-      if (this.acknowledgements.has(tr)) throw new Error();
-      if(tr===PRICE) {
-        const code=String(message.header.tr_key);
-        if(this.symbolAcks.has(code)) throw new Error();
-        this.symbolAcks.add(code);
-        if(this.symbolAcks.size<expectedSymbolAcks) return;
+      if (
+        String(message.body?.msg1 ?? '').startsWith('UNSUB') ||
+        (tr !== PRICE && tr !== NOTICE) ||
+        message.body?.rt_cd !== '0' ||
+        (tr === PRICE ? !validPriceSymbol : trKey !== this.config!.htsId)
+      ) {
+        throw new WsContractError('unexpected_ack', { tr: safeTr });
+      }
+      if (this.acknowledgements.has(tr)) {
+        throw new WsContractError('duplicate_ack', { tr: safeTr });
+      }
+      if (tr === PRICE) {
+        if (this.symbolAcks.has(trKey)) {
+          throw new WsContractError('duplicate_ack', { tr: 'H0STCNT0' });
+        }
+        this.symbolAcks.add(trKey);
+        if (this.symbolAcks.size < expectedSymbolAcks) return;
       }
       if (tr === NOTICE) {
-        const key = message.body.output?.key, iv = message.body.output?.iv;
-        if (typeof key !== 'string' || typeof iv !== 'string' || Buffer.byteLength(key) !== 32 || Buffer.byteLength(iv) !== 16) throw new Error();
-        this.key = Buffer.from(key); this.iv = Buffer.from(iv);
+        const key = message.body?.output?.key;
+        const iv = message.body?.output?.iv;
+        if (
+          typeof key !== 'string' ||
+          typeof iv !== 'string' ||
+          Buffer.byteLength(key) !== 32 ||
+          Buffer.byteLength(iv) !== 16
+        ) {
+          throw new WsContractError('invalid_ack_key', { tr: 'H0STCNI9' });
+        }
+        this.key = Buffer.from(key);
+        this.iv = Buffer.from(iv);
       }
       this.acknowledgements.add(tr);
-      if (this.acknowledgements.size === 2) { this.invalidate('구독 확인 · REST 계좌·주문 대조 필요'); this.event('KIS 실시간 구독 확인', this.state.message, 'info');this.autoReconcile(); }
+      if (this.acknowledgements.size === 2) {
+        this.invalidate('구독 확인 · REST 계좌·주문 대조 필요');
+        this.event('KIS 실시간 구독 확인', this.state.message, 'info');
+        void this.autoReconcile();
+      }
       return;
     }
+
     const parts = raw.split('|');
-    if (parts.length !== 4 || !/^\d{1,3}$/.test(parts[2])) throw new Error();
-    const [encrypted, tr, countText, payload] = parts; const count = Number(countText);
-    if (count < 1 || count > 100 || !(this.acknowledgements.has(tr) || (tr===PRICE && this.symbolAcks.size))) throw new Error();
-    let plain = payload;
-    if (tr === NOTICE && encrypted === '1' && this.key && this.iv) {
-      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(payload)) throw new Error();
+    if (parts.length !== 4) {
+      throw new WsContractError('invalid_pipe_header');
+    }
+    const [encryptedRaw, trRaw, countRaw, payloadRaw] = parts;
+    const encrypted = encryptedRaw.trim();
+    const tr = trRaw.trim();
+    const safeTr = sanitizeWsTr(tr);
+    const countText = countRaw.trim();
+    if (!/^\d{1,4}$/.test(countText)) {
+      throw new WsContractError('invalid_count', { tr: safeTr });
+    }
+    const count = Number(countText);
+    if (!Number.isSafeInteger(count) || count < 1 || count > 100) {
+      throw new WsContractError('invalid_count', { tr: safeTr, count });
+    }
+    if (!(this.acknowledgements.has(tr) || (tr === PRICE && this.symbolAcks.size > 0))) {
+      throw new WsContractError('unexpected_tr', { tr: safeTr, count });
+    }
+
+    if (tr === PRICE) {
+      if (encrypted !== '0') {
+        throw new WsContractError('unexpected_tr', { tr: 'H0STCNT0', count });
+      }
+      const fields = payloadRaw.split('^');
+      if (fields.length !== count * 47) {
+        throw new WsContractError('invalid_field_width', {
+          tr: 'H0STCNT0',
+          count,
+          fieldsLen: fields.length,
+        });
+      }
+      for (let offset = 0; offset < fields.length; offset += 47) {
+        this.quote(fields.slice(offset, offset + 47));
+      }
+      return;
+    }
+
+    if (tr !== NOTICE) {
+      throw new WsContractError('unexpected_tr', { tr: safeTr, count });
+    }
+    if (encrypted !== '1' || !this.key || !this.iv) {
+      throw new WsContractError('unencrypted_notice', { tr: 'H0STCNI9', count });
+    }
+    const cleanPayload = payloadRaw.trim();
+    if (
+      cleanPayload.length === 0 ||
+      cleanPayload.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanPayload)
+    ) {
+      throw new WsContractError('invalid_base64', { tr: 'H0STCNI9', count });
+    }
+    let plain: string;
+    try {
       const decipher = createDecipheriv('aes-256-cbc', this.key, this.iv);
-      plain = Buffer.concat([decipher.update(Buffer.from(payload, 'base64')), decipher.final()]).toString('utf8');
-    } else if (tr !== PRICE || encrypted !== '0') throw new Error();
-    const width = tr === PRICE ? 47 : 26, fields = plain.split('^');
-    if (fields.length !== count * width) throw new Error();
+      plain = Buffer.concat([
+        decipher.update(Buffer.from(cleanPayload, 'base64')),
+        decipher.final(),
+      ]).toString('utf8');
+    } catch {
+      throw new WsContractError('decrypt_failed', { tr: 'H0STCNI9', count });
+    }
+
+    const fields = plain.trimEnd().split('^');
+    if (
+      count >= 2 &&
+      fields.length % count === 1 &&
+      fields.at(-1) === '' &&
+      (fields.length - 1) / count >= 23 &&
+      (fields.length - 1) / count <= 26
+    ) {
+      fields.pop();
+    }
+    if (fields.length % count !== 0) {
+      throw new WsContractError('invalid_field_width', {
+        tr: 'H0STCNI9',
+        count,
+        fieldsLen: fields.length,
+      });
+    }
+    const width = fields.length / count;
+    if (width < 23 || width > 26) {
+      throw new WsContractError('invalid_field_width', {
+        tr: 'H0STCNI9',
+        count,
+        fieldsLen: fields.length,
+      });
+    }
+
+    // 1단계(순수 검증): 0..count-1 전 레코드를 먼저 검증·정규화(단 1건이라도 위반 시 부작용 0건으로 전체 거부)
+    const parsedFingerprints: string[] = [];
     for (let offset = 0; offset < fields.length; offset += width) {
       const row = fields.slice(offset, offset + width);
-      if (tr === PRICE) this.quote(row);
-      else {
-        if (!/^\d{6}$/.test(row[8]) || !/^\d+$/.test(row[2]) || !['1', '2'].includes(row[13])) throw new Error();
-        const fingerprint = createHash('sha256').update(row.join('^')).digest('hex');
-        if (this.seen.has(fingerprint)) continue;
-        if (this.seen.size >= 1000) this.seen.delete(this.seen.values().next().value!);
-        this.seen.add(fingerprint); this.state.lastNoticeAt = new Date(this.now()).toISOString();
-        this.invalidate('체결통보 수신 · 수량 확정은 REST 대조 필요');
-        this.event('KIS 체결통보 수신', '접수·체결 통보를 수신했습니다. 원장 수량은 REST 대조로 확인하세요.', 'info');
-        if (this.owner === 'autopilot') this.autopilotHooks?.onNotice?.();
-        this.autoReconcile();
+      const orderNo = (row[2] ?? '').trim();
+      if (!/^\d{1,12}$/.test(orderNo)) {
+        throw new WsContractError('invalid_notice_record', {
+          tr: 'H0STCNI9',
+          count,
+          fieldsLen: fields.length,
+        });
       }
+      const rawSymbol = (row[8] ?? '').trim();
+      const normalizedSymbol =
+        rawSymbol.length === 7 &&
+        (rawSymbol[0] === 'A' || rawSymbol[0] === 'Q' || rawSymbol[0] === 'J')
+          ? rawSymbol.slice(1)
+          : rawSymbol;
+      if (!/^[0-9A-Z]{6}$/.test(normalizedSymbol)) {
+        throw new WsContractError('invalid_notice_record', {
+          tr: 'H0STCNI9',
+          count,
+          fieldsLen: fields.length,
+        });
+      }
+      const noticeKind = (row[13] ?? '').trim();
+      if (noticeKind !== '1' && noticeKind !== '2') {
+        throw new WsContractError('invalid_notice_record', {
+          tr: 'H0STCNI9',
+          count,
+          fieldsLen: fields.length,
+        });
+      }
+      const normalizedRow = row.map((v) => v.trim());
+      normalizedRow[2] = orderNo;
+      normalizedRow[8] = normalizedSymbol;
+      normalizedRow[13] = noticeKind;
+      const fingerprint = createHash('sha256').update(normalizedRow.join('^')).digest('hex');
+      parsedFingerprints.push(fingerprint);
+    }
+
+    // 2단계(원자 커밋): 중복 해시 제거 후 신규 레코드가 1건 이상일 때만 프레임당 1회 커밋
+    const newFingerprints: string[] = [];
+    const batchSeen = new Set<string>();
+    for (const fp of parsedFingerprints) {
+      if (this.seen.has(fp) || batchSeen.has(fp)) continue;
+      batchSeen.add(fp);
+      newFingerprints.push(fp);
+    }
+    if (newFingerprints.length === 0) return;
+
+    for (const fp of newFingerprints) {
+      if (this.seen.size >= 1000) {
+        this.seen.delete(this.seen.values().next().value!);
+      }
+      this.seen.add(fp);
+    }
+    this.state.lastNoticeAt = new Date(this.now()).toISOString();
+    this.event(
+      'KIS 체결통보 수신',
+      '접수·체결 통보를 수신했습니다. 원장 수량은 REST 대조로 확인하세요.',
+      'info',
+    );
+    this.invalidate('체결통보 수신 · 수량 확정은 REST 대조 필요');
+    this.noticeRevision += 1;
+    const reconcilePromise = this.autoReconcile();
+    if (this.owner === 'autopilot') {
+      this.autopilotHooks?.onNotice?.(reconcilePromise);
     }
   }
   private quote(row: string[]) {
-    if (!this.symbolAcks.has(row[0]) || !/^\d{8}$/.test(row[33]) || !/^\d{6}$/.test(row[1]) || !/^\d+$/.test(row[2]) || !/^\d+$/.test(row[13])) throw new Error();
+    if (
+      !this.symbolAcks.has(row[0]) ||
+      !/^\d{8}$/.test(row[33]) ||
+      !/^\d{6}$/.test(row[1]) ||
+      !/^\d+$/.test(row[2]) ||
+      !/^\d+$/.test(row[13])
+    ) {
+      throw new WsContractError('invalid_quote_record', {
+        tr: 'H0STCNT0',
+        count: 1,
+        fieldsLen: row.length,
+      });
+    }
     const date = `${row[33].slice(0, 4)}-${row[33].slice(4, 6)}-${row[33].slice(6)}`;
     const time = Date.parse(`${date}T${row[1].slice(0, 2)}:${row[1].slice(2, 4)}:${row[1].slice(4)}+09:00`);
     const receivedAtMs = this.now();
     const price = Number(row[2]), volume = Number(row[13]), age = receivedAtMs - time;
-    if (!Number.isSafeInteger(price) || price <= 0 || !Number.isSafeInteger(volume) || !Number.isFinite(time)) throw new Error();
+    if (!Number.isSafeInteger(price) || price <= 0 || !Number.isSafeInteger(volume) || !Number.isFinite(time)) {
+      throw new WsContractError('invalid_quote_record', {
+        tr: 'H0STCNT0',
+        count: 1,
+        fieldsLen: row.length,
+      });
+    }
     const configured = this.paper.timingPolicy && sessionBounds(date, this.paper.timingPolicy.session, this.effectiveNoticeFor(date));
     if (configured && (time < configured.start || time >= configured.end)) return;
     if (time < Date.parse(`${this.config!.session.date}T${this.config!.session.open}:00+09:00`)) return;
@@ -989,22 +1315,74 @@ export class Realtime {
       try { this.pauseStrategies(); } catch { /* The in-memory guard remains closed if storage is unavailable. */ }
     });
   }
-  async reconcile() {
-    if (this.acknowledgements.size !== 2 || !this.socket) throw new Error('실시간 구독 확인 후 대조하세요.');
-    const generation = this.generation, revision = this.revision;
+  private async reconcileInternal(): Promise<
+    | { ok: true; refreshed: RealtimeRefreshResult }
+    | { ok: false; kind: 'stale_revision' | 'error'; error: Error }
+  > {
+    if (this.acknowledgements.size !== 2 || !this.isSocketOpen()) {
+      return {
+        ok: false,
+        kind: 'error',
+        error: new Error('실시간 구독 확인 후 대조하세요.'),
+      };
+    }
+    const generation = this.generation;
+    const revision = this.revision;
     this.state.phase = 'reconciling';
     try {
       const result = await this.paper.refresh(true);
-      if (generation !== this.generation || revision !== this.revision || !this.socket || result.orders.some(o => ['unknown', 'sending'].includes(o.status))) throw new Error();
-      this.reconciledRevision = revision; this.state.reconciledAt = new Date(this.now()).toISOString();
-      this.state.phase = 'ready'; this.state.message = 'REST 대조 완료 · 신선한 시세에서만 주문 허용';
-      this.event('KIS 실시간 REST 대조 완료', '대조를 확인했습니다. 전략은 자동 재개하지 않습니다.', 'info');
+      if (generation !== this.generation || !this.isSocketOpen()) {
+        return {
+          ok: false,
+          kind: 'error',
+          error: new Error('실시간 대조를 완료하지 못했습니다. 신규 주문 차단을 유지합니다.'),
+        };
+      }
+      if (result.orders.some((o) => ['unknown', 'sending'].includes(o.status))) {
+        if (revision === this.revision) {
+          this.invalidate('REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요');
+          this.pauseStrategies();
+        }
+        return {
+          ok: false,
+          kind: 'error',
+          error: new Error('실시간 대조를 완료하지 못했습니다. 신규 주문 차단을 유지합니다.'),
+        };
+      }
+      if (revision !== this.revision) {
+        return {
+          ok: false,
+          kind: 'stale_revision',
+          error: new Error('실시간 대조를 완료하지 못했습니다. 신규 주문 차단을 유지합니다.'),
+        };
+      }
+      this.reconciledRevision = revision;
+      this.state.reconciledAt = new Date(this.now()).toISOString();
+      this.state.phase = 'ready';
+      this.state.message = 'REST 대조 완료 · 신선한 시세에서만 주문 허용';
+      this.event(
+        'KIS 실시간 REST 대조 완료',
+        '대조를 확인했습니다. 전략은 자동 재개하지 않습니다.',
+        'info',
+      );
+      return { ok: true, refreshed: result };
     } catch {
       if (generation === this.generation && revision === this.revision) {
         this.invalidate('REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요');
         this.pauseStrategies();
       }
-      throw new Error('실시간 대조를 완료하지 못했습니다. 신규 주문 차단을 유지합니다.');
+      return {
+        ok: false,
+        kind: 'error',
+        error: new Error('실시간 대조를 완료하지 못했습니다. 신규 주문 차단을 유지합니다.'),
+      };
+    }
+  }
+
+  async reconcile() {
+    const res = await this.reconcileInternal();
+    if (!res.ok) {
+      throw res.error;
     }
   }
   private assertReady(code: string) {

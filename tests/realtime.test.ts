@@ -1156,3 +1156,290 @@ test('직전 개장일·중간 개장일·달력 연도 미입증 및 과거 원
     } finally { f.close(); rmSync(dir,{recursive:true}); }
   }
 });
+
+function buildCustomNoticeCipher(rows: string[][]): string {
+  const plain = rows.map(r => r.join('^')).join('^');
+  const cipher = createCipheriv('aes-256-cbc', key, iv);
+  return Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]).toString('base64');
+}
+
+function makeNoticeRow(width: number, overrides: Partial<Record<number, string>> = {}): string[] {
+  const r = Array(width).fill('0');
+  r[0] = 'fixture-private-customer';
+  r[1] = 'fixture-private-account';
+  r[2] = '0000161300';
+  r[8] = '005930';
+  r[9] = '1';
+  r[13] = '2';
+  for (const [idx, val] of Object.entries(overrides)) {
+    if (val !== undefined) r[Number(idx)] = val;
+  }
+  return r;
+}
+
+test('이슈 #434: H0STCNI9 23~26필드·공백 패딩·A/Q/J 접두어·영숫자 종목 수용 및 22/27필드·비정상 앵커 Fail-Closed 거부', async () => {
+  // 1) 23·24·25·26필드 정상 수용 + CRLF/공백 패딩/A·Q·J 접두어/영숫자 6자리 수용 및 정규화 중복 제거
+  for (const width of [23, 24, 25, 26]) {
+    const f = fixture();
+    try {
+      const ws = f.start();
+      ws.frame(priceFrame());
+      await f.realtime.reconcile();
+      assert.equal(f.realtime.status().ordersAllowed, true);
+
+      const paddedRow = makeNoticeRow(width, {
+        2: '  0000161300 ',
+        8: 'A005930  ',
+        13: ' 1 ',
+      });
+      const cipherWithCrlf = buildCustomNoticeCipher([paddedRow]) + '\r\n';
+      ws.frame(`1|H0STCNI9| 001 |${cipherWithCrlf}`);
+      assert.equal(f.realtime.status().phase, 'reconciling');
+      assert.equal(f.realtime.status().ordersAllowed, false);
+      const eventsAfterFirst = f.store.events().filter(e => e.title === 'KIS 체결통보 수신').length;
+      assert.equal(eventsAfterFirst, 1);
+
+      // 동일 레코드가 접두어 없는 6자리 공백 패딩('005930   ')과 말미 CRLF로 재수신되면 정규화 해시 일치로 중복 무시
+      await f.realtime.reconcile();
+      ws.frame(priceFrame(2));
+      assert.equal(f.realtime.status().ordersAllowed, true);
+      const dupNormalizedRow = makeNoticeRow(width, {
+        2: '0000161300',
+        8: '005930   ',
+        13: '1',
+      });
+      const dupPlain = dupNormalizedRow.join('^') + '\r\n';
+      const dupCipher = createCipheriv('aes-256-cbc', key, iv);
+      const dupB64 = Buffer.concat([dupCipher.update(dupPlain, 'utf8'), dupCipher.final()]).toString('base64');
+      ws.frame(`1|H0STCNI9|001|${dupB64}`);
+      assert.equal(f.realtime.status().ordersAllowed, true);
+      assert.equal(
+        f.store.events().filter(e => e.title === 'KIS 체결통보 수신').length,
+        eventsAfterFirst,
+      );
+    } finally {
+      f.close();
+    }
+  }
+
+  // Q/J 접두어 7자리 및 영숫자 6자리('0080G0') 수용 확인
+  for (const sym of ['Q069500  ', 'J005930', '0080G0', '000660   ']) {
+    const f = fixture();
+    try {
+      const ws = f.start();
+      await f.realtime.reconcile();
+      const b64 = buildCustomNoticeCipher([makeNoticeRow(25, { 8: sym, 13: '2' })]);
+      ws.frame(`1|H0STCNI9|001|${b64}`);
+      assert.equal(f.realtime.status().phase, 'reconciling');
+      assert.equal(f.store.events().some(e => e.title === 'KIS 체결통보 수신'), true);
+    } finally {
+      f.close();
+    }
+  }
+
+  // 2) 범위 밖 필드 폭(22필드 절단 · 27필드 초과) 및 비정상 앵커/프레임 거부
+  const invalidFrames: Array<{ label: string; send: (ws: FakeSocket) => void }> = [
+    {
+      label: '22필드 절단',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(22)])}`),
+    },
+    {
+      label: '27필드 초과',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(27)])}`),
+    },
+    {
+      label: '잘못된 7자리 접두어 X005930',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(25, { 8: 'X005930' })])}`),
+    },
+    {
+      label: '8자리 종목코드',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(25, { 8: 'A0059300' })])}`),
+    },
+    {
+      label: '기호 포함 종목코드',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(25, { 8: 'INVALID!' })])}`),
+    },
+    {
+      label: '소문자 종목코드',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(25, { 8: '0080g0' })])}`),
+    },
+    {
+      label: '빈 종목코드',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(25, { 8: '   ' })])}`),
+    },
+    {
+      label: '비숫자 주문번호',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(25, { 2: '12A3' })])}`),
+    },
+    {
+      label: '13자리 초과 주문번호',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(25, { 2: '1234567890123' })])}`),
+    },
+    {
+      label: 'CNTG_YN=9',
+      send: ws => ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([makeNoticeRow(25, { 13: '9' })])}`),
+    },
+    {
+      label: '평문 0|H0STCNI9',
+      send: ws => ws.frame(`0|H0STCNI9|001|${makeNoticeRow(26).join('^')}`),
+    },
+    {
+      label: '실전 1|H0STCNI0',
+      send: ws => ws.frame(`1|H0STCNI0|001|${buildCustomNoticeCipher([makeNoticeRow(26)])}`),
+    },
+    {
+      label: '바이너리 프레임',
+      send: ws => ws.emit('message', Buffer.from([0x01, 0x02, 0x03]), true),
+    },
+  ];
+
+  for (const item of invalidFrames) {
+    const f = fixture();
+    try {
+      const ws = f.start();
+      await f.realtime.reconcile();
+      item.send(ws);
+      assert.equal(f.realtime.status().phase, 'disconnected', `${item.label}: disconnected 전환 필요`);
+      assert.equal(f.realtime.status().ordersAllowed, false, `${item.label}: ordersAllowed=false 필요`);
+      assert.equal(
+        f.realtime.status().message,
+        '실시간 응답 계약 오류 · REST 대조 필요',
+        `${item.label}: 계약 오류 문구 일치 필요`,
+      );
+      assert.equal(
+        f.store.events().filter(e => e.title === 'KIS 체결통보 수신').length,
+        0,
+        `${item.label}: 통보 이벤트 0건이어야 함`,
+      );
+    } finally {
+      f.close();
+    }
+  }
+});
+
+test('이슈 #434: 다건(count=2) 프레임 2단계 원자 검증 — 2번째 레코드 손상 시 부분 반영·중복 해시 오염 0건', async () => {
+  const f = fixture();
+  try {
+    let noticeHookCalls = 0;
+    f.realtime.setAutopilotHooks({
+      onNotice: () => {
+        noticeHookCalls += 1;
+      },
+    });
+    const ws = f.start();
+    await f.realtime.reconcile();
+
+    const validRow1 = makeNoticeRow(25, { 2: '0000111100', 8: 'A005930', 13: '1' });
+    const brokenRow2 = makeNoticeRow(25, { 2: '0000111100', 8: 'A005930', 13: '9' });
+    ws.frame(`1|H0STCNI9|002|${buildCustomNoticeCipher([validRow1, brokenRow2])}`);
+
+    assert.equal(f.realtime.status().phase, 'disconnected');
+    assert.equal(f.realtime.status().ordersAllowed, false);
+    assert.equal(f.store.events().filter(e => e.title === 'KIS 체결통보 수신').length, 0);
+    assert.equal(noticeHookCalls, 0);
+
+    // 재연결 후 validRow1 단독 수신 시 seen 해시가 오염되지 않아 정상 신규 수신되어야 한다.
+    const ws2 = f.start();
+    await f.realtime.reconcile();
+    ws2.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([validRow1])}`);
+    assert.equal(f.store.events().filter(e => e.title === 'KIS 체결통보 수신').length, 1);
+
+    // 정상 다건(count=2) + 말미 빈 구분자 1개('^') 포함 프레임은 원자 커밋 1회로 정상 수용
+    await f.realtime.reconcile();
+    const batchRowA = makeNoticeRow(23, { 2: '0000222201', 8: '005930', 13: '1' });
+    const batchRowB = makeNoticeRow(23, { 2: '0000222201', 8: '005930', 13: '2' });
+    const trailingDelimPlain = `${batchRowA.join('^')}^${batchRowB.join('^')}^`;
+    const c = createCipheriv('aes-256-cbc', key, iv);
+    const trailingB64 = Buffer.concat([c.update(trailingDelimPlain, 'utf8'), c.final()]).toString('base64');
+    ws2.frame(`1|H0STCNI9|002|${trailingB64}`);
+    assert.equal(f.realtime.status().phase, 'reconciling');
+    assert.equal(f.realtime.status().ordersAllowed, false);
+    assert.equal(f.store.events().filter(e => e.title === 'KIS 체결통보 수신').length, 2);
+  } finally {
+    f.close();
+  }
+});
+
+test('이슈 #434: WsContractError 및 JSON.parse/복호화 예외 시 민감정보·원문·error.message 노출 0건', async t => {
+  const warnLines: string[] = [];
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    warnLines.push(args.map(a => String(a)).join(' '));
+  });
+
+  const sensitiveTokens = [
+    'SECRET_CANO_99887766',
+    'SECRET_ODNO_554433',
+    'A000660',
+    '000660',
+    'SECRET_TR_LEAK',
+    'MALFORMED_JSON_SECRET_TOKEN',
+    'fixture-private',
+    'fixture-hts',
+    'fixture-approval-secret',
+    key,
+    iv,
+  ];
+
+  // 1) JSON.parse 실패(원문 안에 민감 토큰 포함)
+  {
+    const f = fixture();
+    try {
+      const ws = f.start();
+      ws.frame('{"broken": "MALFORMED_JSON_SECRET_TOKEN", "cano": "SECRET_CANO_99887766"');
+      assert.equal(f.realtime.status().phase, 'disconnected');
+    } finally {
+      f.close();
+    }
+  }
+
+  // 2) AES 복호화 실패(잘못된 암호문)
+  {
+    const f = fixture();
+    try {
+      const ws = f.start();
+      const badCipher = Buffer.from('SECRET_CANO_99887766_BAD_BLOCKS!').toString('base64');
+      ws.frame(`1|H0STCNI9|001|${badCipher}`);
+      assert.equal(f.realtime.status().phase, 'disconnected');
+    } finally {
+      f.close();
+    }
+  }
+
+  // 3) 복호화 후 레코드 계약 위반(평문 내부에 계좌·주문번호·종목 포함) 및 비허용 TR 이름
+  {
+    const f = fixture();
+    try {
+      const ws = f.start();
+      const secretRow = makeNoticeRow(25, {
+        0: 'SECRET_HTS_USER',
+        1: 'SECRET_CANO_99887766',
+        2: 'SECRET_ODNO_554433',
+        8: 'A000660',
+        13: '9',
+      });
+      ws.frame(`1|H0STCNI9|001|${buildCustomNoticeCipher([secretRow])}`);
+      assert.equal(f.realtime.status().phase, 'disconnected');
+
+      const ws2 = f.start();
+      ws2.frame('0|SECRET_TR_LEAK|001|SECRET_CANO_99887766');
+      assert.equal(f.realtime.status().phase, 'disconnected');
+    } finally {
+      f.close();
+    }
+  }
+
+  assert.equal(warnLines.length, 4);
+  for (const line of warnLines) {
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+    assert.equal(parsed.event, 'kis_ws_contract_error');
+    assert.equal(typeof parsed.reasonCode, 'string');
+    assert.equal(['H0STCNT0', 'H0STCNI9', 'PINGPONG', 'unknown'].includes(String(parsed.tr)), true);
+    assert.deepEqual(
+      Object.keys(parsed).sort(),
+      ['count', 'event', 'fieldsLen', 'reasonCode', 'timestamp', 'tr'],
+    );
+    for (const secret of sensitiveTokens) {
+      assert.equal(line.includes(secret), false, `로그에 민감 토큰(${secret})이 노출되면 안 됨`);
+    }
+  }
+});
