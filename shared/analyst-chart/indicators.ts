@@ -10,7 +10,18 @@ import {
   rsi,
   sma,
 } from '../indicators.ts';
-import { STRATEGY_CATALOG, type StrategyRule } from '../strategy-rules.ts';
+import { PORTFOLIO_CATALOG } from '../portfolio-rules.ts';
+import {
+  ibsSeries,
+  tsMomentumSeries,
+  zscoreSeries,
+} from '../quant/indicators.ts';
+import type { P1SignalSpec } from '../quant/types.ts';
+import {
+  STRATEGY_CATALOG,
+  evaluateTtmSqueezePoint,
+  type StrategyRule,
+} from '../strategy-rules.ts';
 import type { AnalystChartLineSeries, AnalystChartPoint } from './contract.ts';
 
 /** 순수 지표 계산용 일봉 입력 형태. */
@@ -58,6 +69,15 @@ const STRATEGY_KEY_LABELS: Record<string, string> = {
   disparity_reversion: STRATEGY_CATALOG.disparity_reversion.title,
   donchian_breakout: STRATEGY_CATALOG.donchian_breakout.title,
   volatility_breakout: STRATEGY_CATALOG.volatility_breakout.title,
+  ts_momentum: 'P1 시계열 모멘텀',
+  zscore_reversion: 'P1 Z-Score 회귀',
+  ibs_reversion: 'P1 IBS 단기 반전',
+  ensemble: '다중 알파 앙상블',
+  dual_momentum: PORTFOLIO_CATALOG.dual_momentum.title,
+  faber_gtaa: PORTFOLIO_CATALOG.faber_gtaa.title,
+  krx_sector_rs: PORTFOLIO_CATALOG.krx_sector_rs.title,
+  clenow_momentum: PORTFOLIO_CATALOG.clenow_momentum.title,
+  price_regime: PORTFOLIO_CATALOG.price_regime.title,
   morning_20d: '20일 신고가 돌파',
   general: '기본 추세 관측',
 };
@@ -326,7 +346,7 @@ export function computeDmiSeries(
   return { plusDI, minusDI, adx };
 }
 
-/** TTM 스퀴즈(켈트너 채널 + 모멘텀 히스토그램 + 스퀴즈 활성 인덱스)를 산출한다. */
+/** TTM 스퀴즈(켈트너 채널 + 모멘텀 히스토그램 + 스퀴즈 활성 인덱스)를 `shared/strategy-rules.ts` 단일 수식으로 산출한다. */
 export function computeTtmSqueezeSeries(
   bars: readonly IndicatorBarInput[],
   period: number,
@@ -346,28 +366,23 @@ export function computeTtmSqueezeSeries(
   const squeezeActiveTimes: string[] = [];
 
   for (let i = period - 1; i < bars.length; i++) {
-    const closeSlice = closes.slice(0, i + 1);
-    const hlcSlice = hlc.slice(0, i + 1);
-    const mid = ema(closeSlice, period);
-    const atrVal = atr(hlcSlice, period);
-    const band = bollinger(closeSlice, period, bbMult);
-    const barWindow = hlc.slice(i + 1 - period, i + 1);
-    const midpoint =
-      (Math.max(...barWindow.map(b => b.high)) + Math.min(...barWindow.map(b => b.low))) / 2;
-    const closeSma = sma(barWindow.map(b => b.close), period);
-    const momVal = barWindow.at(-1)!.close - (midpoint + closeSma) / 2;
-
-    if (!Number.isFinite(mid) || !Number.isFinite(atrVal) || !Number.isFinite(momVal)) continue;
+    const pt = evaluateTtmSqueezePoint(closes, hlc, i + 1, period, bbMult, kcMult);
+    if (
+      !Number.isFinite(pt.kcUpper) ||
+      !Number.isFinite(pt.kcLower) ||
+      !Number.isFinite(pt.momentum)
+    ) {
+      continue;
+    }
     const time = compactDateToBusinessDay(bars[i]!.date);
-    const width = kcMult * atrVal;
-    kcUpper.push({ time, value: mid + width });
-    kcLower.push({ time, value: mid - width });
+    kcUpper.push({ time, value: pt.kcUpper });
+    kcLower.push({ time, value: pt.kcLower });
     momentum.push({
       time,
-      value: momVal,
-      color: momVal >= 0 ? KRX_CHART_COLORS.upFill : KRX_CHART_COLORS.downFill,
+      value: pt.momentum,
+      color: pt.momentum >= 0 ? KRX_CHART_COLORS.upFill : KRX_CHART_COLORS.downFill,
     });
-    if (band.upper < mid + width && band.lower > mid - width) {
+    if (pt.squeezeOn) {
       squeezeActiveTimes.push(time);
     }
   }
@@ -441,9 +456,91 @@ export function buildVolumeLineSeries(
   return out;
 }
 
+/** P1 시계열 모멘텀(%) 포인트를 `shared/quant/indicators.ts` 단일 수식으로 산출한다. */
+export function computeTsMomentumPoints(
+  bars: readonly IndicatorBarInput[],
+  lookbackDays: number,
+  skipDays = 0,
+): AnalystChartPoint[] {
+  const closes = bars.map(b => b.close);
+  const raw = tsMomentumSeries(closes, lookbackDays, skipDays);
+  const points: AnalystChartPoint[] = [];
+  for (let i = 0; i < bars.length; i++) {
+    const val = raw[i];
+    if (val !== undefined && Number.isFinite(val)) {
+      const pct = val * 100;
+      points.push({
+        time: compactDateToBusinessDay(bars[i]!.date),
+        value: pct,
+        color: pct >= 0 ? KRX_CHART_COLORS.upFill : KRX_CHART_COLORS.downFill,
+      });
+    }
+  }
+  return points;
+}
+
+/** P1 Z-score 평균회귀 포인트를 `shared/quant/indicators.ts` 단일 수식으로 산출한다. */
+export function computeZscorePoints(
+  bars: readonly IndicatorBarInput[],
+  lookback: number,
+): AnalystChartPoint[] {
+  const closes = bars.map(b => b.close);
+  const raw = zscoreSeries(closes, lookback);
+  const points: AnalystChartPoint[] = [];
+  for (let i = 0; i < bars.length; i++) {
+    const val = raw[i];
+    if (val !== undefined && Number.isFinite(val)) {
+      points.push({ time: compactDateToBusinessDay(bars[i]!.date), value: val });
+    }
+  }
+  return points;
+}
+
+/** P1 IBS 내부 봉 강도 포인트를 `shared/quant/indicators.ts` 단일 수식으로 산출한다. */
+export function computeIbsPoints(bars: readonly IndicatorBarInput[]): AnalystChartPoint[] {
+  const raw = ibsSeries(bars);
+  const points: AnalystChartPoint[] = [];
+  for (let i = 0; i < bars.length; i++) {
+    const val = raw[i];
+    if (val !== undefined && Number.isFinite(val)) {
+      points.push({ time: compactDateToBusinessDay(bars[i]!.date), value: val });
+    }
+  }
+  return points;
+}
+
+/** 윌리엄스 변동성 돌파 목표가(`open + k * prevRange`) 시계열을 산출한다. */
+export function computeVolatilityBreakoutTargets(
+  bars: readonly IndicatorBarInput[],
+  rule: Extract<StrategyRule, { kind: 'volatility_breakout' }>,
+): AnalystChartPoint[] {
+  const points: AnalystChartPoint[] = [];
+  const startIdx = Math.max(1, rule.noiseLookback, rule.trendMaPeriod);
+  for (let i = startIdx; i < bars.length; i++) {
+    const prev = bars[i - 1]!;
+    const range = prev.high - prev.low;
+    if (range <= 0) continue;
+    const k = rule.useAdaptiveNoise
+      ? sma(
+          bars.slice(i - rule.noiseLookback, i).map(b => {
+            const w = b.high - b.low;
+            return w > 0 ? 1 - Math.abs(b.open - b.close) / w : 0.5;
+          }),
+          rule.noiseLookback,
+        )
+      : rule.k;
+    if (!Number.isFinite(k)) continue;
+    points.push({
+      time: compactDateToBusinessDay(bars[i]!.date),
+      value: bars[i]!.open + k * range,
+    });
+  }
+  return points;
+}
+
 function resolveRulePreset<K extends StrategyRule['kind']>(
   kind: K,
-  explicitRule: StrategyRule | undefined,
+  explicitRule: StrategyRule | P1SignalSpec | undefined,
   fallbackPreset: StrategyRule,
 ): Extract<StrategyRule, { kind: K }> {
   const candidate = explicitRule?.kind === kind ? explicitRule : fallbackPreset;
@@ -457,7 +554,7 @@ function resolveRulePreset<K extends StrategyRule['kind']>(
 export function buildStrategyIndicatorSeries(
   bars: readonly IndicatorBarInput[],
   parsedReasons: readonly ParsedSignalReason[],
-  explicitRule?: StrategyRule,
+  explicitRule?: StrategyRule | P1SignalSpec,
 ): {
   priceSeries: AnalystChartLineSeries[];
   oscillatorSeries: AnalystChartLineSeries[];
@@ -686,6 +783,74 @@ export function buildStrategyIndicatorSeries(
     });
   }
 
+  if (keys.has('volatility_breakout')) {
+    const vbRule = resolveRulePreset(
+      'volatility_breakout',
+      explicitRule,
+      STRATEGY_CATALOG.volatility_breakout.presets.basic,
+    );
+    addPriceSeries({
+      id: `vb-trend-sma-${vbRule.trendMaPeriod}`,
+      label: `추세 SMA ${vbRule.trendMaPeriod}`,
+      pane: 'price',
+      color: KRX_CHART_COLORS.teal,
+      lineWidth: 2,
+      points: computeMovingAveragePoints(bars, vbRule.trendMaPeriod, 'sma'),
+    });
+    addPriceSeries({
+      id: 'vb-target',
+      label: vbRule.useAdaptiveNoise ? '변동성 돌파 목표가(적응)' : `돌파 목표가(k=${vbRule.k})`,
+      pane: 'price',
+      color: KRX_CHART_COLORS.amber,
+      lineStyle: 'dashed',
+      lineWidth: 1,
+      points: computeVolatilityBreakoutTargets(bars, vbRule),
+    });
+  }
+
+  if (keys.has('zscore_reversion') && explicitRule?.kind === 'zscore_reversion') {
+    addPriceSeries({
+      id: `zscore-trend-sma-${explicitRule.trendMaPeriod}`,
+      label: `추세 SMA ${explicitRule.trendMaPeriod}`,
+      pane: 'price',
+      color: KRX_CHART_COLORS.emerald,
+      lineWidth: 2,
+      points: computeMovingAveragePoints(bars, explicitRule.trendMaPeriod, 'sma'),
+    });
+    addPriceSeries({
+      id: `zscore-mean-${explicitRule.lookback}`,
+      label: `평균선 SMA ${explicitRule.lookback}`,
+      pane: 'price',
+      color: KRX_CHART_COLORS.amber,
+      lineStyle: 'dashed',
+      lineWidth: 1,
+      points: computeMovingAveragePoints(bars, explicitRule.lookback, 'sma'),
+    });
+  }
+
+  if (keys.has('ibs_reversion') && explicitRule?.kind === 'ibs_reversion') {
+    addPriceSeries({
+      id: `ibs-trend-sma-${explicitRule.trendMaPeriod}`,
+      label: `추세 SMA ${explicitRule.trendMaPeriod}`,
+      pane: 'price',
+      color: KRX_CHART_COLORS.emerald,
+      lineWidth: 2,
+      points: computeMovingAveragePoints(bars, explicitRule.trendMaPeriod, 'sma'),
+    });
+  }
+
+  if (keys.has('ma_crossover') && explicitRule?.kind === 'ma_crossover' && explicitRule.regimePeriod) {
+    addPriceSeries({
+      id: `${explicitRule.maType}-regime-${explicitRule.regimePeriod}`,
+      label: `장기 추세선(${explicitRule.regimePeriod})`,
+      pane: 'price',
+      color: KRX_CHART_COLORS.indigo,
+      lineStyle: 'dashed',
+      lineWidth: 1,
+      points: computeMovingAveragePoints(bars, explicitRule.regimePeriod, explicitRule.maType),
+    });
+  }
+
   // 활성 전략에 가격 오버레이가 없으면 기본 SMA 5 / 20 추세선 제공
   if (priceSeries.length === 0) {
     addPriceSeries({
@@ -854,6 +1019,42 @@ export function buildStrategyIndicatorSeries(
       oscillatorSeries.push({
         id: `disparity-${rule.maPeriod}`,
         label: `이격도(${rule.maPeriod}일, %)`,
+        pane: 'oscillator',
+        color: KRX_CHART_COLORS.indigo,
+        lineWidth: 2,
+        points: pts,
+      });
+    }
+  } else if (keys.has('ts_momentum') && explicitRule?.kind === 'ts_momentum') {
+    const pts = computeTsMomentumPoints(bars, explicitRule.lookbackDays, explicitRule.skipDays);
+    if (pts.length > 0) {
+      oscillatorSeries.push({
+        id: `ts-mom-${explicitRule.lookbackDays}`,
+        label: `시계열 모멘텀(${explicitRule.lookbackDays}일, %)`,
+        pane: 'oscillator',
+        kind: 'histogram',
+        color: KRX_CHART_COLORS.teal,
+        points: pts,
+      });
+    }
+  } else if (keys.has('zscore_reversion') && explicitRule?.kind === 'zscore_reversion') {
+    const pts = computeZscorePoints(bars, explicitRule.lookback);
+    if (pts.length > 0) {
+      oscillatorSeries.push({
+        id: `zscore-${explicitRule.lookback}`,
+        label: `Z-score(${explicitRule.lookback}일)`,
+        pane: 'oscillator',
+        color: KRX_CHART_COLORS.purple,
+        lineWidth: 2,
+        points: pts,
+      });
+    }
+  } else if (keys.has('ibs_reversion')) {
+    const pts = computeIbsPoints(bars);
+    if (pts.length > 0) {
+      oscillatorSeries.push({
+        id: 'ibs-ratio',
+        label: 'IBS (봉내 종가위치)',
         pane: 'oscillator',
         color: KRX_CHART_COLORS.indigo,
         lineWidth: 2,

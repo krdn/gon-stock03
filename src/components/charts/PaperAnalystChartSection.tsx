@@ -57,7 +57,7 @@ export function PaperAnalystChartSection({
   const intradaySeqRef = useRef(0);
   const intradayAbortRef = useRef<AbortController | null>(null);
   const intradayInFlightRef = useRef(false);
-  const intradayLastFetchMonoRef = useRef<number>(-Infinity);
+  const intradayLastFetchByCodeRef = useRef<Map<string, number>>(new Map());
   const cooldownTimerRef = useRef<number | null>(null);
   const currentCodeRef = useRef<string | null>(selectedCode);
   currentCodeRef.current = selectedCode;
@@ -199,11 +199,20 @@ export function PaperAnalystChartSection({
     (forceRefresh = false) => {
       if (!selectedCode) return;
       if (intradayInFlightRef.current) return;
-      const elapsed = performance.now() - intradayLastFetchMonoRef.current;
-      if (forceRefresh && elapsed < INTRADAY_COOLDOWN_MS) {
+      if (!forceRefresh && intradayData && intradayData.code === selectedCode) {
         return;
       }
-      if (!forceRefresh && intradayData && intradayData.code === selectedCode) {
+      const lastMono = intradayLastFetchByCodeRef.current.get(selectedCode) ?? -Infinity;
+      const elapsed = performance.now() - lastMono;
+      if (elapsed < INTRADAY_COOLDOWN_MS) {
+        setIntradayCooldownActive(true);
+        if (cooldownTimerRef.current !== null) {
+          window.clearTimeout(cooldownTimerRef.current);
+        }
+        cooldownTimerRef.current = window.setTimeout(() => {
+          cooldownTimerRef.current = null;
+          setIntradayCooldownActive(false);
+        }, Math.max(1, INTRADAY_COOLDOWN_MS - elapsed));
         return;
       }
 
@@ -212,7 +221,7 @@ export function PaperAnalystChartSection({
       const controller = new AbortController();
       intradayAbortRef.current = controller;
       intradayInFlightRef.current = true;
-      intradayLastFetchMonoRef.current = performance.now();
+      intradayLastFetchByCodeRef.current.set(targetCode, performance.now());
 
       setIntradayLoading(true);
       setIntradayError(null);

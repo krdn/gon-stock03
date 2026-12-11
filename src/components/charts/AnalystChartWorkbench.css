@@ -754,4 +754,326 @@
   .ac-tab-btn {
     flex: 1 1 50%;
   }
+
+  .ac-visualizer button,
+  .ac-visualizer select {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .ac-visualizer-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ============================================================================
+ * Phase 2: 전략 스튜디오 20종 원리 도해 · 다종목 비중 전환 차트 스타일
+ * ============================================================================ */
+
+.ac-workbench.is-compact .ac-body-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ac-workbench.is-compact .ac-diag-metrics {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.ac-visualizer {
+  display: grid;
+  gap: 10px;
+  margin: 10px 0 12px;
+  padding: 12px;
+  border: 1px solid #d5e3e0;
+  border-radius: 10px;
+  background: #fbfdfc;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ac-visualizer * {
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.ac-visualizer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #e3ebf0;
+}
+
+.ac-visualizer-title {
+  display: grid;
+  gap: 2px;
+}
+
+.ac-visualizer-title strong {
+  font-size: 13px;
+  color: #162a34;
+}
+
+.ac-visualizer-param {
+  font-size: 11px;
+  color: #526875;
+  overflow-wrap: anywhere;
+}
+
+.ac-preview-picker {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #dce6ec;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.ac-preview-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.ac-preview-field {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #3a515d;
+  flex: 1 1 220px;
+}
+
+.ac-preview-field.inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+}
+
+.ac-preview-field select {
+  width: 100%;
+  max-width: 100%;
+  padding: 6px 8px;
+  border: 1px solid #cbd9e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #162a34;
+  font-size: 12px;
+}
+
+.ac-preview-note {
+  font-size: 11px;
+  color: #5b707c;
+}
+
+.ac-preview-portfolio-picker {
+  display: grid;
+  gap: 8px;
+}
+
+.ac-preview-basket-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #3a515d;
+}
+
+.ac-preview-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ac-preview-chip {
+  padding: 4px 9px;
+  border: 1px solid #cbd9e1;
+  border-radius: 999px;
+  background: #f8fbfc;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ac-preview-chip.is-active {
+  border-color: #0d7a65;
+  background: #e6f6f1;
+  color: #096957;
+}
+
+.ac-visualizer-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #dce6ec;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.ac-visualizer-summary div {
+  display: grid;
+  gap: 3px;
+  align-content: start;
+}
+
+.ac-visualizer-summary dt {
+  font-size: 11px;
+  font-weight: 700;
+  color: #096957;
+}
+
+.ac-visualizer-summary dd {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #334155;
+  overflow-wrap: anywhere;
+}
+
+/* 다종목 리밸런싱 누적 비중 막대 차트 */
+.ac-portfolio-weights,
+.ac-portfolio-weights-empty {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid #dce6ec;
+  border-radius: 8px;
+  background: #ffffff;
+  font-size: 12px;
+  color: #415966;
+}
+
+.ac-portfolio-weights-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+
+.ac-portfolio-weights-head strong {
+  font-size: 12px;
+  color: #162a34;
+}
+
+.ac-portfolio-weights-head span {
+  font-size: 11px;
+  color: #607684;
+}
+
+.ac-portfolio-bars-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.ac-portfolio-bars-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  min-width: max-content;
+}
+
+.ac-weight-bar-item {
+  display: flex;
+}
+
+.ac-weight-bar-btn {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 4px;
+  min-width: 44px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #f8fafc;
+  cursor: pointer;
+}
+
+.ac-weight-bar-btn.is-active {
+  border-color: #0d7a65;
+  background: #effaf6;
+  box-shadow: 0 0 0 1px rgba(13, 122, 101, 0.22);
+}
+
+.ac-weight-stack {
+  display: flex;
+  flex-direction: column;
+  width: 22px;
+  height: 76px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #e2e8f0;
+}
+
+.ac-weight-seg {
+  width: 100%;
+  display: block;
+}
+
+.ac-weight-date {
+  font-size: 11px;
+  font-weight: 600;
+  color: #334155;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ac-weight-detail {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #f4f8fa;
+}
+
+.ac-weight-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12px;
+  color: #162a34;
+}
+
+.ac-weight-reason {
+  font-size: 11px;
+  color: #415966;
+}
+
+.ac-weight-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ac-weight-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid #d7e3ea;
+  border-radius: 999px;
+  background: #ffffff;
+  font-size: 11px;
+  color: #1e293b;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 960px) {
+  .ac-visualizer-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

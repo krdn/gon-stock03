@@ -1135,7 +1135,7 @@ export function makeServer(
         try {
           const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
           const { code, limit } = parseChartSymbolQuery(parsedUrl);
-          const apSnap = autopilot.snapshot();
+          const apSnap = autopilot.snapshot({ skipPendingFlush: true });
           const activeAccount: ActiveChartAccountScope = {
             configured: kis.configured(),
             mode: kis.connection().mode,
@@ -1173,7 +1173,7 @@ export function makeServer(
         try {
           const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
           parseChartSymbolsQuery(parsedUrl);
-          const apSnap = autopilot.snapshot();
+          const apSnap = autopilot.snapshot({ skipPendingFlush: true });
           const symbolsPayload = getChartSymbolsPayload({
             store,
             signalBook: apSnap.signalBook,
