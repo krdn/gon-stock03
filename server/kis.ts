@@ -126,12 +126,27 @@ export function assertPaperKisTrId(trId: string): string {
   return normalized;
 }
 const amount = z.string().regex(/^\d+(\.\d+)?$/).transform(Number).refine(Number.isFinite);
+/**
+ * item:570 PR-A2: 부호 허용 선택 숫자 파서(`prvs_rcdl_excc_amt`·`nxdy_excc_amt` 전용).
+ * 당일 매수 체결로 음수(`"-150000"`)가 반환될 수 있으므로 비음수 `amount` 파서를 재사용하지 않는다.
+ * 누락·빈 문자열·비숫자·비유한 값은 잔고 조회 전체를 실패시키지 않고 `undefined`로 안전 강등한다.
+ * @param raw KIS 원시 필드 값
+ * @returns 유한 숫자 또는 `undefined`
+ */
+export function parseSignedOptionalAmount(raw: unknown): number | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!/^-?\d+(\.\d+)?$/.test(trimmed)) return undefined;
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : undefined;
+}
+const signedOptionalAmount = z.unknown().transform(parseSignedOptionalAmount).optional();
 const brokerId = z.string().regex(/^\d{1,10}$/).refine(value => Number(value) > 0);
 const organizationId = z.string().regex(/^\d{1,5}$/).refine(value => Number(value) > 0);
 const balanceSchema = z.object({
   rt_cd: z.literal('0'),
   output1: z.array(z.object({ pdno: z.string(), prdt_name: z.string(), hldg_qty: amount, ord_psbl_qty: z.string().regex(/^\d+$/).transform(Number).pipe(z.int().nonnegative()).optional().catch(undefined), pchs_avg_pric: amount, prpr: z.union([amount, z.literal(''), z.null()]).optional().transform(value => typeof value === 'number' && value > 0 ? value : null) })),
-  output2: z.array(z.object({ dnca_tot_amt: amount, tot_evlu_amt: amount })).min(1),
+  output2: z.array(z.object({ dnca_tot_amt: amount, tot_evlu_amt: amount, prvs_rcdl_excc_amt: signedOptionalAmount, nxdy_excc_amt: signedOptionalAmount })).min(1),
   ctx_area_fk100: z.string().optional(), ctx_area_nk100: z.string().optional(),
 });
 /**
@@ -3667,6 +3682,7 @@ export class KisClient {
   private async loadBalance(signal: AbortSignal): Promise<ConnectionState> {
     const positions: NonNullable<ConnectionState['balance']>['positions'] = [];
     let fk = '', nk = '', cash = 0, totalEquity = 0; const seen = new Set<string>();
+    let settlementCash: number | undefined; let nextDayCash: number | undefined;
     for (let page = 0; page < 50; page++) {
       const params = { ...this.accountParams(), AFHR_FLPR_YN: 'N', OFL_YN: '', INQR_DVSN: '02', UNPR_DVSN: '01', FUND_STTL_ICLD_YN: 'N', FNCG_AMT_AUTO_RDPT_YN: 'N', PRCS_DVSN: '00', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk };
       const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-balance', 'VTTC8434R', params, false, page ? 'N' : '', undefined, signal, 'P2');
@@ -3675,15 +3691,17 @@ export class KisClient {
       const parsed = balanceSchema.safeParse(data);
       if (!parsed.success) throw new KisFailure('KIS 모의 잔고 응답 계약이 일치하지 않습니다. 불완전 잔고는 표시하지 않습니다.', 'contract');
       this.accountState.status = { ...this.accountState.status, observedAt: new Date().toISOString(), pages: page + 1 };
-      if (page > 0 && (cash !== parsed.data.output2[0].dnca_tot_amt || totalEquity !== parsed.data.output2[0].tot_evlu_amt)) throw new KisFailure('KIS 잔고 페이지 사이에 계좌 합계가 바뀌었습니다. 다시 조회하세요.', 'contract');
+      if (page > 0 && (cash !== parsed.data.output2[0].dnca_tot_amt || totalEquity !== parsed.data.output2[0].tot_evlu_amt || settlementCash !== parsed.data.output2[0].prvs_rcdl_excc_amt || nextDayCash !== parsed.data.output2[0].nxdy_excc_amt)) throw new KisFailure('KIS 잔고 페이지 사이에 계좌 합계가 바뀌었습니다. 다시 조회하세요.', 'contract');
       cash = parsed.data.output2[0].dnca_tot_amt;
       totalEquity = parsed.data.output2[0].tot_evlu_amt;
+      settlementCash = parsed.data.output2[0].prvs_rcdl_excc_amt;
+      nextDayCash = parsed.data.output2[0].nxdy_excc_amt;
       positions.push(...parsed.data.output1.filter(p => p.hldg_qty > 0).map(p => ({ code: p.pdno, name: p.prdt_name, qty: p.hldg_qty, ...(p.ord_psbl_qty !== undefined ? { sellable: p.ord_psbl_qty } : {}), average: p.pchs_avg_pric, price: p.prpr })));
       if (new Set(positions.map(p => p.code)).size !== positions.length) throw new KisFailure('KIS 잔고 페이지에 중복 종목이 있어 전체 잔고를 확정할 수 없습니다.', 'contract');
       if (!['M', 'F'].includes(response.headers.get('tr_cont') ?? '')) {
         if (this.isShuttingDown()) throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
         const now = new Date().toISOString();
-        this.accountState = { ...this.accountState, configured: true, mode: 'paper', connected: true, checkedAt: now, failure: null, message: 'KIS 모의 인증과 전체 잔고 조회 응답을 확인했습니다. 주문 검증은 별도입니다.', balance: { cash, totalEquity, positions }, status: { ...this.accountState.status, phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now, error: null } };
+        this.accountState = { ...this.accountState, configured: true, mode: 'paper', connected: true, checkedAt: now, failure: null, message: 'KIS 모의 인증과 전체 잔고 조회 응답을 확인했습니다. 주문 검증은 별도입니다.', balance: { cash, totalEquity, positions, ...(settlementCash !== undefined ? { settlementCash } : {}), ...(nextDayCash !== undefined ? { nextDayCash } : {}) }, status: { ...this.accountState.status, phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now, error: null } };
         return this.connection();
       }
       fk = parsed.data.ctx_area_fk100?.trim() ?? ''; nk = parsed.data.ctx_area_nk100?.trim() ?? '';

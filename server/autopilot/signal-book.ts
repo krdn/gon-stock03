@@ -37,6 +37,7 @@ import {
 import { MAX_REDACT_INPUT_LENGTH, redactSensitive } from '../redact.ts';
 import { previousKrxTradingDay, type Store } from '../store.ts';
 import { computeMinOneShareRequiredBudget } from './execution-planner.ts';
+import { resolveAutopilotTradableCash, type AutopilotTradableCashSource } from './tradable-cash.ts';
 
 export { normalizeCanonicalBarDate };
 
@@ -1445,6 +1446,325 @@ export function reclampSignalBook(
 }
 
 /**
+ * item:570 PR-A2 설계 C: 체결 종료 확정 후 미사용 잔여 예산 차순위 재배분 입력.
+ * 일반 위험 한도/정책 변경 재클램프(`reclampSignalBook`)와 명확히 분리된 명시적 체결 정산 재배분 모드 전용이다.
+ */
+export interface SettlementReallocationOptions {
+  policy: ReclampSignalBookOptions['policy'];
+  risk: ReclampSignalBookOptions['risk'];
+  holdings: readonly SignalBookAllocationHolding[];
+  totalEquity: number | null;
+  /** 계좌 잔고 확정 여부. 미확정이면 재배분을 수행하지 않는다(Fail-Closed). */
+  balanceConfirmed: boolean;
+  /** `resolveAutopilotTradableCash` 결과(비음수). */
+  tradableCash: number;
+  /** 가용현금 출처(`settlement`: D+2 확정, `dnca_fallback`: D+0 보수 폴백). */
+  cashSource: AutopilotTradableCashSource;
+  /** 잔고 스냅샷이 최신 체결을 아직 반영하지 못한 stale 구간이면 `true`(당일 체결 매수액 보수 차감). */
+  settlementStale: boolean;
+  /** 당일 체결 매수 금액 합계(확정 불가 시 `null`). */
+  todayFilledBuyAmount: number | null;
+  /** 미체결 매수 예약액(지정가 `price*remaining` + 시장가 상한가 예약액). 확정 불가 시 `null`. */
+  pendingBuyReserved: number | null;
+  /** 실제 보유 수량 > 0 종목(신규 예산 배정 제외). */
+  heldCodes: ReadonlySet<string>;
+  /** 당일 `entry` claim이 소비된 종목(신규 예산 배정 제외). */
+  entryClaimedCodes: ReadonlySet<string>;
+  /** 비보유 상태로 미체결 매수 주문이 걸려 있어 포지션 슬롯을 점유하는 종목. */
+  pendingBuyCodes?: ReadonlySet<string>;
+  resolveSector?: (code: string) => string | undefined;
+  resolveKind?: (code: string) => 'stock' | 'etf';
+}
+
+export interface SettlementReallocationResult {
+  /** 재배분 계산 수행 여부(`false`면 `book`은 입력 그대로이며 `reason`에 Fail-Closed 사유). */
+  ok: boolean;
+  reason: string;
+  book: PaperAutopilotSignalBook;
+  /** 예산·상한·구독 집합 중 하나라도 바뀌었는지 여부. */
+  changed: boolean;
+  excludedCodes: string[];
+  lockedCodes: string[];
+  promotedCodes: string[];
+  /** 차순위 후보에 배분 가능했던 신규 풀(원). */
+  pool: number;
+  /** 풀 산정 시 차감한 금액(미체결 예약액 + 필요 시 당일 체결 매수액). */
+  deduction: number;
+}
+
+/**
+ * item:570 PR-A2 설계 C: 자율 매수 주문 체결 종료 확정 후 미사용 잔여 예산을 차순위 후보에 동적 재배분한다(순수 함수).
+ *
+ * 불변식:
+ * - 보유(`heldCodes`)·당일 `entry` claim 소비(`entryClaimedCodes`) 종목은 `allocatedBudget = 0`,
+ *   `originalAllocatedBudget = 0`으로 고정해 이후 일반 재클램프에서도 풀을 재점유하지 못한다(실제 보유 평가액만 노출·섹터·슬롯에 반영).
+ * - 미진입 유효 상위 후보(`allocatedBudget > 0`)는 예산을 뺏지 않고 잠금 유지한다(하향 전용 · 현재 한도 내).
+ * - 남는 풀 = `(가용현금 - 최소예비현금) * 거시배율 - 미체결 예약액 - [D+0 폴백·stale 시 당일 체결 매수액] - 잠금 예산 합`.
+ *   D+2 `settlementCash` 최신 반영 시에는 당일 체결 매수액이 이미 차감되어 있으므로 다시 빼지 않는다(이중 차감 방지).
+ * - 차순위 후보(비보유·무 claim·`totalScore >= 1`·비거부)만 `maxOrderAmount`·`exposureRoom`·섹터/ETF 한도·
+ *   1주 최소 예산 범위 안에서 배정하고 `originalAllocatedBudget` 기준선을 승격한다.
+ *   이후 일반 `reclampSignalBook`은 승격된 상한을 넘지 못한다(위험 한도 상향 복원 금지 유지).
+ * - 잔고 미확정·구 스냅샷·미확정 시장가 예약·체결액 미확정·미평가 보유 ETF는 재배분하지 않는다(Fail-Closed).
+ */
+export function reallocateSignalBookAfterSettlement(
+  book: PaperAutopilotSignalBook,
+  options: SettlementReallocationOptions,
+): SettlementReallocationResult {
+  const failClosed = (reason: string): SettlementReallocationResult => ({
+    ok: false,
+    reason,
+    book,
+    changed: false,
+    excludedCodes: [],
+    lockedCodes: [],
+    promotedCodes: [],
+    pool: 0,
+    deduction: 0,
+  });
+  if (book.etfBaskets === undefined || book.unvaluedHeldEtf === undefined) {
+    return failClosed('구 스냅샷(ETF 메타 누락) SignalBook은 체결 정산 재배분을 수행하지 않습니다.');
+  }
+  if (!options.balanceConfirmed) {
+    return failClosed('계좌 잔고 미확정 상태여서 체결 정산 재배분을 보류합니다.');
+  }
+  if (
+    options.totalEquity === null ||
+    !Number.isFinite(options.totalEquity) ||
+    options.totalEquity <= 0 ||
+    !Number.isFinite(options.tradableCash) ||
+    options.tradableCash < 0
+  ) {
+    return failClosed('총평가금액 또는 가용현금이 유효하지 않아 체결 정산 재배분을 보류합니다.');
+  }
+  if (options.pendingBuyReserved === null || !Number.isFinite(options.pendingBuyReserved)) {
+    return failClosed('예약 금액을 확정할 수 없는 미체결 시장가 매수 주문이 있어 체결 정산 재배분을 0원으로 중단합니다.');
+  }
+  const deductFilled = options.cashSource !== 'settlement' || options.settlementStale;
+  if (
+    deductFilled &&
+    (options.todayFilledBuyAmount === null || !Number.isFinite(options.todayFilledBuyAmount))
+  ) {
+    return failClosed('D+0 폴백·stale 잔고 구간에서 당일 체결 매수액을 확정할 수 없어 체결 정산 재배분을 보류합니다.');
+  }
+  const deduction =
+    Math.max(0, options.pendingBuyReserved) +
+    (deductFilled ? Math.max(0, options.todayFilledBuyAmount ?? 0) : 0);
+
+  const candidateKinds = new Map<string, 'stock' | 'etf'>();
+  const candidateSectors = new Map<string, string>();
+  for (const cand of book.candidates) {
+    candidateKinds.set(cand.code, cand.kind);
+    if (cand.sector) candidateSectors.set(cand.code, cand.sector);
+  }
+  const snapshotSectors = book.constituentSectors ?? {};
+  const resolveSector = (code: string): string | undefined =>
+    options.resolveSector?.(code) ??
+    (Object.prototype.hasOwnProperty.call(snapshotSectors, code) ? snapshotSectors[code] : undefined) ??
+    candidateSectors.get(code);
+  const holdings: SignalBookAllocationHolding[] = options.holdings.map((h) => ({
+    ...h,
+    kind:
+      h.kind === 'etf' ||
+      options.resolveKind?.(h.code) === 'etf' ||
+      candidateKinds.get(h.code) === 'etf'
+        ? 'etf'
+        : 'stock',
+  }));
+  const hasUnvaluedHeldEtf =
+    Boolean(book.unvaluedHeldEtf) ||
+    holdings.some(
+      (h) => h.kind === 'etf' && (Boolean(h.unvalued) || !Number.isFinite(h.value) || h.value <= 0),
+    );
+  if (hasUnvaluedHeldEtf) {
+    return failClosed('평가 미확정 보유 ETF가 있어 체결 정산 재배분을 보류합니다.');
+  }
+  const etfBaskets = book.etfBaskets;
+  const componentsOf = createComponentsResolver(etfBaskets);
+  const exposureState = summarizeHoldingsExposure({
+    holdings,
+    etfBaskets,
+    etfCashWeights: book.etfCashWeights,
+    etfNonEquityWeights: book.etfNonEquityWeights,
+    unvaluedHeldEtf: false,
+    effectiveBalanceConfirmed: true,
+    componentsOf,
+    resolveSector,
+  });
+  if (exposureState.unvaluedGlobalBlock) {
+    return failClosed('평가 미확정 보유 자산이 있어 체결 정산 재배분을 보류합니다.');
+  }
+  const { constituentExposure, sectorExposure, slotExemptCodes } = exposureState;
+  let { unclassifiedSectorExposure, unknownHeldEtfExposure } = exposureState;
+
+  const effectiveMaxPosition = Math.max(
+    0,
+    Math.min(options.policy.maxPositionAmount, options.risk.maxPosition),
+  );
+  const effectiveMaxOrder = Math.max(
+    0,
+    Math.min(options.policy.maxOrderAmount, options.risk.maxOrder),
+  );
+  const effectiveMinCashReservePct = Math.max(
+    AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
+    options.policy.minCashReservePct,
+  );
+  const macroScale = book.cautiousMacro ? 0.5 : 1;
+  const macroScaledMaxOrder = Math.floor(effectiveMaxOrder * macroScale);
+  const minCashReserve = Math.ceil(options.totalEquity * (effectiveMinCashReservePct / 100));
+  const holdingCodes = new Set(holdings.map((h) => h.code));
+  const pendingSlotCodes = [...(options.pendingBuyCodes ?? [])].filter(
+    (code) => !holdingCodes.has(code),
+  );
+  let openPositionSlots = Math.max(
+    0,
+    options.policy.maxPositions - holdings.length - new Set(pendingSlotCodes).size,
+  );
+
+  const computeRoom = (cand: PaperAutopilotCandidate) =>
+    computeCandidateWorstCaseExposureRoom({
+      cand,
+      effectiveMaxPosition,
+      unknownHeldEtfExposure,
+      constituentExposure,
+      sectorExposure,
+      unclassifiedSectorExposure,
+      etfBaskets,
+      etfCashWeights: book.etfCashWeights,
+      etfNonEquityWeights: book.etfNonEquityWeights,
+      componentsOf,
+      resolveSector,
+    });
+  const applyExposure = (
+    budget: number,
+    exposure: ReturnType<typeof computeRoom>,
+  ) => {
+    for (const [compCode, weight] of exposure.weights) {
+      if (weight <= 0) continue;
+      constituentExposure.set(compCode, (constituentExposure.get(compCode) ?? 0) + budget * weight);
+    }
+    for (const [sec, weight] of exposure.sectorWeights) {
+      if (weight <= 0) continue;
+      sectorExposure.set(sec, (sectorExposure.get(sec) ?? 0) + budget * weight);
+    }
+    if (exposure.unclassifiedWeight > exposure.candNonEquityWeight) {
+      unclassifiedSectorExposure +=
+        budget * (exposure.unclassifiedWeight - exposure.candNonEquityWeight);
+    }
+    if (exposure.candNonEquityWeight > 0) {
+      unknownHeldEtfExposure += budget * exposure.candNonEquityWeight;
+    }
+  };
+  const minOneShareFor = (cand: PaperAutopilotCandidate) =>
+    computeMinOneShareRequiredBudget({
+      buyOrderMode: options.policy.buyOrderMode,
+      kind: cand.kind,
+      entryTriggerPrice: cand.entryTriggerPrice,
+      stopPrice: cand.stopPrice,
+      lastClose: cand.lastClose,
+    });
+
+  const next: PaperAutopilotCandidate[] = book.candidates.map((cand) => ({ ...cand }));
+  const excludedCodes: string[] = [];
+  const lockedCodes: string[] = [];
+  const promotedCodes: string[] = [];
+  const deferred: number[] = [];
+  let lockedSum = 0;
+
+  // 1차: 보유·기진입 제외 및 미진입 유효 상위 후보 잠금(C2)
+  for (let idx = 0; idx < next.length; idx++) {
+    const cand = next[idx];
+    if (options.heldCodes.has(cand.code) || options.entryClaimedCodes.has(cand.code)) {
+      next[idx] = { ...cand, allocatedBudget: 0, originalAllocatedBudget: 0 };
+      excludedCodes.push(cand.code);
+      continue;
+    }
+    const eligible = !cand.vetoed && cand.votes.totalScore >= 1;
+    if (!eligible) {
+      next[idx] = { ...cand, allocatedBudget: 0 };
+      continue;
+    }
+    if (cand.allocatedBudget <= 0) {
+      deferred.push(idx);
+      continue;
+    }
+    const exposure = computeRoom(cand);
+    const exposureRoom = Math.max(0, Math.floor(Math.min(cand.exposureRoom, exposure.room)));
+    const isSlotExempt = slotExemptCodes.has(cand.code);
+    let budget = Math.max(
+      0,
+      Math.floor(Math.min(cand.allocatedBudget, exposureRoom, macroScaledMaxOrder)),
+    );
+    if (!isSlotExempt && openPositionSlots <= 0) budget = 0;
+    if (budget < minOneShareFor(cand)) budget = 0;
+    next[idx] = { ...cand, exposureRoom, allocatedBudget: budget };
+    if (budget > 0) {
+      lockedCodes.push(cand.code);
+      lockedSum += budget;
+      if (!isSlotExempt) openPositionSlots = Math.max(0, openPositionSlots - 1);
+      applyExposure(budget, exposure);
+    }
+  }
+
+  let pool = Math.floor(
+    Math.max(
+      0,
+      (options.tradableCash - minCashReserve) * macroScale - deduction - lockedSum,
+    ),
+  );
+  const initialPool = pool;
+
+  // 2차: 남는 풀만 차순위 후보(초기 0원 절사 후보 포함)에 현재 유효 위험 한도 내에서 배분
+  for (const idx of deferred) {
+    const cand = next[idx];
+    const exposure = computeRoom(cand);
+    const exposureRoom = Math.max(0, Math.floor(exposure.room));
+    const isSlotExempt = slotExemptCodes.has(cand.code);
+    let budget = Math.max(0, Math.floor(Math.min(macroScaledMaxOrder, exposureRoom, pool)));
+    if (!isSlotExempt && openPositionSlots <= 0) budget = 0;
+    if (budget < minOneShareFor(cand)) budget = 0;
+    if (budget <= 0) continue;
+    next[idx] = {
+      ...cand,
+      exposureRoom,
+      allocatedBudget: budget,
+      originalAllocatedBudget: Math.max(cand.originalAllocatedBudget ?? 0, budget),
+    };
+    promotedCodes.push(cand.code);
+    pool = Math.max(0, pool - budget);
+    if (!isSlotExempt) openPositionSlots = Math.max(0, openPositionSlots - 1);
+    applyExposure(budget, exposure);
+  }
+
+  const subscribedCodes = selectSignalBookSubscribedCodes(next, [...holdingCodes]);
+  const subSet = new Set(subscribedCodes);
+  const nextCandidates = next.map((cand) => ({ ...cand, subscribed: subSet.has(cand.code) }));
+  const changed =
+    subscribedCodes.length !== book.subscribedCodes.length ||
+    subscribedCodes.some((code, i) => code !== book.subscribedCodes[i]) ||
+    nextCandidates.some((cand, i) => {
+      const prev = book.candidates[i];
+      return (
+        cand.allocatedBudget !== prev.allocatedBudget ||
+        cand.originalAllocatedBudget !== prev.originalAllocatedBudget ||
+        cand.exposureRoom !== prev.exposureRoom ||
+        cand.subscribed !== prev.subscribed
+      );
+    });
+
+  return {
+    ok: true,
+    reason: `체결 정산 재배분: 잠금 ${lockedCodes.length}종목 · 승격 ${promotedCodes.length}종목 · 제외 ${excludedCodes.length}종목`,
+    book: { ...book, subscribedCodes, candidates: nextCandidates },
+    changed,
+    excludedCodes,
+    lockedCodes,
+    promotedCodes,
+    pool: initialPool,
+    deduction,
+  };
+}
+
+/**
  * 당일 결정론적 `SignalBook`을 생성한다(09:00 이전 장전 및 09:00 이후 중도 가동 모두 지원).
  */
 export async function buildAutopilotSignalBook(
@@ -1925,7 +2245,8 @@ export async function buildAutopilotSignalBook(
   });
 
   const totalEquity = connection.balance?.totalEquity ?? 0;
-  const availableCash = connection.balance?.cash ?? 0;
+  // item:570 PR-A2 설계 B: D+2 가수도정산금(settlementCash) 기반 단일 가용현금 헬퍼(음수 0 클램프 · 누락 시 D+0 보수 폴백)
+  const availableCash = resolveAutopilotTradableCash(connection.balance);
   const effectiveMinCashReservePct = Math.max(
     AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
     policy.minCashReservePct,

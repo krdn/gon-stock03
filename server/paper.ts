@@ -69,6 +69,7 @@ import {
   SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE,
   validateOrderbookForExecution,
 } from './autopilot/execution-planner.ts';
+import { resolveAutopilotTradableCash } from './autopilot/tradable-cash.ts';
 import {
   AccountLeaseBusyError,
   AccountLeaseConflictError,
@@ -4016,7 +4017,8 @@ export class PaperBroker {
             autopilot.policy.minCashReservePct,
           );
           const minCashReserve = Math.ceil(refBaseline * (effectiveMinCashReservePct / 100));
-          if (balance.cash - totalOpenBuyReserve - amount < minCashReserve) {
+          // item:570 PR-A2 설계 B: 자율 사전검사 예비현금도 단일 가용현금 헬퍼(D+2 settlementCash 우선)로 정합화
+          if (resolveAutopilotTradableCash(balance) - totalOpenBuyReserve - amount < minCashReserve) {
             throw new KisNotSent('최소 예비현금 비율을 유지하기 위해 신규 매수를 보류합니다.');
           }
         }
