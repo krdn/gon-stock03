@@ -156,13 +156,13 @@ export function Rebalances({
                   ...(cashWeight > 0.0001 ? [`현금 ${formatWeightPct(cashWeight)}`] : []),
                 ].join(' · ');
                 const isSelected = selectedIndex === idx;
+                const rebalanceLabel = `${dateInput(item.signalDate)} → ${dateInput(item.date)}`;
                 return (
                   <tr
                     key={`${item.signalDate}-${item.date}-${idx}`}
                     data-testid={`backtest-rebalance-row-${idx}`}
                     data-selected={onSelectRow ? (isSelected ? 'true' : 'false') : undefined}
                     aria-current={onSelectRow && isSelected ? 'true' : undefined}
-                    tabIndex={onSelectRow ? 0 : undefined}
                     className={
                       onSelectRow
                         ? ['bt-row-selectable', isSelected ? 'bt-row-selected' : '']
@@ -171,18 +171,25 @@ export function Rebalances({
                         : undefined
                     }
                     onClick={onSelectRow ? () => onSelectRow(idx) : undefined}
-                    onKeyDown={
-                      onSelectRow
-                        ? event => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                              event.preventDefault();
-                              onSelectRow(idx);
-                            }
-                          }
-                        : undefined
-                    }
                   >
-                    <td>{`${dateInput(item.signalDate)} → ${dateInput(item.date)}`}</td>
+                    <td>
+                      {onSelectRow ? (
+                        <button
+                          type="button"
+                          className="bt-row-trigger"
+                          data-testid={`backtest-rebalance-trigger-${idx}`}
+                          aria-pressed={isSelected}
+                          onClick={event => {
+                            event.stopPropagation();
+                            onSelectRow(idx);
+                          }}
+                        >
+                          {rebalanceLabel}
+                        </button>
+                      ) : (
+                        rebalanceLabel
+                      )}
+                    </td>
                     <td>{targetText}</td>
                     <td>{item.reason}</td>
                   </tr>
@@ -231,13 +238,15 @@ export function Trades({
             <tbody>
               {result.trades.map((t, idx) => {
                 const isSelected = selectedIndex === idx;
+                const tradeLabel = daily
+                  ? `${dateInput(t.signalDate) || '미확인'} → ${dateInput(t.date) || '미확인'}`
+                  : String(t.bar);
                 return (
                   <tr
                     key={`${t.bar}-${t.code ?? ''}-${t.side}-${idx}`}
                     data-testid={`backtest-trade-row-${idx}`}
                     data-selected={onSelectRow ? (isSelected ? 'true' : 'false') : undefined}
                     aria-current={onSelectRow && isSelected ? 'true' : undefined}
-                    tabIndex={onSelectRow ? 0 : undefined}
                     className={
                       onSelectRow
                         ? ['bt-row-selectable', isSelected ? 'bt-row-selected' : '']
@@ -246,19 +255,26 @@ export function Trades({
                         : undefined
                     }
                     onClick={onSelectRow ? () => onSelectRow(idx) : undefined}
-                    onKeyDown={
-                      onSelectRow
-                        ? event => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                              event.preventDefault();
-                              onSelectRow(idx);
-                            }
-                          }
-                        : undefined
-                    }
                   >
                     {hasCode && <td>{t.code ?? '—'}</td>}
-                    <td>{daily ? `${dateInput(t.signalDate) || '미확인'} → ${dateInput(t.date) || '미확인'}` : t.bar}</td>
+                    <td>
+                      {onSelectRow ? (
+                        <button
+                          type="button"
+                          className="bt-row-trigger"
+                          data-testid={`backtest-trade-trigger-${idx}`}
+                          aria-pressed={isSelected}
+                          onClick={event => {
+                            event.stopPropagation();
+                            onSelectRow(idx);
+                          }}
+                        >
+                          {tradeLabel}
+                        </button>
+                      ) : (
+                        tradeLabel
+                      )}
+                    </td>
                     <td>{t.side === 'buy' ? '매수' : '매도'}</td>
                     <td>{t.price.toLocaleString('ko-KR', { maximumFractionDigits: 4 })}</td>
                     <td>{t.qty}</td>

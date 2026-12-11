@@ -144,10 +144,32 @@ export function StoredBacktest({
   const [focusSource, setFocusSource] = useState<'trade' | 'rebalance'>('trade');
   const loader = useRef<AbortController | null>(null);
   const resultRef = useResultFocus(experiment);
-  const symbolNames = useMemo(
-    () => Object.fromEntries(state.instruments.map(item => [item.code, item.name])),
-    [state.instruments],
-  );
+  // 3초 상태 폴링마다 새 배열이 내려와도 현재 실험 종목명이 동일하면 객체 참조를 유지한다.
+  const experimentSymbolNamesKey = (() => {
+    if (!experiment) return '';
+    const targetCodes =
+      experiment.snapshot.engineVersion === 'daily-portfolio-next-open-v3'
+        ? experiment.snapshot.legs.map(leg => leg.code)
+        : [experiment.snapshot.input.code];
+    const uniqueCodes = Array.from(new Set(targetCodes)).sort();
+    const nameByCode = new Map(state.instruments.map(item => [item.code, item.name]));
+    return uniqueCodes
+      .flatMap(targetCode => {
+        const name = nameByCode.get(targetCode);
+        return name !== undefined ? [`${targetCode}\u0000${name}`] : [];
+      })
+      .join('\u0001');
+  })();
+  const symbolNames = useMemo<Record<string, string>>(() => {
+    if (!experimentSymbolNamesKey) return {};
+    const entries: Array<[string, string]> = [];
+    for (const pair of experimentSymbolNamesKey.split('\u0001')) {
+      const sep = pair.indexOf('\u0000');
+      if (sep <= 0) continue;
+      entries.push([pair.slice(0, sep), pair.slice(sep + 1)]);
+    }
+    return Object.fromEntries(entries);
+  }, [experimentSymbolNamesKey]);
   const policySelect = useRef<HTMLSelectElement>(null);
   const runSelect = useRef<HTMLSelectElement>(null);
   const focusAfterSelection = useRef(focusTarget);
@@ -1098,12 +1120,8 @@ export function StoredBacktest({
                 selectedRebalanceIndex={selectedRebalanceIndex}
                 focusNonce={focusNonce}
                 focusSource={focusSource}
-                onSelectTradeIndex={idx => {
-                  setSelectedTradeIndex(idx);
-                }}
-                onSelectRebalanceIndex={idx => {
-                  setSelectedRebalanceIndex(idx);
-                }}
+                onSelectTradeIndex={setSelectedTradeIndex}
+                onSelectRebalanceIndex={setSelectedRebalanceIndex}
               />
               <Panel title="자산 곡선">
                 <Chart values={experiment.result.equity} height={230} label="저장 일봉 백테스트 평가자산 곡선" />

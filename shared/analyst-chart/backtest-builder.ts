@@ -158,15 +158,68 @@ function formatPriceWon(value: number): string {
   return `${Math.round(value).toLocaleString('ko-KR')}원`;
 }
 
+type RoundTripPnlOutcome = 'profit' | 'loss' | 'breakeven';
+
+/**
+ * -0 부호 표기와 부동소수점 미세 오차를 정리해 손익 0원 경계를 일관되게 분류한다.
+ */
+function classifyRoundTripPnl(netPnlWon: number): RoundTripPnlOutcome {
+  if (!Number.isFinite(netPnlWon) || Math.abs(netPnlWon) < 1e-6) {
+    return 'breakeven';
+  }
+  return netPnlWon > 0 ? 'profit' : 'loss';
+}
+
+/**
+ * DEMO 종가 필터링으로 무효 봉이 제거되더라도 원래 bar 인덱스가 밀리지 않게 매핑한다.
+ */
+function remapDemoTradesToValidBars<T extends { bar: number }>(
+  trades: readonly T[],
+  originalToValidIndex: readonly number[],
+  validCount: number,
+): T[] {
+  if (validCount <= 0 || trades.length === 0) return [];
+  const origLen = originalToValidIndex.length;
+  return trades.map(trade => {
+    const rawBar = Number.isFinite(trade.bar) ? Math.trunc(trade.bar) : 0;
+    let mappedBar = 0;
+    if (origLen === 0 || rawBar < 0) {
+      mappedBar = 0;
+    } else if (rawBar >= origLen) {
+      mappedBar = validCount - 1;
+    } else if (originalToValidIndex[rawBar]! >= 0) {
+      mappedBar = originalToValidIndex[rawBar]!;
+    } else {
+      let found = -1;
+      for (let i = rawBar - 1; i >= 0; i--) {
+        if (originalToValidIndex[i]! >= 0) {
+          found = originalToValidIndex[i]!;
+          break;
+        }
+      }
+      if (found < 0) {
+        for (let i = rawBar + 1; i < origLen; i++) {
+          if (originalToValidIndex[i]! >= 0) {
+            found = originalToValidIndex[i]!;
+            break;
+          }
+        }
+      }
+      mappedBar = found >= 0 ? found : clampBarIndex(rawBar, validCount);
+    }
+    return mappedBar === trade.bar ? trade : { ...trade, bar: mappedBar };
+  });
+}
+
 function formatSignedWon(value: number): string {
   if (!Number.isFinite(value)) return '미확인';
-  const rounded = Math.round(value);
+  const rounded = Math.abs(Math.round(value)) === 0 ? 0 : Math.round(value);
   const sign = rounded > 0 ? '+' : '';
   return `${sign}${rounded.toLocaleString('ko-KR')}원`;
 }
 
 function formatSignedPct(value: number): string {
-  if (!Number.isFinite(value)) return '0.00%';
+  if (!Number.isFinite(value) || Math.abs(value) < 0.005) return '0.00%';
   const sign = value > 0 ? '+' : '';
   return `${sign}${value.toFixed(2)}%`;
 }
@@ -557,15 +610,18 @@ function buildSingleBacktestCore(input: SingleBacktestCoreInput): BacktestSingle
       if (rt.sellTradeIndex !== null) stepTrades.push(rt.sellTradeIndex);
       stepToTradeIndices[stepNum] = stepTrades;
 
-      const isProfit = rt.netPnlWon >= 0;
+      const pnlOutcome = classifyRoundTripPnl(rt.netPnlWon);
       const pctStr = formatSignedPct(rt.returnPct);
-      const tone: AnalystChartCallout['tone'] = rt.isOpen
-        ? isProfit
-          ? 'buy'
-          : 'caution'
-        : isProfit
-          ? 'buy'
-          : 'sell';
+      const tone: AnalystChartCallout['tone'] =
+        pnlOutcome === 'breakeven'
+          ? 'watch'
+          : rt.isOpen
+            ? pnlOutcome === 'profit'
+              ? 'buy'
+              : 'caution'
+            : pnlOutcome === 'profit'
+              ? 'buy'
+              : 'sell';
 
       const anchorTime = rt.isOpen ? rt.entryTime : rt.exitTime;
       const anchorPrice = rt.isOpen ? rt.entryPrice : rt.exitPrice;
@@ -649,19 +705,28 @@ function buildSingleBacktestCore(input: SingleBacktestCoreInput): BacktestSingle
   const zones: AnalystChartZone[] = [];
   for (const rtIdx of zoneTripIndices) {
     const rt = roundTrips[rtIdx]!;
-    const isProfit = rt.netPnlWon >= 0;
+    const pnlOutcome = classifyRoundTripPnl(rt.netPnlWon);
     const mappedStep = rtIndexToStep.get(rtIdx);
     zones.push({
       id: `bt-zone-${rt.index}`,
       startTime: rt.entryTime,
       endTime: rt.exitTime,
       label: clampText(
-        rt.isOpen
-          ? `보유 중 (${formatSignedPct(rt.returnPct)})`
-          : `보유 #${rt.index + 1} (${formatSignedPct(rt.returnPct)})`,
+        pnlOutcome === 'breakeven'
+          ? rt.isOpen
+            ? `보유 중 (보합 ${formatSignedPct(rt.returnPct)})`
+            : `보유 #${rt.index + 1} (보합 ${formatSignedPct(rt.returnPct)})`
+          : rt.isOpen
+            ? `보유 중 (${formatSignedPct(rt.returnPct)})`
+            : `보유 #${rt.index + 1} (${formatSignedPct(rt.returnPct)})`,
         80,
       ),
-      tone: isProfit ? 'holding_profit' : 'holding_loss',
+      tone:
+        pnlOutcome === 'profit'
+          ? 'holding_profit'
+          : pnlOutcome === 'loss'
+            ? 'holding_loss'
+            : 'caution',
       ...(mappedStep !== undefined ? { calloutStep: mappedStep } : {}),
     });
   }
@@ -692,7 +757,7 @@ function buildSingleBacktestCore(input: SingleBacktestCoreInput): BacktestSingle
 
   // 7) 백테스트 전체 성과 진단 요약
   const closedTrips = roundTrips.filter(rt => !rt.isOpen);
-  const wins = closedTrips.filter(rt => rt.netPnlWon > 0).length;
+  const wins = closedTrips.filter(rt => classifyRoundTripPnl(rt.netPnlWon) === 'profit').length;
   const winRatePct = closedTrips.length > 0 ? (wins / closedTrips.length) * 100 : null;
   const excessPct =
     benchmarkReturnPct !== undefined && benchmarkReturnPct !== null && Number.isFinite(benchmarkReturnPct)
@@ -1127,7 +1192,15 @@ export function buildPortfolioBacktestAnalystChart(input: {
 export function buildDemoBacktestAnalystChartWithMeta(
   input: BuildDemoBacktestAnalystChartInput,
 ): BacktestSingleChartBundle {
-  const validPrices = input.prices.filter(p => Number.isFinite(p) && p > 0);
+  const validPrices: number[] = [];
+  const originalToValidIndex = new Array<number>(input.prices.length).fill(-1);
+  for (let i = 0; i < input.prices.length; i++) {
+    const price = input.prices[i]!;
+    if (Number.isFinite(price) && price > 0) {
+      originalToValidIndex[i] = validPrices.length;
+      validPrices.push(price);
+    }
+  }
   const dates = generateBusinessDays(Math.max(1, validPrices.length), '20261209');
   const bars: IndicatorBarInput[] = validPrices.map((close, idx) => ({
     date: dates[idx]!,
@@ -1137,6 +1210,11 @@ export function buildDemoBacktestAnalystChartWithMeta(
     close,
     volume: 0,
   }));
+  const mappedTrades = remapDemoTradesToValidBars(
+    input.result.trades,
+    originalToValidIndex,
+    validPrices.length,
+  );
 
   const isLegacyV1 =
     input.rule.kind === 'ma_crossover' &&
@@ -1154,7 +1232,7 @@ export function buildDemoBacktestAnalystChartWithMeta(
     bars,
     rule: input.rule,
     overlay: input.overlay,
-    trades: input.result.trades,
+    trades: mappedTrades,
     returnPct: input.result.returnPct,
     maxDrawdown: input.result.maxDrawdown,
     benchmarkReturnPct: input.result.benchmark?.returnPct ?? null,

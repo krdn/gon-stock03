@@ -553,3 +553,72 @@ test('1,000봉 대용량 단일(v2) 및 다종목(v3) 백테스트 차트 생성
     store.close();
   }
 });
+
+test('DEMO 종가 배열에 무효 값이 섞여도 trade.bar 인덱스가 밀리지 않고 정확히 매핑된다', () => {
+  const prices = [0, Number.NaN, 10_000, 10_200, 10_500, 10_800, 11_100, 11_400];
+  const bundle = buildDemoBacktestAnalystChartWithMeta({
+    code: '069500',
+    name: 'KODEX 200',
+    prices,
+    rule: { kind: 'ma_crossover', maType: 'sma', fast: 2, slow: 4 },
+    capital: 10_000_000,
+    feeBps: 0,
+    slippageBps: 0,
+    result: {
+      equity: [10_000_000, 10_000_000, 10_000_000, 10_000_000, 10_294_117, 10_588_235, 10_882_352, 11_176_470],
+      trades: [
+        // 원래 prices[3] = 10_200 (유효 인덱스 1) -> 필터링 후 2가 아니라 1에 매핑되어야 함
+        { bar: 3, side: 'buy', price: 10_200, qty: 100, fee: 0, reason: '단기 돌파' },
+        // 범위 초과 bar는 마지막 유효 봉(인덱스 5)으로 안전 보정되어야 함
+        { bar: 99, side: 'sell', price: 11_400, qty: 100, fee: 0, reason: '종료 청산' },
+      ],
+      finalEquity: 11_176_470,
+      returnPct: 11.76,
+      maxDrawdown: 0,
+      fees: 0,
+      slippageCost: 0,
+      source: 'demo-synthetic',
+    },
+  });
+
+  singleSymbolAnalystChartModelSchema.parse(bundle.model);
+  assert.equal(bundle.model.candles.length, 6);
+  assert.equal(bundle.model.markers[0]?.time, bundle.model.candles[1]?.time);
+  assert.equal(bundle.model.markers[1]?.time, bundle.model.candles[5]?.time);
+});
+
+test('손익 0원(보합) 라운드트리프는 차트 톤·음영·라벨·승률에서 일관되게 보합으로 판정된다', () => {
+  const prices = [10_000, 10_000, 10_000, 10_000, 10_000, 10_000];
+  const bundle = buildDemoBacktestAnalystChartWithMeta({
+    code: '069500',
+    name: 'KODEX 200',
+    prices,
+    rule: { kind: 'ma_crossover', maType: 'sma', fast: 2, slow: 4 },
+    capital: 10_000_000,
+    feeBps: 0,
+    slippageBps: 0,
+    result: {
+      equity: prices.map(() => 10_000_000),
+      trades: [
+        { bar: 1, side: 'buy', price: 10_000, qty: 100, fee: 0, reason: '동일가 진입' },
+        { bar: 4, side: 'sell', price: 10_000, qty: 100, fee: 0, reason: '동일가 청산' },
+      ],
+      finalEquity: 10_000_000,
+      returnPct: 0,
+      maxDrawdown: 0,
+      fees: 0,
+      slippageCost: 0,
+      source: 'demo-synthetic',
+    },
+  });
+
+  singleSymbolAnalystChartModelSchema.parse(bundle.model);
+  assert.equal(bundle.model.callouts[0]?.tone, 'watch');
+  assert.equal(bundle.model.briefingSteps[0]?.tone, 'watch');
+  assert.equal(bundle.model.zones[0]?.tone, 'caution');
+  assert.match(bundle.model.zones[0]?.label ?? '', /보합 0\.00%/);
+  assert.match(bundle.model.positionDiagnosis.headline, /승률 0% \(0\/1\)/);
+  const winMetric = bundle.diagnosisMetrics.find(m => m.label === '라운드트리프 승률');
+  assert.ok(winMetric, '라운드트리프 승률 지표가 존재해야 함');
+  assert.equal(winMetric.value, '0% (0/1)');
+});

@@ -70,7 +70,20 @@
 .bt-analyst-chart-section { min-width: 0; max-width: 100%; }
 .bt-row-selectable { cursor: pointer; transition: background-color 0.14s ease; }
 .bt-row-selectable:hover { background: #f3f9f7; }
-.bt-row-selectable:focus-visible { outline: 2px solid var(--teal); outline-offset: -2px; }
+.bt-row-trigger {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 4px;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.bt-row-trigger:hover { color: var(--teal); text-decoration: underline; text-underline-offset: 2px; }
+.bt-row-trigger:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
 .bt-row-selected { background: #e8f5f1; font-weight: 600; }
 .bt-row-selected td:first-child { box-shadow: inset 3px 0 0 var(--teal); }
 @media (max-width: 920px) {

@@ -204,28 +204,76 @@ test('데스크톱(/backtest): 저장 일봉 단일(v2)·다종목(v3)·DEMO 합
     await expect(chartSection.locator('[data-testid^="analyst-zone-bt-zone-"]').first()).toBeVisible();
     await expect(chartSection.getByTestId('analyst-briefing-panel')).toBeVisible();
 
-    // 거래 행 클릭 + 키보드 Enter/Space 선택 시 차트 브리핑 연동 확인
+    // 거래 행 클릭 + 키보드 Enter/Space 선택 + 접근성 trigger aria-pressed 연동 확인
     const tradeRow0 = resultRegion.getByTestId('backtest-trade-row-0');
     const tradeRow1 = resultRegion.getByTestId('backtest-trade-row-1');
+    const tradeTrigger0 = resultRegion.getByTestId('backtest-trade-trigger-0');
+    const tradeTrigger1 = resultRegion.getByTestId('backtest-trade-trigger-1');
     await expect(tradeRow0).toBeVisible();
     await expect(tradeRow1).toBeVisible();
 
     await tradeRow1.click();
     await expect(tradeRow1).toHaveAttribute('data-selected', 'true');
     await expect(tradeRow1).toHaveAttribute('aria-current', 'true');
+    await expect(tradeTrigger1).toHaveAttribute('aria-pressed', 'true');
 
-    await tradeRow0.focus();
+    await tradeTrigger0.focus();
     await page.keyboard.press('Enter');
     await expect(tradeRow0).toHaveAttribute('data-selected', 'true');
+    await expect(tradeTrigger0).toHaveAttribute('aria-pressed', 'true');
 
-    await tradeRow1.focus();
+    await tradeTrigger1.focus();
     await page.keyboard.press('Space');
     await expect(tradeRow1).toHaveAttribute('data-selected', 'true');
+    await expect(tradeTrigger1).toHaveAttribute('aria-pressed', 'true');
 
     // 브리핑 카드 클릭 시 거래 행 역방향 동기화
     await chartSection.getByTestId('analyst-briefing-step-1').click();
     await expect(chartSection.getByTestId('analyst-briefing-step-1')).toHaveAttribute('aria-pressed', 'true');
     await expect(tradeRow0).toHaveAttribute('data-selected', 'true');
+
+    // Major-1 + Minor-2 회귀 가드: 2단계 이후에 매핑된 거래 행 클릭 → analyst-briefing-step-N(N>=2) aria-pressed="true" 전환
+    const tradeRowCount = await resultRegion.locator('[data-testid^="backtest-trade-row-"]').count();
+    let mappedRowIdx = -1;
+    let activeStepTestId = '';
+    for (let idx = 2; idx < tradeRowCount; idx++) {
+      await resultRegion.getByTestId(`backtest-trade-row-${idx}`).click();
+      const pressedBtn = chartSection.locator('[data-testid^="analyst-briefing-step-"][aria-pressed="true"]').first();
+      const testId = await pressedBtn.getAttribute('data-testid');
+      if (testId && testId !== 'analyst-briefing-step-1') {
+        mappedRowIdx = idx;
+        activeStepTestId = testId;
+        break;
+      }
+    }
+    expect(mappedRowIdx, '2단계 이후 브리핑에 매핑된 거래 행이 존재해야 함').toBeGreaterThanOrEqual(2);
+    expect(activeStepTestId).toMatch(/^analyst-briefing-step-([2-9]|\d{2,})$/);
+
+    const mappedTradeRow = resultRegion.getByTestId(`backtest-trade-row-${mappedRowIdx}`);
+    const mappedTradeTrigger = resultRegion.getByTestId(`backtest-trade-trigger-${mappedRowIdx}`);
+    const activeStepBtn = chartSection.getByTestId(activeStepTestId);
+    await expect(activeStepBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(mappedTradeRow).toHaveAttribute('data-selected', 'true');
+    await expect(mappedTradeTrigger).toHaveAttribute('aria-pressed', 'true');
+
+    // 동일 캔버스 DOM 인스턴스 표식 부착 후 /api/state 3초 폴링 2회 완료 대기
+    const singleCanvas = chartSection.getByTestId('analyst-chart-canvas').locator('canvas').first();
+    await singleCanvas.evaluate(el => {
+      el.dataset.stabilityToken = 'keep-across-polls';
+    });
+    const waitStatePoll = () =>
+      page.waitForResponse(
+        res => res.url().includes('/api/state') && res.request().method() === 'GET' && res.status() === 200,
+        { timeout: 6_000 },
+      );
+    await waitStatePoll();
+    await waitStatePoll();
+
+    // 폴링 경과 후에도 브리핑 단계 선택, 표 선택, 캔버스 DOM 인스턴스가 파괴·리셋되지 않음
+    await expect(activeStepBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(mappedTradeRow).toHaveAttribute('data-selected', 'true');
+    await expect(mappedTradeTrigger).toHaveAttribute('aria-pressed', 'true');
+    await expect(singleCanvas).toHaveAttribute('data-stability-token', 'keep-across-polls');
 
     // 전체화면 확대 모달 + Escape 닫기 + 포커스 복귀
     const fsBtn = chartSection.getByTestId('analyst-fullscreen-btn');
@@ -249,13 +297,24 @@ test('데스크톱(/backtest): 저장 일봉 단일(v2)·다종목(v3)·DEMO 합
 
     const rebRow0 = resultRegion.getByTestId('backtest-rebalance-row-0');
     const rebRow1 = resultRegion.getByTestId('backtest-rebalance-row-1');
+    const rebTrigger1 = resultRegion.getByTestId('backtest-rebalance-trigger-1');
     await expect(rebRow0).toBeVisible();
     await expect(rebRow1).toBeVisible();
 
-    // <Rebalances> 행 클릭 → 상단 비중 막대 하이라이트 연동
+    // <Rebalances> 행 클릭 → 상단 비중 막대 하이라이트 연동 + /api/state 폴링 유지 검증
     await rebRow1.click();
     await expect(rebRow1).toHaveAttribute('data-selected', 'true');
+    await expect(rebTrigger1).toHaveAttribute('aria-pressed', 'true');
     await expect(chartSection.getByTestId('portfolio-weight-step-1')).toHaveAttribute('aria-pressed', 'true');
+
+    const portfolioCanvas = chartSection.getByTestId('analyst-chart-canvas').locator('canvas').first();
+    await portfolioCanvas.evaluate(el => {
+      el.dataset.stabilityToken = 'keep-portfolio-across-polls';
+    });
+    await waitStatePoll();
+    await expect(chartSection.getByTestId('portfolio-weight-step-1')).toHaveAttribute('aria-pressed', 'true');
+    await expect(rebRow1).toHaveAttribute('data-selected', 'true');
+    await expect(portfolioCanvas).toHaveAttribute('data-stability-token', 'keep-portfolio-across-polls');
 
     // 비중 막대 클릭 → <Rebalances> 행 역방향 연동
     await chartSection.getByTestId('portfolio-weight-step-0').click();
