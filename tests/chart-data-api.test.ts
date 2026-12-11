@@ -271,7 +271,7 @@ test('일봉 기준일 정책(장후 당일 확정봉), 동일 날짜 OHLCV 충�
     });
     assert.equal(crossYearPayload.unadjustedSplitWarning, true);
 
-    // 3) 동일 날짜 상이 OHLCV 충돌 → Fail-Closed (conflict + bars: [])
+    // 3) 동일 날짜 상이 OHLCV 충돌 → 다른 정상 저장원 없으면 Fail-Closed (conflict + bars: [])
     const conflictingBars: StoredBar[] = [
       makeBar('000660', '20261208', 180_000),
       makeBar('000660', '2026-12-08', 195_000),
@@ -294,6 +294,27 @@ test('일봉 기준일 정책(장후 당일 확정봉), 동일 날짜 OHLCV 충�
     assert.equal(conflictPayload.barScope, 'none');
     assert.equal(conflictPayload.reason, 'conflict');
     assert.deepEqual(conflictPayload.bars, []);
+
+    // 4) Minor-4: 충돌 난 저장원과 정상 저장원이 공존하면 충돌 저장원을 건너뛰고 정상 저장원 사용(SignalBook 정합)
+    const validAltBars = [
+      makeBar('000660', '20261208', 182_000),
+      makeBar('000660', '20261209', 184_000),
+    ];
+    store.saveDaily(
+      makePassedRun('44444444-4444-4444-8444-444444444445', '000660', validAltBars, '2026-12-10T07:00:00.000Z'),
+      validAltBars,
+    );
+    const recoveredPayload = getChartSymbolPayload({
+      store,
+      code: '000660',
+      limit: 250,
+      activeAccount: { configured: false, mode: 'paper', accountFingerprint: null },
+      nowMs: Date.parse('2026-12-10T10:30:00+09:00'),
+    });
+    assert.equal(recoveredPayload.source, 'daily_run');
+    assert.equal(recoveredPayload.reason, undefined);
+    assert.equal(recoveredPayload.barCount, 2);
+    assert.equal(recoveredPayload.asOfDate, '20261209');
   } finally {
     store.close();
   }
@@ -504,6 +525,131 @@ test('체결 마커(fills): 미연결 Fail-Closed, store.brokerExecutions(fp) �
       );
     }
   } finally {
+    store.close();
+  }
+});
+
+test('Minor-1: GET /api/chart/symbol 및 /symbols는 SQLite 쓰기·장후 마감 상태 변이를 0건 보장한다', async () => {
+  const store = new Store(':memory:');
+  const kis = new KisClient(
+    { key: 'test-key-1234', secret: 'test-secret-5678', account: '12345678', product: '01' },
+    async () => {
+      throw new Error('Unexpected KIS REST call');
+    },
+  );
+  const fixedNow = () => Date.parse('2026-12-10T16:15:00+09:00');
+  const server = makeServer(store, kis, [4329], undefined, {
+    now: fixedNow,
+    config: {
+      approvalKey: '',
+      htsId: '',
+      session: { date: '2026-12-10', open: '09:00', close: '15:30', verified: true },
+    },
+    connect: () => {
+      throw new Error('Unexpected WS');
+    },
+  });
+
+  const bars = [makeBar('005930', '20261209', 75_000), makeBar('005930', '20261210', 76_000)];
+  store.saveDaily(makePassedRun('66666666-6666-4666-8666-666666666666', '005930', bars), bars);
+
+  const accountFp = kis.accountFingerprint();
+  // 미완료 syncStatus='running' 상태의 dailyClose를 저장해도 차트 GET 시 영속 변이(reconcile persist)가 일어나지 않아야 함
+  store.saveAutopilotDailyClose(
+    accountFp,
+    '2026-12-10',
+    {
+      day: '2026-12-10',
+      completedAt: '2026-12-10T06:40:00.000Z',
+      completeness: 'partial',
+      completenessNote: '마감 동기화 진행 중',
+      baselineEquity: 10_000_000,
+      closingEquity: 10_050_000,
+      closingCash: 5_000_000,
+      pnlAmount: 50_000,
+      pnlPct: 0.5,
+      ordersCount: 0,
+      filledBuyCount: 0,
+      filledSellCount: 0,
+      carriedPositions: [],
+      syncTriggered: true,
+      syncStatus: 'running',
+      syncRunId: null,
+      syncCompletedAt: null,
+      syncReasonCode: null,
+      journalId: null,
+    },
+    '2026-12-10T06:40:00.000Z',
+  );
+
+  let writeCalls = 0;
+  const origSaveClose = store.saveAutopilotDailyClose.bind(store);
+  const origUpdateSync = store.updateAutopilotDailyCloseSync.bind(store);
+  const origUpdatePolicy = store.updateAutopilotPolicy.bind(store);
+  const origSetArmed = store.setAutopilotArmedState.bind(store);
+  const origAppendEvent = store.appendAutopilotEvent.bind(store);
+  store.saveAutopilotDailyClose = (...args) => {
+    writeCalls += 1;
+    return origSaveClose(...args);
+  };
+  store.updateAutopilotDailyCloseSync = (...args) => {
+    writeCalls += 1;
+    return origUpdateSync(...args);
+  };
+  store.updateAutopilotPolicy = (...args) => {
+    writeCalls += 1;
+    return origUpdatePolicy(...args);
+  };
+  store.setAutopilotArmedState = (...args) => {
+    writeCalls += 1;
+    return origSetArmed(...args);
+  };
+  store.appendAutopilotEvent = (...args) => {
+    writeCalls += 1;
+    return origAppendEvent(...args);
+  };
+
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+
+  const getJson = (urlPath: string) =>
+    new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+      const req = request(
+        {
+          host: '127.0.0.1',
+          port: addr.port,
+          path: urlPath,
+          method: 'GET',
+          headers: { Host: '127.0.0.1:4329' },
+        },
+        res => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', c => {
+            text += c;
+          });
+          res.on('end', () => resolve({ status: res.statusCode, body: text }));
+          res.on('error', reject);
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+
+  try {
+    const res1 = await getJson('/api/chart/symbol?code=005930&limit=250');
+    const res2 = await getJson('/api/chart/symbols');
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+    assert.equal(writeCalls, 0, '차트 GET 조회 시 SQLite 쓰기 메서드 호출 0회');
+    const afterClose = store.autopilotDailyClose(accountFp, '2026-12-10');
+    assert.equal(afterClose?.syncStatus, 'running');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, 'close');
     store.close();
   }
 });

@@ -154,20 +154,13 @@ function selectConfirmedSeriesForCode(
 
   let bestBars: StoredBar[] = [];
   let bestSource: 'daily_run' | 'morning_daily_bars' | 'none' = 'none';
+  let hadConflict = false;
 
   if (morningBars && morningBars.length > 0) {
     const sanitized = sanitizeConfirmedBars(morningBars, { beforeDayCompact: kstTodayCompact });
     if (!sanitized.ok) {
-      return {
-        source: 'none',
-        bars: [],
-        asOfDate: null,
-        barScope: 'none',
-        includesSessionDate: false,
-        reason: 'conflict',
-      };
-    }
-    if (shouldReplaceConfirmedSeries(bestBars, sanitized.bars)) {
+      hadConflict = true;
+    } else if (shouldReplaceConfirmedSeries(bestBars, sanitized.bars)) {
       bestBars = sanitized.bars;
       bestSource = 'morning_daily_bars';
     }
@@ -183,14 +176,8 @@ function selectConfirmedSeriesForCode(
         : { beforeDayCompact: kstTodayCompact },
     );
     if (!sanitized.ok) {
-      return {
-        source: 'none',
-        bars: [],
-        asOfDate: null,
-        barScope: 'none',
-        includesSessionDate: false,
-        reason: 'conflict',
-      };
+      hadConflict = true;
+      continue;
     }
     if (shouldReplaceConfirmedSeries(bestBars, sanitized.bars)) {
       bestBars = sanitized.bars;
@@ -205,7 +192,7 @@ function selectConfirmedSeriesForCode(
       asOfDate: null,
       barScope: 'none',
       includesSessionDate: false,
-      reason: 'not_collected',
+      reason: hadConflict ? 'conflict' : 'not_collected',
     };
   }
 

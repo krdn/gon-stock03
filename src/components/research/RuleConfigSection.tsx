@@ -1,12 +1,14 @@
-import { useId } from 'react';
-import { portfolioWarmup } from '../../../shared/portfolio-rules';
-import { STRATEGY_CATALOG } from '../../../shared/strategy-rules';
+import { useId, useMemo, useRef } from 'react';
+import { PORTFOLIO_CATALOG, portfolioWarmup } from '../../../shared/portfolio-rules';
+import { STRATEGY_CATALOG, type ExitOverlay } from '../../../shared/strategy-rules';
+import { StrategyAnalystVisualizer } from '../charts/StrategyAnalystVisualizer';
 import { Badge } from '../ui';
 import {
   PORTFOLIO_RULE_GUIDE,
   PRESET_ENTRIES,
   RULE_GROUPS,
   applyPreset,
+  buildRuleAndOverlay,
   environmentAvailabilityText,
   isDemoRuleSupported,
   isKisTickSmaForm,
@@ -16,6 +18,7 @@ import {
   kisFormExecutionMode,
   matchedPreset,
   ruleTitle,
+  type AnyStrategyRule,
   type RuleFormState,
   type RuleKind,
 } from '../../pages/research-rule-form';
@@ -37,6 +40,7 @@ export function RuleConfigSection({
   periodError,
   periodErrorId,
   codeOptions,
+  previewCode,
 }: {
   form: RuleFormState;
   onChange: (next: RuleFormState) => void;
@@ -46,8 +50,10 @@ export function RuleConfigSection({
   periodError?: boolean;
   periodErrorId?: string;
   codeOptions?: { code: string; name?: string }[];
+  previewCode?: string;
 }) {
   const datalistId = useId();
+  const lastValidStrategyRef = useRef<{ rule: AnyStrategyRule; overlay?: ExitOverlay } | null>(null);
   const portfolioMode = isPortfolioKind(form.kind);
   const title = ruleTitle(form.kind);
   const guide = isPortfolioKind(form.kind) ? PORTFOLIO_RULE_GUIDE[form.kind] : STRATEGY_CATALOG[form.kind];
@@ -77,6 +83,39 @@ export function RuleConfigSection({
   const fastLabel = mode === 'strategy' ? `단기 평균 (${effectiveUnit})` : '단기 (봉)';
   const slowLabel = mode === 'strategy' ? `장기 평균 (${effectiveUnit})` : '장기 (봉)';
   const update = (patch: Partial<RuleFormState>) => onChange({ ...form, ...patch });
+
+  const strategyVisual = useMemo<{
+    rule: AnyStrategyRule;
+    overlay?: ExitOverlay;
+    paramWarning?: string;
+  } | null>(() => {
+    if (mode !== 'strategy') return null;
+    const parsed = buildRuleAndOverlay(form);
+    if (parsed.ok) {
+      const next = { rule: parsed.rule, overlay: parsed.overlay };
+      lastValidStrategyRef.current = next;
+      return next;
+    }
+    if (lastValidStrategyRef.current && lastValidStrategyRef.current.rule.kind === form.kind) {
+      return {
+        rule: lastValidStrategyRef.current.rule,
+        overlay: lastValidStrategyRef.current.overlay,
+        paramWarning: parsed.error,
+      };
+    }
+    const fallbackRule: AnyStrategyRule = isPortfolioKind(form.kind)
+      ? ({
+          kind: form.kind,
+          assets: ['069500', '005930'],
+          safeAsset: null,
+          ...PORTFOLIO_CATALOG[form.kind].presets.basic,
+        } as AnyStrategyRule)
+      : STRATEGY_CATALOG[form.kind].presets.basic;
+    return {
+      rule: fallbackRule,
+      paramWarning: parsed.error,
+    };
+  }, [mode, form]);
 
   function handleKindChange(nextKind: RuleKind) {
     if (isPortfolioKind(nextKind)) {
@@ -284,6 +323,17 @@ export function RuleConfigSection({
           </p>
         )}
       </div>
+
+      {mode === 'strategy' && strategyVisual && (
+        <StrategyAnalystVisualizer
+          signal={strategyVisual.rule}
+          overlay={isPortfolioKind(form.kind) ? undefined : strategyVisual.overlay}
+          preferredCode={previewCode}
+          compact
+          paramWarning={strategyVisual.paramWarning}
+          dataTestId="rule-editor-analyst-visualizer"
+        />
+      )}
 
       <div className="rule-presets" role="group" aria-label="규칙 프리셋">
         <span className="rule-presets-label">프리셋</span>
