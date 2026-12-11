@@ -66,6 +66,7 @@ import { record } from '../engine.ts';
 import type { P0AlertNotifier } from '../notifier.ts';
 import {
   computeAutopilotSignalKey,
+  computeMinOneShareRequiredBudget,
   planAutopilotBuyOrder,
   planAutopilotSellOrder,
 } from './execution-planner.ts';
@@ -2868,6 +2869,7 @@ export class PaperAutopilot {
       const latestCfg = this.store.autopilotConfig();
       const latestExisting = this.store.autopilotSignalBook(params.account, params.day);
       const policyChanged =
+        latestCfg.policy.buyOrderMode !== params.buildPolicy.buyOrderMode ||
         latestCfg.policy.maxOrderAmount !== params.buildPolicy.maxOrderAmount ||
         latestCfg.policy.maxPositionAmount !== params.buildPolicy.maxPositionAmount ||
         latestCfg.policy.maxPositions !== params.buildPolicy.maxPositions ||
@@ -4986,6 +4988,16 @@ export class PaperAutopilot {
     const cand = book?.candidates.find((c) => c.code === tick.code);
     if (!cand || cand.vetoed || cand.votes.totalScore < 1 || cand.allocatedBudget <= 0) return;
 
+    const requiredOneShareBudget = computeMinOneShareRequiredBudget({
+      buyOrderMode: cfg.policy.buyOrderMode,
+      kind: cand.kind,
+      entryTriggerPrice: cand.entryTriggerPrice,
+      stopPrice: cand.stopPrice,
+      lastClose: cand.lastClose,
+      observedPrice: tick.price,
+    });
+    if (cand.allocatedBudget < requiredOneShareBudget) return;
+
     const priceTriggered = cand.breakoutOnly
       ? tick.price > cand.entryTriggerPrice || (cand.lastClose >= cand.entryTriggerPrice && tick.price >= cand.entryTriggerPrice)
       : tick.price >= cand.entryTriggerPrice && tick.price > cand.stopPrice;
@@ -5152,6 +5164,15 @@ export class PaperAutopilot {
     const book = this.store.autopilotSignalBook(account, day)?.book ?? null;
     const cand = book?.candidates.find((c) => c.code === code);
     if (!cand || cand.vetoed || cand.allocatedBudget <= 0) return;
+    const requiredOneShareBudget = computeMinOneShareRequiredBudget({
+      buyOrderMode: cfg.policy.buyOrderMode,
+      kind: cand.kind,
+      entryTriggerPrice: cand.entryTriggerPrice,
+      stopPrice: cand.stopPrice,
+      lastClose: cand.lastClose,
+      observedPrice: liveTick.price,
+    });
+    if (cand.allocatedBudget < requiredOneShareBudget) return;
 
     if (cfg.policy.executionMode === 'shadow') {
       if (!this.shadowRecordedKeys.has(signalKey)) {
@@ -5169,14 +5190,30 @@ export class PaperAutopilot {
 
     const guard = this.store.checkAutopilotOrderGuard(account, day, code, 'entry', this.now());
     if (!guard.ok) {
-      this.recordEvent('warning', 'order_blocked', `재발주 보호 쿨다운·상한 차단 (${code})`, guard.reason, code);
+      this.recordThrottledOrderBlocked({
+        level: 'warning',
+        day,
+        code,
+        intent: 'entry',
+        reasonKey: guard.reasonCode,
+        title: `재발주 보호 쿨다운·상한 차단 (${code})`,
+        detail: guard.reason,
+      });
       return;
     }
 
     this.store.rotateSettledPaperOrders(day.replaceAll('-', ''));
     const localOrders = this.store.paperOrders();
     if (localOrders.filter((o) => !o.notSent).length >= AUTOPILOT_LEDGER_BUY_CAP) {
-      this.recordEvent('warning', 'order_blocked', `원장 용량 보호로 매수 차단 (${code})`, '원장 950건 도달로 신규 매수를 차단했습니다.', code);
+      this.recordThrottledOrderBlocked({
+        level: 'warning',
+        day,
+        code,
+        intent: 'entry',
+        reasonKey: 'LEDGER_BUY_CAP_REACHED',
+        title: `원장 용량 보호로 매수 차단 (${code})`,
+        detail: '원장 950건 도달로 신규 매수를 차단했습니다.',
+      });
       return;
     }
     if (localOrders.some((o) => o.code === code && ['sending', 'accepted', 'partial', 'unknown'].includes(o.status))) {
@@ -5189,13 +5226,15 @@ export class PaperAutopilot {
       quote = await this.kis.quote(code, 'identified');
       orderbook = await this.kis.orderbook(code, true);
     } catch (err) {
-      this.recordEvent(
-        'warning',
-        'order_blocked',
-        `호가·시세 조회 실패로 매수 보류 (${code})`,
-        err instanceof Error ? err.message : '실시간 호가 조회 실패',
+      this.recordThrottledOrderBlocked({
+        level: 'warning',
+        day,
         code,
-      );
+        intent: 'entry',
+        reasonKey: 'QUOTE_OR_ORDERBOOK_FETCH_FAILED',
+        title: `호가·시세 조회 실패로 매수 보류 (${code})`,
+        detail: err instanceof Error ? err.message : '실시간 호가 조회 실패',
+      });
       return;
     }
 
@@ -5262,7 +5301,15 @@ export class PaperAutopilot {
     });
 
     if (!plan.ok) {
-      this.recordEvent('warning', 'order_blocked', `매수 보류 (${code})`, plan.reason, code);
+      this.recordThrottledOrderBlocked({
+        level: 'warning',
+        day,
+        code,
+        intent: 'entry',
+        reasonKey: plan.reasonCode,
+        title: `매수 보류 (${code})`,
+        detail: plan.reason,
+      });
       return;
     }
 
@@ -5294,13 +5341,15 @@ export class PaperAutopilot {
     try {
       assertRiskAndBudgetStillCurrent();
     } catch (err) {
-      this.recordEvent(
-        'warning',
-        'order_blocked',
-        `매수 계획 폐기 (${code})`,
-        err instanceof Error ? err.message : '최신 위험 세대·SignalBook 예산 검증 실패',
+      this.recordThrottledOrderBlocked({
+        level: 'warning',
+        day,
         code,
-      );
+        intent: 'entry',
+        reasonKey: 'RISK_OR_BUDGET_CHANGED_DURING_PLAN',
+        title: `매수 계획 폐기 (${code})`,
+        detail: err instanceof Error ? err.message : '최신 위험 세대·SignalBook 예산 검증 실패',
+      });
       return;
     }
 
@@ -5314,6 +5363,7 @@ export class PaperAutopilot {
       policy: cfg.policy,
       expectedPolicyRevision: plannedRevision,
       exchangeNotice: this.effectiveNoticeFor(day),
+      prefetchedQuote: quote,
       bestAsk1: plan.bestAsk1,
       bestMidPrice: plan.bestMidPrice,
       exposureRoom: cand.exposureRoom,
@@ -5368,20 +5418,30 @@ export class PaperAutopilot {
       if (submitted.status === 'accepted') {
         this.recordEvent('info', 'order_submitted', `신규 매수 접수 (${code})`, plan.reason, code);
       } else {
-        this.recordEvent('warning', 'order_blocked', `신규 매수 미접수 (${code})`, submitted.message, code);
+        this.recordThrottledOrderBlocked({
+          level: 'warning',
+          day,
+          code,
+          intent: 'entry',
+          reasonKey: 'SUBMIT_NOT_ACCEPTED',
+          title: `신규 매수 미접수 (${code})`,
+          detail: submitted.message,
+        });
       }
     } catch (err) {
       if (err instanceof AccountLeaseLostError) {
         this.handleAccountLeaseLost(err.message);
         return;
       }
-      this.recordEvent(
-        'warning',
-        'order_blocked',
-        `신규 매수 차단 (${code})`,
-        err instanceof Error ? err.message : '주문 검증 실패',
+      this.recordThrottledOrderBlocked({
+        level: 'warning',
+        day,
         code,
-      );
+        intent: 'entry',
+        reasonKey: 'SUBMIT_VALIDATION_FAILED',
+        title: `신규 매수 차단 (${code})`,
+        detail: err instanceof Error ? err.message : '주문 검증 실패',
+      });
     }
   }
 

@@ -7,6 +7,7 @@ import type { StoredBar } from '../shared/market-data.ts';
 import type { KisOrderbook, KisQuote, Risk } from '../shared/model.ts';
 import { DEFAULT_PAPER_AUTOPILOT_POLICY, krxTickSize } from '../shared/paper-autopilot.ts';
 import {
+  MAX_BUY_QUOTE_AGE_MS,
   MAX_ORDERBOOK_AGE_MS,
   MAX_SELL_QUOTE_AGE_MS,
   SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE,
@@ -924,13 +925,57 @@ test('안건 B-1: validateOrderbookForExecution은 명시 maxQuoteAgeMs 주입 �
   assert.equal(nanQuoteSell.ok, false);
   if (!nanQuoteSell.ok) assert.equal(nanQuoteSell.reasonCode, 'QUOTE_STALE_OR_INVALID');
 
-  // (3) 신규 매수(side === 'buy')는 2,001ms에서 즉시 차단(실수로 maxQuoteAgeMs: 10_000을 주입해도 2초 상한 강제)
+  // (3) 신규 매수(side === 'buy'): 기본 호출(maxQuoteAgeMs 미지정)은 2,001ms 차단 유지,
+  //     planAutopilotBuyOrder는 MAX_BUY_QUOTE_AGE_MS(8,000ms) 이내 통과 / 8,001ms 차단(실수로 10,000ms 주입해도 8초 상한 강제)
+  const defaultBuyStale = validateOrderbookForExecution({
+    orderbook: freshBook,
+    quote: makeQuote(TEST_NOW_MS - 2_001),
+    kind: 'stock',
+    policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+    nowMs: TEST_NOW_MS,
+    side: 'buy',
+  });
+  assert.equal(defaultBuyStale.ok, false);
+  if (!defaultBuyStale.ok) {
+    assert.equal(defaultBuyStale.reasonCode, 'QUOTE_STALE_OR_INVALID');
+    assert.equal(defaultBuyStale.reason, '현재가 수신 시각이 2초 유효기간을 초과했습니다.');
+  }
+
+  const buyPlanPacingOk = await planAutopilotBuyOrder({
+    code: '005930',
+    kind: 'stock',
+    policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+    risk,
+    quote: makeQuote(TEST_NOW_MS - 2_500, {
+      code: '005930',
+      price: 70_000,
+      tickSize: 100,
+      lower: 49_000,
+      upper: 91_000,
+    }),
+    orderbook: makeOrderbook(TEST_NOW_MS - 100, {
+      code: '005930',
+      asks: [{ level: 1, price: 70_100, qty: 20 }],
+      bids: [{ level: 1, price: 70_000, qty: 20 }],
+    }),
+    nowMs: TEST_NOW_MS,
+    baselineEquity: 10_000_000,
+    balanceCash: 10_000_000,
+    heldQty: 0,
+    activePositionCodes: new Set(),
+    brokerOrders: [],
+    candidateBudget: 500_000,
+    exposureRoom: 2_000_000,
+    fetchBuyingPower: async () => ({ qty: 10, cash: 10_000_000 }),
+  });
+  assert.equal(buyPlanPacingOk.ok, true);
+
   const buyPlanStale = await planAutopilotBuyOrder({
     code: '005930',
     kind: 'stock',
     policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
     risk,
-    quote: makeQuote(TEST_NOW_MS - 2_001, {
+    quote: makeQuote(TEST_NOW_MS - (MAX_BUY_QUOTE_AGE_MS + 1), {
       code: '005930',
       price: 70_000,
       tickSize: 100,
@@ -955,12 +1000,12 @@ test('안건 B-1: validateOrderbookForExecution은 명시 maxQuoteAgeMs 주입 �
   assert.equal(buyPlanStale.ok, false);
   if (!buyPlanStale.ok) {
     assert.equal(buyPlanStale.reasonCode, 'QUOTE_STALE_OR_INVALID');
-    assert.equal(buyPlanStale.reason, '현재가 수신 시각이 2초 유효기간을 초과했습니다.');
+    assert.equal(buyPlanStale.reason, '현재가 수신 시각이 8초 유효기간을 초과했습니다.');
   }
 
   const accidentalBuyOverride = validateOrderbookForExecution({
     orderbook: freshBook,
-    quote: makeQuote(TEST_NOW_MS - 2_001),
+    quote: makeQuote(TEST_NOW_MS - (MAX_BUY_QUOTE_AGE_MS + 1)),
     kind: 'stock',
     policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
     nowMs: TEST_NOW_MS,
@@ -1098,7 +1143,7 @@ test('안건 B-2: PaperBroker.submit L3847 초기 시세 신선도 가드는 pro
       (err: unknown) => err instanceof KisNotSent && /실시간 거래·호가 상태/.test(err.message),
     );
 
-    // 4) autopilot 매수: 5.1초(5,100ms) 경과 차단 (매수 5초 가드 불변)
+    // 4) autopilot 매수: 8.1초(8,100ms > MAX_BUY_QUOTE_AGE_MS) 경과 차단
     h.mockState.quote = {
       price: 70_000,
       upper: 91_000,
@@ -1108,7 +1153,7 @@ test('안건 B-2: PaperBroker.submit L3847 초기 시세 신선도 가드는 pro
       liquidation: false,
       volume: 500_000,
     };
-    nextFirstQuoteReceivedAt = new Date(h.now() - 5_100).toISOString();
+    nextFirstQuoteReceivedAt = new Date(h.now() - (MAX_BUY_QUOTE_AGE_MS + 100)).toISOString();
     await assert.rejects(
       () =>
         h.paper.submit(
@@ -1122,7 +1167,7 @@ test('안건 B-2: PaperBroker.submit L3847 초기 시세 신선도 가드는 pro
           () => {},
           undefined,
           undefined,
-          makeCtx('entry', 'l3847-buy-5100'),
+          makeCtx('entry', 'l3847-buy-8100'),
         ),
       (err: unknown) => err instanceof KisNotSent && /실시간 거래·호가 상태/.test(err.message),
     );
@@ -1291,7 +1336,7 @@ test('안건 B-3: PaperBroker.submit L4010은 quote > 2s 시 orderbook 직전 1�
     assert.match(expiredAtDispatch.message, /전송 직전 호가창 유효기간\(2초\)이 만료/);
     assert.equal(h.submittedOrders.length, 1);
 
-    // 신규 매수(side === 'buy')는 동일하게 orderbook 조회가 2.6초 지연되면 L4015에서 엄격 2초 TTL로 즉시 차단됨
+    // 신규 매수(side === 'buy')는 MAX_BUY_QUOTE_AGE_MS(8초) 이내에서는 중복 quote 재조회 없이 통과하고 8초 초과 지연 시 차단됨
     h.mockState.quote = {
       price: 70_000,
       upper: 91_000,
@@ -1305,6 +1350,7 @@ test('안건 B-3: PaperBroker.submit L4010은 quote > 2s 시 orderbook 직전 1�
       asks: [{ price: 70_100, qty: 20 }],
       bids: [{ price: 70_000, qty: 20 }],
     };
+    h.mockState.orderbookDelayMs = MAX_BUY_QUOTE_AGE_MS + 100;
     await assert.rejects(
       () =>
         h.paper.submit(
@@ -1327,7 +1373,7 @@ test('안건 B-3: PaperBroker.submit L4010은 quote > 2s 시 orderbook 직전 1�
               day: TEST_DAY_ISO,
               code: '005930',
               intent: 'entry',
-              signalBucket: 'buy-strict-2s-in-broker',
+              signalBucket: 'buy-strict-8s-in-broker',
             }),
             intent: 'entry',
             assetKind: 'stock',
@@ -1342,7 +1388,7 @@ test('안건 B-3: PaperBroker.submit L4010은 quote > 2s 시 orderbook 직전 1�
           },
         ),
       (err: unknown) =>
-        err instanceof KisNotSent && err.message === '현재가 수신 시각이 2초 유효기간을 초과했습니다.',
+        err instanceof KisNotSent && err.message === '현재가 수신 시각이 8초 유효기간을 초과했습니다.',
     );
     assert.equal(h.submittedOrders.length, 1);
   } finally {

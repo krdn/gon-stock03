@@ -5668,14 +5668,64 @@ export class Store {
     this.db
       .prepare('INSERT OR REPLACE INTO autopilot_events (id, account, day, created_at, body) VALUES (?, ?, ?, ?, ?)')
       .run(validated.id, account, validated.day, validated.at, JSON.stringify(validated));
-    this.db
-      .prepare(
-        `DELETE FROM autopilot_events
-         WHERE account=? AND id NOT IN (
-           SELECT id FROM autopilot_events WHERE account=? ORDER BY created_at DESC, rowid DESC LIMIT ?
-         )`,
-      )
-      .run(account, account, MAX_AUTOPILOT_EVENTS);
+
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM autopilot_events WHERE account=?')
+      .get(account) as { cnt: number } | undefined;
+    if (!countRow || countRow.cnt <= MAX_AUTOPILOT_EVENTS) {
+      return;
+    }
+
+    // 200건 상한 초과 정리 시 저중요도 경고 스팸(`order_blocked`)이 `order_submitted`·`halted`·`loss_latched`·`ws_mode`·`armed`·`disarmed` 등
+    // 핵심 감사·상태 전환 이벤트를 밀어내 증발시키지 않도록 핵심 이벤트 보존 쿼터(180건) + 최근 차단 이벤트 최소 창(20건) 양방향 공유 정책을 적용한다.
+    const PROTECTED_EVENT_MIN_QUOTA = 180;
+    const LOW_PRIORITY_EVENT_MIN_QUOTA = MAX_AUTOPILOT_EVENTS - PROTECTED_EVENT_MIN_QUOTA;
+    const rows = this.db
+      .prepare('SELECT id, body FROM autopilot_events WHERE account=? ORDER BY created_at DESC, rowid DESC')
+      .all(account) as Array<{ id: string; body: string }>;
+
+    const protectedIds: string[] = [];
+    const lowPriorityIds: string[] = [];
+    for (const row of rows) {
+      let kind: unknown = 'order_blocked';
+      try {
+        const parsed = JSON.parse(String(row.body)) as { kind?: unknown };
+        if (parsed && typeof parsed === 'object' && typeof parsed.kind === 'string') {
+          kind = parsed.kind;
+        }
+      } catch {
+        kind = 'order_blocked';
+      }
+      if (kind === 'order_blocked') {
+        lowPriorityIds.push(String(row.id));
+      } else {
+        protectedIds.push(String(row.id));
+      }
+    }
+
+    let keepProtected: number;
+    let keepLowPriority: number;
+    if (protectedIds.length <= PROTECTED_EVENT_MIN_QUOTA) {
+      keepProtected = protectedIds.length;
+      keepLowPriority = MAX_AUTOPILOT_EVENTS - keepProtected;
+    } else if (lowPriorityIds.length <= LOW_PRIORITY_EVENT_MIN_QUOTA) {
+      keepLowPriority = lowPriorityIds.length;
+      keepProtected = MAX_AUTOPILOT_EVENTS - keepLowPriority;
+    } else {
+      keepProtected = PROTECTED_EVENT_MIN_QUOTA;
+      keepLowPriority = LOW_PRIORITY_EVENT_MIN_QUOTA;
+    }
+
+    const idsToDelete = [
+      ...protectedIds.slice(keepProtected),
+      ...lowPriorityIds.slice(keepLowPriority),
+    ];
+    if (idsToDelete.length > 0) {
+      const delStmt = this.db.prepare('DELETE FROM autopilot_events WHERE account=? AND id=?');
+      for (const delId of idsToDelete) {
+        delStmt.run(account, delId);
+      }
+    }
   }
   appendAutopilotEvent(account: string, event: PaperAutopilotEvent) {
     if (this.db.isTransaction) {
