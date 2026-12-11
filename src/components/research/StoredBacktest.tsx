@@ -32,6 +32,7 @@ import {
   type StrategyTransferDraft,
 } from '../../pages/research-rule-form';
 import { CostFields, Rebalances, ResultSummary, Trades, useResultFocus } from './BacktestShared';
+import { BacktestAnalystChartSection } from '../charts/BacktestAnalystChartSection';
 import { RuleConfigSection } from './RuleConfigSection';
 
 /** 저장 일봉 수집 기록이 백테스트 실행 적격 조건을 충족하는지 판정한다. */
@@ -137,8 +138,16 @@ export function StoredBacktest({
   const [listError, setListError] = useState('');
   const [revision, setRevision] = useState(0);
   const [replayError, setReplayError] = useState('');
+  const [selectedTradeIndex, setSelectedTradeIndex] = useState<number | null>(null);
+  const [selectedRebalanceIndex, setSelectedRebalanceIndex] = useState<number | null>(null);
+  const [focusNonce, setFocusNonce] = useState(0);
+  const [focusSource, setFocusSource] = useState<'trade' | 'rebalance'>('trade');
   const loader = useRef<AbortController | null>(null);
   const resultRef = useResultFocus(experiment);
+  const symbolNames = useMemo(
+    () => Object.fromEntries(state.instruments.map(item => [item.code, item.name])),
+    [state.instruments],
+  );
   const policySelect = useRef<HTMLSelectElement>(null);
   const runSelect = useRef<HTMLSelectElement>(null);
   const focusAfterSelection = useRef(focusTarget);
@@ -412,6 +421,9 @@ export function StoredBacktest({
     setReplay('');
     setReplayError('');
     setError('');
+    setSelectedTradeIndex(null);
+    setSelectedRebalanceIndex(null);
+    setFocusNonce(0);
   }
 
   async function execute(event: FormEvent<HTMLFormElement>) {
@@ -1079,13 +1091,46 @@ export function StoredBacktest({
                   </a>
                 </details>
               </Panel>
+              <BacktestAnalystChartSection
+                experiment={experiment}
+                symbolNames={symbolNames}
+                selectedTradeIndex={selectedTradeIndex}
+                selectedRebalanceIndex={selectedRebalanceIndex}
+                focusNonce={focusNonce}
+                focusSource={focusSource}
+                onSelectTradeIndex={idx => {
+                  setSelectedTradeIndex(idx);
+                }}
+                onSelectRebalanceIndex={idx => {
+                  setSelectedRebalanceIndex(idx);
+                }}
+              />
               <Panel title="자산 곡선">
                 <Chart values={experiment.result.equity} height={230} label="저장 일봉 백테스트 평가자산 곡선" />
                 <p>{experiment.result.source}</p>
               </Panel>
               {experiment.snapshot.engineVersion === 'daily-portfolio-next-open-v3' &&
-                'rebalances' in experiment.result && <Rebalances rebalances={experiment.result.rebalances} />}
-              <Trades result={experiment.result} daily />
+                'rebalances' in experiment.result && (
+                  <Rebalances
+                    rebalances={experiment.result.rebalances}
+                    selectedIndex={selectedRebalanceIndex}
+                    onSelectRow={idx => {
+                      setSelectedRebalanceIndex(idx);
+                      setFocusSource('rebalance');
+                      setFocusNonce(n => n + 1);
+                    }}
+                  />
+                )}
+              <Trades
+                result={experiment.result}
+                daily
+                selectedIndex={selectedTradeIndex}
+                onSelectRow={idx => {
+                  setSelectedTradeIndex(idx);
+                  setFocusSource('trade');
+                  setFocusNonce(n => n + 1);
+                }}
+              />
             </section>
           )}
           <section id="backtest-history" tabIndex={-1}>

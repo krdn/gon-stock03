@@ -128,8 +128,12 @@ function formatWeightPct(weight: number): string {
 /** 다종목 자산배분(`v3`) 리밸런싱 판정·체결·목표 비중 내역 테이블. */
 export function Rebalances({
   rebalances,
+  selectedIndex = null,
+  onSelectRow,
 }: {
   rebalances: NonNullable<FlexibleBacktestResult['rebalances']>;
+  selectedIndex?: number | null;
+  onSelectRow?: (idx: number) => void;
 }) {
   return (
     <Panel title="리밸런싱 내역">
@@ -151,8 +155,33 @@ export function Rebalances({
                   ...item.targets.map(t => `${t.code} ${formatWeightPct(t.weight)}`),
                   ...(cashWeight > 0.0001 ? [`현금 ${formatWeightPct(cashWeight)}`] : []),
                 ].join(' · ');
+                const isSelected = selectedIndex === idx;
                 return (
-                  <tr key={`${item.signalDate}-${item.date}-${idx}`}>
+                  <tr
+                    key={`${item.signalDate}-${item.date}-${idx}`}
+                    data-testid={`backtest-rebalance-row-${idx}`}
+                    data-selected={onSelectRow ? (isSelected ? 'true' : 'false') : undefined}
+                    aria-current={onSelectRow && isSelected ? 'true' : undefined}
+                    tabIndex={onSelectRow ? 0 : undefined}
+                    className={
+                      onSelectRow
+                        ? ['bt-row-selectable', isSelected ? 'bt-row-selected' : '']
+                            .filter(Boolean)
+                            .join(' ')
+                        : undefined
+                    }
+                    onClick={onSelectRow ? () => onSelectRow(idx) : undefined}
+                    onKeyDown={
+                      onSelectRow
+                        ? event => {
+                            if (event.key === 'Enter' || event.key === ' ') {
+                              event.preventDefault();
+                              onSelectRow(idx);
+                            }
+                          }
+                        : undefined
+                    }
+                  >
                     <td>{`${dateInput(item.signalDate)} → ${dateInput(item.date)}`}</td>
                     <td>{targetText}</td>
                     <td>{item.reason}</td>
@@ -170,7 +199,17 @@ export function Rebalances({
 }
 
 /** 백테스트 거래 내역 테이블 (v2 매매 사유 `reason` 및 v3 종목 코드 `code` 열 자동 지원). */
-export function Trades({ result, daily }: { result: FlexibleBacktestResult; daily?: boolean }) {
+export function Trades({
+  result,
+  daily,
+  selectedIndex = null,
+  onSelectRow,
+}: {
+  result: FlexibleBacktestResult;
+  daily?: boolean;
+  selectedIndex?: number | null;
+  onSelectRow?: (idx: number) => void;
+}) {
   const hasCode = result.trades.some(t => Boolean(t.code));
   const hasReason = result.trades.some(t => Boolean(t.reason));
   return (
@@ -190,17 +229,44 @@ export function Trades({ result, daily }: { result: FlexibleBacktestResult; dail
               </tr>
             </thead>
             <tbody>
-              {result.trades.map((t, idx) => (
-                <tr key={`${t.bar}-${t.code ?? ''}-${t.side}-${idx}`}>
-                  {hasCode && <td>{t.code ?? '—'}</td>}
-                  <td>{daily ? `${dateInput(t.signalDate) || '미확인'} → ${dateInput(t.date) || '미확인'}` : t.bar}</td>
-                  <td>{t.side === 'buy' ? '매수' : '매도'}</td>
-                  <td>{t.price.toLocaleString('ko-KR', { maximumFractionDigits: 4 })}</td>
-                  <td>{t.qty}</td>
-                  <td>{won(t.fee)}</td>
-                  {hasReason && <td>{t.reason ?? '—'}</td>}
-                </tr>
-              ))}
+              {result.trades.map((t, idx) => {
+                const isSelected = selectedIndex === idx;
+                return (
+                  <tr
+                    key={`${t.bar}-${t.code ?? ''}-${t.side}-${idx}`}
+                    data-testid={`backtest-trade-row-${idx}`}
+                    data-selected={onSelectRow ? (isSelected ? 'true' : 'false') : undefined}
+                    aria-current={onSelectRow && isSelected ? 'true' : undefined}
+                    tabIndex={onSelectRow ? 0 : undefined}
+                    className={
+                      onSelectRow
+                        ? ['bt-row-selectable', isSelected ? 'bt-row-selected' : '']
+                            .filter(Boolean)
+                            .join(' ')
+                        : undefined
+                    }
+                    onClick={onSelectRow ? () => onSelectRow(idx) : undefined}
+                    onKeyDown={
+                      onSelectRow
+                        ? event => {
+                            if (event.key === 'Enter' || event.key === ' ') {
+                              event.preventDefault();
+                              onSelectRow(idx);
+                            }
+                          }
+                        : undefined
+                    }
+                  >
+                    {hasCode && <td>{t.code ?? '—'}</td>}
+                    <td>{daily ? `${dateInput(t.signalDate) || '미확인'} → ${dateInput(t.date) || '미확인'}` : t.bar}</td>
+                    <td>{t.side === 'buy' ? '매수' : '매도'}</td>
+                    <td>{t.price.toLocaleString('ko-KR', { maximumFractionDigits: 4 })}</td>
+                    <td>{t.qty}</td>
+                    <td>{won(t.fee)}</td>
+                    {hasReason && <td>{t.reason ?? '—'}</td>}
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

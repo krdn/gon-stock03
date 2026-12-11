@@ -67,6 +67,12 @@
 .bt-page .bt-result, #backtest-history { scroll-margin-top: 76px; }
 .bt-page .bt-result:focus-visible, #backtest-history:focus-visible { outline: 2px solid var(--teal); outline-offset: 3px; }
 .bt-page .panel > form + .text-link { display: inline-block; margin-top: 10px; }
+.bt-analyst-chart-section { min-width: 0; max-width: 100%; }
+.bt-row-selectable { cursor: pointer; transition: background-color 0.14s ease; }
+.bt-row-selectable:hover { background: #f3f9f7; }
+.bt-row-selectable:focus-visible { outline: 2px solid var(--teal); outline-offset: -2px; }
+.bt-row-selected { background: #e8f5f1; font-weight: 600; }
+.bt-row-selected td:first-child { box-shadow: inset 3px 0 0 var(--teal); }
 @media (max-width: 920px) {
   .bt-grid { grid-template-columns: minmax(0, 1fr); }
 }

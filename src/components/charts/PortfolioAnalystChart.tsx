@@ -24,6 +24,15 @@ export interface PortfolioAnalystChartProps {
   compact?: boolean;
   modeBadgeText?: string;
   subtitleNote?: string;
+  /** 외부(리밸런싱·거래 행 클릭 등)에서 특정 리밸런싱 막대·시점으로 초점을 이동시키는 요청. */
+  externalWeightFocus?: {
+    weightIndex: number;
+    step?: number | null;
+    time?: string;
+    nonce: number;
+  } | null;
+  /** 비중 막대 또는 단계 선택 시 리밸런싱 인덱스를 상위에 알리는 콜백. */
+  onWeightSelect?: (weightIndex: number) => void;
 }
 
 const STEP_NUMERALS = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'] as const;
@@ -307,6 +316,8 @@ export function PortfolioAnalystChart({
   compact = false,
   modeBadgeText,
   subtitleNote,
+  externalWeightFocus = null,
+  onWeightSelect,
 }: PortfolioAnalystChartProps) {
   const [selectedStep, setSelectedStep] = useState<number | null>(
     model.briefingSteps[0]?.step ?? 1,
@@ -322,6 +333,7 @@ export function PortfolioAnalystChart({
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
 
   const fullscreenTriggerRef = useRef<HTMLButtonElement>(null);
+  const handledExternalNonceRef = useRef(0);
   const activeStep = hoveredStep ?? selectedStep;
   const activeWeightIdx =
     hoveredWeightIdx ??
@@ -350,14 +362,49 @@ export function PortfolioAnalystChart({
     return bestStep;
   };
 
+  useEffect(() => {
+    if (!externalWeightFocus || externalWeightFocus.nonce <= 0) return;
+    if (externalWeightFocus.nonce === handledExternalNonceRef.current) return;
+    handledExternalNonceRef.current = externalWeightFocus.nonce;
+    if (model.weightSteps.length === 0) return;
+
+    const clampedIdx = Math.min(
+      Math.max(0, externalWeightFocus.weightIndex),
+      model.weightSteps.length - 1,
+    );
+    setSelectedWeightIdx(clampedIdx);
+    const ws = model.weightSteps[clampedIdx];
+    const targetTime = externalWeightFocus.time ?? ws?.date;
+    const resolvedStep =
+      externalWeightFocus.step !== undefined
+        ? externalWeightFocus.step
+        : targetTime
+          ? findStepForDate(targetTime)
+          : null;
+    if (resolvedStep !== null) {
+      setSelectedStep(resolvedStep);
+    }
+    if (targetTime) {
+      setFocusRequest(prev => ({
+        step: resolvedStep ?? 1,
+        time: targetTime,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    }
+  }, [externalWeightFocus, model]);
+
   const handleSelectStep = (step: number, time?: string) => {
     setSelectedStep(step);
-    setSelectedWeightIdx(findWeightIndexForTime(time));
+    const wIdx = findWeightIndexForTime(time);
+    setSelectedWeightIdx(wIdx);
     setFocusRequest(prev => ({
       step,
       time,
       nonce: (prev?.nonce ?? 0) + 1,
     }));
+    if (model.weightSteps.length > 0) {
+      onWeightSelect?.(wIdx);
+    }
   };
 
   const handleSelectWeightBar = (idx: number) => {
@@ -373,6 +420,7 @@ export function PortfolioAnalystChart({
       time: ws.date,
       nonce: (prev?.nonce ?? 0) + 1,
     }));
+    onWeightSelect?.(idx);
   };
 
   const activeWeightStep = model.weightSteps[activeWeightIdx] ?? null;

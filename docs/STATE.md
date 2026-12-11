@@ -1,11 +1,11 @@
 # 작업 인수인계
 
-기준: `2026-12-07` · `origin/main` `5724d0e2` (PR #376 병합, #301·#358 종결) · [워크플로](WORKFLOW.md)
+기준: `2026-12-11` · `origin/main` `d8d2478` (PR #445·#446 병합, #558 Phase 1·2 완료) · [워크플로](WORKFLOW.md)
 화면: **17개 라우트**(업무 16개 v2 + 상단바 읽기 전용 `/guide` #338) 완료 · [전체 17개 화면 기준표](architecture/screen-inventory.md) · [사용 가이드](v1-guide.archify.md)
 
 ## 완료 (#304~#376)
 
-- **화면·UX**: #304(#301, `/design`), #305·#308·#310·#311·#366(#307·#312, `/trade` 10호가·분봉·DEMO 정정/시장가·세율 단일화), #309(`/dashboard` 클린 라이트), #318·#319·#322·#364(#317, `/orders` 분리·KIS 2축·감사·내보내기·탭 복귀), #338(`/guide`), #342(모바일 `/risk`).
+- **화면·UX**: #304(#301, `/design`), #305·#308·#310·#311·#366(#307·#312, `/trade` 10호가·분봉·DEMO 정정/시장가·세율 단일화), #309(`/dashboard` 클린 라이트), #318·#319·#322·#364(#317, `/orders` 분리·KIS 2축·감사·내보내기·탭 복귀), #338(`/guide`), #342(모바일 `/risk`), #558(`PR #445·#446` + Phase 3: `/paper`·`/strategies`·`/backtest` 애널리스트 차트 통합).
 - **자율·원장·KIS·CI**: #327·#328·#331(`PaperAutopilotCockpit`·자가갱신), #339(KIS 500·GET 재시도), #342·#343(Phase 0 6대 불변식), #348~#350(Phase 1A 체결원장·`position_owners`·`foreign_orders`·백업·systemd), #353~#356·#359(Phase 1B 4레인·IPC/WAL·`Store.read()` 캐시·위험배선), #367(#360, Authorization 마스킹), #314·#315·#361·#374(CI 2-shard·격리·시계고정).
 - **연구·데이터**: #321·#323~#326·#329·#330(퀀트 코어·RSI·`.local/research.sqlite`·7탭·일봉 CLI·피드백), #335·#336·#363·#365(2027 KRX·2028 Fail-Closed·`corporate_action_factors`·원주가 교차검증·TEMP 트리거), #352·#376(#358, 워커 격리·`ablation-db` CAS/승격 `ResearchStore` 단일 연결).
 

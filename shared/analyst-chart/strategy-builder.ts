@@ -396,38 +396,113 @@ export function getStrategyAnalystSummary(
   };
 }
 
-function extractGuardrailOverrides(risk?: RiskPolicyGenome): {
-  stopPct: number | null;
-  chandelier: { atrPeriod: number; atrMultiplier: number } | null;
-  stopAtr: { atrPeriod: number; atrMult: number } | null;
-  maxBars: number | null;
-} {
+interface GuardrailOverrides {
+  stopPcts: number[];
+  chandeliers: Array<{ atrPeriod: number; atrMultiplier: number }>;
+  stopAtrs: Array<{ atrPeriod: number; atrMult: number }>;
+  maxBarsList: number[];
+}
+
+function resolveGuardrailParam(
+  raw: unknown,
+  fallback: number,
+  min: number,
+  integer = false,
+): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  const normalized = integer ? Math.round(num) : num;
+  return Math.max(min, normalized);
+}
+
+function extractGuardrailOverrides(risk?: RiskPolicyGenome): GuardrailOverrides {
+  const empty: GuardrailOverrides = {
+    stopPcts: [],
+    chandeliers: [],
+    stopAtrs: [],
+    maxBarsList: [],
+  };
   if (!risk || risk.unconstrained) {
-    return { stopPct: null, chandelier: null, stopAtr: null, maxBars: null };
+    return empty;
   }
-  let stopPct: number | null = null;
-  let chandelier: { atrPeriod: number; atrMultiplier: number } | null = null;
-  let stopAtr: { atrPeriod: number; atrMult: number } | null = null;
-  let maxBars: number | null = null;
 
   for (const r of risk.rules) {
     if (r.kind === 'stop_pct') {
-      const val = Number(r.params.pct);
-      if (Number.isFinite(val) && val > 0) stopPct = val;
+      empty.stopPcts.push(resolveGuardrailParam(r.params.pct, 5, 0.5));
     } else if (r.kind === 'trailing_chandelier') {
-      const atrPeriod = Math.max(5, Math.round(Number(r.params.atrPeriod ?? 14)));
-      const atrMultiplier = Math.max(1, Number(r.params.atrMultiplier ?? 2.8));
-      chandelier = { atrPeriod, atrMultiplier };
+      empty.chandeliers.push({
+        atrPeriod: resolveGuardrailParam(r.params.atrPeriod, 14, 5, true),
+        atrMultiplier: resolveGuardrailParam(r.params.atrMultiplier, 3, 1),
+      });
     } else if (r.kind === 'stop_atr') {
-      const atrPeriod = Math.max(5, Math.round(Number(r.params.atrPeriod ?? 14)));
-      const atrMult = Math.max(0.5, Number(r.params.atrMult ?? 2.5));
-      stopAtr = { atrPeriod, atrMult };
+      empty.stopAtrs.push({
+        atrPeriod: resolveGuardrailParam(r.params.atrPeriod, 14, 5, true),
+        atrMult: resolveGuardrailParam(r.params.atrMult, 2, 0.5),
+      });
     } else if (r.kind === 'time_stop') {
-      const mb = Math.max(1, Math.round(Number(r.params.maxBars ?? 15)));
-      maxBars = mb;
+      empty.maxBarsList.push(resolveGuardrailParam(r.params.maxBars, 20, 1, true));
     }
   }
-  return { stopPct, chandelier, stopAtr, maxBars };
+  return empty;
+}
+
+/**
+ * 보유 포지션에 대한 청산형 가드레일(trailing_chandelier, stop_pct, stop_atr, time_stop)을
+ * `shared/quant/simulator.ts`와 동일한 순서·독립 평가 규칙으로 검사한다.
+ */
+function evaluateGuardrailExits(params: {
+  bars: readonly ChartBarDto[];
+  evalBarIdx: number;
+  barsHeld: number;
+  activeHolding: { entryPrice: number; highest: number; trailStop?: number };
+  guardOverrides: GuardrailOverrides;
+  checkChandelier: boolean;
+}): string | null {
+  const { bars, evalBarIdx, barsHeld, activeHolding, guardOverrides, checkChandelier } = params;
+  const curClose = bars[evalBarIdx]?.close;
+  if (curClose === undefined || !Number.isFinite(curClose)) return null;
+
+  if (checkChandelier) {
+    for (const chand of guardOverrides.chandeliers) {
+      if (evalBarIdx + 1 >= chand.atrPeriod) {
+        const atrVal = atr(bars.slice(0, evalBarIdx + 1), chand.atrPeriod);
+        if (Number.isFinite(atrVal)) {
+          const candidateStop = activeHolding.highest - chand.atrMultiplier * atrVal;
+          activeHolding.trailStop = Math.max(activeHolding.trailStop ?? -Infinity, candidateStop);
+          if (curClose <= activeHolding.trailStop) {
+            return '샹들리에 추적 손절선 도달';
+          }
+        }
+      }
+    }
+  }
+
+  for (const stopPct of guardOverrides.stopPcts) {
+    if (activeHolding.entryPrice > 0 && curClose <= activeHolding.entryPrice * (1 - stopPct / 100)) {
+      return `비율 손절(-${stopPct}%) 도달`;
+    }
+  }
+
+  for (const stopAtr of guardOverrides.stopAtrs) {
+    if (evalBarIdx + 1 >= stopAtr.atrPeriod && activeHolding.entryPrice > 0) {
+      const atrVal = atr(bars.slice(0, evalBarIdx + 1), stopAtr.atrPeriod);
+      if (Number.isFinite(atrVal)) {
+        const stopLevel = activeHolding.entryPrice - stopAtr.atrMult * atrVal;
+        if (curClose <= stopLevel) {
+          return `ATR 손절(${stopAtr.atrMult}×ATR · ${formatWon(stopLevel)}) 도달`;
+        }
+      }
+    }
+  }
+
+  for (const maxBars of guardOverrides.maxBarsList) {
+    if (barsHeld >= maxBars) {
+      return `최대 보유 기간(${maxBars}봉) 만료`;
+    }
+  }
+
+  return null;
 }
 
 function computeChandelierStopSeries(
@@ -508,12 +583,13 @@ export function buildStrategyAnalystChart(
   }));
 
   const guardOverrides = extractGuardrailOverrides(risk);
+  const firstChandelier = guardOverrides.chandeliers[0] ?? null;
   const effectiveOverlay: ExitOverlay | undefined =
-    overlay || guardOverrides.chandelier
+    overlay || firstChandelier
       ? {
           ...overlay,
-          ...(guardOverrides.chandelier && !overlay?.chandelier
-            ? { chandelier: guardOverrides.chandelier }
+          ...(firstChandelier && !overlay?.chandelier
+            ? { chandelier: firstChandelier }
             : {}),
         }
       : undefined;
@@ -552,110 +628,149 @@ export function buildStrategyAnalystChart(
         close: b.close,
         volume: b.volume,
       }));
-      for (let i = 0; i < ruleBars.length; i++) {
-        const prefix = ruleBars.slice(0, i + 1);
-        const curBar = ruleBars[i]!;
-        const curTime = candles[i]!.time;
+      if (signal.kind === 'volatility_breakout') {
+        // server/engine.ts backtestRules와 동일 규격:
+        // 당일 시가+k*전일변동폭 목표가 돌파 시 당일 진입, 청산은 익일 이후 prior 평가 + 시가 체결
+        for (let i = 0; i < ruleBars.length; i++) {
+          const prior = ruleBars.slice(0, i);
+          const curBar = ruleBars[i]!;
+          const curTime = candles[i]!.time;
+          const holdingState: Holding | undefined = activeHolding
+            ? {
+                barsHeld: i - activeHolding.entryIdx,
+                entryPrice: activeHolding.entryPrice,
+                trailStop: activeHolding.trailStop,
+              }
+            : undefined;
 
-        // 1) 변동성 돌파 당일 장중 진입 판정
-        if (
-          signal.kind === 'volatility_breakout' &&
-          !activeHolding &&
-          i >= requiredWarmup
-        ) {
-          const hitPrice = breakoutEntry(ruleBars.slice(0, i), curBar, signal);
-          if (hitPrice !== undefined && Number.isFinite(hitPrice)) {
+          const target: number | undefined =
+            !holdingState && i >= requiredWarmup ? breakoutEntry(prior, curBar, signal) : undefined;
+          if (target !== undefined && Number.isFinite(target)) {
             activeHolding = {
               entryIdx: i,
-              entryPrice: hitPrice,
+              entryPrice: target,
               barsHeld: 0,
-              highest: curBar.high ?? hitPrice,
+              highest: curBar.high ?? target,
             };
             trades.push({
               barIndex: i,
               time: curTime,
               side: 'buy',
-              price: hitPrice,
-              reason: `변동성 목표가(${formatWon(hitPrice)}) 돌파 진입`,
+              price: target,
+              reason: `전일 변동폭 기준 당일 목표가(${formatWon(target)}) 상향 돌파`,
             });
-            latestDecisionReason = `목표가 돌파 진입 (${formatWon(hitPrice)})`;
+            latestDecisionReason = `목표가 돌파 진입 (${formatWon(target)})`;
+            continue;
           }
-        }
 
-        if (activeHolding) {
-          activeHolding.barsHeld += 1;
-          activeHolding.highest = Math.max(activeHolding.highest, curBar.high ?? curBar.close);
-        }
+          const evalRes = evaluateClose(prior, signal, holdingState, effectiveOverlay);
+          if (activeHolding && evalRes.trailStop !== undefined) {
+            activeHolding.trailStop = evalRes.trailStop;
+          }
+          latestDecisionReason = evalRes.reason;
 
-        const holdingState: Holding | undefined = activeHolding
-          ? {
-              barsHeld: activeHolding.barsHeld,
+          const guardrailExitReason =
+            activeHolding && i > activeHolding.entryIdx && prior.length > 0
+              ? evaluateGuardrailExits({
+                  bars,
+                  evalBarIdx: i - 1,
+                  barsHeld: i - activeHolding.entryIdx,
+                  activeHolding,
+                  guardOverrides,
+                  checkChandelier: false,
+                })
+              : null;
+
+          if (activeHolding && (evalRes.signal === 'sell' || guardrailExitReason !== null)) {
+            const exitPrice = curBar.open ?? curBar.close;
+            const reason = guardrailExitReason ?? evalRes.reason;
+            trades.push({
+              barIndex: i,
+              time: curTime,
+              side: 'sell',
+              price: exitPrice,
+              reason,
+            });
+            holdingSegments.push({
+              entryIdx: activeHolding.entryIdx,
+              exitIdx: i,
               entryPrice: activeHolding.entryPrice,
-              trailStop: activeHolding.trailStop,
-            }
-          : undefined;
-
-        const evalRes = evaluateClose(prefix, signal, holdingState, effectiveOverlay);
-        if (activeHolding && evalRes.trailStop !== undefined) {
-          activeHolding.trailStop = evalRes.trailStop;
-        }
-        latestDecisionReason = evalRes.reason;
-
-        // 연구 가드레일(stop_pct, stop_atr, time_stop) 보조 체크
-        let guardrailExitReason: string | null = null;
-        if (activeHolding) {
-          if (
-            guardOverrides.stopPct !== null &&
-            curBar.close <= activeHolding.entryPrice * (1 - guardOverrides.stopPct / 100)
-          ) {
-            guardrailExitReason = `고정 비율 손절(-${guardOverrides.stopPct}%) 도달`;
-          } else if (
-            guardOverrides.stopAtr !== null &&
-            i + 1 >= guardOverrides.stopAtr.atrPeriod
-          ) {
-            const atrVal = atr(bars.slice(0, i + 1), guardOverrides.stopAtr.atrPeriod);
-            const stopLevel = activeHolding.entryPrice - guardOverrides.stopAtr.atrMult * atrVal;
-            if (curBar.close <= stopLevel) {
-              guardrailExitReason = `ATR 손절선(${formatWon(stopLevel)}) 하향 이탈`;
-            }
-          } else if (
-            guardOverrides.maxBars !== null &&
-            activeHolding.barsHeld >= guardOverrides.maxBars
-          ) {
-            guardrailExitReason = `가드레일 최대 보유(${guardOverrides.maxBars}봉) 만료`;
+              exitPrice,
+            });
+            activeHolding = null;
+          } else if (activeHolding) {
+            activeHolding.barsHeld = i - activeHolding.entryIdx;
+            activeHolding.highest = Math.max(activeHolding.highest, curBar.high ?? curBar.close);
           }
         }
+      } else {
+        for (let i = 0; i < ruleBars.length; i++) {
+          const prefix = ruleBars.slice(0, i + 1);
+          const curBar = ruleBars[i]!;
+          const curTime = candles[i]!.time;
 
-        if (activeHolding && (evalRes.signal === 'sell' || guardrailExitReason !== null)) {
-          const reason = guardrailExitReason ?? evalRes.reason;
-          trades.push({
-            barIndex: i,
-            time: curTime,
-            side: 'sell',
-            price: curBar.close,
-            reason,
-          });
-          holdingSegments.push({
-            entryIdx: activeHolding.entryIdx,
-            exitIdx: i,
-            entryPrice: activeHolding.entryPrice,
-            exitPrice: curBar.close,
-          });
-          activeHolding = null;
-        } else if (!activeHolding && evalRes.signal === 'buy' && signal.kind !== 'volatility_breakout') {
-          activeHolding = {
-            entryIdx: i,
-            entryPrice: curBar.close,
-            barsHeld: 0,
-            highest: curBar.high ?? curBar.close,
-          };
-          trades.push({
-            barIndex: i,
-            time: curTime,
-            side: 'buy',
-            price: curBar.close,
-            reason: evalRes.reason,
-          });
+          if (activeHolding) {
+            activeHolding.barsHeld += 1;
+            activeHolding.highest = Math.max(activeHolding.highest, curBar.high ?? curBar.close);
+          }
+
+          const holdingState: Holding | undefined = activeHolding
+            ? {
+                barsHeld: activeHolding.barsHeld,
+                entryPrice: activeHolding.entryPrice,
+                trailStop: activeHolding.trailStop,
+              }
+            : undefined;
+
+          const evalRes = evaluateClose(prefix, signal, holdingState, effectiveOverlay);
+          if (activeHolding && evalRes.trailStop !== undefined) {
+            activeHolding.trailStop = evalRes.trailStop;
+          }
+          latestDecisionReason = evalRes.reason;
+
+          // 연구 가드레일(stop_pct, stop_atr, time_stop) 독립 평가
+          const guardrailExitReason = activeHolding
+            ? evaluateGuardrailExits({
+                bars,
+                evalBarIdx: i,
+                barsHeld: activeHolding.barsHeld,
+                activeHolding,
+                guardOverrides,
+                checkChandelier: false,
+              })
+            : null;
+
+          if (activeHolding && (evalRes.signal === 'sell' || guardrailExitReason !== null)) {
+            const reason = guardrailExitReason ?? evalRes.reason;
+            trades.push({
+              barIndex: i,
+              time: curTime,
+              side: 'sell',
+              price: curBar.close,
+              reason,
+            });
+            holdingSegments.push({
+              entryIdx: activeHolding.entryIdx,
+              exitIdx: i,
+              entryPrice: activeHolding.entryPrice,
+              exitPrice: curBar.close,
+            });
+            activeHolding = null;
+          } else if (!activeHolding && evalRes.signal === 'buy') {
+            activeHolding = {
+              entryIdx: i,
+              entryPrice: curBar.close,
+              barsHeld: 0,
+              highest: curBar.high ?? curBar.close,
+            };
+            trades.push({
+              barIndex: i,
+              time: curTime,
+              side: 'buy',
+              price: curBar.close,
+              reason: evalRes.reason,
+            });
+          }
         }
       }
     } else {
@@ -728,41 +843,17 @@ export function buildStrategyAnalystChart(
           });
         }
 
-        // 가드레일 손절·추적손절 평가
-        let guardrailSell: string | null = null;
-        if (activeHolding) {
-          if (
-            guardOverrides.stopPct !== null &&
-            curBar.close <= activeHolding.entryPrice * (1 - guardOverrides.stopPct / 100)
-          ) {
-            guardrailSell = `고정 비율 손절(-${guardOverrides.stopPct}%) 도달`;
-          } else if (
-            guardOverrides.chandelier !== null &&
-            t + 1 >= guardOverrides.chandelier.atrPeriod
-          ) {
-            const atrVal = atr(bars.slice(0, t + 1), guardOverrides.chandelier.atrPeriod);
-            const candidateStop =
-              activeHolding.highest - guardOverrides.chandelier.atrMultiplier * atrVal;
-            activeHolding.trailStop = Math.max(activeHolding.trailStop ?? -Infinity, candidateStop);
-            if (curBar.close <= activeHolding.trailStop) {
-              guardrailSell = '샹들리에 추적 손절선 도달';
-            }
-          } else if (
-            guardOverrides.stopAtr !== null &&
-            t + 1 >= guardOverrides.stopAtr.atrPeriod
-          ) {
-            const atrVal = atr(bars.slice(0, t + 1), guardOverrides.stopAtr.atrPeriod);
-            const stopLevel = activeHolding.entryPrice - guardOverrides.stopAtr.atrMult * atrVal;
-            if (curBar.close <= stopLevel) {
-              guardrailSell = `ATR 손절선(${formatWon(stopLevel)}) 도달`;
-            }
-          } else if (
-            guardOverrides.maxBars !== null &&
-            activeHolding.barsHeld >= guardOverrides.maxBars
-          ) {
-            guardrailSell = `최대 보유(${guardOverrides.maxBars}봉) 만료`;
-          }
-        }
+        // 가드레일 손절·추적손절·시간청산 독립 평가
+        const guardrailSell = activeHolding
+          ? evaluateGuardrailExits({
+              bars,
+              evalBarIdx: t,
+              barsHeld: activeHolding.barsHeld,
+              activeHolding,
+              guardOverrides,
+              checkChandelier: true,
+            })
+          : null;
 
         if (
           activeHolding &&
@@ -921,15 +1012,18 @@ export function buildStrategyAnalystChart(
   }
 
   let stopPrice: number | null = null;
+  const primaryStopPct = guardOverrides.stopPcts[0] ?? null;
+  const primaryStopAtr = guardOverrides.stopAtrs[0] ?? null;
   if (refEntry !== null) {
     if (signal.kind === 'disparity_reversion') {
       stopPrice = refEntry * (1 - signal.stopLossPct / 100);
-    } else if (guardOverrides.stopPct !== null) {
-      stopPrice = refEntry * (1 - guardOverrides.stopPct / 100);
-    } else if (guardOverrides.stopAtr !== null && bars.length >= guardOverrides.stopAtr.atrPeriod) {
-      const atrVal = atr(bars, guardOverrides.stopAtr.atrPeriod);
+    } else if (primaryStopPct !== null) {
+      stopPrice = refEntry * (1 - primaryStopPct / 100);
+    } else if (primaryStopAtr !== null && bars.length >= primaryStopAtr.atrPeriod) {
+      const atrVal = atr(bars, primaryStopAtr.atrPeriod);
       if (Number.isFinite(atrVal)) {
-        stopPrice = Math.max(100, refEntry - guardOverrides.stopAtr.atrMult * atrVal);
+        const rawLevel = refEntry - primaryStopAtr.atrMult * atrVal;
+        if (rawLevel > 0) stopPrice = rawLevel;
       }
     }
   }
@@ -1219,8 +1313,7 @@ export function buildStrategyAnalystChart(
             ? `실종목 타점 ${trades.length}건`
             : '조건 미충족 · 관망',
     headline: clampText(
-      `${summary.title} — ${summary.paramImpact}` +
-        (trades.length > 0 ? ` (매수 ${trades.filter(t => t.side === 'buy').length}회 · 매도 ${trades.filter(t => t.side === 'sell').length}회)` : ' (신호 0건)'),
+      `${summary.title} · ${trades.length > 0 ? `매수 ${trades.filter(t => t.side === 'buy').length}회 · 매도 ${trades.filter(t => t.side === 'sell').length}회 포착` : '현재 구간 신호 0건 (관망)'}`,
       240,
     ),
     currentPrice: lastClose,

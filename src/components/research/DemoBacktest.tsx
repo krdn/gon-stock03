@@ -1,10 +1,13 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Play } from 'lucide-react';
 import { z } from 'zod';
+import type { BuildDemoBacktestAnalystChartInput } from '../../../shared/analyst-chart/backtest-builder';
 import { won } from '../../../shared/model';
 import { isPortfolioRule } from '../../../shared/portfolio-rules';
+import type { ExitOverlay, StrategyRule } from '../../../shared/strategy-rules';
 import { useWorkbench } from '../../context';
 import { Chart, Panel } from '../ui';
+import { BacktestAnalystChartSection } from '../charts/BacktestAnalystChartSection';
 import {
   badNumberMessage,
   buildRuleAndOverlay,
@@ -49,9 +52,18 @@ export function DemoBacktest({
   }, [selection, strategyDraft?.code]);
   const [calculation, setCalculation] = useState<{
     code: string;
+    name: string;
+    prices: number[];
+    rule: StrategyRule;
+    overlay?: ExitOverlay;
+    capital: number;
+    feeBps: number;
+    slippageBps: number;
     summary: string;
     result: FlexibleBacktestResult;
   } | null>(null);
+  const [selectedTradeIndex, setSelectedTradeIndex] = useState<number | null>(null);
+  const [focusNonce, setFocusNonce] = useState(0);
   const [error, setError] = useState('');
   const portfolioMode = isPortfolioKind(ruleForm.kind);
   const instrument =
@@ -63,8 +75,25 @@ export function DemoBacktest({
   const resultRef = useResultFocus(result);
   const demoUnsupported = !isDemoRuleSupported(ruleForm);
 
+  const demoChartPayload = useMemo<BuildDemoBacktestAnalystChartInput | undefined>(() => {
+    if (!result) return undefined;
+    return {
+      code: result.code,
+      name: result.name,
+      prices: result.prices,
+      rule: result.rule,
+      overlay: result.overlay,
+      capital: result.capital,
+      feeBps: result.feeBps,
+      slippageBps: result.slippageBps,
+      result: result.result,
+    };
+  }, [result]);
+
   function clearCalc() {
     setCalculation(null);
+    setSelectedTradeIndex(null);
+    setFocusNonce(0);
     setError('');
   }
 
@@ -111,7 +140,18 @@ export function DemoBacktest({
       const summary = legacy
         ? `단기 ${rule.fast} / 장기 ${rule.slow} · 초기 ${won(costs.capital)}원 · 수수료 ${costs.feeBps}bp · 슬리피지 ${costs.slippageBps}bp`
         : `${formatRuleSummary(rule, overlay)} · 초기 ${won(costs.capital)}원 · 수수료 ${costs.feeBps}bp · 슬리피지 ${costs.slippageBps}bp`;
-      setCalculation({ code, summary, result: parsed });
+      setCalculation({
+        code,
+        name: instrument?.name ?? code,
+        prices: [...(instrument?.history ?? [])],
+        rule,
+        overlay,
+        capital: costs.capital,
+        feeBps: costs.feeBps,
+        slippageBps: costs.slippageBps,
+        summary,
+        result: parsed,
+      });
     } catch (err) {
       setError(
         err instanceof z.ZodError
@@ -201,11 +241,26 @@ export function DemoBacktest({
             <p>{result.summary}</p>
             <ResultSummary result={result.result} label="합성 구간 수익률" />
           </Panel>
+          <BacktestAnalystChartSection
+            demo={demoChartPayload}
+            selectedTradeIndex={selectedTradeIndex}
+            focusNonce={focusNonce}
+            onSelectTradeIndex={idx => {
+              setSelectedTradeIndex(idx);
+            }}
+          />
           <Panel title="자산 곡선">
             <Chart values={result.result.equity} height={230} label="합성 데이터 백테스트 평가자산 곡선" />
             <p className="bt-note">마지막 보유분은 평가하며 강제 청산하지 않습니다.</p>
           </Panel>
-          <Trades result={result.result} />
+          <Trades
+            result={result.result}
+            selectedIndex={selectedTradeIndex}
+            onSelectRow={idx => {
+              setSelectedTradeIndex(idx);
+              setFocusNonce(n => n + 1);
+            }}
+          />
         </section>
       )}
     </div>

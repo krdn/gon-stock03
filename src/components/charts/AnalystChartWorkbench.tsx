@@ -1,5 +1,5 @@
 import './AnalystChartWorkbench.css';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -59,6 +59,12 @@ export interface AnalystChartWorkbenchProps {
   modeBadgeText?: string;
   subtitleNote?: string;
   hidePaperMeta?: boolean;
+  /** 외부(거래 내역 행 클릭 등)에서 특정 단계·시점으로 차트 초점을 이동시키는 요청. */
+  externalFocus?: { step: number | null; time?: string; nonce: number } | null;
+  /** 말풍선 또는 브리핑 카드 선택 시 상위에 알리는 콜백. */
+  onStepSelect?: (step: number, time?: string) => void;
+  /** 백테스트 등 전용 진단 지표 라벨/값 목록(미지정 시 기본 포지션 손익비 지표 사용). */
+  diagnosisMetrics?: ReadonlyArray<{ label: string; value: string }>;
 }
 
 const STEP_NUMERALS = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨'] as const;
@@ -104,8 +110,13 @@ export function AnalystChartWorkbench({
   modeBadgeText,
   subtitleNote,
   hidePaperMeta = false,
+  externalFocus = null,
+  onStepSelect,
+  diagnosisMetrics,
 }: AnalystChartWorkbenchProps) {
-  const [selectedStep, setSelectedStep] = useState<number | null>(1);
+  const [selectedStep, setSelectedStep] = useState<number | null>(
+    model.briefingSteps[0]?.step ?? 1,
+  );
   const [hoveredStep, setHoveredStep] = useState<number | null>(null);
   const [focusRequest, setFocusRequest] = useState<{
     step: number;
@@ -115,9 +126,28 @@ export function AnalystChartWorkbench({
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
 
   const fullscreenTriggerRef = useRef<HTMLButtonElement>(null);
+  const handledExternalNonceRef = useRef(0);
   const activeStep = hoveredStep ?? selectedStep;
 
   const diag = model.positionDiagnosis;
+
+  useEffect(() => {
+    setSelectedStep(model.briefingSteps[0]?.step ?? 1);
+  }, [model]);
+
+  useEffect(() => {
+    if (!externalFocus || externalFocus.nonce <= 0) return;
+    if (externalFocus.nonce === handledExternalNonceRef.current) return;
+    handledExternalNonceRef.current = externalFocus.nonce;
+    setSelectedStep(externalFocus.step);
+    if (externalFocus.time) {
+      setFocusRequest(prev => ({
+        step: externalFocus.step ?? 1,
+        time: externalFocus.time,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    }
+  }, [externalFocus]);
 
   const handleSelectStep = (step: number, time?: string) => {
     setSelectedStep(step);
@@ -126,6 +156,7 @@ export function AnalystChartWorkbench({
       time,
       nonce: (prev?.nonce ?? 0) + 1,
     }));
+    onStepSelect?.(step, time);
   };
 
   const scopeBadgeText = useMemo(() => {
@@ -334,34 +365,45 @@ export function AnalystChartWorkbench({
           </div>
         </div>
         <dl className="ac-diag-metrics">
-          <div>
-            <dt>현재/기준가</dt>
-            <dd>{formatWonOrDash(diag.currentPrice)}</dd>
-          </div>
-          <div>
-            <dt>진입가 거리</dt>
-            <dd>
-              {formatWonOrDash(diag.entryTriggerPrice)} ({formatSignedPctOrDash(diag.distanceToEntryPct)})
-            </dd>
-          </div>
-          <div>
-            <dt>유효 손절 거리</dt>
-            <dd>
-              {formatWonOrDash(diag.effectiveStopPrice)} ({formatSignedPctOrDash(diag.distanceToStopPct)})
-            </dd>
-          </div>
-          <div>
-            <dt>익절 목표 여력</dt>
-            <dd>
-              {formatWonOrDash(diag.takeProfitPrice)} ({formatSignedPctOrDash(diag.distanceToTakeProfitPct)})
-            </dd>
-          </div>
-          <div>
-            <dt>예상 손익비</dt>
-            <dd>
-              {diag.riskRewardRatio !== null ? `1 : ${diag.riskRewardRatio.toFixed(2)}` : '미산출'}
-            </dd>
-          </div>
+          {diagnosisMetrics && diagnosisMetrics.length > 0 ? (
+            diagnosisMetrics.map(item => (
+              <div key={item.label}>
+                <dt>{item.label}</dt>
+                <dd>{item.value}</dd>
+              </div>
+            ))
+          ) : (
+            <>
+              <div>
+                <dt>현재/기준가</dt>
+                <dd>{formatWonOrDash(diag.currentPrice)}</dd>
+              </div>
+              <div>
+                <dt>진입가 거리</dt>
+                <dd>
+                  {formatWonOrDash(diag.entryTriggerPrice)} ({formatSignedPctOrDash(diag.distanceToEntryPct)})
+                </dd>
+              </div>
+              <div>
+                <dt>유효 손절 거리</dt>
+                <dd>
+                  {formatWonOrDash(diag.effectiveStopPrice)} ({formatSignedPctOrDash(diag.distanceToStopPct)})
+                </dd>
+              </div>
+              <div>
+                <dt>익절 목표 여력</dt>
+                <dd>
+                  {formatWonOrDash(diag.takeProfitPrice)} ({formatSignedPctOrDash(diag.distanceToTakeProfitPct)})
+                </dd>
+              </div>
+              <div>
+                <dt>예상 손익비</dt>
+                <dd>
+                  {diag.riskRewardRatio !== null ? `1 : ${diag.riskRewardRatio.toFixed(2)}` : '미산출'}
+                </dd>
+              </div>
+            </>
+          )}
         </dl>
       </section>
 
