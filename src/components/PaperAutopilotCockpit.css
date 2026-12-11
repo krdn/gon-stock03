@@ -1233,3 +1233,236 @@
   color: #4f6470;
   font-size: 13px;
 }
+
+/* item:570 상단 보유 포지션 · 당일 체결 즉시 요약 스트립 & 장중 매수 행 & 로그 필터 */
+.ap-live-summary-strip {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid #c5e2d8;
+  border-left: 3px solid var(--teal);
+  border-radius: 8px;
+  background: #f5fbf9;
+}
+
+.ap-live-summary-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.ap-live-summary-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #162a34;
+}
+
+.ap-live-summary-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.ap-summary-jump-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid #b8d8cf;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--teal);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ap-summary-jump-link:hover,
+.ap-summary-jump-link:focus-visible {
+  background: #e9f6f2;
+  border-color: var(--teal);
+}
+
+.ap-holding-chips {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.ap-holding-chip-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid #cfe3dc;
+  border-radius: 7px;
+  background: #fff;
+  color: #1a2f39;
+  text-align: left;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.ap-holding-chip-btn:hover,
+.ap-holding-chip-btn:focus-visible {
+  border-color: var(--teal);
+  background: #f0faf7;
+}
+
+.ap-holding-chip-main,
+.ap-holding-chip-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  font-size: 12px;
+}
+
+.ap-holding-chip-qty {
+  font-weight: 700;
+  color: #0e6357;
+}
+
+.ap-holding-chip-pnl {
+  font-size: 11px;
+  font-weight: 600;
+  color: #465d68;
+}
+
+.ap-holding-chip-pnl.up {
+  color: var(--red);
+}
+
+.ap-holding-chip-pnl.down {
+  color: var(--blue);
+}
+
+.ap-table tbody tr.is-live-held {
+  background: #f5fcf9;
+}
+
+.ap-live-holding-badge {
+  font-weight: 700;
+}
+
+.ap-today-orders-card {
+  display: grid;
+  gap: 8px;
+  padding: 11px 13px;
+  border: 1px solid #d5e4df;
+  border-radius: 8px;
+  background: #f7fbfa;
+}
+
+.ap-today-orders-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  font-size: 12px;
+  color: #19303b;
+}
+
+.ap-today-orders-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.ap-today-order-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 7px 10px;
+  border: 1px solid #e1ece8;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 12px;
+  color: #243944;
+  font-variant-numeric: tabular-nums;
+}
+
+.ap-today-order-title {
+  font-weight: 700;
+  color: #162a34;
+}
+
+.ap-events-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.ap-log-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.ap-log-filter-btn {
+  min-height: 28px;
+  padding: 3px 9px;
+  border: 1px solid #d2dde2;
+  border-radius: 999px;
+  background: #fff;
+  color: #415763;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ap-log-filter-btn:hover {
+  border-color: var(--teal);
+  color: #0e6357;
+}
+
+.ap-log-filter-btn.active {
+  background: var(--teal);
+  border-color: var(--teal);
+  color: #fff;
+}
+
+.ap-empty-actions {
+  margin-top: 10px;
+  display: flex;
+  justify-content: center;
+}
+
+@media (max-width: 760px) {
+  .ap-holding-chip-btn,
+  .ap-summary-jump-link,
+  .ap-log-filter-btn,
+  .ap-log-reset-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .ap-summary-jump-link {
+    width: 100%;
+    justify-content: center;
+    padding: 8px 12px;
+  }
+  .ap-log-filter-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 8px 12px;
+  }
+  .ap-holding-chips {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
