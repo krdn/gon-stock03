@@ -292,6 +292,11 @@
   background: #f9fdfb;
 }
 
+.paper-hud-card.tone-info {
+  border-color: #c7dbf3;
+  background: #f7faff;
+}
+
 .paper-hud-card.tone-warn {
   border-color: #e7c894;
   background: #fffcf5;
@@ -768,6 +773,11 @@
 /* 당일 브로커 주문 & 앱 원장 필터 바 */
 .paper-page .paper-broker .stats-grid {
   margin: 0 0 16px;
+}
+
+.paper-risk-reconciled {
+  display: grid;
+  gap: 10px;
 }
 
 .paper-filter-bar {

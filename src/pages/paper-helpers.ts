@@ -11,6 +11,8 @@ import {
   type Risk,
 } from '../../shared/model.ts';
 import type { RealtimeStatus } from '../../shared/realtime.ts';
+import type { PaperAutopilotSnapshot } from '../../shared/paper-autopilot.ts';
+import { resolveConfirmedKrxHours } from '../../shared/krx-calendar.ts';
 
 /** 한국 표준시(UTC+9) 밀리초 오프셋. */
 export const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
@@ -1455,4 +1457,333 @@ export function buildPaperDiagnosticMarkdown(payload: PaperDiagnosticPayload): s
     brokerLine,
     '- 보안 경계: 비밀값·토큰·계좌번호·증권사 주문번호(brokerId)·조직번호(organization)·감사 evidence 원문 0바이트 포함',
   ].join('\n');
+}
+
+/**
+ * 자율 모의매매가 `live_ws`로 정상 가동 중인데 REST 잔고 TTL(60초)만 경과해
+ * `connection.status.phase === 'stale'`이 된 정상 스냅샷 상태인지 판별한다.
+ * 실제 연결·인증 오류나 비-`live_ws` 상태에서는 반드시 `false`를 반환한다.
+ */
+export function isAutopilotLiveWsNormalRestStale(
+  connection: Pick<ConnectionState, 'status' | 'failure' | 'authentication'>,
+  autopilot: Pick<PaperAutopilotSnapshot, 'armed' | 'phase'> | undefined,
+): boolean {
+  return Boolean(
+    autopilot?.armed
+      && autopilot.phase === 'live_ws'
+      && connection.status.phase === 'stale'
+      && connection.status.complete === true
+      && connection.status.error === null
+      && connection.failure === null
+      && connection.authentication?.phase === 'ready',
+  );
+}
+
+/** `/paper` 상단 계좌 HUD 및 브로커 계좌 카드의 잔고 신선도 표시 모델. */
+export interface AccountBalanceFreshnessView {
+  isNormalRestStale: boolean;
+  hudTone: 'neutral' | 'ok' | 'info' | 'warn';
+  hudFreshLabel: string;
+  statCashSub: string;
+  statHoldingsSub: string;
+}
+
+/**
+ * 자율 모의매매 `live_ws` 정상 가동 중의 REST 60초 TTL 경과(`stale`)를
+ * 실제 장애/오래된 경고(`이전 조회값 · 최신 아님`)와 구분해 표시 문구·톤을 계산한다.
+ */
+export function describeAccountBalanceFreshness(
+  available: boolean,
+  connection: Pick<ConnectionState, 'connected' | 'balance' | 'status' | 'failure' | 'authentication'>,
+  autopilot: Pick<PaperAutopilotSnapshot, 'armed' | 'phase'> | undefined,
+): AccountBalanceFreshnessView {
+  if (!available) {
+    return {
+      isNormalRestStale: false,
+      hudTone: 'neutral',
+      hudFreshLabel: '미확인',
+      statCashSub: '미확인',
+      statHoldingsSub: '미확인',
+    };
+  }
+  if (!connection.balance) {
+    return {
+      isNormalRestStale: false,
+      hudTone: 'neutral',
+      hudFreshLabel: '전체 조회 전',
+      statCashSub: '전체 조회 전',
+      statHoldingsSub: '전체 조회 전',
+    };
+  }
+  if (connection.connected && connection.status.phase === 'ready' && connection.status.complete) {
+    return {
+      isNormalRestStale: false,
+      hudTone: 'ok',
+      hudFreshLabel: '전체 성공값',
+      statCashSub: '모의 계좌 전체 성공값',
+      statHoldingsSub: '수량 0 제외',
+    };
+  }
+  if (isAutopilotLiveWsNormalRestStale(connection, autopilot)) {
+    const restSnapshotNote = '자율 WS 실시간 감시 중 · REST 잔고 스냅샷 (발주 시 자동 갱신)';
+    return {
+      isNormalRestStale: true,
+      hudTone: 'info',
+      hudFreshLabel: restSnapshotNote,
+      statCashSub: restSnapshotNote,
+      statHoldingsSub: '수량 0 제외 · REST 잔고 스냅샷 (발주 시 자동 갱신)',
+    };
+  }
+  return {
+    isNormalRestStale: false,
+    hudTone: 'warn',
+    hudFreshLabel: '이전 조회값 · 최신 아님',
+    statCashSub: '이전 전체 성공값 · 최신 아님',
+    statHoldingsSub: '이전 전체 성공값 · 최신 아님',
+  };
+}
+
+/** 종목코드 → 종목명 조회 맵을 우선순위(`autopilot.positions` → `balance.positions` → `signalBook.candidates` → `instruments`)로 생성한다. */
+export function buildSymbolNameMap(params: {
+  positions?: readonly { code: string; name: string }[];
+  balancePositions?: readonly { code: string; name: string }[];
+  candidates?: readonly { code: string; name: string }[];
+  instruments?: readonly { code: string; name: string }[];
+}): Map<string, string> {
+  const map = new Map<string, string>();
+  const registerAll = (items: readonly { code: string; name: string }[] | undefined) => {
+    if (!items) return;
+    for (const item of items) {
+      const cleanName = item.name?.trim();
+      if (/^\d{6}$/.test(item.code) && cleanName && !map.has(item.code)) {
+        map.set(item.code, cleanName);
+      }
+    }
+  };
+  registerAll(params.positions);
+  registerAll(params.balancePositions);
+  registerAll(params.candidates);
+  registerAll(params.instruments);
+  return map;
+}
+
+/** `paperRisk.orders.rows` 요약의 한계 및 수동 `'계좌·주문 조회'` 확인 안내 문구. */
+export const PAPER_RISK_ORDERS_RECONCILE_GUIDANCE =
+  "잔량 0 행에는 체결 외에도 거부·취소 확정·수량 불일치 주문이 포함될 수 있습니다. 정확한 체결·거부·부분체결 구분은 수동 '계좌·주문 조회'로 확인하세요.";
+
+/** `paperRisk.orders.rows` 기반 당일 서버 대조 주문 1건 표시 모델. */
+export interface PaperRiskOrderDisplayRow {
+  key: string;
+  code: string;
+  name: string;
+  displayTitle: string;
+  side: 'buy' | 'sell';
+  sideLabel: '매수' | '매도';
+  price: number;
+  priceText: string;
+  remaining: number;
+  cancelled: boolean;
+  status: 'closed_zero_remaining' | 'open' | 'cancelled';
+  statusLabel: string;
+  badgeTone: 'neutral';
+}
+
+/** `paperRisk.orders` 기반 당일 서버 대조 주문 요약 모델. */
+export interface PaperRiskTodayOrdersSummary {
+  hasOrders: boolean;
+  observedAt: string | null;
+  totalCount: number;
+  zeroRemainingCount: number;
+  openCount: number;
+  cancelledCount: number;
+  summaryLabel: string;
+  reconcileGuidance: string;
+  rows: PaperRiskOrderDisplayRow[];
+}
+
+/**
+ * 서버가 이미 대조해 `state.paperRisk.orders`에 반영해 둔 당일 브로커 주문 스냅샷을
+ * 수동 `'계좌·주문 조회'` 클릭 전 초기 표시용으로 분류·요약한다.
+ *
+ * `server/paper.ts`의 축소된 `paperRisk.orders.rows`에는 `filled`·`qty`·`rejectedQty`·`confirmedCancelQty`·
+ * `quantityInconsistent`가 포함되지 않으므로 `remaining === 0 && !cancelled`를 체결 완료로 단정하지 않고
+ * 중립 라벨(`종결 (잔량 0)`)로 표기하며, 정확한 체결·거부·부분체결 구분은 수동 `'계좌·주문 조회'`로 안내한다.
+ */
+export function summarizePaperRiskTodayOrders(
+  paperRisk: PaperRiskSnapshot | undefined,
+  symbolNameByCode: ReadonlyMap<string, string>,
+): PaperRiskTodayOrdersSummary {
+  const rawOrders = paperRisk?.orders;
+  if (!rawOrders || rawOrders.rows.length === 0) {
+    return {
+      hasOrders: false,
+      observedAt: rawOrders?.observedAt ?? null,
+      totalCount: 0,
+      zeroRemainingCount: 0,
+      openCount: 0,
+      cancelledCount: 0,
+      summaryLabel: '',
+      reconcileGuidance: PAPER_RISK_ORDERS_RECONCILE_GUIDANCE,
+      rows: [],
+    };
+  }
+
+  let zeroRemainingCount = 0;
+  let openCount = 0;
+  let cancelledCount = 0;
+
+  const rows: PaperRiskOrderDisplayRow[] = rawOrders.rows.map((row, idx) => {
+    const name = symbolNameByCode.get(row.code)?.trim() ?? '';
+    const displayTitle = name ? `${name} (${row.code})` : row.code;
+    const sideLabel = row.side === 'buy' ? '매수' : '매도';
+    const priceText = row.price > 0 ? `${won(row.price)}원` : '시장가/미기재';
+
+    let status: PaperRiskOrderDisplayRow['status'];
+    let statusLabel: PaperRiskOrderDisplayRow['statusLabel'];
+    const badgeTone: PaperRiskOrderDisplayRow['badgeTone'] = 'neutral';
+
+    if (row.cancelled) {
+      status = 'cancelled';
+      statusLabel = '취소';
+      cancelledCount += 1;
+    } else if (row.remaining === 0) {
+      status = 'closed_zero_remaining';
+      statusLabel = '종결 (잔량 0)';
+      zeroRemainingCount += 1;
+    } else {
+      status = 'open';
+      statusLabel = `미체결 잔량 ${row.remaining.toLocaleString('ko-KR')}주`;
+      openCount += 1;
+    }
+
+    return {
+      key: `${row.code}-${row.side}-${row.price}-${row.remaining}-${row.cancelled ? 'c' : 'a'}-${idx}`,
+      code: row.code,
+      name,
+      displayTitle,
+      side: row.side,
+      sideLabel,
+      price: row.price,
+      priceText,
+      remaining: row.remaining,
+      cancelled: row.cancelled,
+      status,
+      statusLabel,
+      badgeTone,
+    };
+  });
+
+  return {
+    hasOrders: true,
+    observedAt: rawOrders.observedAt,
+    totalCount: rows.length,
+    zeroRemainingCount,
+    openCount,
+    cancelledCount,
+    summaryLabel: `당일 서버 대조 주문 ${rows.length}건 (잔량 0 · ${zeroRemainingCount}건)`,
+    reconcileGuidance: PAPER_RISK_ORDERS_RECONCILE_GUIDANCE,
+    rows,
+  };
+}
+
+/** `RealtimeStatus` 및 `/paper` 실시간 HUD의 자율 WS 구분 표시 모델. */
+export interface RealtimeAutopilotDisplay {
+  fresh: boolean;
+  allowed: boolean;
+  isAutopilotSingleSymbolIdle: boolean;
+  subscribedCount: number;
+  statusLine: string;
+  messageLine: string;
+  hudSummary: { tone: 'info'; value: string; sub: string } | null;
+}
+
+/** 서버 시각(`serverNow`)이 KRX 확정 정규장 거래 시간대 내부인지 판별한다. */
+function isKrxRegularSessionOpen(serverNow: number): boolean {
+  if (!Number.isFinite(serverNow)) return false;
+  const kstDay = new Date(serverNow + KST_OFFSET_MS).toISOString().slice(0, 10);
+  const hours = resolveConfirmedKrxHours(kstDay);
+  if (!hours) return false;
+  const begin = Date.parse(`${kstDay}T${hours.open}:00+09:00`);
+  const end = Date.parse(`${kstDay}T${hours.close}:00+09:00`);
+  return Number.isFinite(begin) && Number.isFinite(end) && serverNow >= begin && serverNow < end;
+}
+
+/**
+ * 자율 모의매매가 `live_ws`로 정상 가동 중이면서 단일 대표 종목의 시세 미수신/지연으로
+ * `realtime.ordersAllowed === false`가 된 경우를 실제 실시간 장애와 구분해 안내 문구를 생성한다.
+ * 장외 시간대·revision 불일치·연결/대조 오류 등 시세 지연 외 사유에서는 완화 표시를 적용하지 않으며,
+ * 수동 단건 주문이 현재 시세 수신 전까지 차단된다는 사실과 `realtimeBlocked` 계약은 항상 유지한다.
+ */
+export function describeRealtimeAutopilotDisplay(params: {
+  available: boolean;
+  serverNow: number;
+  realtime: RealtimeStatus | undefined;
+  autopilot: Pick<PaperAutopilotSnapshot, 'armed' | 'phase' | 'session' | 'signalBook'> | undefined;
+  riskHalted: boolean;
+}): RealtimeAutopilotDisplay {
+  const { available, serverNow, realtime, autopilot, riskHalted } = params;
+  const quoteWindowMs = (realtime?.quoteSeconds ?? 5) * 1000;
+  const age =
+    realtime?.lastQuoteAt && Number.isFinite(serverNow)
+      ? serverNow - Date.parse(realtime.lastQuoteAt)
+      : Infinity;
+  const quoteAgeFresh = Number.isFinite(age) && age >= 0 && age <= quoteWindowMs;
+  const fresh = Boolean(available && realtime?.fresh && quoteAgeFresh);
+  const allowed = Boolean(fresh && realtime?.ordersAllowed);
+  const subscribedCount = autopilot
+    ? (autopilot.session.subscribedCodes.length || autopilot.signalBook?.subscribedCodes.length || 0)
+    : 0;
+  // 시세 미수신/지연 사유로만 차단된 경우를 선별한다:
+  // - revision 불일치(realtime.fresh === true && !realtime.ordersAllowed) 제외
+  // - 최근 틱 존재에도 서버 fresh === false(거래정지·장외 컷오프) 제외
+  // - 오류·단절·대조 필요 메시지, reconciledAt 미확인, 장외 시간대, WS 미소유/구독 0종목 제외
+  const isQuoteDelayOnly =
+    !quoteAgeFresh && (realtime?.fresh === false || realtime?.ordersAllowed === true);
+  const hasNonDelayMessage = Boolean(
+    realtime?.message && /오류|실패|연결끊김|중단|대조 필요/.test(realtime.message),
+  );
+  const isAutopilotSingleSymbolIdle = Boolean(
+    available
+      && Number.isFinite(serverNow)
+      && !riskHalted
+      && autopilot?.armed
+      && autopilot.phase === 'live_ws'
+      && autopilot.session.wsOwned
+      && subscribedCount > 0
+      && realtime?.phase === 'ready'
+      && realtime.reconciledAt !== null
+      && !allowed
+      && isQuoteDelayOnly
+      && !hasNonDelayMessage
+      && isKrxRegularSessionOpen(serverNow),
+  );
+
+  const codeLabel = realtime?.code ?? '구독 없음';
+  const statusLine = isAutopilotSingleSymbolIdle
+    ? `${codeLabel} · 수동 단건 주문 차단 (단건 시세 대기 · 자율 WS ${subscribedCount}종목 감시 중)`
+    : `${codeLabel} · 시세 ${fresh ? '신선' : '미수신/지연'} · 실시간 기준 신규 주문 ${allowed ? '허용' : '차단'}`;
+
+  const messageLine = !available
+    ? '서버 상태 확인 실패 · 이전 표시는 최신이 아닙니다.'
+    : isAutopilotSingleSymbolIdle
+      ? `대표 종목(${codeLabel}) 단건 시세 수신 전까지 수동 단건 주문은 차단됩니다. 자율 WS ${subscribedCount}종목 감시는 정상 가동 중입니다.`
+      : (realtime?.message ?? '실시간 미연결 · 자동 시작 없음');
+
+  const hudSummary = isAutopilotSingleSymbolIdle
+    ? {
+        tone: 'info' as const,
+        value: '수동 주문 차단 · 단건 시세 대기',
+        sub: `구독 ${realtime?.code ?? '없음'} · 수동 단건 시세 수신 전까지 차단 · 자율 WS ${subscribedCount}종목 감시 중`,
+      }
+    : null;
+
+  return {
+    fresh,
+    allowed,
+    isAutopilotSingleSymbolIdle,
+    subscribedCount,
+    statusLine,
+    messageLine,
+    hudSummary,
+  };
 }

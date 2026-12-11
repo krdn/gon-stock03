@@ -52,7 +52,10 @@ import {
   buildPaperDiagnosticPayload,
   buildPaperLedgerCsv,
   buildQuickSymbolChips,
+  buildSymbolNameMap,
+  describeAccountBalanceFreshness,
   describeBlockingGates,
+  describeRealtimeAutopilotDisplay,
   evaluatePaperPreflight,
   filterBrokerOrders,
   filterLedgerOrders,
@@ -69,6 +72,7 @@ import {
   stepLimitPrice,
   stepOrderQty,
   summarizeBarsTrend,
+  summarizePaperRiskTodayOrders,
   summarizeSymbolHolding,
   type BarRange,
   type BrokerStatusFilter,
@@ -892,28 +896,48 @@ function PaperForm() {
     return { tone: 'ok', value: '주문 확인 가능', sub: '사전 게이트 통과 · 전송 시 서버 재검사' };
   })();
 
-  const balanceFreshLabel = !available
-    ? '미확인'
-    : !connection.balance
-      ? '전체 조회 전'
-      : connection.connected && connection.status.phase === 'ready' && connection.status.complete
-        ? '전체 성공값'
-        : '이전 조회값 · 최신 아님';
+  const autopilot = readAutopilotSnapshot(state);
+  const symbolNameByCode = useMemo(
+    () =>
+      buildSymbolNameMap({
+        positions: autopilot?.positions,
+        balancePositions: connection.balance?.positions,
+        candidates: autopilot?.signalBook?.candidates,
+        instruments: state.instruments,
+      }),
+    [autopilot?.positions, autopilot?.signalBook?.candidates, connection.balance?.positions, state.instruments],
+  );
+  const serverTodayOrders = useMemo(
+    () => summarizePaperRiskTodayOrders(available ? paperRisk : undefined, symbolNameByCode),
+    [available, paperRisk, symbolNameByCode],
+  );
+
+  const accountFreshness = describeAccountBalanceFreshness(available, connection, autopilot);
+  const realtimeView = describeRealtimeAutopilotDisplay({
+    available,
+    serverNow: validServerNow ?? NaN,
+    realtime,
+    autopilot,
+    riskHalted: state.risk.halted,
+  });
 
   const accountHud = !available
     ? { tone: 'neutral', value: '미확인', sub: '로컬 서버 연결 확인 필요' }
     : !connection.balance
       ? { tone: 'neutral', value: '조회 전', sub: '계좌·주문 조회 또는 연결·설정에서 확인' }
       : {
-        tone: connection.connected && connection.status.phase === 'ready' ? 'ok' : 'warn',
+        tone: accountFreshness.hudTone,
         value: `예수금 ${won(connection.balance.cash)}원`,
-        sub: `총평가 ${won(connection.balance.totalEquity)}원 · 보유 ${connection.balance.positions.length}종목 · ${balanceFreshLabel}`,
+        sub: `총평가 ${won(connection.balance.totalEquity)}원 · 보유 ${connection.balance.positions.length}종목 · ${accountFreshness.hudFreshLabel}`,
       };
 
   const realtimeHud = (() => {
     if (!available || !realtime) return { tone: 'neutral', value: '미확인', sub: '실시간 상태 미수신' };
     if (validServerNow === null) {
       return { tone: 'warn', value: '신선도 미확인', sub: `${realtimePhaseLabel} · 기준 시각 미확인` };
+    }
+    if (realtimeView.hudSummary) {
+      return realtimeView.hudSummary;
     }
     if (realtimeOrdersAllowed) {
       return {
@@ -929,7 +953,7 @@ function PaperForm() {
     };
   })();
 
-  const autopilotSummary = summarizeAutopilotLimits(readAutopilotSnapshot(state));
+  const autopilotSummary = summarizeAutopilotLimits(autopilot);
 
   const limitHud = !available
     ? { tone: 'neutral', value: '미확인', sub: '한도·1회 승인 상태 확인 전' }
@@ -1082,11 +1106,19 @@ function PaperForm() {
       {realtimeActive && (
         <div className="notice compact" role="status">
           <div>
-            <strong>KIS 실시간 · {realtimeBlocked ? '현재 주문 차단' : '수신 상태'}</strong>
+            <strong>
+              {realtimeView.isAutopilotSingleSymbolIdle
+                ? `KIS 실시간 · 수동 단건 주문 차단 (단건 시세 대기 · 자율 WS ${realtimeView.subscribedCount}종목 감시 중)`
+                : `KIS 실시간 · ${realtimeBlocked ? '현재 주문 차단' : '수신 상태'}`}
+            </strong>
             <p>
-              {realtimeMismatch
-                ? `주문 대상 ${checkedCode} · 실시간 수신 종목 ${realtime?.code ?? '없음'}. 주문 대상의 시세와 대조를 확인하세요.`
-                : realtime?.message}
+              {realtimeView.isAutopilotSingleSymbolIdle
+                ? (realtimeMismatch
+                  ? `수동 주문 대상 ${checkedCode} · 대표 수신 ${realtime?.code ?? '없음'}. 종목·시세 수신 전까지 수동 단건 주문은 차단되며, 자율 WS ${realtimeView.subscribedCount}종목 감시는 정상 가동 중입니다.`
+                  : realtimeView.messageLine)
+                : (realtimeMismatch
+                  ? `주문 대상 ${checkedCode} · 실시간 수신 종목 ${realtime?.code ?? '없음'}. 주문 대상의 시세와 대조를 확인하세요.`
+                  : realtime?.message)}
             </p>
           </div>
           <button className="button small secondary" onClick={() => realtimeSection.current?.focus()}>
@@ -1703,34 +1735,34 @@ function PaperForm() {
             <Stat
               label="KIS 모의 예수금"
               value={connection.balance ? `${won(connection.balance.cash)}원` : '조회 전'}
-              sub={
-                !connection.balance
-                  ? '전체 조회 전'
-                  : connection.connected
-                    ? '모의 계좌 전체 성공값'
-                    : '이전 전체 성공값 · 최신 아님'
-              }
+              sub={accountFreshness.statCashSub}
             />
             <Stat
               label="KIS 보유 종목"
               value={connection.balance ? `${connection.balance.positions.length}개` : '조회 전'}
-              sub={
-                !connection.balance
-                  ? '전체 조회 전'
-                  : connection.connected
-                    ? '수량 0 제외'
-                    : '이전 전체 성공값 · 최신 아님'
-              }
+              sub={accountFreshness.statHoldingsSub}
             />
             <Stat
               label="당일 주문"
-              value={ordersChecked ? `${brokerOrders.length}건` : '조회 전'}
+              value={
+                ordersChecked
+                  ? `${brokerOrders.length}건`
+                  : serverTodayOrders.hasOrders
+                    ? `${serverTodayOrders.totalCount}건`
+                    : '조회 전'
+              }
               sub={
                 ordersChecked
                   ? ordersCheckedAt
                     ? `조회 ${formatIsoTimeKst(ordersCheckedAt)} · ${ordersError ? '이전 조회값' : '수동 갱신'}`
                     : `조회 완료 · ${ordersError ? '이전 조회값' : '수동 갱신'}`
-                  : 'KIS 당일 전체 조회 전'
+                  : serverTodayOrders.hasOrders
+                    ? `${serverTodayOrders.summaryLabel}${
+                        serverTodayOrders.openCount > 0 ? ` · 미체결 잔량 ${serverTodayOrders.openCount}건` : ''
+                      }${
+                        serverTodayOrders.cancelledCount > 0 ? ` · 취소 ${serverTodayOrders.cancelledCount}건` : ''
+                      } · 대조 ${formatIsoTimeKst(serverTodayOrders.observedAt)}`
+                    : 'KIS 당일 전체 조회 전'
               }
             />
           </div>
@@ -1872,6 +1904,39 @@ function PaperForm() {
                 <Empty title="당일 주문 없음">KIS 모의 계좌에 조회되는 당일 주문이 없습니다.</Empty>
               )}
             </>
+          ) : serverTodayOrders.hasOrders ? (
+            <div className="paper-risk-reconciled" data-testid="paper-risk-reconciled-orders">
+              <p className="muted tiny">
+                직전 서버 대조 시각 {formatIsoKst(serverTodayOrders.observedAt)} 기준 {serverTodayOrders.summaryLabel} 요약입니다.{' '}
+                {serverTodayOrders.reconcileGuidance}
+              </p>
+              <div className="table-scroll">
+                <table aria-label="서버 직전 대조 당일 주문 요약">
+                  <thead>
+                    <tr>
+                      <th>종목</th>
+                      <th>방향</th>
+                      <th>주문단가</th>
+                      <th>미체결 잔량</th>
+                      <th>상태</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {serverTodayOrders.rows.map(row => (
+                      <tr key={row.key}>
+                        <td>{row.displayTitle}</td>
+                        <td>{row.sideLabel}</td>
+                        <td>{row.priceText}</td>
+                        <td>{row.remaining}주</td>
+                        <td>
+                          <Badge tone={row.badgeTone}>{row.statusLabel}</Badge>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           ) : (
             ordersState === 'idle' && <p className="muted">계좌·주문을 아직 조회하지 않았습니다.</p>
           )}

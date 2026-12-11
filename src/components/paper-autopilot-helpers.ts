@@ -5,15 +5,24 @@ import {
   paperAutopilotPolicyUpdateInputSchema,
   paperAutopilotSnapshotSchema,
   type PaperAutopilotCandidate,
+  type PaperAutopilotEvent,
   type PaperAutopilotEventKind,
   type PaperAutopilotHaltReason,
   type PaperAutopilotPhase,
   type PaperAutopilotPolicy,
+  type PaperAutopilotPositionState,
   type PaperAutopilotSnapshot,
   type PaperAutopilotWsMode,
   type VoteValue,
 } from '../../shared/paper-autopilot';
 import { won, type PaperRiskSnapshot, type State, type StateSnapshot } from '../../shared/model';
+import {
+  buildSymbolNameMap,
+  formatSignedPct,
+  formatSignedWon,
+  summarizePaperRiskTodayOrders,
+  type PaperRiskTodayOrdersSummary,
+} from '../pages/paper-helpers';
 
 /** 관제판 시각 톤 구분. */
 export type CockpitTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
@@ -804,5 +813,167 @@ export function summarizeAutopilotLimits(
     hudOrderLimitText: `자율 1회 ${won(autopilot.effectiveLimits.maxOrderAmount)}원`,
     guidance: '실효 한도 = 전역 공통 한도와 자율 정책 중 작은 값 적용',
     policyHref: AUTOPILOT_POLICY_ROUTE,
+  };
+}
+
+/** 후보 행의 `08:00` SignalBook 스냅샷과 실시간 자율 포지션 수량을 결합한 표시 모델. */
+export interface CandidateLiveHoldingView {
+  liveHeldQty: number;
+  snapshotHeldQty: number;
+  isHeld: boolean;
+  boughtIntraday: boolean;
+  badgeLabel: string | null;
+}
+
+/**
+ * SignalBook 후보(`08:00` 스냅샷 `cand.heldQty`)에 장중 체결·보유가 반영된 `autopilot.positions`의 실시간 수량을 우선 연동한다.
+ * 장중 신규 매수(`cand.heldQty === 0` 또는 `liveQty > cand.heldQty`)를 구분해 표시 배지를 생성한다.
+ */
+export function resolveCandidateLiveHolding(
+  cand: Pick<PaperAutopilotCandidate, 'code' | 'heldQty'>,
+  positionByCode: ReadonlyMap<string, Pick<PaperAutopilotPositionState, 'qty'>>,
+): CandidateLiveHoldingView {
+  const livePos = positionByCode.get(cand.code);
+  const liveHeldQty = livePos?.qty ?? cand.heldQty;
+  const isHeld = liveHeldQty > 0;
+  const boughtIntraday = Boolean(
+    livePos && livePos.qty > 0 && (cand.heldQty === 0 || livePos.qty > cand.heldQty),
+  );
+  const badgeLabel = isHeld ? `보유 중 (${liveHeldQty.toLocaleString('ko-KR')}주)` : null;
+
+  return {
+    liveHeldQty,
+    snapshotHeldQty: cand.heldQty,
+    isHeld,
+    boughtIntraday,
+    badgeLabel,
+  };
+}
+
+/** 콕핏 상단 즉시 요약 스트립의 보유 종목 1건 모델. */
+export interface CockpitHoldingSummaryItem {
+  code: string;
+  name: string;
+  displayTitle: string;
+  qty: number;
+  evalPnl: { text: string; tone: '' | 'up' | 'down' };
+  returnPct: { text: string; tone: '' | 'up' | 'down' } | null;
+  statusLabel: '비관리 보호' | '이월 보유' | '당일 진입';
+  statusTone: CockpitTone;
+}
+
+/** 콕핏 상단 보유 포지션 + 당일 서버 대조 주문 즉시 요약 모델. */
+export interface CockpitHoldingsAndOrdersSummary {
+  shouldShow: boolean;
+  holdings: CockpitHoldingSummaryItem[];
+  todayOrders: PaperRiskTodayOrdersSummary;
+}
+
+/**
+ * 탭 전환 없이도 현재 자율 모의매매 보유 종목과 당일 서버 대조 주문 요약을
+ * 관제판 상단 스트립에 즉시 가시화하기 위한 파생 모델을 생성한다.
+ */
+export function summarizeCockpitHoldingsAndOrders(params: {
+  autopilot: Pick<PaperAutopilotSnapshot, 'positions' | 'signalBook'>;
+  paperRisk: PaperRiskSnapshot | undefined;
+  instruments?: readonly { code: string; name: string }[];
+  balancePositions?: readonly { code: string; name: string }[];
+}): CockpitHoldingsAndOrdersSummary {
+  const { autopilot, paperRisk, instruments, balancePositions } = params;
+  const symbolNameByCode = buildSymbolNameMap({
+    positions: autopilot.positions,
+    balancePositions,
+    candidates: autopilot.signalBook?.candidates,
+    instruments,
+  });
+
+  const holdings: CockpitHoldingSummaryItem[] = autopilot.positions.map(pos => {
+    const hasCurrentPrice = pos.currentPrice !== null && Number.isFinite(pos.currentPrice);
+    const evalPnl =
+      hasCurrentPrice && Number.isFinite(pos.averagePrice)
+        ? formatSignedWon((pos.currentPrice! - pos.averagePrice) * pos.qty)
+        : { text: '시세 대기', tone: '' as const };
+    const returnPct =
+      hasCurrentPrice && Number.isFinite(pos.averagePrice) && pos.averagePrice > 0
+        ? formatSignedPct(((pos.currentPrice! - pos.averagePrice) / pos.averagePrice) * 100)
+        : null;
+    const statusLabel: CockpitHoldingSummaryItem['statusLabel'] = !pos.managedByAutopilot
+      ? '비관리 보호'
+      : pos.carriedOver
+        ? '이월 보유'
+        : '당일 진입';
+    const statusTone: CockpitTone = !pos.managedByAutopilot
+      ? 'neutral'
+      : pos.carriedOver
+        ? 'warn'
+        : 'ok';
+
+    return {
+      code: pos.code,
+      name: pos.name,
+      displayTitle: `${pos.name} (${pos.code})`,
+      qty: pos.qty,
+      evalPnl,
+      returnPct,
+      statusLabel,
+      statusTone,
+    };
+  });
+
+  const todayOrders = summarizePaperRiskTodayOrders(paperRisk, symbolNameByCode);
+  return {
+    shouldShow: holdings.length > 0 || todayOrders.hasOrders,
+    holdings,
+    todayOrders,
+  };
+}
+
+/** 자율 모의매매 판단 로그 필터 옵션. */
+export type AutopilotLogFilter = 'all' | 'non_blocked' | 'non_warning';
+
+/** 자율 모의매매 판단 로그 필터링 및 표시 상한 슬라이스 결과. */
+export interface FilteredAutopilotEventsResult {
+  visibleEvents: PaperAutopilotEvent[];
+  filteredCount: number;
+  totalCount: number;
+  blockedCount: number;
+  nonBlockedCount: number;
+  nonWarningCount: number;
+}
+
+/**
+ * 최근 판단 로그에서 `order_blocked` 또는 `warning` 경고가 다수 누적된 경우에도
+ * 필터링 후 최신 N건을 잘라 체결·상태 전환 이벤트를 누락 없이 확인할 수 있게 한다.
+ */
+export function filterAutopilotEvents(
+  events: readonly PaperAutopilotEvent[],
+  filter: AutopilotLogFilter,
+  maxVisible = 20,
+): FilteredAutopilotEventsResult {
+  const safeMax = Math.max(1, Math.floor(maxVisible));
+  let blockedCount = 0;
+  let nonWarningCount = 0;
+
+  for (const ev of events) {
+    if (ev.kind === 'order_blocked') blockedCount += 1;
+    if (ev.level !== 'warning') nonWarningCount += 1;
+  }
+  const totalCount = events.length;
+  const nonBlockedCount = totalCount - blockedCount;
+
+  const filtered =
+    filter === 'non_blocked'
+      ? events.filter(ev => ev.kind !== 'order_blocked')
+      : filter === 'non_warning'
+        ? events.filter(ev => ev.level !== 'warning')
+        : events;
+
+  return {
+    visibleEvents: filtered.slice(0, safeMax),
+    filteredCount: filtered.length,
+    totalCount,
+    blockedCount,
+    nonBlockedCount,
+    nonWarningCount,
   };
 }

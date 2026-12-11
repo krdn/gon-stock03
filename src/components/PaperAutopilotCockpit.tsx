@@ -41,6 +41,7 @@ import {
   describeSizingStageStatus,
   evaluateArmBlocks,
   evaluatePolicyDraft,
+  filterAutopilotEvents,
   formatAutopilotActionError,
   formatVoteChip,
   getStopDistanceTone,
@@ -48,7 +49,10 @@ import {
   mergeUserChangesOntoLatestPolicy,
   policyToFormDraft,
   readAutopilotSnapshot,
+  resolveCandidateLiveHolding,
+  summarizeCockpitHoldingsAndOrders,
   verifyDisarmResponse,
+  type AutopilotLogFilter,
   type CockpitTone,
   type PolicyFormDraft,
 } from './paper-autopilot-helpers';
@@ -106,6 +110,7 @@ export function PaperAutopilotCockpit({
 
   const idPrefix = useId();
   const [activeTab, setActiveTab] = useState<CockpitTabId>('candidates');
+  const [logFilter, setLogFilter] = useState<AutopilotLogFilter>('all');
   const [manualChartCode, setManualChartCode] = useState<string | null>(null);
   const [arming, setArming] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
@@ -365,10 +370,31 @@ export function PaperAutopilotCockpit({
   const showLossLatchBanner = autopilot.lossLatch.locked;
   const showCalendarWarning = Boolean(autopilot.calendarWarning);
 
-  const visibleEvents = autopilot.events.slice(0, MAX_VISIBLE_EVENTS);
+  const logResult = filterAutopilotEvents(autopilot.events, logFilter, MAX_VISIBLE_EVENTS);
   const candidates = autopilot.signalBook?.candidates ?? [];
   const positions = autopilot.positions;
+  const positionByCode = new Map(positions.map(p => [p.code, p]));
+  const liveSummary = summarizeCockpitHoldingsAndOrders({
+    autopilot,
+    paperRisk: available ? paperRisk : undefined,
+    instruments: state.instruments,
+    balancePositions: connection.balance?.positions,
+  });
   const dailyClose = autopilot.dailyClose;
+
+  function jumpToPositionRow(symbolCode: string) {
+    setActiveTab('positions');
+    setManualChartCode(symbolCode);
+    const prefersReducedMotion =
+      typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    tabRefs.current.positions?.scrollIntoView({
+      behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      block: 'nearest',
+    });
+    tabRefs.current.positions?.focus({ preventScroll: true });
+  }
 
   const availableChartCodes = new Set<string>([
     ...positions.map(p => p.code),
@@ -1073,6 +1099,82 @@ export function PaperAutopilotCockpit({
         </div>
       )}
 
+      {/* 1-b. 보유 포지션 · 당일 서버 대조 주문 즉시 가시화 요약 스트립 (탭 전환 없이 상단 노출) */}
+      {liveSummary.shouldShow && (
+        <div
+          className="ap-live-summary-strip"
+          role="region"
+          aria-label="보유 포지션 및 당일 서버 대조 주문 요약"
+          data-testid="autopilot-holdings-summary-strip"
+        >
+          <div className="ap-live-summary-head">
+            <strong className="ap-live-summary-title">보유 포지션 · 당일 서버 대조 주문 요약</strong>
+            <div className="ap-live-summary-badges">
+              <span className={`ap-pill ${liveSummary.holdings.length > 0 ? 'tone-ok' : 'tone-neutral'}`}>
+                보유 {liveSummary.holdings.length}종목
+              </span>
+              {liveSummary.todayOrders.hasOrders && (
+                <>
+                  <span className="ap-pill tone-info">{liveSummary.todayOrders.summaryLabel}</span>
+                  {liveSummary.todayOrders.openCount > 0 && (
+                    <span className="ap-pill tone-warn">미체결 잔량 {liveSummary.todayOrders.openCount}건</span>
+                  )}
+                  {liveSummary.todayOrders.cancelledCount > 0 && (
+                    <span className="ap-pill tone-neutral">취소 {liveSummary.todayOrders.cancelledCount}건</span>
+                  )}
+                  <span className="ap-price-sub">
+                    대조 {formatIsoTimeKst(liveSummary.todayOrders.observedAt)}
+                  </span>
+                  <a
+                    href="#paper-broker"
+                    className="ap-summary-jump-link"
+                    onClick={event => handleHashLinkClick(event, '#paper-broker')}
+                  >
+                    당일 주문 대조 보기
+                    <ArrowUpRight size={13} aria-hidden="true" />
+                  </a>
+                </>
+              )}
+            </div>
+          </div>
+
+          {liveSummary.holdings.length > 0 ? (
+            <div className="ap-holding-chips">
+              {liveSummary.holdings.map(h => (
+                <button
+                  key={h.code}
+                  type="button"
+                  className="ap-holding-chip-btn"
+                  data-testid={`autopilot-holding-chip-${h.code}`}
+                  onClick={() => jumpToPositionRow(h.code)}
+                >
+                  <span className="ap-holding-chip-main">
+                    <strong>{h.displayTitle}</strong>
+                    <span className="ap-holding-chip-qty">{h.qty.toLocaleString('ko-KR')}주</span>
+                  </span>
+                  <span className="ap-holding-chip-meta">
+                    <span className={`ap-holding-chip-pnl ${h.evalPnl.tone}`}>
+                      {h.evalPnl.text}
+                      {h.returnPct ? ` (${h.returnPct.text})` : ''}
+                    </span>
+                    <span className={`ap-pill tone-${h.statusTone}`}>{h.statusLabel}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <p className="ap-price-sub">
+              현재 보유 잔고는 0종목이며 당일 서버 대조 주문 {liveSummary.todayOrders.totalCount}건이 기록되어 있습니다.
+            </p>
+          )}
+          {liveSummary.todayOrders.hasOrders && (
+            <p className="ap-price-sub" data-testid="autopilot-summary-reconcile-note">
+              {liveSummary.todayOrders.reconcileGuidance}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* 2. 5단계 자율 순환 파이프라인 상태 스트립 */}
       <ol className="ap-pipeline" role="list" aria-label="5단계 자율 순환 파이프라인">
         <li className={`ap-stage tone-${sessionTone}`}>
@@ -1225,7 +1327,7 @@ export function PaperAutopilotCockpit({
             [
               { id: 'candidates', label: '포착된 기회 큐', count: candidates.length },
               { id: 'positions', label: '자율 방어 포지션', count: positions.length },
-              { id: 'logs', label: '최근 판단 로그 · 마감', count: visibleEvents.length },
+              { id: 'logs', label: '최근 판단 로그 · 마감', count: Math.min(autopilot.events.length, MAX_VISIBLE_EVENTS) },
             ] as const
           ).map(tab => {
             const selected = activeTab === tab.id;
@@ -1311,6 +1413,7 @@ export function PaperAutopilotCockpit({
                     <tbody>
                       {candidates.map(cand => {
                         const statusBadge = classifyCandidateStatus(cand);
+                        const liveHolding = resolveCandidateLiveHolding(cand, positionByCode);
                         const voteItems = [
                           { label: '추세', ...formatVoteChip(cand.votes.trend) },
                           { label: '스퀴즈', ...formatVoteChip(cand.votes.squeeze) },
@@ -1328,6 +1431,7 @@ export function PaperAutopilotCockpit({
                             data-symbol-code={cand.code}
                             className={[
                               cand.vetoed ? 'is-vetoed' : '',
+                              liveHolding.boughtIntraday ? 'is-live-held' : '',
                               'ap-row-selectable',
                               isSelected ? 'ap-row-selected' : '',
                             ]
@@ -1357,9 +1461,22 @@ export function PaperAutopilotCockpit({
                                       {AUTOPILOT_SOURCE_LABELS[src]}
                                     </span>
                                   ))}
-                                  {cand.heldQty > 0 && (
-                                    <span className="ap-source-chip holding">보유 {cand.heldQty}주</span>
-                                  )}
+                                  {liveHolding.isHeld &&
+                                    (liveHolding.boughtIntraday ? (
+                                      <span
+                                        className="ap-pill tone-ok ap-live-holding-badge"
+                                        data-testid={`candidate-live-holding-${cand.code}`}
+                                      >
+                                        {liveHolding.badgeLabel} · 장중 매수
+                                      </span>
+                                    ) : (
+                                      <span
+                                        className="ap-source-chip holding"
+                                        data-testid={`candidate-live-holding-${cand.code}`}
+                                      >
+                                        {liveHolding.badgeLabel}
+                                      </span>
+                                    ))}
                                   {cand.subscribed && <span className="ap-source-chip">WS 구독</span>}
                                 </div>
                                 {cand.studioEvidence && (
@@ -1666,21 +1783,97 @@ export function PaperAutopilotCockpit({
             </div>
           )}
 
+          {liveSummary.todayOrders.hasOrders && (
+            <section
+              className="ap-today-orders-card"
+              aria-label="당일 서버 대조 주문 요약"
+              data-testid="autopilot-logs-today-orders"
+            >
+              <div className="ap-today-orders-head">
+                <strong>당일 서버 대조 주문 요약</strong>
+                <div className="ap-chip-row">
+                  <span className="ap-pill tone-info">
+                    {liveSummary.todayOrders.summaryLabel}
+                    {liveSummary.todayOrders.openCount > 0 ? ` · 미체결 잔량 ${liveSummary.todayOrders.openCount}건` : ''}
+                    {liveSummary.todayOrders.cancelledCount > 0 ? ` · 취소 ${liveSummary.todayOrders.cancelledCount}건` : ''}
+                  </span>
+                  <span className="ap-price-sub">대조 {formatIsoTimeKst(liveSummary.todayOrders.observedAt)}</span>
+                </div>
+              </div>
+              <p className="ap-price-sub">{liveSummary.todayOrders.reconcileGuidance}</p>
+              <ul className="ap-today-orders-list">
+                {liveSummary.todayOrders.rows.map(row => (
+                  <li key={row.key} className="ap-today-order-row">
+                    <span className="ap-today-order-title">{row.displayTitle}</span>
+                    <span>
+                      {row.sideLabel} · {row.priceText}
+                    </span>
+                    <span className="ap-pill tone-neutral">{row.statusLabel}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
           <div className="ap-events-box">
             <div className="ap-events-head">
-              <strong>최근 자율 판단 로그</strong>
+              <div className="ap-events-title-group">
+                <strong>최근 자율 판단 로그</strong>
+                <div
+                  className="ap-log-filter-bar"
+                  role="group"
+                  aria-label="판단 로그 필터"
+                  data-testid="autopilot-log-filters"
+                >
+                  {(
+                    [
+                      { id: 'all', label: `전체 (${logResult.totalCount})` },
+                      { id: 'non_blocked', label: `주문 차단 제외 (${logResult.nonBlockedCount})` },
+                      { id: 'non_warning', label: `비경고만 (${logResult.nonWarningCount})` },
+                    ] as const
+                  ).map(option => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      className={`ap-log-filter-btn${logFilter === option.id ? ' active' : ''}`}
+                      aria-pressed={logFilter === option.id}
+                      onClick={() => setLogFilter(option.id)}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <span className="ap-price-sub">
-                전체 {autopilot.events.length}건 중 최근 {visibleEvents.length}건 표시
+                {logFilter === 'all'
+                  ? `전체 ${logResult.totalCount}건 중 최근 ${logResult.visibleEvents.length}건 표시${
+                      logResult.blockedCount > 0 ? ` · 주문 차단 ${logResult.blockedCount}건` : ''
+                    }`
+                  : `필터 일치 ${logResult.filteredCount}건 중 최근 ${logResult.visibleEvents.length}건 표시 (전체 ${logResult.totalCount}건)`}
               </span>
             </div>
-            {visibleEvents.length === 0 ? (
+            {logResult.totalCount === 0 ? (
               <div className="ap-empty-box" role="status">
                 <strong>기록된 자율 판단 로그 없음</strong>
                 <span>가동·신호 포착·주문 차단·모드 전환·마감 이벤트가 시간순으로 기록됩니다.</span>
               </div>
+            ) : logResult.visibleEvents.length === 0 ? (
+              <div className="ap-empty-box" role="status">
+                <strong>선택한 필터에 해당하는 판단 로그가 없습니다</strong>
+                <span>차단·경고 로그 외 이벤트가 아직 기록되지 않았거나 최근 200건 보관 범위를 지났습니다.</span>
+                <div className="ap-empty-actions">
+                  <button
+                    type="button"
+                    className="button secondary small-button ap-log-reset-btn"
+                    onClick={() => setLogFilter('all')}
+                  >
+                    전체 로그 보기
+                  </button>
+                </div>
+              </div>
             ) : (
               <ol className="ap-events-list" aria-label="최근 자율 판단 로그 목록">
-                {visibleEvents.map(ev => (
+                {logResult.visibleEvents.map(ev => (
                   <li key={ev.id} className={`ap-event-item level-${ev.level}`}>
                     <div className="ap-event-top">
                       <span
