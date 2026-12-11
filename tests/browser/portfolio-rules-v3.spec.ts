@@ -1,4 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
+import type { Server } from 'node:http';
+import { expect, test, type APIResponse, type Page, type Route } from '@playwright/test';
 import { addDays, type DailyRun, type StoredBar } from '../../shared/market-data';
 import { portfolioOnly } from '../../shared/portfolio-rules';
 import { emptyStatus } from '../../shared/status';
@@ -8,6 +9,109 @@ import { E2E_PORT, listenFixtureServer, rewriteUrlPort } from './e2e-port';
 /** 초기 `/api/state` 스냅샷 로드 및 워크스페이스 연결 안정화 완료를 대기한다. */
 async function waitWorkbenchReady(page: Page) {
   await expect(page.getByText('로컬 서버 연결', { exact: true })).toBeVisible();
+}
+
+/** teardown 중 서버 종료·라우트 해제로 발생하는 연결 거부/중단 오류인지 판별한다. */
+function isTeardownRouteError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /ECONNREFUSED|ECONNRESET|EPIPE|ECONNABORTED|socket hang up|ERR_ABORTED|aborted|Target .*closed|has been closed|Route is already handled|Request context disposed/i.test(
+    message,
+  );
+}
+
+/**
+ * 보조 fixture 서버용 `/api/**` 프록시 라우트를 등록하고,
+ * teardown 순서(종료 플래그 → 라우트 해제 → 진행 중 요청 정리 → 서버/저장소 종료)를 보장하는 정리 함수를 반환한다.
+ * 본문 실행 중(`closing === false`) 발생한 실제 백엔드 오류는 삼키지 않고 그대로 전파한다.
+ */
+async function attachFixtureApiProxy(
+  page: Page,
+  actualPort: number,
+  server: Server,
+  store: { close: () => void },
+  options?: {
+    onRequest?: (route: Route) => Promise<void> | void;
+    onResponse?: (route: Route, response: APIResponse) => Promise<boolean> | boolean;
+    onAfterFulfill?: (route: Route) => Promise<void> | void;
+    beforeClose?: () => void;
+  },
+): Promise<() => Promise<void>> {
+  let closing = false;
+  const inFlight = new Set<Promise<void>>();
+
+  try {
+    await page.route('**/api/**', route => {
+      let tracked!: Promise<void>;
+      tracked = (async () => {
+        if (closing) {
+          await route.abort().catch(() => {});
+          return;
+        }
+        try {
+          await options?.onRequest?.(route);
+          if (closing) {
+            await route.abort().catch(() => {});
+            return;
+          }
+          const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
+          if (closing) {
+            await route.abort().catch(() => {});
+            return;
+          }
+          const handled = (await options?.onResponse?.(route, response)) ?? false;
+          if (!handled) {
+            await route.fulfill({ response });
+          }
+          if (!closing) {
+            await options?.onAfterFulfill?.(route);
+          }
+        } catch (error) {
+          if (closing && isTeardownRouteError(error)) {
+            await route.abort().catch(() => {});
+            return;
+          }
+          throw error;
+        }
+      })().finally(() => {
+        inFlight.delete(tracked);
+      });
+      inFlight.add(tracked);
+      return tracked;
+    });
+  } catch (error) {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    store.close();
+    throw error;
+  }
+
+  return async () => {
+    closing = true;
+    options?.beforeClose?.();
+    try {
+      await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(error => {
+        if (!isTeardownRouteError(error)) throw error;
+      });
+      // 서버 종료 직전 이미 진입한 프록시 요청이 정상 완료 또는 중단되도록 짧게 대기
+      if (inFlight.size > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            Promise.allSettled([...inFlight]),
+            new Promise<void>(resolve => {
+              timer = setTimeout(resolve, 1000);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      store.close();
+    }
+  };
 }
 
 /** 다종목 자산배분(`dual_momentum`·`faber_gtaa`) 테스트용 260봉 동일 달력 일봉 fixture를 생성한다. */
@@ -124,13 +228,13 @@ test('4A-2: 저장 일봉 다종목(dual_momentum·faber_gtaa) v3 실행·리밸
   const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: Record<string, unknown>[] = [];
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
-      dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
-    }
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    await route.fulfill({ response });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onRequest: route => {
+      const req = route.request();
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
+        dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
+      }
+    },
   });
 
   try {
@@ -264,12 +368,15 @@ test('4A-2: 저장 일봉 다종목(dual_momentum·faber_gtaa) v3 실행·리밸
     await page.getByLabel('069500 일봉 수집 기록').selectOption(runAOld.run.id);
     await expect(result).toHaveCount(0);
     await page.goBack();
+    await expect(page).toHaveURL(/\/backtest\?source=stored$/);
+    await expect(page.getByLabel('069500 일봉 수집 기록')).toHaveValue(runAOld.run.id);
     await page.goForward();
+    await expect(page).toHaveURL(new RegExp(`/backtest\\?source=stored&run=${runA.run.id}`));
+    await expect(page.getByLabel('069500 일봉 수집 기록')).toHaveValue(runAOld.run.id);
+    await expect(page.getByText('저장 일봉·실험 목록 조회 중')).toHaveCount(0);
     await expect(result).toHaveCount(0);
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -318,17 +425,17 @@ test('4A-2: 전략 스튜디오 다종목 왕복·evidence 해제·DEMO 차단(P
 
   const strategyPosts: Record<string, unknown>[] = [];
   const demoBacktestPosts: unknown[] = [];
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    const pathname = new URL(req.url()).pathname;
-    if (req.method() === 'POST' && pathname === '/api/strategies') {
-      strategyPosts.push(req.postDataJSON() as Record<string, unknown>);
-    }
-    if (req.method() === 'POST' && pathname === '/api/backtest') {
-      demoBacktestPosts.push(req.postDataJSON());
-    }
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    await route.fulfill({ response });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onRequest: route => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (req.method() === 'POST' && pathname === '/api/strategies') {
+        strategyPosts.push(req.postDataJSON() as Record<string, unknown>);
+      }
+      if (req.method() === 'POST' && pathname === '/api/backtest') {
+        demoBacktestPosts.push(req.postDataJSON());
+      }
+    },
   });
 
   try {
@@ -416,9 +523,7 @@ test('4A-2: 전략 스튜디오 다종목 왕복·evidence 해제·DEMO 차단(P
     await expect(page.getByLabel('005930 일봉 수집 기록')).toHaveValue(runB.run.id);
     await expect(page.getByLabel('00088K 일봉 수집 기록')).toHaveValue(runSafe.run.id);
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -662,30 +767,31 @@ test('4A-2 보완 Major 1: v3 재현 응답에서 rebalances·benchmark·trades[
   const actualPort = await listenFixtureServer(server);
 
   let corruptMode: 'missing-rebalances' | 'missing-benchmark' | 'missing-trade-code' = 'missing-rebalances';
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    const pathname = new URL(req.url()).pathname;
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    if (req.method() === 'POST' && pathname === '/api/backtest/replay') {
-      const json = (await response.json()) as {
-        result: Record<string, unknown>;
-        matches: boolean;
-        inputHash: string;
-      };
-      const corrupted = structuredClone(json);
-      corrupted.matches = true;
-      if (corruptMode === 'missing-rebalances') {
-        delete corrupted.result.rebalances;
-      } else if (corruptMode === 'missing-benchmark') {
-        delete corrupted.result.benchmark;
-      } else if (corruptMode === 'missing-trade-code') {
-        const trades = corrupted.result.trades as Record<string, unknown>[];
-        if (trades.length > 0) delete trades[0].code;
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onResponse: async (route, response) => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (req.method() === 'POST' && pathname === '/api/backtest/replay') {
+        const json = (await response.json()) as {
+          result: Record<string, unknown>;
+          matches: boolean;
+          inputHash: string;
+        };
+        const corrupted = structuredClone(json);
+        corrupted.matches = true;
+        if (corruptMode === 'missing-rebalances') {
+          delete corrupted.result.rebalances;
+        } else if (corruptMode === 'missing-benchmark') {
+          delete corrupted.result.benchmark;
+        } else if (corruptMode === 'missing-trade-code') {
+          const trades = corrupted.result.trades as Record<string, unknown>[];
+          if (trades.length > 0) delete trades[0].code;
+        }
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(corrupted) });
+        return true;
       }
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(corrupted) });
-      return;
-    }
-    await route.fulfill({ response });
+      return false;
+    },
   });
 
   try {
@@ -706,9 +812,7 @@ test('4A-2 보완 Major 1: v3 재현 응답에서 rebalances·benchmark·trades[
       await expect(result).not.toContainText('재현 일치');
     }
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -760,13 +864,13 @@ test('4A-2 보완 Major 2: 저장 일봉의 수동 날짜(from/to)·다종목 �
   const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: Record<string, unknown>[] = [];
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
-      dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
-    }
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    await route.fulfill({ response });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onRequest: route => {
+      const req = route.request();
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
+        dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
+      }
+    },
   });
 
   try {
@@ -813,9 +917,7 @@ test('4A-2 보완 Major 2: 저장 일봉의 수동 날짜(from/to)·다종목 �
       ]),
     );
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -873,10 +975,7 @@ test('4A-2 보완 Minor 1: location.state 없이 /backtest?source=stored&strateg
   const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
   const actualPort = await listenFixtureServer(server);
 
-  await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
-    await route.fulfill({ response });
-  });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store);
 
   try {
     // location.state 없이 URL 쿼리만으로 직접 진입
@@ -898,12 +997,23 @@ test('4A-2 보완 Minor 1: location.state 없이 /backtest?source=stored&strateg
     const sourceSelect = page.getByLabel('데이터 출처');
     await sourceSelect.selectOption('demo');
     await expect(page.getByLabel('모멘텀 관측 기간 (봉)')).toHaveValue('55');
-    await sourceSelect.selectOption('stored');
+    await Promise.all([
+      page.waitForResponse(
+        res => res.request().method() === 'GET' && new URL(res.url()).pathname === '/api/data/daily' && res.ok(),
+      ),
+      page.waitForResponse(
+        res =>
+          res.request().method() === 'GET' &&
+          new URL(res.url()).pathname === '/api/backtest/experiments' &&
+          res.ok(),
+      ),
+      sourceSelect.selectOption('stored'),
+    ]);
+    await expect(page.getByText('저장 일봉·실험 목록 조회 중')).toHaveCount(0);
+    await expect(page.getByLabel('069500 일봉 수집 기록')).toHaveValue(runA.run.id);
     await expect(page.getByLabel('모멘텀 관측 기간 (봉)')).toHaveValue('55');
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -934,13 +1044,13 @@ test('4A-2 2차 보완 Major 1: 단일 종목 005930 선택·수동 날짜 변�
   const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: Record<string, unknown>[] = [];
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
-      dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
-    }
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    await route.fulfill({ response });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onRequest: route => {
+      const req = route.request();
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
+        dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
+      }
+    },
   });
 
   try {
@@ -973,9 +1083,7 @@ test('4A-2 2차 보완 Major 1: 단일 종목 005930 선택·수동 날짜 변�
     expect(dailyPayloads[0].code).toBe('005930');
     expect(dailyPayloads[0].from).toBe('20250203');
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -998,11 +1106,11 @@ test('4A-2 2차 보완 Minor 1: 미등록 strategyId 직접 진입 시 role=aler
   const actualPort = await listenFixtureServer(server);
 
   const posts: string[] = [];
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    if (req.method() === 'POST') posts.push(new URL(req.url()).pathname);
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    await route.fulfill({ response });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onRequest: route => {
+      const req = route.request();
+      if (req.method() === 'POST') posts.push(new URL(req.url()).pathname);
+    },
   });
 
   try {
@@ -1030,9 +1138,7 @@ test('4A-2 2차 보완 Minor 1: 미등록 strategyId 직접 진입 시 role=aler
     await expect(page.getByRole('region', { name: '저장 일봉 실험 결과' })).toBeVisible();
     expect(posts).toEqual(['/api/backtest/daily']);
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -1091,22 +1197,30 @@ test('4A-2 3차 보완 Major 1: /api/state가 /api/data/daily보다 늦게 응�
     releaseState = resolve;
   });
   const dailyPayloads: Record<string, unknown>[] = [];
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    const pathname = new URL(req.url()).pathname;
-    if (req.method() === 'POST' && pathname === '/api/backtest/daily') {
-      dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
-    }
-    if (req.method() === 'GET' && pathname === '/api/state' && !dailyResolved) {
-      await dailyDone;
-      await new Promise(resolve => setTimeout(resolve, 120));
-    }
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    await route.fulfill({ response });
-    if (req.method() === 'GET' && pathname === '/api/data/daily' && !dailyResolved) {
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onRequest: async route => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (req.method() === 'POST' && pathname === '/api/backtest/daily') {
+        dailyPayloads.push(req.postDataJSON() as Record<string, unknown>);
+      }
+      if (req.method() === 'GET' && pathname === '/api/state' && !dailyResolved) {
+        await dailyDone;
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
+    },
+    onAfterFulfill: route => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (req.method() === 'GET' && pathname === '/api/data/daily' && !dailyResolved) {
+        dailyResolved = true;
+        releaseState?.();
+      }
+    },
+    beforeClose: () => {
       dailyResolved = true;
       releaseState?.();
-    }
+    },
   });
 
   try {
@@ -1124,10 +1238,7 @@ test('4A-2 3차 보완 Major 1: /api/state가 /api/data/daily보다 늦게 응�
     expect(dailyPayloads[0].runId).toBe(runSamsung.run.id);
     expect(dailyPayloads[0].code).toBe('005930');
   } finally {
-    releaseState?.();
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -1175,18 +1286,23 @@ test('4A-2 3차 보완 Minor 1: 전략 카드 클릭 후 삭제된 strategyId를
 
   let hideStrategy = false;
   const posts: string[] = [];
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    const pathname = new URL(req.url()).pathname;
-    if (req.method() === 'POST') posts.push(pathname);
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    if (req.method() === 'GET' && pathname === '/api/state' && hideStrategy) {
-      const json = (await response.json()) as { strategies: { id: string }[] };
-      json.strategies = json.strategies.filter(item => item.id !== strategyId);
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(json) });
-      return;
-    }
-    await route.fulfill({ response });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onRequest: route => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (req.method() === 'POST') posts.push(pathname);
+    },
+    onResponse: async (route, response) => {
+      const req = route.request();
+      const pathname = new URL(req.url()).pathname;
+      if (req.method() === 'GET' && pathname === '/api/state' && hideStrategy) {
+        const json = (await response.json()) as { strategies: { id: string }[] };
+        json.strategies = json.strategies.filter(item => item.id !== strategyId);
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(json) });
+        return true;
+      }
+      return false;
+    },
   });
 
   try {
@@ -1216,9 +1332,7 @@ test('4A-2 3차 보완 Minor 1: 전략 카드 클릭 후 삭제된 strategyId를
     await runBtn.click();
     expect(posts).toEqual([]);
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -1422,10 +1536,7 @@ test('4B-2: 43거래일 환경에서 16 기본 준비 봉 부족 경고·오류,
   const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
   const actualPort = await listenFixtureServer(server);
 
-  await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
-    await route.fulfill({ response });
-  });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store);
 
   try {
     await page.goto('/backtest');
@@ -1524,9 +1635,7 @@ test('4B-2: 43거래일 환경에서 16 기본 준비 봉 부족 경고·오류,
       '준비 봉 충족 · 리밸런싱 판정 완료 (적격 위험 자산 없음으로 현금/안전자산 유지)',
     );
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -1712,10 +1821,7 @@ test('4B-2 보완 Major 1: 다종목 체결 0건 시 무신호·안전자산 1�
   const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
   const actualPort = await listenFixtureServer(server);
 
-  await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
-    await route.fulfill({ response });
-  });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store);
 
   try {
     await page.goto('/backtest');
@@ -1760,9 +1866,7 @@ test('4B-2 보완 Major 1: 다종목 체결 0건 시 무신호·안전자산 1�
     );
     await expect(result).not.toContainText('적격 위험 자산 없음');
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -1798,13 +1902,13 @@ test('4B-2 보완 Minor 1: 선택 구간 내 중간 거래일 1일이 누락된 
   const actualPort = await listenFixtureServer(server);
 
   const dailyPayloads: unknown[] = [];
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
-      dailyPayloads.push(req.postDataJSON());
-    }
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    await route.fulfill({ response });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onRequest: route => {
+      const req = route.request();
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/backtest/daily') {
+        dailyPayloads.push(req.postDataJSON());
+      }
+    },
   });
 
   try {
@@ -1819,9 +1923,7 @@ test('4B-2 보완 Minor 1: 선택 구간 내 중간 거래일 1일이 누락된 
     await expect(page.getByRole('main').getByRole('alert')).toContainText(expectedMsg);
     expect(dailyPayloads).toHaveLength(0);
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -2040,13 +2142,13 @@ test('5-2: 43거래일 원장에서 18 가격 레짐 프리셋 준비 봉 부족
   const actualPort = await listenFixtureServer(server);
 
   const strategyPosts: Record<string, unknown>[] = [];
-  await page.route('**/api/**', async route => {
-    const req = route.request();
-    if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/strategies') {
-      strategyPosts.push(req.postDataJSON() as Record<string, unknown>);
-    }
-    const response = await route.fetch({ url: rewriteUrlPort(req.url(), actualPort) });
-    await route.fulfill({ response });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store, {
+    onRequest: route => {
+      const req = route.request();
+      if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/strategies') {
+        strategyPosts.push(req.postDataJSON() as Record<string, unknown>);
+      }
+    },
   });
 
   try {
@@ -2147,9 +2249,7 @@ test('5-2: 43거래일 원장에서 18 가격 레짐 프리셋 준비 봉 부족
     await expect(savedCard).toContainText(portfolioOnly);
     await expect(savedCard.getByRole('button', { name: '전략 시작', exact: true })).toBeDisabled();
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
 
@@ -2302,10 +2402,7 @@ test('5-2 1차 보완: 동일 바스켓 양방향 전환 시 레짐 판정 라�
   const server = makeServer(store, new KisClient({ key: '', secret: '', account: '', product: '' }), [E2E_PORT, 0]);
   const actualPort = await listenFixtureServer(server);
 
-  await page.route('**/api/**', async route => {
-    const response = await route.fetch({ url: rewriteUrlPort(route.request().url(), actualPort) });
-    await route.fulfill({ response });
-  });
+  const disposeFixture = await attachFixtureApiProxy(page, actualPort, server, store);
 
   try {
     await page.goto('/backtest');
@@ -2375,8 +2472,6 @@ test('5-2 1차 보완: 동일 바스켓 양방향 전환 시 레짐 판정 라�
     );
     await expect(result).not.toContainText('적격 위험 자산 없음');
   } finally {
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    store.close();
+    await disposeFixture();
   }
 });
