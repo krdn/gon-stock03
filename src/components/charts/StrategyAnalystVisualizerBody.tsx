@@ -418,7 +418,12 @@ export default function StrategyAnalystVisualizerBody({
     if (model.kind === 'single_symbol') {
       const buyCount = model.markers.filter(m => m.side === 'buy').length;
       const sellCount = model.markers.filter(m => m.side === 'sell').length;
-      return `${model.positionDiagnosis.headline} (총 매수 ${buyCount}회 · 매도 ${sellCount}회)`;
+      const holdingZone = model.zones.find(
+        z => z.tone === 'holding_profit' || z.tone === 'holding_loss',
+      );
+      return buyCount + sellCount > 0
+        ? `총 ${model.candles.length}봉 시뮬레이션 · 매수 ${buyCount}회 / 매도 ${sellCount}회${holdingZone ? ` · ${holdingZone.label}` : ''}`
+        : `총 ${model.candles.length}봉 시뮬레이션 · 현재 구간 조건 미충족(관망)`;
     }
     return `공통 거래일 ${model.dates.length}봉 · 리밸런싱 비중 전환 ${model.weightSteps.length}회 시뮬레이션 완료`;
   }, [builtModelResult.model]);
@@ -446,7 +451,11 @@ export default function StrategyAnalystVisualizerBody({
       <div className="ac-visualizer-bar">
         <div className="ac-visualizer-title">
           <strong>{summary.title} · 전략 원리 도해</strong>
-          <span className="ac-visualizer-param">{summary.paramImpact}</span>
+          <span className="ac-visualizer-param">
+            {mode === 'textbook_synthetic'
+              ? '표준 패턴 기준 실제 수식 시뮬레이션'
+              : '로컬 저장 확정 일봉 기준 실제 수식 미리보기'}
+          </span>
         </div>
 
         <div className="ac-tablist" role="group" aria-label="전략 시각화 모드">
@@ -609,7 +618,6 @@ export default function StrategyAnalystVisualizerBody({
                 ? '로컬 종목 정렬 중…'
                 : `실제 KRX 바스켓 (${builtModelResult.model.dates.length} 공통 거래일)`
           }
-          subtitleNote={summary.guardrailSummary}
         />
       ) : builtModelResult.model?.kind === 'single_symbol' ? (
         <AnalystChartWorkbench
@@ -633,7 +641,6 @@ export default function StrategyAnalystVisualizerBody({
               ? '교과서 원리 도해 (실제 수식 시뮬레이션)'
               : '실제 KRX 종목 미리보기'
           }
-          subtitleNote={summary.guardrailSummary}
         />
       ) : null}
 

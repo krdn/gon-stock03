@@ -54,6 +54,7 @@ import {
 } from '../shared/strategy-rules.ts';
 import type { PaperAutopilotCandidate, PaperAutopilotPositionState } from '../shared/paper-autopilot.ts';
 import type { StoredBar } from '../shared/market-data.ts';
+import { backtestRules } from '../server/engine.ts';
 import { evaluateDecorrelatedFamilies } from '../server/autopilot/signal-book.ts';
 import { ChartErrorBoundary } from '../src/components/charts/ChartErrorBoundary.tsx';
 
@@ -433,6 +434,43 @@ test('buildPaperDailyAnalystChart 및 buildPaperIntradayAnalystChart는 KRX 색�
   });
 });
 
+function assertNoCatalogRawDuplication(
+  model:
+    | ReturnType<typeof buildStrategyAnalystChart>
+    | ReturnType<typeof buildPortfolioAnalystChart>,
+  summary: ReturnType<typeof getStrategyAnalystSummary>,
+  label: string,
+) {
+  const renderedParts = [
+    ...model.callouts.flatMap(c => [c.shortLabel, c.headline, c.detail]),
+    ...model.briefingSteps.flatMap(s => [s.title, s.summary]),
+  ];
+  if (model.kind === 'single_symbol') {
+    renderedParts.push(model.positionDiagnosis.headline);
+    assert.equal(
+      model.positionDiagnosis.headline.includes(summary.paramImpact),
+      false,
+      `${label} positionDiagnosis.headline에 summary.paramImpact가 중복되면 안 됨`,
+    );
+  }
+  const renderedText = renderedParts.join('\n');
+  assert.equal(
+    renderedText.includes(summary.buyWhen),
+    false,
+    `${label} 브리핑/말풍선/진단에 buyWhen 원문이 중복 포함되면 안 됨`,
+  );
+  assert.equal(
+    renderedText.includes(summary.sellWhen),
+    false,
+    `${label} 브리핑/말풍선/진단에 sellWhen 원문이 중복 포함되면 안 됨`,
+  );
+  assert.equal(
+    renderedText.includes(summary.cautionRegime),
+    false,
+    `${label} 브리핑/말풍선/진단에 cautionRegime 원문이 중복 포함되면 안 됨`,
+  );
+}
+
 test('20종 전수 전략(운영 단일 11종 × 3프리셋 + P1 3종 + 앙상블 1종 + 다종목 5종 × 3프리셋) 교과서 시나리오 및 v1 계약을 검증한다', () => {
   // 1) 운영 단일 11종 × (conservative, basic, aggressive)
   const singleKinds = Object.keys(STRATEGY_CATALOG) as Array<keyof typeof STRATEGY_CATALOG>;
@@ -468,26 +506,7 @@ test('20종 전수 전략(운영 단일 11종 × 3프리셋 + P1 3종 + 앙상�
       assert.ok(model.briefingSteps.length >= 2);
       const summary = getStrategyAnalystSummary(rule);
       assert.ok(summary.buyWhen.length > 0 && summary.sellWhen.length > 0);
-      // 차트 말풍선·브리핑 문구가 RuleConfigSection 규칙 요약 원문을 그대로 중복 출력하지 않아야 함
-      const renderedText = [
-        ...model.callouts.flatMap(c => [c.shortLabel, c.headline, c.detail]),
-        ...model.briefingSteps.flatMap(s => [s.title, s.summary]),
-      ].join('\n');
-      assert.equal(
-        renderedText.includes(summary.buyWhen),
-        false,
-        `${kind}/${presetKey} 브리핑/말풍선에 buyWhen 원문이 중복 포함되면 안 됨`,
-      );
-      assert.equal(
-        renderedText.includes(summary.sellWhen),
-        false,
-        `${kind}/${presetKey} 브리핑/말풍선에 sellWhen 원문이 중복 포함되면 안 됨`,
-      );
-      assert.equal(
-        renderedText.includes(summary.cautionRegime),
-        false,
-        `${kind}/${presetKey} 브리핑/말풍선에 cautionRegime 원문이 중복 포함되면 안 됨`,
-      );
+      assertNoCatalogRawDuplication(model, summary, `${kind}/${presetKey}`);
     }
   }
 
@@ -567,6 +586,9 @@ test('20종 전수 전략(운영 단일 11종 × 3프리셋 + P1 3종 + 앙상�
       `${sig.kind} 교과서 시나리오에서 실제 매도 마커가 1건 이상 생성되어야 함`,
     );
     assert.ok(model.priceLines.some(l => l.role === 'stop_loss'));
+    const summary = getStrategyAnalystSummary(sig);
+    assert.ok(summary.buyWhen.length > 0 && summary.sellWhen.length > 0);
+    assertNoCatalogRawDuplication(model, summary, sig.kind);
   }
 
   // 3) 다종목 자산배분 5종 × (conservative, basic, aggressive) → 비중 전환 >= 2회 검증
@@ -605,6 +627,9 @@ test('20종 전수 전략(운영 단일 11종 × 3프리셋 + P1 3종 + 앙상�
         rotations >= 2,
         `${kind}/${presetKey} 교과서 시나리오에서 리밸런싱 비중 전환이 2회 이상 발생해야 함 (실제 ${rotations}회)`,
       );
+      const summary = getStrategyAnalystSummary(rule);
+      assert.ok(summary.buyWhen.length > 0 && summary.sellWhen.length > 0);
+      assertNoCatalogRawDuplication(model, summary, `${kind}/${presetKey}`);
     }
   }
 });
@@ -669,4 +694,245 @@ test('실제 종목 미리보기(local_preview), 워밍업 부족 및 신호 0�
   multiAssetAllocationAnalystChartModelSchema.parse(shortPfModel);
   assert.equal(shortPfModel.weightSteps.length, 0);
   assert.ok(shortPfModel.briefingSteps[0]!.summary.includes('부족'));
+});
+
+test('Phase 2 이월 패리티: volatility_breakout 청산이 server/engine.ts backtestRules 다음 봉 시가 청산과 100% 일치한다', () => {
+  const cases = [
+    { label: 'holdDays=1 고정 k', rule: STRATEGY_CATALOG.volatility_breakout.presets.basic },
+    { label: 'holdDays=1 적응형 노이즈', rule: STRATEGY_CATALOG.volatility_breakout.presets.conservative },
+    {
+      label: 'holdDays=2 + 샹들리에',
+      rule: STRATEGY_CATALOG.volatility_breakout.presets.aggressive,
+      overlay: { chandelier: { atrPeriod: 7, atrMultiplier: 2 } },
+    },
+  ] as const;
+
+  for (const c of cases) {
+    const overlay = 'overlay' in c ? c.overlay : undefined;
+    const scenarioBars = buildStrategyAnalystChart({
+      signal: c.rule,
+      overlay,
+      sourceMode: 'textbook_synthetic',
+    }).candles.map(bar => ({
+      date: bar.time.replaceAll('-', ''),
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      volume: bar.volume,
+    }));
+
+    const chartModel = buildStrategyAnalystChart({
+      signal: c.rule,
+      overlay,
+      sourceMode: 'local_preview',
+      code: '005930',
+      name: '삼성전자',
+      bars: scenarioBars,
+    });
+    const engineRes = backtestRules(
+      scenarioBars,
+      scenarioBars.map(b => b.open),
+      {
+        capital: 10_000_000,
+        feeBps: 0,
+        slippageBps: 0,
+        rule: c.rule,
+        ...(overlay ? { overlay } : {}),
+      },
+      'daily',
+    );
+
+    assert.ok(engineRes.trades.length >= 2, `${c.label}: 기준 엔진 거래가 2건 이상이어야 함`);
+    assert.equal(
+      chartModel.markers.length,
+      engineRes.trades.length,
+      `${c.label}: 마커 수와 backtestRules 체결 수가 일치해야 함`,
+    );
+
+    for (let i = 0; i < engineRes.trades.length; i++) {
+      const et = engineRes.trades[i]!;
+      const mk = chartModel.markers[i]!;
+      const expectedTime = `${et.date!.slice(0, 4)}-${et.date!.slice(4, 6)}-${et.date!.slice(6, 8)}`;
+      assert.equal(mk.time, expectedTime, `${c.label} trade[${i}] 날짜 일치`);
+      assert.equal(mk.side, et.side, `${c.label} trade[${i}] 방향 일치`);
+      assert.ok(
+        Math.abs((mk.price ?? 0) - et.price) <= 1e-6,
+        `${c.label} trade[${i}] 체결가(${mk.price}) === 엔진(${et.price})`,
+      );
+    }
+
+    // 진입 당일 청산 0건 검증
+    for (let i = 1; i < chartModel.markers.length; i++) {
+      const prev = chartModel.markers[i - 1]!;
+      const cur = chartModel.markers[i]!;
+      if (prev.side === 'buy' && cur.side === 'sell') {
+        assert.notEqual(prev.time, cur.time, `${c.label}: 진입 봉 당일 청산 금지`);
+      }
+    }
+  }
+});
+
+test('Phase 2 이월 가드레일: stop_atr/trailing_chandelier와 time_stop 독립 평가 및 simulator 기본값·하한 정합을 보장한다', () => {
+  // 완만한 상승장: 손절(stop_atr, chandelier)은 발동하지 않지만 time_stop(maxBars=3)은 반드시 발동되어야 함
+  const bars = makeDeterministicBars(40, 50_000).map((b, idx) => ({
+    date: b.date,
+    open: 50_000 + idx * 400,
+    high: 50_400 + idx * 400,
+    low: 49_900 + idx * 400,
+    close: 50_200 + idx * 400,
+    volume: 1_200_000,
+  }));
+  // 20~24번째 봉에서 단기 골든크로스/모멘텀 진입이 일어나도록 앞구간 평탄화 후 상승 전환
+  for (let i = 0; i < 22; i++) {
+    bars[i] = {
+      date: bars[i]!.date,
+      open: 50_000 - i * 40,
+      high: 50_100 - i * 40,
+      low: 49_800 - i * 40,
+      close: 49_950 - i * 40,
+      volume: 1_000_000,
+    };
+  }
+  for (let i = 22; i < 40; i++) {
+    const c = 50_000 + (i - 22) * 550;
+    bars[i] = {
+      date: bars[i]!.date,
+      open: c - 150,
+      high: c + 250,
+      low: c - 200,
+      close: c,
+      volume: 1_600_000,
+    };
+  }
+
+  // 1) 레거시 규칙에서 stop_atr + time_stop 동시 적용 → ATR 손절 미도달 시에도 time_stop 발동
+  const legacyModel = buildStrategyAnalystChart({
+    signal: { kind: 'ma_crossover', maType: 'sma', fast: 3, slow: 8 },
+    risk: {
+      unconstrained: false,
+      rules: [
+        { kind: 'stop_atr', params: { atrPeriod: 10, atrMult: 5 }, provenance: { origin: 'manual_preset' } },
+        { kind: 'time_stop', params: { maxBars: 3 }, provenance: { origin: 'manual_preset' } },
+      ],
+    },
+    sourceMode: 'local_preview',
+    code: '005930',
+    name: '삼성전자',
+    bars,
+  });
+  const firstBuyIdx = legacyModel.candles.findIndex(
+    c => c.time === legacyModel.markers.find(m => m.side === 'buy')?.time,
+  );
+  const firstSellIdx = legacyModel.candles.findIndex(
+    c => c.time === legacyModel.markers.find(m => m.side === 'sell')?.time,
+  );
+  assert.ok(firstBuyIdx >= 0 && firstSellIdx > firstBuyIdx);
+  assert.equal(firstSellIdx - firstBuyIdx, 3, '레거시 규칙 stop_atr 미발동 시 time_stop(3봉) 독립 발동');
+
+  // 2) P1 규칙에서 trailing_chandelier + stop_atr + time_stop 동시 적용 → time_stop 독립 발동
+  const p1Signal: P1SignalSpec = {
+    kind: 'ts_momentum',
+    lookbackDays: 10,
+    skipDays: 0,
+    volLookback: 10,
+    targetAnnualVolPct: 20,
+    threshold: 0,
+  };
+  const p1TimeStopModel = buildStrategyAnalystChart({
+    signal: p1Signal,
+    risk: {
+      unconstrained: false,
+      rules: [
+        { kind: 'trailing_chandelier', params: { atrPeriod: 10, atrMultiplier: 6 }, provenance: { origin: 'manual_preset' } },
+        { kind: 'stop_atr', params: { atrPeriod: 10, atrMult: 6 }, provenance: { origin: 'manual_preset' } },
+        { kind: 'time_stop', params: { maxBars: 4 }, provenance: { origin: 'manual_preset' } },
+      ],
+    },
+    sourceMode: 'local_preview',
+    code: '005930',
+    name: '삼성전자',
+    bars,
+  });
+  const p1BuyIdx = p1TimeStopModel.candles.findIndex(
+    c => c.time === p1TimeStopModel.markers.find(m => m.side === 'buy')?.time,
+  );
+  const p1SellIdx = p1TimeStopModel.candles.findIndex(
+    c => c.time === p1TimeStopModel.markers.find(m => m.side === 'sell')?.time,
+  );
+  assert.ok(p1BuyIdx >= 0 && p1SellIdx > p1BuyIdx);
+  assert.equal(p1SellIdx - p1BuyIdx, 4, 'P1 규칙 trailing_chandelier+stop_atr 미발동 시 time_stop(4봉) 독립 발동');
+
+  // 3) P1 trailing_chandelier 미발동 + stop_atr 발동 시 stop_atr 독립 발동
+  const dropBars = bars.map(b => ({ ...b }));
+  const triggerDropIdx = p1BuyIdx + 2;
+  dropBars[triggerDropIdx] = {
+    ...dropBars[triggerDropIdx]!,
+    open: dropBars[p1BuyIdx]!.close - 3_500,
+    high: dropBars[p1BuyIdx]!.close - 3_400,
+    low: dropBars[p1BuyIdx]!.close - 4_500,
+    close: dropBars[p1BuyIdx]!.close - 4_200,
+  };
+  const p1StopAtrModel = buildStrategyAnalystChart({
+    signal: p1Signal,
+    risk: {
+      unconstrained: false,
+      rules: [
+        { kind: 'trailing_chandelier', params: { atrPeriod: 10, atrMultiplier: 20 }, provenance: { origin: 'manual_preset' } },
+        { kind: 'stop_atr', params: { atrPeriod: 10, atrMult: 1 }, provenance: { origin: 'manual_preset' } },
+        { kind: 'time_stop', params: { maxBars: 15 }, provenance: { origin: 'manual_preset' } },
+      ],
+    },
+    sourceMode: 'local_preview',
+    code: '005930',
+    name: '삼성전자',
+    bars: dropBars,
+  });
+  const atrSellStep = p1StopAtrModel.briefingSteps.find(s => s.tone === 'sell');
+  assert.ok(atrSellStep && atrSellStep.summary.includes('ATR 손절'), 'trailing_chandelier 미도달 시 stop_atr이 독립 평가되어야 함');
+
+  // 4) params 생략 시 simulator.ts 기본값(stop_pct=5, trailing_chandelier=14/3, stop_atr=14/2, time_stop=20) 정합 검증
+  const defaultParamModel = buildStrategyAnalystChart({
+    signal: p1Signal,
+    risk: {
+      unconstrained: false,
+      rules: [
+        { kind: 'stop_pct', params: {}, provenance: { origin: 'manual_preset' } },
+        { kind: 'trailing_chandelier', params: {}, provenance: { origin: 'manual_preset' } },
+        { kind: 'stop_atr', params: {}, provenance: { origin: 'manual_preset' } },
+        { kind: 'time_stop', params: {}, provenance: { origin: 'manual_preset' } },
+      ],
+    },
+    sourceMode: 'local_preview',
+    code: '005930',
+    name: '삼성전자',
+    bars,
+  });
+  singleSymbolAnalystChartModelSchema.parse(defaultParamModel);
+  const firstEntry = defaultParamModel.markers.find(m => m.side === 'buy')?.price;
+  const stopLine = defaultParamModel.priceLines.find(l => l.role === 'stop_loss');
+  assert.ok(firstEntry && stopLine);
+  assert.ok(Math.abs(stopLine.price - firstEntry * 0.95) <= 1e-6, 'stop_pct 기본값 5% 정합');
+  const chandLineSeries = defaultParamModel.lineSeries.find(s => s.id === 'chandelier-trail-line');
+  assert.ok(chandLineSeries?.label.includes('(14·×3)'), 'trailing_chandelier 기본값 (14·×3) 정합');
+
+  // 하한 미만 입력 안전 보정 검증 (time_stop maxBars: 0 -> 1봉)
+  const clampedModel = buildStrategyAnalystChart({
+    signal: p1Signal,
+    risk: {
+      unconstrained: false,
+      rules: [{ kind: 'time_stop', params: { maxBars: 0 }, provenance: { origin: 'manual_preset' } }],
+    },
+    sourceMode: 'local_preview',
+    code: '005930',
+    name: '삼성전자',
+    bars,
+  });
+  const clampBuyIdx = clampedModel.candles.findIndex(
+    c => c.time === clampedModel.markers.find(m => m.side === 'buy')?.time,
+  );
+  const clampSellIdx = clampedModel.candles.findIndex(
+    c => c.time === clampedModel.markers.find(m => m.side === 'sell')?.time,
+  );
+  assert.equal(clampSellIdx - clampBuyIdx, 1, 'time_stop maxBars=0 입력은 하한 1봉으로 보정되어야 함');
 });

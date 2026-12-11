@@ -1,10 +1,13 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Play } from 'lucide-react';
 import { z } from 'zod';
+import type { BuildDemoBacktestAnalystChartInput } from '../../../shared/analyst-chart/backtest-builder';
 import { won } from '../../../shared/model';
 import { isPortfolioRule } from '../../../shared/portfolio-rules';
+import type { ExitOverlay, StrategyRule } from '../../../shared/strategy-rules';
 import { useWorkbench } from '../../context';
 import { Chart, Panel } from '../ui';
+import { BacktestAnalystChartSection } from '../charts/BacktestAnalystChartSection';
 import {
   badNumberMessage,
   buildRuleAndOverlay,
@@ -24,6 +27,29 @@ import {
 import { CostFields, ResultSummary, Trades, useResultFocus } from './BacktestShared';
 import { RuleConfigSection } from './RuleConfigSection';
 
+/**
+ * 3초 자동 재생 중 비동기 요청 전후의 시계열 길이 어긋남을 서버 equity 길이에 맞춰 안전하게 정렬한다.
+ */
+function alignDemoPricesToEquity(
+  preSubmitPrices: readonly number[],
+  postSubmitPrices: readonly number[],
+  targetLength: number,
+): number[] {
+  if (targetLength <= 0) {
+    return preSubmitPrices.length > 0 ? [...preSubmitPrices] : [...postSubmitPrices];
+  }
+  if (preSubmitPrices.length === targetLength) return [...preSubmitPrices];
+  if (postSubmitPrices.length === targetLength) return [...postSubmitPrices];
+  const base = postSubmitPrices.length >= preSubmitPrices.length ? postSubmitPrices : preSubmitPrices;
+  if (base.length > targetLength) {
+    return base.slice(-targetLength);
+  }
+  if (base.length === 0) return [];
+  const lastValid =
+    [...base].reverse().find(price => Number.isFinite(price) && price > 0) ?? base[base.length - 1] ?? 1;
+  return [...base, ...new Array<number>(targetLength - base.length).fill(lastValid)];
+}
+
 /** DEMO 합성 봉 백테스트 패널 (v1 SMA 및 v2 종가 기반 다중 규칙 지원, 다종목은 차단). */
 export function DemoBacktest({
   strategyDraft,
@@ -41,6 +67,8 @@ export function DemoBacktest({
   blockedReason?: string;
 }) {
   const { state, act, available, busy } = useWorkbench();
+  const latestInstrumentsRef = useRef(state.instruments);
+  latestInstrumentsRef.current = state.instruments;
   const [selection, setSelection] = useState<string | null>(() => strategyDraft?.code ?? null);
   useEffect(() => {
     if (selection === null && strategyDraft?.code) {
@@ -49,9 +77,18 @@ export function DemoBacktest({
   }, [selection, strategyDraft?.code]);
   const [calculation, setCalculation] = useState<{
     code: string;
+    name: string;
+    prices: number[];
+    rule: StrategyRule;
+    overlay?: ExitOverlay;
+    capital: number;
+    feeBps: number;
+    slippageBps: number;
     summary: string;
     result: FlexibleBacktestResult;
   } | null>(null);
+  const [selectedTradeIndex, setSelectedTradeIndex] = useState<number | null>(null);
+  const [focusNonce, setFocusNonce] = useState(0);
   const [error, setError] = useState('');
   const portfolioMode = isPortfolioKind(ruleForm.kind);
   const instrument =
@@ -63,8 +100,25 @@ export function DemoBacktest({
   const resultRef = useResultFocus(result);
   const demoUnsupported = !isDemoRuleSupported(ruleForm);
 
+  const demoChartPayload = useMemo<BuildDemoBacktestAnalystChartInput | undefined>(() => {
+    if (!result) return undefined;
+    return {
+      code: result.code,
+      name: result.name,
+      prices: result.prices,
+      rule: result.rule,
+      overlay: result.overlay,
+      capital: result.capital,
+      feeBps: result.feeBps,
+      slippageBps: result.slippageBps,
+      result: result.result,
+    };
+  }, [result]);
+
   function clearCalc() {
     setCalculation(null);
+    setSelectedTradeIndex(null);
+    setFocusNonce(0);
     setError('');
   }
 
@@ -102,16 +156,35 @@ export function DemoBacktest({
     }
     try {
       const { rule, overlay } = built;
+      const preSubmitPrices = [...(instrument?.history ?? [])];
       const legacy = isLegacySma(rule, overlay);
       const body = legacy
         ? { code, fast: rule.fast, slow: rule.slow, ...costs }
         : { code, ...costs, rule, ...(overlay ? { overlay } : {}) };
       const response = await act<{ result: unknown }>('backtest', body);
       const parsed = flexibleResultSchema.parse(response.result);
+      const postSubmitPrices =
+        latestInstrumentsRef.current.find(row => row.code === code)?.history ?? [];
+      const alignedPrices = alignDemoPricesToEquity(
+        preSubmitPrices,
+        postSubmitPrices,
+        parsed.equity.length,
+      );
       const summary = legacy
         ? `단기 ${rule.fast} / 장기 ${rule.slow} · 초기 ${won(costs.capital)}원 · 수수료 ${costs.feeBps}bp · 슬리피지 ${costs.slippageBps}bp`
         : `${formatRuleSummary(rule, overlay)} · 초기 ${won(costs.capital)}원 · 수수료 ${costs.feeBps}bp · 슬리피지 ${costs.slippageBps}bp`;
-      setCalculation({ code, summary, result: parsed });
+      setCalculation({
+        code,
+        name: instrument?.name ?? code,
+        prices: alignedPrices,
+        rule,
+        overlay,
+        capital: costs.capital,
+        feeBps: costs.feeBps,
+        slippageBps: costs.slippageBps,
+        summary,
+        result: parsed,
+      });
     } catch (err) {
       setError(
         err instanceof z.ZodError
@@ -201,11 +274,24 @@ export function DemoBacktest({
             <p>{result.summary}</p>
             <ResultSummary result={result.result} label="합성 구간 수익률" />
           </Panel>
+          <BacktestAnalystChartSection
+            demo={demoChartPayload}
+            selectedTradeIndex={selectedTradeIndex}
+            focusNonce={focusNonce}
+            onSelectTradeIndex={setSelectedTradeIndex}
+          />
           <Panel title="자산 곡선">
             <Chart values={result.result.equity} height={230} label="합성 데이터 백테스트 평가자산 곡선" />
             <p className="bt-note">마지막 보유분은 평가하며 강제 청산하지 않습니다.</p>
           </Panel>
-          <Trades result={result.result} />
+          <Trades
+            result={result.result}
+            selectedIndex={selectedTradeIndex}
+            onSelectRow={idx => {
+              setSelectedTradeIndex(idx);
+              setFocusNonce(n => n + 1);
+            }}
+          />
         </section>
       )}
     </div>

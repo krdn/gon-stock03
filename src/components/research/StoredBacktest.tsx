@@ -32,6 +32,7 @@ import {
   type StrategyTransferDraft,
 } from '../../pages/research-rule-form';
 import { CostFields, Rebalances, ResultSummary, Trades, useResultFocus } from './BacktestShared';
+import { BacktestAnalystChartSection } from '../charts/BacktestAnalystChartSection';
 import { RuleConfigSection } from './RuleConfigSection';
 
 /** 저장 일봉 수집 기록이 백테스트 실행 적격 조건을 충족하는지 판정한다. */
@@ -137,8 +138,38 @@ export function StoredBacktest({
   const [listError, setListError] = useState('');
   const [revision, setRevision] = useState(0);
   const [replayError, setReplayError] = useState('');
+  const [selectedTradeIndex, setSelectedTradeIndex] = useState<number | null>(null);
+  const [selectedRebalanceIndex, setSelectedRebalanceIndex] = useState<number | null>(null);
+  const [focusNonce, setFocusNonce] = useState(0);
+  const [focusSource, setFocusSource] = useState<'trade' | 'rebalance'>('trade');
   const loader = useRef<AbortController | null>(null);
   const resultRef = useResultFocus(experiment);
+  // 3초 상태 폴링마다 새 배열이 내려와도 현재 실험 종목명이 동일하면 객체 참조를 유지한다.
+  const experimentSymbolNamesKey = (() => {
+    if (!experiment) return '';
+    const targetCodes =
+      experiment.snapshot.engineVersion === 'daily-portfolio-next-open-v3'
+        ? experiment.snapshot.legs.map(leg => leg.code)
+        : [experiment.snapshot.input.code];
+    const uniqueCodes = Array.from(new Set(targetCodes)).sort();
+    const nameByCode = new Map(state.instruments.map(item => [item.code, item.name]));
+    return uniqueCodes
+      .flatMap(targetCode => {
+        const name = nameByCode.get(targetCode);
+        return name !== undefined ? [`${targetCode}\u0000${name}`] : [];
+      })
+      .join('\u0001');
+  })();
+  const symbolNames = useMemo<Record<string, string>>(() => {
+    if (!experimentSymbolNamesKey) return {};
+    const entries: Array<[string, string]> = [];
+    for (const pair of experimentSymbolNamesKey.split('\u0001')) {
+      const sep = pair.indexOf('\u0000');
+      if (sep <= 0) continue;
+      entries.push([pair.slice(0, sep), pair.slice(sep + 1)]);
+    }
+    return Object.fromEntries(entries);
+  }, [experimentSymbolNamesKey]);
   const policySelect = useRef<HTMLSelectElement>(null);
   const runSelect = useRef<HTMLSelectElement>(null);
   const focusAfterSelection = useRef(focusTarget);
@@ -412,6 +443,9 @@ export function StoredBacktest({
     setReplay('');
     setReplayError('');
     setError('');
+    setSelectedTradeIndex(null);
+    setSelectedRebalanceIndex(null);
+    setFocusNonce(0);
   }
 
   async function execute(event: FormEvent<HTMLFormElement>) {
@@ -1079,13 +1113,42 @@ export function StoredBacktest({
                   </a>
                 </details>
               </Panel>
+              <BacktestAnalystChartSection
+                experiment={experiment}
+                symbolNames={symbolNames}
+                selectedTradeIndex={selectedTradeIndex}
+                selectedRebalanceIndex={selectedRebalanceIndex}
+                focusNonce={focusNonce}
+                focusSource={focusSource}
+                onSelectTradeIndex={setSelectedTradeIndex}
+                onSelectRebalanceIndex={setSelectedRebalanceIndex}
+              />
               <Panel title="자산 곡선">
                 <Chart values={experiment.result.equity} height={230} label="저장 일봉 백테스트 평가자산 곡선" />
                 <p>{experiment.result.source}</p>
               </Panel>
               {experiment.snapshot.engineVersion === 'daily-portfolio-next-open-v3' &&
-                'rebalances' in experiment.result && <Rebalances rebalances={experiment.result.rebalances} />}
-              <Trades result={experiment.result} daily />
+                'rebalances' in experiment.result && (
+                  <Rebalances
+                    rebalances={experiment.result.rebalances}
+                    selectedIndex={selectedRebalanceIndex}
+                    onSelectRow={idx => {
+                      setSelectedRebalanceIndex(idx);
+                      setFocusSource('rebalance');
+                      setFocusNonce(n => n + 1);
+                    }}
+                  />
+                )}
+              <Trades
+                result={experiment.result}
+                daily
+                selectedIndex={selectedTradeIndex}
+                onSelectRow={idx => {
+                  setSelectedTradeIndex(idx);
+                  setFocusSource('trade');
+                  setFocusNonce(n => n + 1);
+                }}
+              />
             </section>
           )}
           <section id="backtest-history" tabIndex={-1}>

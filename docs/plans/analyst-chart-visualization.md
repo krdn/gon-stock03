@@ -8,11 +8,11 @@
 
 ## 1. 3-Phase PR 로드맵
 
-| 단계 | 범위 | 핵심 산출물 | 비고 |
+| 단계 | 범위 | 핵심 산출물 | 상태 |
 | --- | --- | --- | --- |
-| **Phase 1 (본 PR)** | 공용 코어 + 읽기 API + `/paper` | `shared/analyst-chart/` 계약 `v1` · `server/confirmed-bars.ts` · `server/chart-data.ts` (`GET /api/chart/symbol`, `/api/chart/symbols`) · `src/components/charts/` (`lightweight-charts@5.4.0` 동적 청크 + 오버레이 + 모달) · `PaperAutopilotCockpit` 상시 패널 통합 | Phase 2·3 픽스처 직렬화 단위 테스트 선행 포함 |
-| **Phase 2 (예정)** | `/strategies` · 연구 게놈 · 다종목 비중 | 단일 전략 11종 + 다종목 5종(총 16종) 전략 규칙 차트, 전략 스튜디오 게놈 20종 설명 차트, `multi_asset_allocation` 비중 전환 타임라인 및 교과서 모범/속임수(`textbook_synthetic`) 패턴 뷰 | 계약 `v1` 무수정 재사용 |
-| **Phase 3 (예정)** | `/backtest` 결과 시각화 | 단일 백테스트 진입·청산 타점 마커, 보유 구간 수익/손실 음영(`holding_profit`/`holding_loss`), 다종목 백테스트 리밸런싱 비중 전환·벤치마크 비교 오버레이 | 계약 `v1` 및 `AnalystChartWorkbench` 재사용 |
+| **Phase 1 (PR #445)** | 공용 코어 + 읽기 API + `/paper` | `shared/analyst-chart/`(`contract.ts`, `indicators.ts`, `layout.ts`, `builder.ts`, `fixtures.ts`) · `server/confirmed-bars.ts` · `server/chart-data.ts` (`GET /api/chart/symbol`, `/api/chart/symbols`) · `src/components/charts/`(`AnalystChartWorkbench.tsx`, `AnalystChartCanvas.tsx`, `AnalystChartModal.tsx`, `ChartErrorBoundary.tsx`, `PaperAnalystChartSection.tsx`) · `tests/analyst-chart-core.test.ts`, `tests/chart-data-api.test.ts`, `tests/browser/paper-analyst-chart.spec.ts` | **완료** |
+| **Phase 2 (PR #446)** | `/strategies` · 연구 게놈 · 다종목 비중 | `shared/analyst-chart/strategy-scenarios.ts` · `strategy-builder.ts` (단일 15종 + 다종목 5종 총 20종) · `src/components/charts/StrategyAnalystVisualizer.tsx`, `StrategyAnalystVisualizerBody.tsx`, `PortfolioAnalystChart.tsx` · `RuleConfigSection.tsx` / `StrategyCard.tsx` / `GenomesTab.tsx` 통합 · `tests/browser/strategies-analyst-chart.spec.ts` | **완료** |
+| **Phase 3 (본 PR)** | `/backtest` 결과 시각화 + Phase 2 이월 정리 | `shared/analyst-chart/backtest-builder.ts` (`buildSingleBacktestAnalystChart` · `buildPortfolioBacktestAnalystChart` · `buildDemoBacktestAnalystChart` · 메타 연동 번들) · `src/components/charts/BacktestAnalystChartSection.tsx`, `BacktestAnalystChartBody.tsx` · `StoredBacktest.tsx` / `DemoBacktest.tsx` / `BacktestShared.tsx` (`<Trades>`·`<Rebalances>` 양방향 복기) · `tests/analyst-chart-backtest.test.ts`, `tests/browser/backtest-analyst-chart.spec.ts` | **완료** |
 
 ---
 
@@ -83,3 +83,15 @@
 - `PaperAutopilotCockpit` 내부에 `ChartErrorBoundary`로 감싼 `PaperAnalystChartSection`을 상시 배치한다.
 - 기본 선택 종목: `positions[0]?.code ?? candidates[0]?.code ?? null`. `candidates`·`positions` 테이블 행 클릭 및 `Enter`/`Space` 키 선택 시 스크롤 점프 없이 즉시 전환된다.
 - **시간축 전환**: `일봉` 탭(기본)은 `GET /api/chart/symbol`만 1회 호출(KIS API 0건, 주기 폴링 0건). `장중 분봉` 탭 클릭 시에만 `POST /api/kis/intraday`를 single-flight(`AbortController` + 시퀀스 토큰 + 3초 쿨다운)로 호출하며 오류는 차트 패널 내부 배너로만 격리한다. 종목 전환 시 즉시 `일봉` 복귀 및 진행 중 요청을 취소한다.
+
+---
+
+## 6. Phase 2(`/strategies`) & Phase 3(`/backtest`) 통합 명세
+
+- **`/strategies` (Phase 2)**:
+  - `StrategyAnalystVisualizer` (`React.lazy` → `StrategyAnalystVisualizerBody`)가 `원리 도해 (교과서 패턴)`(네트워크 0건)과 `실제 KRX 종목 미리보기`(`GET /api/chart/symbols`, `GET /api/chart/symbol`) 전환을 제공한다.
+  - 운영 단일 11종 + P1 알파 3종 + 앙상블 1종 + 다종목 5종(총 20종)을 단일 진실 원천(`shared/strategy-rules.ts`, `shared/quant/signals.ts`, `shared/portfolio-rules.ts`)으로 시뮬레이션하고, 변동성 돌파 다음 봉 시가 청산 및 가드레일(`stop_pct`·`trailing_chandelier`·`stop_atr`·`time_stop`) 독립 평가를 일치시켰다.
+- **`/backtest` (Phase 3)**:
+  - `shared/analyst-chart/backtest-builder.ts`가 저장 일봉(`v1` SMA · `v2` 11종 + 오버레이 · `v3` 다종목 자산배분)과 `DEMO 합성` 종가 백테스트 결과를 `analyst-chart/v1`로 변환한다(3개년 1,000봉+ O(N) Wilder ATR 샹들리에 대응, `v3` `weightSteps`는 저장 `rebalances` 1:1 일치).
+  - `BacktestAnalystChartSection` (`ChartErrorBoundary` + `React.lazy` → `BacktestAnalystChartBody`)이 기존 자산 곡선·재현 검증(`replay`)·거래/리밸런싱 표를 보존한 채 상단에 통합 차트를 렌더링하며, `<Trades>`·`<Rebalances>` 행 클릭/키보드(`Enter`/`Space`)와 차트 말풍선·브리핑·비중 막대가 양방향 동기화된다.
+  - **검증 테스트**: 단위(`tests/analyst-chart-core.test.ts`, `tests/analyst-chart-backtest.test.ts`, `tests/chart-data-api.test.ts`) 및 격리 E2E(`tests/browser/paper-analyst-chart.spec.ts`, `tests/browser/strategies-analyst-chart.spec.ts`, `tests/browser/backtest-analyst-chart.spec.ts`).
