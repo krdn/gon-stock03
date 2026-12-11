@@ -1099,29 +1099,28 @@ export function PaperAutopilotCockpit({
         </div>
       )}
 
-      {/* 1-b. 보유 포지션 · 당일 체결 즉시 가시화 요약 스트립 (탭 전환 없이 상단 노출) */}
+      {/* 1-b. 보유 포지션 · 당일 서버 대조 주문 즉시 가시화 요약 스트립 (탭 전환 없이 상단 노출) */}
       {liveSummary.shouldShow && (
         <div
           className="ap-live-summary-strip"
           role="region"
-          aria-label="보유 포지션 및 당일 체결 즉시 요약"
+          aria-label="보유 포지션 및 당일 서버 대조 주문 요약"
           data-testid="autopilot-holdings-summary-strip"
         >
           <div className="ap-live-summary-head">
-            <strong className="ap-live-summary-title">보유 포지션 · 당일 체결 요약</strong>
+            <strong className="ap-live-summary-title">보유 포지션 · 당일 서버 대조 주문 요약</strong>
             <div className="ap-live-summary-badges">
               <span className={`ap-pill ${liveSummary.holdings.length > 0 ? 'tone-ok' : 'tone-neutral'}`}>
                 보유 {liveSummary.holdings.length}종목
               </span>
               {liveSummary.todayOrders.hasOrders && (
                 <>
-                  <span className={`ap-pill ${liveSummary.todayOrders.filledCount > 0 ? 'tone-ok' : 'tone-info'}`}>
-                    당일 체결 {liveSummary.todayOrders.filledCount}건
-                    {liveSummary.todayOrders.filledCount > 0 &&
-                      ` (매수 ${liveSummary.todayOrders.filledBuyCount} · 매도 ${liveSummary.todayOrders.filledSellCount})`}
-                  </span>
+                  <span className="ap-pill tone-info">{liveSummary.todayOrders.summaryLabel}</span>
                   {liveSummary.todayOrders.openCount > 0 && (
-                    <span className="ap-pill tone-warn">미체결 {liveSummary.todayOrders.openCount}건</span>
+                    <span className="ap-pill tone-warn">미체결 잔량 {liveSummary.todayOrders.openCount}건</span>
+                  )}
+                  {liveSummary.todayOrders.cancelledCount > 0 && (
+                    <span className="ap-pill tone-neutral">취소 {liveSummary.todayOrders.cancelledCount}건</span>
                   )}
                   <span className="ap-price-sub">
                     대조 {formatIsoTimeKst(liveSummary.todayOrders.observedAt)}
@@ -1166,6 +1165,11 @@ export function PaperAutopilotCockpit({
           ) : (
             <p className="ap-price-sub">
               현재 보유 잔고는 0종목이며 당일 서버 대조 주문 {liveSummary.todayOrders.totalCount}건이 기록되어 있습니다.
+            </p>
+          )}
+          {liveSummary.todayOrders.hasOrders && (
+            <p className="ap-price-sub" data-testid="autopilot-summary-reconcile-note">
+              {liveSummary.todayOrders.reconcileGuidance}
             </p>
           )}
         </div>
@@ -1782,30 +1786,29 @@ export function PaperAutopilotCockpit({
           {liveSummary.todayOrders.hasOrders && (
             <section
               className="ap-today-orders-card"
-              aria-label="당일 대조 주문·체결 요약"
+              aria-label="당일 서버 대조 주문 요약"
               data-testid="autopilot-logs-today-orders"
             >
               <div className="ap-today-orders-head">
-                <strong>당일 서버 대조 주문 · 체결 요약</strong>
+                <strong>당일 서버 대조 주문 요약</strong>
                 <div className="ap-chip-row">
-                  <span className="ap-pill tone-ok">
-                    총 {liveSummary.todayOrders.totalCount}건 (체결 {liveSummary.todayOrders.filledCount} · 미체결{' '}
-                    {liveSummary.todayOrders.openCount})
+                  <span className="ap-pill tone-info">
+                    {liveSummary.todayOrders.summaryLabel}
+                    {liveSummary.todayOrders.openCount > 0 ? ` · 미체결 잔량 ${liveSummary.todayOrders.openCount}건` : ''}
+                    {liveSummary.todayOrders.cancelledCount > 0 ? ` · 취소 ${liveSummary.todayOrders.cancelledCount}건` : ''}
                   </span>
                   <span className="ap-price-sub">대조 {formatIsoTimeKst(liveSummary.todayOrders.observedAt)}</span>
                 </div>
               </div>
+              <p className="ap-price-sub">{liveSummary.todayOrders.reconcileGuidance}</p>
               <ul className="ap-today-orders-list">
                 {liveSummary.todayOrders.rows.map(row => (
                   <li key={row.key} className="ap-today-order-row">
                     <span className="ap-today-order-title">{row.displayTitle}</span>
                     <span>
                       {row.sideLabel} · {row.priceText}
-                      {row.remaining > 0 ? ` · 잔량 ${row.remaining}주` : ''}
                     </span>
-                    <span className={`ap-pill ${row.badgeTone === 'teal' ? 'tone-ok' : 'tone-neutral'}`}>
-                      {row.statusLabel}
-                    </span>
+                    <span className="ap-pill tone-neutral">{row.statusLabel}</span>
                   </li>
                 ))}
               </ul>

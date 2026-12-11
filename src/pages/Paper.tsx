@@ -1108,13 +1108,13 @@ function PaperForm() {
           <div>
             <strong>
               {realtimeView.isAutopilotSingleSymbolIdle
-                ? `KIS 실시간 · 수동 단건 시세 대기 (자율 WS ${realtimeView.subscribedCount}종목 정상 감시 중)`
+                ? `KIS 실시간 · 수동 단건 주문 차단 (단건 시세 대기 · 자율 WS ${realtimeView.subscribedCount}종목 감시 중)`
                 : `KIS 실시간 · ${realtimeBlocked ? '현재 주문 차단' : '수신 상태'}`}
             </strong>
             <p>
               {realtimeView.isAutopilotSingleSymbolIdle
                 ? (realtimeMismatch
-                  ? `수동 주문 대상 ${checkedCode} · 대표 수신 ${realtime?.code ?? '없음'}. 수동 단건 주문은 종목·시세 대조가 필요하며, 자율 WS ${realtimeView.subscribedCount}종목 감시는 정상 가동 중입니다.`
+                  ? `수동 주문 대상 ${checkedCode} · 대표 수신 ${realtime?.code ?? '없음'}. 종목·시세 수신 전까지 수동 단건 주문은 차단되며, 자율 WS ${realtimeView.subscribedCount}종목 감시는 정상 가동 중입니다.`
                   : realtimeView.messageLine)
                 : (realtimeMismatch
                   ? `주문 대상 ${checkedCode} · 실시간 수신 종목 ${realtime?.code ?? '없음'}. 주문 대상의 시세와 대조를 확인하세요.`
@@ -1757,9 +1757,11 @@ function PaperForm() {
                     ? `조회 ${formatIsoTimeKst(ordersCheckedAt)} · ${ordersError ? '이전 조회값' : '수동 갱신'}`
                     : `조회 완료 · ${ordersError ? '이전 조회값' : '수동 갱신'}`
                   : serverTodayOrders.hasOrders
-                    ? `서버 대조 ${formatIsoTimeKst(serverTodayOrders.observedAt)} · 체결 ${serverTodayOrders.filledCount} · 미체결 ${serverTodayOrders.openCount}${
-                        serverTodayOrders.cancelledCount > 0 ? ` · 취소 ${serverTodayOrders.cancelledCount}` : ''
-                      }`
+                    ? `${serverTodayOrders.summaryLabel}${
+                        serverTodayOrders.openCount > 0 ? ` · 미체결 잔량 ${serverTodayOrders.openCount}건` : ''
+                      }${
+                        serverTodayOrders.cancelledCount > 0 ? ` · 취소 ${serverTodayOrders.cancelledCount}건` : ''
+                      } · 대조 ${formatIsoTimeKst(serverTodayOrders.observedAt)}`
                     : 'KIS 당일 전체 조회 전'
               }
             />
@@ -1905,8 +1907,8 @@ function PaperForm() {
           ) : serverTodayOrders.hasOrders ? (
             <div className="paper-risk-reconciled" data-testid="paper-risk-reconciled-orders">
               <p className="muted tiny">
-                직전 서버 대조 시각 {formatIsoKst(serverTodayOrders.observedAt)} 기준 당일 접수·체결 요약입니다.
-                주문번호·체결수량·앱 원장 대조 전체를 확인하려면 상단 &apos;계좌·주문 조회&apos; 버튼을 누르세요.
+                직전 서버 대조 시각 {formatIsoKst(serverTodayOrders.observedAt)} 기준 {serverTodayOrders.summaryLabel} 요약입니다.{' '}
+                {serverTodayOrders.reconcileGuidance}
               </p>
               <div className="table-scroll">
                 <table aria-label="서버 직전 대조 당일 주문 요약">

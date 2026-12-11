@@ -170,6 +170,15 @@ test('② live_ws 중 정상 REST stale은 정보성 안내로 구분하고, 실
   });
   assert.equal(isAutopilotLiveWsNormalRestStale(expiredAuthConn, liveAp), false);
 
+  // Minor 2 회귀 대조군: phase === 'stale'이더라도 complete !== true(부분 실패/미완료)이면 정상 완화 금지
+  const incompleteStaleConn = buildStaleReadyConnection({
+    status: { ...normalStaleConn.status, complete: false },
+  });
+  assert.equal(isAutopilotLiveWsNormalRestStale(incompleteStaleConn, liveAp), false);
+  const incompleteView = describeAccountBalanceFreshness(true, incompleteStaleConn, liveAp);
+  assert.equal(incompleteView.hudTone, 'warn');
+  assert.equal(incompleteView.hudFreshLabel, '이전 조회값 · 최신 아님');
+
   const disarmedAp = buildSampleAutopilot({ armed: false, phase: 'disarmed', wsMode: 'idle' });
   assert.equal(isAutopilotLiveWsNormalRestStale(normalStaleConn, disarmedAp), false);
   assert.equal(describeAccountBalanceFreshness(true, normalStaleConn, disarmedAp).hudFreshLabel, '이전 조회값 · 최신 아님');
@@ -186,7 +195,7 @@ test('② live_ws 중 정상 REST stale은 정보성 안내로 구분하고, 실
   assert.equal(okView.hudFreshLabel, '전체 성공값');
 });
 
-test('③ summarizePaperRiskTodayOrders는 paperRisk.orders.rows의 체결·미체결·취소와 종목명을 정확히 분류한다', () => {
+test('③ summarizePaperRiskTodayOrders는 paperRisk.orders.rows의 잔량 0 행을 체결 완료로 단정하지 않고 중립 종결·조회 안내로 분류한다', () => {
   const nameMap = buildSymbolNameMap({
     positions: [{ code: '207940', name: '삼성바이오로직스' }],
     instruments: [{ code: '005930', name: '삼성전자' }],
@@ -199,8 +208,9 @@ test('③ summarizePaperRiskTodayOrders는 paperRisk.orders.rows의 체결·미�
     orders: {
       observedAt: FIXED_ISO,
       rows: [
-        { code: '207940', side: 'buy', price: 980_000, remaining: 0, cancelled: false },
-        { code: '005930', side: 'buy', price: 75_000, remaining: 2, cancelled: false },
+        // 거부·취소 확정·수량 모순 주문이 포함될 수 있는 잔량 0 + cancelled=false 회귀 케이스
+        { code: '005930', side: 'buy', price: 60_000, remaining: 0, cancelled: false },
+        { code: '207940', side: 'buy', price: 980_000, remaining: 2, cancelled: false },
         { code: '000660', side: 'sell', price: 0, remaining: 0, cancelled: true },
       ],
     },
@@ -210,15 +220,26 @@ test('③ summarizePaperRiskTodayOrders는 paperRisk.orders.rows의 체결·미�
   assert.equal(summary.hasOrders, true);
   assert.equal(summary.observedAt, FIXED_ISO);
   assert.equal(summary.totalCount, 3);
-  assert.equal(summary.filledCount, 1);
-  assert.equal(summary.filledBuyCount, 1);
-  assert.equal(summary.filledSellCount, 0);
+  assert.equal(summary.zeroRemainingCount, 1);
+  assert.equal('filledCount' in summary, false);
   assert.equal(summary.openCount, 1);
   assert.equal(summary.cancelledCount, 1);
-  assert.equal(summary.rows[0].displayTitle, '삼성바이오로직스 (207940)');
-  assert.equal(summary.rows[0].statusLabel, '체결 완료');
-  assert.equal(summary.rows[0].badgeTone, 'teal');
-  assert.equal(summary.rows[1].statusLabel, '접수 · 미체결');
+  assert.equal(summary.summaryLabel, '당일 서버 대조 주문 3건 (잔량 0 · 1건)');
+  assert.equal(summary.summaryLabel.includes('당일 체결'), false);
+  assert.ok(summary.reconcileGuidance.includes('계좌·주문 조회'));
+
+  assert.equal(summary.rows[0].displayTitle, '삼성전자 (005930)');
+  assert.equal(summary.rows[0].status, 'closed_zero_remaining');
+  assert.notEqual(summary.rows[0].status as string, 'filled');
+  assert.equal(summary.rows[0].statusLabel, '종결 (잔량 0)');
+  assert.equal(summary.rows[0].statusLabel.includes('체결 완료'), false);
+  assert.equal(summary.rows[0].badgeTone, 'neutral');
+
+  assert.equal(summary.rows[1].status, 'open');
+  assert.equal(summary.rows[1].statusLabel, '미체결 잔량 2주');
+  assert.equal(summary.rows[1].badgeTone, 'neutral');
+
+  assert.equal(summary.rows[2].status, 'cancelled');
   assert.equal(summary.rows[2].displayTitle, '000660');
   assert.equal(summary.rows[2].priceText, '시장가/미기재');
   assert.equal(summary.rows[2].statusLabel, '취소');
@@ -231,7 +252,7 @@ test('③ summarizePaperRiskTodayOrders는 paperRisk.orders.rows의 체결·미�
   );
 });
 
-test('④ describeRealtimeAutopilotDisplay는 live_ws 중 단일종목 무체결을 자율 WS 정상 감시로 구분하고 장애 시 기존 차단을 유지한다', () => {
+test('④ describeRealtimeAutopilotDisplay는 live_ws 장중 단건 시세 지연을 수동 주문 차단 명시와 함께 구분하고 장외·revision 불일치·오류 시 기존 차단을 유지한다', () => {
   const nowMs = Date.parse('2026-12-11T00:10:00.000Z');
   const liveAp = buildSampleAutopilot();
   const readyButNoTickRealtime: RealtimeStatus = {
@@ -257,12 +278,13 @@ test('④ describeRealtimeAutopilotDisplay는 live_ws 중 단일종목 무체결
   });
   assert.equal(view.isAutopilotSingleSymbolIdle, true);
   assert.equal(view.subscribedCount, 3);
-  assert.equal(view.statusLine, '207940 · 수동 단건 시세 대기 (자율 WS 3종목 정상 감시 중)');
-  assert.equal(view.statusLine.includes('실시간 기준 신규 주문 차단'), false);
+  assert.equal(view.statusLine, '207940 · 수동 단건 주문 차단 (단건 시세 대기 · 자율 WS 3종목 감시 중)');
+  assert.ok(view.messageLine.includes('수동 단건 주문은 차단'));
   assert.equal(view.hudSummary?.tone, 'info');
-  assert.equal(view.hudSummary?.value, '수동 단건 시세 대기');
+  assert.equal(view.hudSummary?.value, '수동 주문 차단 · 단건 시세 대기');
+  assert.ok(view.hudSummary?.sub.includes('차단'));
 
-  // 대조군: disconnected / reconciling / halted / disarmed 시 기존 차단 문구 유지
+  // 대조군 1: disconnected / reconciling / halted 시 기존 차단 문구 유지
   for (const rtPhase of ['disconnected', 'reconciling'] as const) {
     const broken = describeRealtimeAutopilotDisplay({
       available: true,
@@ -272,6 +294,7 @@ test('④ describeRealtimeAutopilotDisplay는 live_ws 중 단일종목 무체결
       riskHalted: false,
     });
     assert.equal(broken.isAutopilotSingleSymbolIdle, false);
+    assert.equal(broken.hudSummary, null);
     assert.ok(broken.statusLine.includes('실시간 기준 신규 주문 차단'));
   }
 
@@ -283,7 +306,93 @@ test('④ describeRealtimeAutopilotDisplay는 live_ws 중 단일종목 무체결
     riskHalted: true,
   });
   assert.equal(haltedView.isAutopilotSingleSymbolIdle, false);
+  assert.equal(haltedView.hudSummary, null);
   assert.ok(haltedView.statusLine.includes('실시간 기준 신규 주문 차단'));
+
+  // 대조군 2 (Minor 1): 장외 시간대(개장 전 08:30 KST / 폐장 후 16:00 KST)에서는 완화 배너 금지
+  for (const offHoursIso of ['2026-12-10T23:30:00.000Z', '2026-12-11T07:00:00.000Z']) {
+    const offHoursView = describeRealtimeAutopilotDisplay({
+      available: true,
+      serverNow: Date.parse(offHoursIso),
+      realtime: readyButNoTickRealtime,
+      autopilot: liveAp,
+      riskHalted: false,
+    });
+    assert.equal(offHoursView.isAutopilotSingleSymbolIdle, false);
+    assert.equal(offHoursView.hudSummary, null);
+    assert.ok(offHoursView.statusLine.includes('실시간 기준 신규 주문 차단'));
+  }
+
+  // 대조군 3 (Minor 1): 시세 신선(fresh=true, 2초 전 틱)인데 ordersAllowed=false(revision 불일치 등) 시 완화 금지
+  const revisionMismatchView = describeRealtimeAutopilotDisplay({
+    available: true,
+    serverNow: nowMs,
+    realtime: {
+      ...readyButNoTickRealtime,
+      fresh: true,
+      lastQuoteAt: '2026-12-11T00:09:58.000Z',
+      ordersAllowed: false,
+    },
+    autopilot: liveAp,
+    riskHalted: false,
+  });
+  assert.equal(revisionMismatchView.isAutopilotSingleSymbolIdle, false);
+  assert.equal(revisionMismatchView.hudSummary, null);
+  assert.ok(revisionMismatchView.statusLine.includes('실시간 기준 신규 주문 차단'));
+
+  // 대조군 4 (Minor 1): 최근 틱 존재(2초 전)에도 서버 fresh=false(거래정지·세션 차단) 시 완화 금지
+  const freshMismatchView = describeRealtimeAutopilotDisplay({
+    available: true,
+    serverNow: nowMs,
+    realtime: {
+      ...readyButNoTickRealtime,
+      fresh: false,
+      lastQuoteAt: '2026-12-11T00:09:58.000Z',
+      ordersAllowed: false,
+    },
+    autopilot: liveAp,
+    riskHalted: false,
+  });
+  assert.equal(freshMismatchView.isAutopilotSingleSymbolIdle, false);
+  assert.equal(freshMismatchView.hudSummary, null);
+  assert.ok(freshMismatchView.statusLine.includes('실시간 기준 신규 주문 차단'));
+
+  // 대조군 5 (Minor 1): 오류·REST 미대조·WS 미소유 상태에서는 완화 금지
+  const errorMessageView = describeRealtimeAutopilotDisplay({
+    available: true,
+    serverNow: nowMs,
+    realtime: {
+      ...readyButNoTickRealtime,
+      phase: 'error',
+      message: '실시간 응답 계약 오류 · REST 대조 필요',
+    },
+    autopilot: liveAp,
+    riskHalted: false,
+  });
+  assert.equal(errorMessageView.isAutopilotSingleSymbolIdle, false);
+  assert.equal(errorMessageView.hudSummary, null);
+
+  const unreconciledView = describeRealtimeAutopilotDisplay({
+    available: true,
+    serverNow: nowMs,
+    realtime: { ...readyButNoTickRealtime, reconciledAt: null },
+    autopilot: liveAp,
+    riskHalted: false,
+  });
+  assert.equal(unreconciledView.isAutopilotSingleSymbolIdle, false);
+  assert.equal(unreconciledView.hudSummary, null);
+
+  const unownedWsView = describeRealtimeAutopilotDisplay({
+    available: true,
+    serverNow: nowMs,
+    realtime: readyButNoTickRealtime,
+    autopilot: buildSampleAutopilot({
+      session: { ...liveAp.session, wsOwned: false, subscribedCodes: [] },
+    }),
+    riskHalted: false,
+  });
+  assert.equal(unownedWsView.isAutopilotSingleSymbolIdle, false);
+  assert.equal(unownedWsView.hudSummary, null);
 });
 
 test('⑤ summarizeCockpitHoldingsAndOrders 및 filterAutopilotEvents가 보유 스트립과 차단 제외 로그 필터를 생성한다', () => {
@@ -353,7 +462,9 @@ test('⑤ summarizeCockpitHoldingsAndOrders 및 filterAutopilotEvents가 보유 
   assert.equal(summary.holdings[0].displayTitle, '삼성바이오로직스 (207940)');
   assert.equal(summary.holdings[0].statusLabel, '당일 진입');
   assert.equal(summary.holdings[0].evalPnl.text, '+15,000원');
-  assert.equal(summary.todayOrders.filledCount, 1);
+  assert.equal(summary.todayOrders.zeroRemainingCount, 1);
+  assert.equal(summary.todayOrders.rows[0].status, 'closed_zero_remaining');
+  assert.equal(summary.todayOrders.rows[0].statusLabel, '종결 (잔량 0)');
 
   const allRes = filterAutopilotEvents(events, 'all', 20);
   assert.equal(allRes.visibleEvents.length, 20);

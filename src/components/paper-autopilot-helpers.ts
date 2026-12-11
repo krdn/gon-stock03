@@ -22,7 +22,7 @@ import {
   formatSignedWon,
   summarizePaperRiskTodayOrders,
   type PaperRiskTodayOrdersSummary,
-} from '../pages/paper-helpers.ts';
+} from '../pages/paper-helpers';
 
 /** 관제판 시각 톤 구분. */
 export type CockpitTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
@@ -862,7 +862,7 @@ export interface CockpitHoldingSummaryItem {
   statusTone: CockpitTone;
 }
 
-/** 콕핏 상단 보유 포지션 + 당일 대조 주문·체결 즉시 요약 모델. */
+/** 콕핏 상단 보유 포지션 + 당일 서버 대조 주문 즉시 요약 모델. */
 export interface CockpitHoldingsAndOrdersSummary {
   shouldShow: boolean;
   holdings: CockpitHoldingSummaryItem[];
@@ -870,7 +870,7 @@ export interface CockpitHoldingsAndOrdersSummary {
 }
 
 /**
- * 탭 전환 없이도 현재 자율 모의매매 보유 종목과 당일 대조 체결 요약을
+ * 탭 전환 없이도 현재 자율 모의매매 보유 종목과 당일 서버 대조 주문 요약을
  * 관제판 상단 스트립에 즉시 가시화하기 위한 파생 모델을 생성한다.
  */
 export function summarizeCockpitHoldingsAndOrders(params: {

@@ -12,6 +12,7 @@ import {
 } from '../../shared/model.ts';
 import type { RealtimeStatus } from '../../shared/realtime.ts';
 import type { PaperAutopilotSnapshot } from '../../shared/paper-autopilot.ts';
+import { resolveConfirmedKrxHours } from '../../shared/krx-calendar.ts';
 
 /** 한국 표준시(UTC+9) 밀리초 오프셋. */
 export const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
@@ -1471,6 +1472,7 @@ export function isAutopilotLiveWsNormalRestStale(
     autopilot?.armed
       && autopilot.phase === 'live_ws'
       && connection.status.phase === 'stale'
+      && connection.status.complete === true
       && connection.status.error === null
       && connection.failure === null
       && connection.authentication?.phase === 'ready',
@@ -1565,6 +1567,10 @@ export function buildSymbolNameMap(params: {
   return map;
 }
 
+/** `paperRisk.orders.rows` 요약의 한계 및 수동 `'계좌·주문 조회'` 확인 안내 문구. */
+export const PAPER_RISK_ORDERS_RECONCILE_GUIDANCE =
+  "잔량 0 행에는 체결 외에도 거부·취소 확정·수량 불일치 주문이 포함될 수 있습니다. 정확한 체결·거부·부분체결 구분은 수동 '계좌·주문 조회'로 확인하세요.";
+
 /** `paperRisk.orders.rows` 기반 당일 서버 대조 주문 1건 표시 모델. */
 export interface PaperRiskOrderDisplayRow {
   key: string;
@@ -1577,27 +1583,31 @@ export interface PaperRiskOrderDisplayRow {
   priceText: string;
   remaining: number;
   cancelled: boolean;
-  status: 'filled' | 'open' | 'cancelled';
-  statusLabel: '체결 완료' | '접수 · 미체결' | '취소';
-  badgeTone: 'teal' | 'neutral';
+  status: 'closed_zero_remaining' | 'open' | 'cancelled';
+  statusLabel: string;
+  badgeTone: 'neutral';
 }
 
-/** `paperRisk.orders` 기반 당일 대조 주문·체결 집계 요약 모델. */
+/** `paperRisk.orders` 기반 당일 서버 대조 주문 요약 모델. */
 export interface PaperRiskTodayOrdersSummary {
   hasOrders: boolean;
   observedAt: string | null;
   totalCount: number;
-  filledCount: number;
-  filledBuyCount: number;
-  filledSellCount: number;
+  zeroRemainingCount: number;
   openCount: number;
   cancelledCount: number;
+  summaryLabel: string;
+  reconcileGuidance: string;
   rows: PaperRiskOrderDisplayRow[];
 }
 
 /**
  * 서버가 이미 대조해 `state.paperRisk.orders`에 반영해 둔 당일 브로커 주문 스냅샷을
  * 수동 `'계좌·주문 조회'` 클릭 전 초기 표시용으로 분류·요약한다.
+ *
+ * `server/paper.ts`의 축소된 `paperRisk.orders.rows`에는 `filled`·`qty`·`rejectedQty`·`confirmedCancelQty`·
+ * `quantityInconsistent`가 포함되지 않으므로 `remaining === 0 && !cancelled`를 체결 완료로 단정하지 않고
+ * 중립 라벨(`종결 (잔량 0)`)로 표기하며, 정확한 체결·거부·부분체결 구분은 수동 `'계좌·주문 조회'`로 안내한다.
  */
 export function summarizePaperRiskTodayOrders(
   paperRisk: PaperRiskSnapshot | undefined,
@@ -1609,18 +1619,16 @@ export function summarizePaperRiskTodayOrders(
       hasOrders: false,
       observedAt: rawOrders?.observedAt ?? null,
       totalCount: 0,
-      filledCount: 0,
-      filledBuyCount: 0,
-      filledSellCount: 0,
+      zeroRemainingCount: 0,
       openCount: 0,
       cancelledCount: 0,
+      summaryLabel: '',
+      reconcileGuidance: PAPER_RISK_ORDERS_RECONCILE_GUIDANCE,
       rows: [],
     };
   }
 
-  let filledCount = 0;
-  let filledBuyCount = 0;
-  let filledSellCount = 0;
+  let zeroRemainingCount = 0;
   let openCount = 0;
   let cancelledCount = 0;
 
@@ -1632,24 +1640,19 @@ export function summarizePaperRiskTodayOrders(
 
     let status: PaperRiskOrderDisplayRow['status'];
     let statusLabel: PaperRiskOrderDisplayRow['statusLabel'];
-    let badgeTone: PaperRiskOrderDisplayRow['badgeTone'];
+    const badgeTone: PaperRiskOrderDisplayRow['badgeTone'] = 'neutral';
 
     if (row.cancelled) {
       status = 'cancelled';
       statusLabel = '취소';
-      badgeTone = 'neutral';
       cancelledCount += 1;
     } else if (row.remaining === 0) {
-      status = 'filled';
-      statusLabel = '체결 완료';
-      badgeTone = 'teal';
-      filledCount += 1;
-      if (row.side === 'buy') filledBuyCount += 1;
-      else filledSellCount += 1;
+      status = 'closed_zero_remaining';
+      statusLabel = '종결 (잔량 0)';
+      zeroRemainingCount += 1;
     } else {
       status = 'open';
-      statusLabel = '접수 · 미체결';
-      badgeTone = 'neutral';
+      statusLabel = `미체결 잔량 ${row.remaining.toLocaleString('ko-KR')}주`;
       openCount += 1;
     }
 
@@ -1674,11 +1677,11 @@ export function summarizePaperRiskTodayOrders(
     hasOrders: true,
     observedAt: rawOrders.observedAt,
     totalCount: rows.length,
-    filledCount,
-    filledBuyCount,
-    filledSellCount,
+    zeroRemainingCount,
     openCount,
     cancelledCount,
+    summaryLabel: `당일 서버 대조 주문 ${rows.length}건 (잔량 0 · ${zeroRemainingCount}건)`,
+    reconcileGuidance: PAPER_RISK_ORDERS_RECONCILE_GUIDANCE,
     rows,
   };
 }
@@ -1694,10 +1697,22 @@ export interface RealtimeAutopilotDisplay {
   hudSummary: { tone: 'info'; value: string; sub: string } | null;
 }
 
+/** 서버 시각(`serverNow`)이 KRX 확정 정규장 거래 시간대 내부인지 판별한다. */
+function isKrxRegularSessionOpen(serverNow: number): boolean {
+  if (!Number.isFinite(serverNow)) return false;
+  const kstDay = new Date(serverNow + KST_OFFSET_MS).toISOString().slice(0, 10);
+  const hours = resolveConfirmedKrxHours(kstDay);
+  if (!hours) return false;
+  const begin = Date.parse(`${kstDay}T${hours.open}:00+09:00`);
+  const end = Date.parse(`${kstDay}T${hours.close}:00+09:00`);
+  return Number.isFinite(begin) && Number.isFinite(end) && serverNow >= begin && serverNow < end;
+}
+
 /**
- * 자율 모의매매가 `live_ws`로 정상 가동 중이면서 단일 대표 종목의 5초 무체결로
+ * 자율 모의매매가 `live_ws`로 정상 가동 중이면서 단일 대표 종목의 시세 미수신/지연으로
  * `realtime.ordersAllowed === false`가 된 경우를 실제 실시간 장애와 구분해 안내 문구를 생성한다.
- * `realtimeBlocked` 등 수동 주문 차단 계약 자체는 변경하지 않는다.
+ * 장외 시간대·revision 불일치·연결/대조 오류 등 시세 지연 외 사유에서는 완화 표시를 적용하지 않으며,
+ * 수동 단건 주문이 현재 시세 수신 전까지 차단된다는 사실과 `realtimeBlocked` 계약은 항상 유지한다.
  */
 export function describeRealtimeAutopilotDisplay(params: {
   available: boolean;
@@ -1707,43 +1722,58 @@ export function describeRealtimeAutopilotDisplay(params: {
   riskHalted: boolean;
 }): RealtimeAutopilotDisplay {
   const { available, serverNow, realtime, autopilot, riskHalted } = params;
+  const quoteWindowMs = (realtime?.quoteSeconds ?? 5) * 1000;
   const age =
     realtime?.lastQuoteAt && Number.isFinite(serverNow)
       ? serverNow - Date.parse(realtime.lastQuoteAt)
       : Infinity;
-  const fresh = Boolean(
-    available && realtime?.fresh && age >= 0 && age <= (realtime.quoteSeconds ?? 5) * 1000,
-  );
+  const quoteAgeFresh = Number.isFinite(age) && age >= 0 && age <= quoteWindowMs;
+  const fresh = Boolean(available && realtime?.fresh && quoteAgeFresh);
   const allowed = Boolean(fresh && realtime?.ordersAllowed);
   const subscribedCount = autopilot
     ? (autopilot.session.subscribedCodes.length || autopilot.signalBook?.subscribedCodes.length || 0)
     : 0;
+  // 시세 미수신/지연 사유로만 차단된 경우를 선별한다:
+  // - revision 불일치(realtime.fresh === true && !realtime.ordersAllowed) 제외
+  // - 최근 틱 존재에도 서버 fresh === false(거래정지·장외 컷오프) 제외
+  // - 오류·단절·대조 필요 메시지, reconciledAt 미확인, 장외 시간대, WS 미소유/구독 0종목 제외
+  const isQuoteDelayOnly =
+    !quoteAgeFresh && (realtime?.fresh === false || realtime?.ordersAllowed === true);
+  const hasNonDelayMessage = Boolean(
+    realtime?.message && /오류|실패|연결끊김|중단|대조 필요/.test(realtime.message),
+  );
   const isAutopilotSingleSymbolIdle = Boolean(
     available
       && Number.isFinite(serverNow)
       && !riskHalted
       && autopilot?.armed
       && autopilot.phase === 'live_ws'
+      && autopilot.session.wsOwned
+      && subscribedCount > 0
       && realtime?.phase === 'ready'
-      && !allowed,
+      && realtime.reconciledAt !== null
+      && !allowed
+      && isQuoteDelayOnly
+      && !hasNonDelayMessage
+      && isKrxRegularSessionOpen(serverNow),
   );
 
   const codeLabel = realtime?.code ?? '구독 없음';
   const statusLine = isAutopilotSingleSymbolIdle
-    ? `${codeLabel} · 수동 단건 시세 대기 (자율 WS ${subscribedCount}종목 정상 감시 중)`
+    ? `${codeLabel} · 수동 단건 주문 차단 (단건 시세 대기 · 자율 WS ${subscribedCount}종목 감시 중)`
     : `${codeLabel} · 시세 ${fresh ? '신선' : '미수신/지연'} · 실시간 기준 신규 주문 ${allowed ? '허용' : '차단'}`;
 
   const messageLine = !available
     ? '서버 상태 확인 실패 · 이전 표시는 최신이 아닙니다.'
     : isAutopilotSingleSymbolIdle
-      ? `대표 종목(${codeLabel}) 단건 체결 대기 중 · 자율 WS ${subscribedCount}종목은 정상 감시 중입니다.`
+      ? `대표 종목(${codeLabel}) 단건 시세 수신 전까지 수동 단건 주문은 차단됩니다. 자율 WS ${subscribedCount}종목 감시는 정상 가동 중입니다.`
       : (realtime?.message ?? '실시간 미연결 · 자동 시작 없음');
 
   const hudSummary = isAutopilotSingleSymbolIdle
     ? {
         tone: 'info' as const,
-        value: '수동 단건 시세 대기',
-        sub: `구독 ${realtime?.code ?? '없음'} · 자율 WS ${subscribedCount}종목 정상 감시 중`,
+        value: '수동 주문 차단 · 단건 시세 대기',
+        sub: `구독 ${realtime?.code ?? '없음'} · 수동 단건 시세 수신 전까지 차단 · 자율 WS ${subscribedCount}종목 감시 중`,
       }
     : null;
 
