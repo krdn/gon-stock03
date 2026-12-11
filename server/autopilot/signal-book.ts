@@ -36,6 +36,7 @@ import {
 } from '../confirmed-bars.ts';
 import { MAX_REDACT_INPUT_LENGTH, redactSensitive } from '../redact.ts';
 import { previousKrxTradingDay, type Store } from '../store.ts';
+import { computeMinOneShareRequiredBudget } from './execution-planner.ts';
 
 export { normalizeCanonicalBarDate };
 
@@ -607,7 +608,8 @@ export interface SignalBookAllocationInput {
   policy: Pick<
     PaperAutopilotPolicy,
     'maxOrderAmount' | 'maxPositionAmount' | 'maxPositions' | 'minCashReservePct'
-  >;
+  > &
+    Partial<Pick<PaperAutopilotPolicy, 'buyOrderMode'>>;
   risk: Pick<State['risk'], 'maxOrder' | 'maxPosition'>;
   cautiousMacro: boolean;
   holdings: readonly SignalBookAllocationHolding[];
@@ -1258,6 +1260,17 @@ export function allocateSignalBookBudgets(
     }
     budget = Math.max(0, Math.floor(budget));
 
+    const minOneShareBudget = computeMinOneShareRequiredBudget({
+      buyOrderMode: input.policy.buyOrderMode,
+      kind: cand.kind,
+      entryTriggerPrice: cand.entryTriggerPrice,
+      stopPrice: cand.stopPrice,
+      lastClose: cand.lastClose,
+    });
+    if (budget < minOneShareBudget) {
+      budget = 0;
+    }
+
     allocations.push({ exposureRoom, allocatedBudget: budget });
     if (budget > 0) {
       if (Number.isFinite(remainingPool)) {
@@ -1332,7 +1345,8 @@ export interface ReclampSignalBookOptions {
   policy: Pick<
     PaperAutopilotPolicy,
     'maxOrderAmount' | 'maxPositionAmount' | 'maxPositions' | 'minCashReservePct'
-  >;
+  > &
+    Partial<Pick<PaperAutopilotPolicy, 'buyOrderMode'>>;
   risk: Pick<State['risk'], 'maxOrder' | 'maxPosition'>;
   holdings: readonly SignalBookAllocationHolding[];
   totalEquity: number | null;
@@ -1994,6 +2008,7 @@ export async function buildAutopilotSignalBook(
     account,
     day,
     policy: {
+      buyOrderMode: policy.buyOrderMode,
       maxOrderAmount: policy.maxOrderAmount,
       maxPositionAmount: policy.maxPositionAmount,
       maxPositions: policy.maxPositions,

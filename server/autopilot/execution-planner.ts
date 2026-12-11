@@ -6,14 +6,102 @@ import {
   krxTickSize,
   stepDownKrxTicks,
   stepUpKrxTicks,
+  type PaperAutopilotBuyOrderMode,
   type PaperAutopilotOrderIntent,
   type PaperAutopilotPolicy,
 } from '../../shared/paper-autopilot.ts';
 
 export const MAX_ORDERBOOK_AGE_MS = 2_000;
 
+/** 신규 매수(`side === 'buy'`)에서 직렬 KIS 페이싱(`1,100~2,500ms`) 하의 시세 선행·호가창 직전 조회(`quote -> orderbook`) 시 허용하는 현재가(`quote.receivedAt`) 최대 유효기간(ms). */
+export const MAX_BUY_QUOTE_AGE_MS = 8_000;
+
 /** 보유 포지션 청산 매도(`side === 'sell'`)에서 직렬 KIS 페이싱(`1,100ms`) 하의 호가창 연속 조회 시 허용하는 현재가(`quote.receivedAt`) 최대 유효기간(ms). */
 export const MAX_SELL_QUOTE_AGE_MS = 10_000;
+
+/**
+ * 기준가(`basePrice`)와 증권 종류(`kind`)로부터 KRX 공식 `±30%` 상한가(2단계 호가단위 절사)를 계산한다.
+ */
+export function estimateKrxUpperLimitPrice(
+  basePrice: number,
+  kind: 'stock' | 'etf' = 'stock',
+): number {
+  if (!Number.isFinite(basePrice) || basePrice <= 0) {
+    return 0;
+  }
+  const cleanBase = Math.max(1, Math.ceil(basePrice));
+  const baseTick = krxTickSize(cleanBase, kind);
+  const delta = Math.floor((cleanBase * 0.3 + 1e-9) / baseTick) * baseTick;
+  const rawUpper = cleanBase + delta;
+  const upperTick = krxTickSize(rawUpper, kind);
+  return Math.max(cleanBase, Math.floor((rawUpper + 1e-9) / upperTick) * upperTick);
+}
+
+export interface MinOneShareBudgetParams {
+  buyOrderMode?: PaperAutopilotBuyOrderMode;
+  kind?: 'stock' | 'etf';
+  /** 후보 진입 트리거 단가(`cand.entryTriggerPrice`). */
+  entryTriggerPrice?: number | null;
+  /** 후보 손절 기준 단가(`cand.stopPrice`). */
+  stopPrice?: number | null;
+  /** 직전 거래일 종가(`cand.lastClose` — `entryTriggerPrice` 미존재 시 폴백 및 `market` 모드 상한가 추정 기준가). */
+  lastClose?: number | null;
+  /** 실시간 관측 체결가·매도1호가(`tick.price` 또는 `ask1.price`). 제공 시 실제 1주 매수 단가 하한으로 반영한다. */
+  observedPrice?: number | null;
+  /** 실시간 KIS 시세에서 확정된 당일 상한가(`quote.upper`). `market` 모드에서 제공 시 추정 상한가 대신 확정값을 우선 사용한다. */
+  upperLimitPrice?: number | null;
+}
+
+/**
+ * `signal-book.ts`·`service.ts`·`execution-planner.ts`가 단일 기준으로 공유하는 1주 매수 최소 필요 예산 산출 함수.
+ * - `entryTriggerPrice > 0`이면 `Math.max(entryTriggerPrice, stopPrice > 0 ? stopPrice : 0)`를 기본 1주 기준가로 사용한다(`entryTriggerPrice` 미존재 시 `lastClose` 폴백).
+ * - 실시간 관측가(`observedPrice`: WS `tick.price` 또는 호가창 `ask1.price`)가 주어지면 그 이상을 요구한다.
+ * - `buyOrderMode === 'market'`이면 `execution-planner.ts`의 시장가 1주 비용 공식(`valuationPrice = quote.upper`)과 정합되도록
+ *   확정 상한가(`upperLimitPrice`) 또는 KRX 공식 상한가 추정치(`estimateKrxUpperLimitPrice`)를 반영한다.
+ */
+export function computeMinOneShareRequiredBudget(params: MinOneShareBudgetParams): number {
+  const mode = params.buyOrderMode ?? 'marketable_limit';
+  const kind = params.kind ?? 'stock';
+  const hasEntryTrigger =
+    typeof params.entryTriggerPrice === 'number' &&
+    Number.isFinite(params.entryTriggerPrice) &&
+    params.entryTriggerPrice > 0;
+  const hasStop =
+    typeof params.stopPrice === 'number' &&
+    Number.isFinite(params.stopPrice) &&
+    params.stopPrice > 0;
+  const hasLastClose =
+    typeof params.lastClose === 'number' &&
+    Number.isFinite(params.lastClose) &&
+    params.lastClose > 0;
+  const hasObserved =
+    typeof params.observedPrice === 'number' &&
+    Number.isFinite(params.observedPrice) &&
+    params.observedPrice > 0;
+  const hasUpper =
+    typeof params.upperLimitPrice === 'number' &&
+    Number.isFinite(params.upperLimitPrice) &&
+    params.upperLimitPrice > 0;
+
+  const baseTriggerPrice = hasEntryTrigger
+    ? Math.max(params.entryTriggerPrice!, hasStop ? params.stopPrice! : 0)
+    : hasLastClose
+      ? params.lastClose!
+      : 0;
+  const effectiveRefPrice = Math.max(baseTriggerPrice, hasObserved ? params.observedPrice! : 0);
+
+  if (mode === 'market') {
+    if (hasUpper) {
+      return Math.max(1, Math.ceil(Math.max(params.upperLimitPrice!, effectiveRefPrice)));
+    }
+    const upperRefBase = hasLastClose ? params.lastClose! : effectiveRefPrice;
+    const estimatedUpper = estimateKrxUpperLimitPrice(upperRefBase, kind);
+    const bestMarketPrice = Math.max(estimatedUpper, effectiveRefPrice);
+    return bestMarketPrice > 0 ? Math.ceil(bestMarketPrice) : 0;
+  }
+
+  return effectiveRefPrice > 0 ? Math.ceil(effectiveRefPrice) : 0;
+}
 
 /**
  * 체결 현재가(`quote.price`)가 해당 가격대의 KRX 정규 호가단위(`expectedTick`) 또는
@@ -79,13 +167,15 @@ export type OrderbookValidationResult =
         | 'ZERO_LIQUIDITY'
         | 'NON_MONOTONIC_BOOK'
         | 'SPREAD_TOO_WIDE'
-        | 'NEAR_UPPER_LIMIT';
+        | 'NEAR_UPPER_LIMIT'
+        | 'QUOTE_ORDERBOOK_DIVERGENCE';
       reason: string;
     };
 
 /**
- * 호가창(`KisOrderbook`)과 현재가(`KisQuote`)의 신선도(기본 2초 이내, 매도 명시 지정 시 `maxQuoteAgeMs` 이내),
- * 양방향 1호가 존재·양수 잔량, 단조성, KRX 호가단위 정합성(현재가 중간가 허용 포함), 스프레드(`<= maxSpreadBps`), 상한가 근접 여부를 검증한다.
+ * 호가창(`KisOrderbook`)과 현재가(`KisQuote`)의 신선도(기본 2초 이내, 명시 지정 시 매수 최대 `MAX_BUY_QUOTE_AGE_MS`·매도 `maxQuoteAgeMs` 이내),
+ * 양방향 1호가 존재·양수 잔량, 단조성, KRX 호가단위 정합성(현재가 중간가 허용 포함), 스프레드(`<= maxSpreadBps`),
+ * 매수 시 현재가 대비 매도1호가 과도 괴리 여부 및 상한가 근접 여부를 검증한다.
  */
 export function validateOrderbookForExecution(params: {
   orderbook: KisOrderbook;
@@ -94,7 +184,7 @@ export function validateOrderbookForExecution(params: {
   policy: PaperAutopilotPolicy;
   nowMs: number;
   side: 'buy' | 'sell';
-  /** 청산 매도(`side === 'sell'`)에서 명시 지정된 경우에만 현재가(`quote.receivedAt`) 유효기간(ms)을 오버라이드한다(미지정·비정상 값·매수 시 기본 2초 Fail-Closed). */
+  /** 명시 지정된 경우 현재가(`quote.receivedAt`) 유효기간(ms)을 분리 적용한다(미지정·비정상 값은 기본 2초 Fail-Closed, 매수는 최대 `MAX_BUY_QUOTE_AGE_MS`로 상한 고정). */
   maxQuoteAgeMs?: number;
 }): OrderbookValidationResult {
   const { orderbook, quote, kind, policy, nowMs, side, maxQuoteAgeMs } = params;
@@ -137,7 +227,7 @@ export function validateOrderbookForExecution(params: {
   const effectiveMaxQuoteAgeMs =
     side === 'sell'
       ? validRequestedQuoteAgeMs
-      : Math.min(validRequestedQuoteAgeMs, MAX_ORDERBOOK_AGE_MS);
+      : Math.min(validRequestedQuoteAgeMs, MAX_BUY_QUOTE_AGE_MS);
   const quoteAgeMs = nowMs - Date.parse(quote.receivedAt);
   if (!Number.isFinite(quoteAgeMs) || quoteAgeMs < -500 || quoteAgeMs > effectiveMaxQuoteAgeMs) {
     const ttlSecondsLabel =
@@ -221,12 +311,31 @@ export function validateOrderbookForExecution(params: {
     };
   }
 
-  if (side === 'buy' && ask1.price >= quote.upper - quote.tickSize) {
-    return {
-      ok: false,
-      reasonCode: 'NEAR_UPPER_LIMIT',
-      reason: '매도1호가가 상한가 근접 구간에 진입하여 신규 매수를 보류합니다.',
-    };
+  if (side === 'buy') {
+    if (ask1.price >= quote.upper - quote.tickSize) {
+      return {
+        ok: false,
+        reasonCode: 'NEAR_UPPER_LIMIT',
+        reason: '매도1호가가 상한가 근접 구간에 진입하여 신규 매수를 보류합니다.',
+      };
+    }
+    const maxDivergenceBps = Math.max(policy.maxSpreadBps * 2, 150);
+    const tickAllowance = Math.max(3, policy.maxSlippageTicks + 2);
+    const maxAllowedAskFromQuote = Math.max(
+      Math.floor((quote.price * (10_000 + maxDivergenceBps)) / 10_000),
+      stepUpKrxTicks(quote.price, tickAllowance, kind),
+    );
+    const minAllowedAskFromQuote = Math.min(
+      Math.ceil((quote.price * Math.max(0, 10_000 - maxDivergenceBps)) / 10_000),
+      stepDownKrxTicks(quote.price, tickAllowance, kind),
+    );
+    if (ask1.price > maxAllowedAskFromQuote || ask1.price < minAllowedAskFromQuote) {
+      return {
+        ok: false,
+        reasonCode: 'QUOTE_ORDERBOOK_DIVERGENCE',
+        reason: `현재가(${quote.price}원)와 매도1호가(${ask1.price}원) 간 가격 괴리가 허용 범위를 초과하여 신규 매수를 보류합니다.`,
+      };
+    }
   }
 
   const spreadBps = ((ask1.price - bid1.price) * 10_000) / bid1.price;
@@ -325,6 +434,7 @@ export async function planAutopilotBuyOrder(
     policy,
     nowMs,
     side: 'buy',
+    maxQuoteAgeMs: MAX_BUY_QUOTE_AGE_MS,
   });
   if (!check.ok) {
     return { ok: false, reasonCode: check.reasonCode, reason: check.reason };
@@ -385,9 +495,13 @@ export async function planAutopilotBuyOrder(
   }
 
   if (policy.buyOrderMode === 'market') {
-    const valuationPrice = quote.upper;
+    const valuationPrice = computeMinOneShareRequiredBudget({
+      buyOrderMode: 'market',
+      kind,
+      upperLimitPrice: quote.upper,
+    });
     const rawQty = Math.floor(rawBudget / valuationPrice);
-    if (rawQty < 1) {
+    if (rawBudget < valuationPrice || rawQty < 1) {
       return {
         ok: false,
         reasonCode: 'INSUFFICIENT_BUDGET_FOR_UPPER',
@@ -454,7 +568,12 @@ export async function planAutopilotBuyOrder(
     }
   }
 
-  if (chosenQty < 1) {
+  const minOneShareLimitBudget = computeMinOneShareRequiredBudget({
+    buyOrderMode: 'marketable_limit',
+    kind,
+    observedPrice: eligibleAsks[0].price,
+  });
+  if (rawBudget < minOneShareLimitBudget || chosenQty < 1) {
     return {
       ok: false,
       reasonCode: 'INSUFFICIENT_BUDGET_FOR_1_SHARE',

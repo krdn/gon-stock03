@@ -1109,13 +1109,13 @@ function makeCandidateStub(
     sector: '반도체',
     heldQty: 0,
     asOfDate: '20261202',
-    lastClose: 50_000,
-    entryTriggerPrice: 49_250,
+    lastClose: 1,
+    entryTriggerPrice: 1,
     breakoutOnly: false,
-    stopPrice: 48_250,
-    takeProfitPrice: 54_000,
+    stopPrice: 0,
+    takeProfitPrice: 2,
     chandelierStop: null,
-    atrValue: 1_000,
+    atrValue: 1,
     relativeVolume: 1.5,
     votes: { trend: 1, squeeze: 1, meanReversion: 0, breakout: 1, studio: 0, totalScore: 3 },
     studioEvidence: null,
@@ -1613,8 +1613,18 @@ test(
       assert.equal(recoveredCheck, true);
       assert.equal(autopilot.isRiskReclampPending(), false);
       const recoveredSamsung = autopilot.snapshot().signalBook!.candidates.find((c) => c.code === '005930')!;
-      assert.equal(recoveredSamsung.allocatedBudget, 1_000);
+      assert.equal(recoveredSamsung.allocatedBudget, 0, '1,000원 한도는 1주 최소 필요 예산 미만으로 0원 절사');
       assert.equal(recoveredSamsung.exposureRoom, 1_000);
+
+      // 1주 매수 가능한 한도(75,000원)로 재갱신 시 정확히 75,000원으로 재클램프 반영 확인
+      store.update((s) => {
+        s.risk.maxOrder = 75_000;
+        s.risk.maxPosition = 75_000;
+      });
+      autopilot.onRiskUpdated();
+      const viableSamsung = autopilot.snapshot().signalBook!.candidates.find((c) => c.code === '005930')!;
+      assert.equal(viableSamsung.allocatedBudget, 75_000);
+      assert.equal(viableSamsung.exposureRoom, 75_000);
       store.saveAutopilotSignalBook = origSave;
     } finally {
       autopilot.close();

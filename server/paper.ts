@@ -63,6 +63,7 @@ import {
   resolveEffectiveExchangeNotice,
 } from './kis.ts';
 import {
+  MAX_BUY_QUOTE_AGE_MS,
   MAX_ORDERBOOK_AGE_MS,
   MAX_SELL_QUOTE_AGE_MS,
   SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE,
@@ -1086,6 +1087,8 @@ export interface AutopilotSubmitContext {
    */
   readonly singleShareLiquidationOverride?: boolean;
   readonly exchangeNotice?: ExchangeNotice;
+  /** `service.ts`에서 선행 조회한 매수 시세(`MAX_BUY_QUOTE_AGE_MS` 유효 수명 이내일 때 불필요한 중복 시세 재조회 방지용). */
+  readonly prefetchedQuote?: KisQuote;
   readonly bestAsk1?: number;
   readonly bestBid1?: number;
   readonly bestMidPrice?: number;
@@ -3652,7 +3655,37 @@ export class PaperBroker {
         if (ceiling === undefined && input.side === 'buy' && balance.cash - input.price < (policy?.cashReserve ?? 1)) throw new PaperLocalRejectedError('승인 조건의 현금 여유가 부족합니다.');
       }
       const quoteStarted = performance.now(), quoteStartedAt = Date.now();
-      let quote = await runPreflightStep('quote', () => this.kis.quote(input.code, morning || autopilot || this.approval?.lowerLimitPrice !== undefined || this.timingPolicy ? 'identified' : true));
+      const candidatePrefetchedBuyQuote =
+        autopilot &&
+        input.side === 'buy' &&
+        autopilot.intent === 'entry' &&
+        autopilot.prefetchedQuote?.code === input.code
+          ? autopilot.prefetchedQuote
+          : undefined;
+      const prefetchedBuyQuoteAgeMs =
+        candidatePrefetchedBuyQuote !== undefined
+          ? this.kis.currentTimeMs() - Date.parse(candidatePrefetchedBuyQuote.receivedAt)
+          : Number.POSITIVE_INFINITY;
+      let usedPrefetchedBuyQuote = false;
+      let quote: KisQuote;
+      if (
+        candidatePrefetchedBuyQuote !== undefined &&
+        candidatePrefetchedBuyQuote.liquidation === false &&
+        !candidatePrefetchedBuyQuote.stopped &&
+        Number.isSafeInteger(candidatePrefetchedBuyQuote.tickSize) &&
+        candidatePrefetchedBuyQuote.tickSize > 0 &&
+        candidatePrefetchedBuyQuote.lower > 0 &&
+        candidatePrefetchedBuyQuote.price >= candidatePrefetchedBuyQuote.lower &&
+        candidatePrefetchedBuyQuote.price <= candidatePrefetchedBuyQuote.upper &&
+        Number.isFinite(prefetchedBuyQuoteAgeMs) &&
+        prefetchedBuyQuoteAgeMs >= -500 &&
+        prefetchedBuyQuoteAgeMs + this.kis.minimumRequestWaitMs() <= MAX_BUY_QUOTE_AGE_MS
+      ) {
+        quote = candidatePrefetchedBuyQuote;
+        usedPrefetchedBuyQuote = true;
+      } else {
+        quote = await runPreflightStep('quote', () => this.kis.quote(input.code, morning || autopilot || this.approval?.lowerLimitPrice !== undefined || this.timingPolicy ? 'identified' : true));
+      }
       runSignalCheck(undefined, 'after_quote', quote);
       const quoteReceived = performance.now();
       if (ceiling !== undefined) {
@@ -3838,7 +3871,7 @@ export class PaperBroker {
           throw new PaperLocalRejectedError('매도 가능 수량이 없습니다.');
       }
       if (autopilot) {
-        const maxInitialQuoteAgeMs = input.side === 'sell' ? MAX_SELL_QUOTE_AGE_MS : 5_000;
+        const maxInitialQuoteAgeMs = input.side === 'sell' ? MAX_SELL_QUOTE_AGE_MS : MAX_BUY_QUOTE_AGE_MS;
         const initialQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
         if (
           quote.liquidation !== false ||
@@ -4012,16 +4045,30 @@ export class PaperBroker {
       if (autopilot && (input.side === 'buy' || !market)) {
         checkAutopilotPre('pre');
         runSignalCheck(undefined, 'pre', quote);
+        const preBookMaxQuoteAgeMs =
+          input.side === 'buy' ? MAX_BUY_QUOTE_AGE_MS : MAX_ORDERBOOK_AGE_MS;
         const preBookQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
         if (
           !Number.isFinite(preBookQuoteAgeMs) ||
           preBookQuoteAgeMs < -500 ||
-          preBookQuoteAgeMs > MAX_ORDERBOOK_AGE_MS
+          preBookQuoteAgeMs > preBookMaxQuoteAgeMs ||
+          (input.side === 'buy' &&
+            preBookQuoteAgeMs + this.kis.minimumRequestWaitMs() > MAX_BUY_QUOTE_AGE_MS)
         ) {
           quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
+          usedPrefetchedBuyQuote = false;
           runSignalCheck(undefined, 'after_quote', quote);
         }
         freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
+        if (usedPrefetchedBuyQuote && input.side === 'buy') {
+          const postBookQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
+          if (!Number.isFinite(postBookQuoteAgeMs) || postBookQuoteAgeMs < -500 || postBookQuoteAgeMs > MAX_BUY_QUOTE_AGE_MS) {
+            quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
+            usedPrefetchedBuyQuote = false;
+            runSignalCheck(undefined, 'after_quote', quote);
+            freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
+          }
+        }
         const freshBookCheck = validateOrderbookForExecution({
           orderbook: freshAutopilotBook,
           quote,
@@ -4029,7 +4076,7 @@ export class PaperBroker {
           policy: autopilot.policy,
           nowMs: this.kis.currentTimeMs(),
           side: input.side,
-          ...(input.side === 'sell' ? { maxQuoteAgeMs: MAX_SELL_QUOTE_AGE_MS } : {}),
+          maxQuoteAgeMs: input.side === 'sell' ? MAX_SELL_QUOTE_AGE_MS : MAX_BUY_QUOTE_AGE_MS,
         });
         if (!freshBookCheck.ok) {
           throw new KisNotSent(freshBookCheck.reason);
