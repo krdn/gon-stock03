@@ -1651,3 +1651,104 @@ test('11. [Opus 5.5 감사 L1·L3] POST /api/autopilot/arm 타임아웃 시 사�
     }
   }
 });
+
+test('12. [#459] 실제 makeServer 응답에서 snapshot.baselineUnverified 명시 불리언이 직렬화되어 장전 정상 무장(false -> ARMED_READY) 및 미검증 sticky(true -> ARMED_DEGRADED)에서 pre-open-auto-arm 계약과 일치한다', async (t) => {
+  // (12-a) 장전 08:40 KST 정상 무장 시 GET /api/state 및 GET /api/autopilot 모두 baselineUnverified: false 명시 노출 + paperRisk.baselineSource === 'autopilot_latch'
+  {
+    const root = mkdtempSync(join(tmpdir(), 'gon-issue459-auto-arm-ok-'));
+    const h = createAutoArmHarness({
+      t,
+      initialNowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      leaseDir: join(root, 'leases'),
+    });
+    const server = makeServer(
+      h.store,
+      h.kis,
+      [0],
+      undefined,
+      { config: h.rtConfig, connect: h.connect, now: h.now },
+    );
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const preState = (await (await fetch(`${baseUrl}/api/state`)).json()) as {
+        autopilot?: { baselineUnverified?: unknown };
+      };
+      assert.equal(preState.autopilot?.baselineUnverified, false);
+
+      const res = await runPreOpenAutoArm({ baseUrl, nowMs: h.now(), logFn: () => {} });
+      assert.equal(res.exitCode, 0);
+      assert.equal(res.status, 'ARMED_READY');
+      assert.equal(res.baselineUnverified, false);
+
+      const postState = (await (await fetch(`${baseUrl}/api/state`)).json()) as {
+        paperRisk?: { baselineEquity?: number | null; baselineSource?: string };
+        autopilot?: { baselineUnverified?: unknown };
+      };
+      assert.equal(postState.autopilot?.baselineUnverified, false);
+      assert.equal(postState.paperRisk?.baselineEquity, h.mockState.totalEquity);
+      assert.equal(postState.paperRisk?.baselineSource, 'autopilot_latch');
+
+      const apPayload = (await (await fetch(`${baseUrl}/api/autopilot`)).json()) as {
+        baselineUnverified?: unknown;
+      };
+      assert.equal(apPayload.baselineUnverified, false);
+    } finally {
+      server.close();
+      await once(server, 'close');
+      await h.closeAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // (12-b) 당일 unverified=1 sticky가 기록된 계좌에서 runPreOpenAutoArm 실행 시 명시 필드(autopilot.baselineUnverified === true)로 즉시 ARMED_DEGRADED(exit 1) 감지
+  {
+    const root = mkdtempSync(join(tmpdir(), 'gon-issue459-auto-arm-unverified-'));
+    const h = createAutoArmHarness({
+      t,
+      initialNowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      leaseDir: join(root, 'leases'),
+    });
+    const server = makeServer(
+      h.store,
+      h.kis,
+      [0],
+      undefined,
+      { config: h.rtConfig, connect: h.connect, now: h.now },
+    );
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const account = h.kis.accountFingerprint();
+      h.store.saveAutopilotBaselineState(account, '2026-12-03', {
+        unverified: true,
+        preOpenVerified: false,
+        reason: '테스트용 sticky 미검증 시드',
+        updatedAt: '2026-12-02T23:30:00.000Z',
+      });
+
+      const res = await runPreOpenAutoArm({ baseUrl, nowMs: h.now(), logFn: () => {} });
+      assert.equal(res.exitCode, 1);
+      assert.equal(res.status, 'ARMED_DEGRADED');
+      assert.equal(res.baselineUnverified, true);
+      assert.equal(res.ledgerBuyAllowed, false);
+      assert.ok(res.degradedReasons?.includes('BASELINE_UNVERIFIED'));
+
+      const postState = (await (await fetch(`${baseUrl}/api/state`)).json()) as {
+        autopilot?: { baselineUnverified?: unknown };
+      };
+      assert.equal(postState.autopilot?.baselineUnverified, true);
+    } finally {
+      server.close();
+      await once(server, 'close');
+      await h.closeAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

@@ -313,9 +313,15 @@ export const inconsistentBrokerOrderSummarySchema = z.object({
   code: codeSchema,
   side: z.enum(['buy', 'sell']),
 });
+export const paperRiskBaselineSourceSchema = z.enum([
+  'autopilot_latch',
+  'verified_opening',
+  'paper_first_order',
+]);
 export const paperRiskSnapshotSchema = z.object({
   day: z.string().regex(/^\d{8}$/),
   baselineEquity: z.number().nonnegative().nullable(),
+  baselineSource: paperRiskBaselineSourceSchema.optional(),
   unresolvedCount: z.number().int().nonnegative(),
   inconsistentBrokerOrderCount: z.number().int().nonnegative().optional(),
   inconsistentBrokerOrders: z.array(inconsistentBrokerOrderSummarySchema).optional(),

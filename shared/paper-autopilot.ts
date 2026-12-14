@@ -285,9 +285,13 @@ export const paperAutopilotDailyCloseSchema = z.strictObject({
   completedAt: z.iso.datetime(),
   completeness: z.enum(['complete', 'partial']),
   completenessNote: z.string().nullable(),
+  /** 개장·전일 마감 기준자산 미검증 여부(`true`면 신규 매수 보류 · 보호매도 전용). 구 행 호환을 위해 optional. */
+  baselineUnverified: z.boolean().optional(),
   baselineEquity: z.number().nonnegative().nullable(),
   closingEquity: z.number().nonnegative().nullable(),
   closingCash: z.number().nonnegative().nullable(),
+  /** D+2 가수도정산금(`prvs_rcdl_excc_amt`, 미수·정산 차감 시 음수 가능 — nonnegative 금지). 누락 시 null, 구 행 호환 optional. */
+  closingSettlementCash: z.number().nullable().optional(),
   pnlAmount: z.number().nullable(),
   pnlPct: z.number().nullable(),
   ordersCount: z.int().nonnegative(),
@@ -329,6 +333,8 @@ export const paperAutopilotSnapshotSchema = z.strictObject({
   phase: paperAutopilotPhaseSchema,
   wsMode: paperAutopilotWsModeSchema,
   haltReason: paperAutopilotHaltReasonSchema,
+  /** 당일 개장·전일 마감 기준자산 미검증 여부(`true`면 신규 매수 보류 · 보호매도 전용). 하위 호환 optional. */
+  baselineUnverified: z.boolean().optional(),
   protectiveResumeOnRestart: z.boolean().optional(),
   protectiveOnlyLatch: z.boolean().optional(),
   lastProtectiveResumeEvaluation: protectiveResumeEvaluationSchema.nullable().optional(),

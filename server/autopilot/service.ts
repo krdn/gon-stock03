@@ -2501,6 +2501,7 @@ export class PaperAutopilot {
       phase,
       wsMode: projectedWsMode,
       haltReason: projectedHaltReason,
+      baselineUnverified,
       protectiveResumeOnRestart: cfg.policy.protectiveResumeOnRestart,
       protectiveOnlyLatch: projectedProtectiveLatch,
       lastProtectiveResumeEvaluation: this.lastProtectiveResumeEvaluation,
@@ -7206,6 +7207,14 @@ export class PaperAutopilot {
       const baselineEquity = latch?.baselineEquity ?? null;
       const closingEquity = balance?.totalEquity ?? null;
       const closingCash = balance?.cash ?? null;
+      // D+2 가수도정산금(prvs_rcdl_excc_amt)은 음수·0 포함 유한 숫자를 원형 보존하고, 누락 시 closingCash 폴백 없이 null로 기록한다.
+      const closingSettlementCash =
+        balance?.settlementCash !== undefined && Number.isFinite(balance.settlementCash)
+          ? balance.settlementCash
+          : null;
+      // snapshot().baselineUnverified 및 pre-open-auto-arm 계약과 동일하게 3분기(장전 검증 false / 전일 마감·장전 보고서 false / 미검증 sticky true)를 일치시킨다.
+      const baselineUnverified =
+        unverifiedSticky || (!preOpenVerified && this.resolveVerifiedOpeningBaseline(account, day) === null);
       const pnlAmount =
         baselineEquity !== null && closingEquity !== null ? closingEquity - baselineEquity : null;
       const pnlPct =
@@ -7345,9 +7354,11 @@ export class PaperAutopilot {
           completedAt: completedIso,
           completeness,
           completenessNote,
+          baselineUnverified,
           baselineEquity,
           closingEquity,
           closingCash,
+          closingSettlementCash,
           pnlAmount,
           pnlPct,
           ordersCount: todayAutopilotOrders.length,
