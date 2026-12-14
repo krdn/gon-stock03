@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   DOMESTIC_EQUITY_CODE_REGEX,
   ETF_PDF_ALLOWED_HOSTS,
+  ETF_PDF_HOST_PACING_JITTER_MS,
   ETF_PDF_HOST_PACING_MS,
   ETF_PDF_MAX_STREAM_BYTES,
   ETF_PDF_MAX_SYNC_CODES,
@@ -39,6 +40,38 @@ const TIGER_PDF_AJAX_PATH = '/tigeretf/ko/product/search/detail/pdfListAjax.ajax
 const TIGER_LIST_CNT = 500;
 
 const STRICT_NUMERIC_TEXT_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+
+/** Cloudflare 챌린지/차단 HTML 본문 판별용 최대 선두 검사 크기 (`64 KiB`). */
+const CLOUDFLARE_PEEK_MAX_BYTES = 64 * 1024;
+
+/**
+ * HTTP 200 Content-Type 불일치(`text/html`)에서도 오탐 없이 판별하는 명시적 Cloudflare 챌린지 시그니처.
+ */
+const CLOUDFLARE_CHALLENGE_EXPLICIT_BODY_RE =
+  /\/cdn-cgi\/challenge-platform\/|cf-browser-verification|__cf_chl_(?:opt|tk|rt_tk)|_cf_chl_opt|challenges\.cloudflare\.com\/turnstile|<title>\s*Attention Required!\s*\|\s*Cloudflare\s*<\/title>|cf-error-details/i;
+
+/**
+ * 비정상 상태 코드(`403`/`503` 등) 또는 HTML 기대 응답에서 Cloudflare 챌린지 본문을 판별하는 정규식.
+ */
+const CLOUDFLARE_CHALLENGE_BODY_RE =
+  /\/cdn-cgi\/challenge-platform\/|cf-browser-verification|__cf_chl_(?:opt|tk|rt_tk)|_cf_chl_opt|challenges\.cloudflare\.com\/turnstile|<title>\s*(?:Just a moment\.\.\.|Attention Required!\s*\|\s*Cloudflare)\s*<\/title>|Enable JavaScript and cookies to continue|cf-error-details/i;
+
+/**
+ * 3순위 자동수집 풀에서 제외할 비-국내주식(해외·커버드콜·채권·TDF) ETF 명칭 판별 정규식.
+ * - 보유 포지션(1순위)·감시/후보 유니버스(2순위)·명시적 단건 코드 요청에는 적용하지 않으며,
+ *   3순위 잔여 슬롯 채우기에서만 국내주식 ETF를 우선 편입하기 위한 보수적 필터다.
+ */
+const AUTO_SYNC_TIER3_EXCLUDED_ETF_NAME_RE =
+  /(?:미국|차이나|중국|일본|인도|유로|유럽|독일|베트남|글로벌|선진국|신흥국|아시아|대만|홍콩|영국|호주|캐나다|브라질|멕시코|인도네시아|나스닥|다우존스|필라델피아|항셍|니케이|토픽스|해외|달러|엔화|유로화|위안화|유로스톡스|니프티|커버드콜|타겟프리미엄|타겟위클리|프리미엄배당|배당\+?\d*%?프리미엄|채권|국채|국고채|회사채|단기채|종합채|통안채|특수채|은행채|금융채|크레딧|하이일드|금리|머니마켓|단기자금|초단기|만기매칭|국채선물)|(?:^|[^A-Za-z])(?:TDF|TRF|NASDAQ|S&P\s*500|CSI\s*300|FANG|STOXX|KOFR|SOFR|CD금리|MSCI\s*(?:World|EM|ACWI|EAFE|USA|US|Japan|China|Europe)|FTSE\s*(?:China|Europe|Developed|Emerging|US))(?=$|[^A-Za-z])/i;
+
+/**
+ * 3순위 자동수집 풀에서 제외해야 하는 비-국내주식(해외·커버드콜·채권·TDF) ETF 명칭 여부를 판별한다.
+ */
+export function isExcludedFromTier3AutoSync(name: string): boolean {
+  const normalized = normalizePdfText(name);
+  if (!normalized) return false;
+  return AUTO_SYNC_TIER3_EXCLUDED_ETF_NAME_RE.test(normalized);
+}
 
 /** HTTP 입력 검증 오류(`400`) 또는 동시 실행 충돌(`409`) · 종료 중(`503`) 전용 예외. */
 export class EtfPdfSyncHttpError extends Error {
@@ -309,6 +342,8 @@ export interface EtfPdfSyncServiceOptions {
   readonly now?: () => number;
   readonly sleepFn?: (ms: number) => Promise<void>;
   readonly hostPacingMs?: number;
+  readonly hostPacingJitterMs?: number;
+  readonly randomFn?: () => number;
   readonly requestTimeoutMs?: number;
   readonly maxStreamBytes?: number;
   readonly joinWaitTimeoutMs?: number;
@@ -324,6 +359,8 @@ export class EtfPdfSyncService {
   private readonly now: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly hostPacingMs: number;
+  private readonly hostPacingJitterMs: number;
+  private readonly randomFn: () => number;
   private readonly requestTimeoutMs: number;
   private readonly maxStreamBytes: number;
   private readonly defaultJoinWaitTimeoutMs: number;
@@ -343,8 +380,13 @@ export class EtfPdfSyncService {
   private lastCompletedRun: EtfPdfSyncRunSummary | null = null;
   private lastSkippedConcurrentJoin: EtfPdfSyncRunSummary | null = null;
   private readonly activeAborts = new Set<AbortController>();
-  private readonly lastHostFetchAtMs = new Map<string, number>();
+  private readonly lastHostFetchCompletedAtMs = new Map<string, number>();
   private readonly hostChains = new Map<string, Promise<void>>();
+  /** 현재 동기화 실행(`sync()`) 중 429·Cloudflare 챌린지로 차단된 호스트 서킷브레이커 맵. */
+  private readonly trippedHostsInRun = new Map<
+    string,
+    { readonly httpStatus?: number; readonly detail: string }
+  >();
 
   constructor(options: EtfPdfSyncServiceOptions) {
     this.store = options.store;
@@ -358,6 +400,9 @@ export class EtfPdfSyncService {
           t.unref?.();
         }));
     this.hostPacingMs = options.hostPacingMs ?? ETF_PDF_HOST_PACING_MS;
+    this.hostPacingJitterMs =
+      options.hostPacingJitterMs ?? (this.hostPacingMs > 0 ? ETF_PDF_HOST_PACING_JITTER_MS : 0);
+    this.randomFn = options.randomFn ?? Math.random;
     this.requestTimeoutMs = options.requestTimeoutMs ?? ETF_PDF_REQUEST_TIMEOUT_MS;
     this.maxStreamBytes = options.maxStreamBytes ?? ETF_PDF_MAX_STREAM_BYTES;
     this.defaultJoinWaitTimeoutMs =
@@ -502,9 +547,15 @@ export class EtfPdfSyncService {
       }
     }
 
-    // 3순위: 기타 지원 ETF (거래정지 아닌 종목 코드 오름차순)
+    // 3순위: 기타 지원 국내주식 ETF (해외·커버드콜·채권·TDF 제외, 거래정지 아닌 종목 코드 오름차순)
     const remainingSupported = master.instruments
-      .filter((i) => i.kind === 'etf' && i.tradingHalted !== true && i.liquidation !== true)
+      .filter(
+        (i) =>
+          i.kind === 'etf' &&
+          i.tradingHalted !== true &&
+          i.liquidation !== true &&
+          !isExcludedFromTier3AutoSync(i.name),
+      )
       .map((i) => i.code)
       .sort((a, b) => a.localeCompare(b));
     for (const code of remainingSupported) {
@@ -515,10 +566,50 @@ export class EtfPdfSyncService {
     return ordered.slice(0, ETF_PDF_MAX_SYNC_CODES);
   }
 
+  private tripHostCircuitBreaker(hostname: string, httpStatus: number | undefined, detail: string): void {
+    if (!this.trippedHostsInRun.has(hostname)) {
+      this.trippedHostsInRun.set(hostname, { httpStatus, detail });
+    }
+  }
+
   /**
-   * 호스트별 최소 `300ms` 페이싱을 직렬 보장한다.
+   * 비정상·챌린지 의심 응답 본문의 선두 일부(`maxBytes`)만 안전하게 읽어 Cloudflare 챌린지 여부를 검사한다.
    */
-  private async scheduleHostSlot(hostname: string): Promise<void> {
+  private async peekBoundedBodyText(
+    response: Response,
+    signal: AbortSignal,
+    maxBytes: number,
+  ): Promise<string> {
+    if (!response.body) return '';
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (totalBytes < maxBytes) {
+        if (signal.aborted) break;
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          const remaining = maxBytes - totalBytes;
+          const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+          chunks.push(slice);
+          totalBytes += slice.byteLength;
+          if (totalBytes >= maxBytes) break;
+        }
+      }
+    } catch {
+      // 선두 스캔 중 스트림 오류는 빈 문자열로 폴백
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '';
+  }
+
+  /**
+   * 호스트별 직렬 실행 및 **응답 완료 후** 최소 `hostPacingMs + jitter`(기본 `1500ms + [0, 500]ms`) 간격을 보장한다.
+   * RTT가 길어져도 이전 응답 완료 시점부터 경과 시간을 계산하므로 0ms 연사가 발생하지 않는다.
+   */
+  private async scheduleHostSlot<T>(hostname: string, run: () => Promise<T>): Promise<T> {
     const prev = this.hostChains.get(hostname) ?? Promise.resolve();
     let releaseNext!: () => void;
     const gate = new Promise<void>((resolveGate) => {
@@ -527,25 +618,36 @@ export class EtfPdfSyncService {
     this.hostChains.set(hostname, prev.then(() => gate));
 
     await prev;
+    let executedUpstream = false;
     try {
-      if (this.hostPacingMs > 0) {
-        const lastAt = this.lastHostFetchAtMs.get(hostname);
-        if (lastAt !== undefined) {
-          const elapsed = Date.now() - lastAt;
-          if (elapsed < this.hostPacingMs) {
-            await this.sleepFn(this.hostPacingMs - elapsed);
+      if (!this.trippedHostsInRun.has(hostname) && this.canWriteStore() && this.hostPacingMs > 0) {
+        const lastCompletedAt = this.lastHostFetchCompletedAtMs.get(hostname);
+        if (lastCompletedAt !== undefined) {
+          const rawRand = this.randomFn();
+          const clampedRand = Number.isFinite(rawRand) ? Math.max(0, Math.min(1, rawRand)) : 0;
+          const jitterMs =
+            this.hostPacingJitterMs > 0 ? Math.floor(clampedRand * this.hostPacingJitterMs) : 0;
+          const requiredGapMs = this.hostPacingMs + jitterMs;
+          const elapsed = Date.now() - lastCompletedAt;
+          if (elapsed < requiredGapMs) {
+            await this.sleepFn(requiredGapMs - elapsed);
           }
         }
       }
-      this.lastHostFetchAtMs.set(hostname, Date.now());
+      executedUpstream = !this.trippedHostsInRun.has(hostname) && this.canWriteStore();
+      return await run();
     } finally {
+      if (executedUpstream) {
+        this.lastHostFetchCompletedAtMs.set(hostname, Date.now());
+      }
       releaseNext();
     }
   }
 
   /**
    * 고정 HTTPS(443) allowlist, `redirect: 'error'` + 응답 `redirected`/`3xx`/`location`/`url` 재검증,
-   * `10s` 타임아웃, 압축 해제 후 누적 스트리밍 `1 MiB` 상한, `Content-Type` 검증을 수행한다.
+   * `10s` 타임아웃, 압축 해제 후 누적 스트리밍 `1 MiB` 상한, `Content-Type` 검증,
+   * 429·Cloudflare 챌린지 호스트 서킷브레이커(비우회)를 수행한다.
    * 어떠한 업스트림 네트워크/프로토콜 오류에서도 예외를 외부로 던지지 않고 정규화 실패 코드를 반환한다.
    */
   private async fetchSafeUpstream(
@@ -573,182 +675,271 @@ export class EtfPdfSyncService {
       };
     }
     const parsedReqUrl = new URL(requestUrl);
-    await this.scheduleHostSlot(parsedReqUrl.hostname);
-
-    if (!this.canWriteStore()) {
+    const preTripped = this.trippedHostsInRun.get(parsedReqUrl.hostname);
+    if (preTripped) {
       return {
         ok: false,
-        reasonCode: 'SERVICE_CLOSED',
-        detail: '서비스 종료 중으로 외부 수집을 중단했습니다.',
+        reasonCode: 'UPSTREAM_HTTP_ERROR',
+        httpStatus: preTripped.httpStatus,
+        detail: `호스트(${parsedReqUrl.hostname}) 서킷브레이커 작동 중으로 요청을 즉시 중단했습니다(${preTripped.detail}).`,
       };
     }
 
-    const controller = new AbortController();
-    this.activeAborts.add(controller);
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, this.requestTimeoutMs);
-    timer.unref?.();
-
-    try {
-      const response = await this.transport(requestUrl, {
-        method: options.method,
-        redirect: 'error',
-        signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          ...(options.headers ?? {}),
-        },
-        ...(options.body !== undefined ? { body: options.body } : {}),
-      });
-
-      const cancelBody = async () => {
-        try {
-          await response.body?.cancel();
-        } catch {
-          // 스트림 정리 예외 무시
-        }
-      };
-
-      if (
-        response.redirected ||
-        (response.status >= 300 && response.status < 400) ||
-        response.headers.get('location') !== null
-      ) {
-        await cancelBody();
+    return await this.scheduleHostSlot(parsedReqUrl.hostname, async () => {
+      if (!this.canWriteStore()) {
         return {
           ok: false,
-          reasonCode: 'UPSTREAM_REDIRECT_BLOCKED',
-          httpStatus: response.status,
-          detail: '외부 응답 리다이렉트가 보안 정책에 의해 차단되었습니다.',
+          reasonCode: 'SERVICE_CLOSED',
+          detail: '서비스 종료 중으로 외부 수집을 중단했습니다.',
         };
       }
 
-      if (
-        typeof response.url === 'string' &&
-        response.url.length > 0 &&
-        !isAllowedEtfPdfUpstreamUrl(response.url, parsedReqUrl.hostname)
-      ) {
-        await cancelBody();
-        return {
-          ok: false,
-          reasonCode: 'UPSTREAM_RESPONSE_URL_MISMATCH',
-          httpStatus: response.status,
-          detail: '외부 응답 최종 URL 출처 검증에 실패했습니다.',
-        };
-      }
-
-      if (response.status === 404) {
-        await cancelBody();
-        return {
-          ok: false,
-          reasonCode: 'UPSTREAM_HTTP_404',
-          httpStatus: 404,
-          detail: '외부 원천에서 대상 ETF 문서를 찾지 못했습니다(HTTP 404).',
-        };
-      }
-
-      if (!response.ok) {
-        await cancelBody();
+      const trippedAfterWait = this.trippedHostsInRun.get(parsedReqUrl.hostname);
+      if (trippedAfterWait) {
         return {
           ok: false,
           reasonCode: 'UPSTREAM_HTTP_ERROR',
-          httpStatus: response.status,
-          detail: `외부 원천이 비정상 상태 코드(HTTP ${response.status})를 반환했습니다.`,
+          httpStatus: trippedAfterWait.httpStatus,
+          detail: `호스트(${parsedReqUrl.hostname}) 서킷브레이커 작동 중으로 요청을 즉시 중단했습니다(${trippedAfterWait.detail}).`,
         };
       }
 
-      const contentType = response.headers.get('content-type') ?? '';
-      const ctValid =
-        options.expectedContentType === 'json'
-          ? /\bapplication\/json\b|\+json\b/i.test(contentType)
-          : /\btext\/html\b/i.test(contentType);
-      if (!ctValid) {
-        await cancelBody();
-        return {
-          ok: false,
-          reasonCode: 'CONTENT_TYPE_MISMATCH',
-          httpStatus: response.status,
-          detail: '외부 응답 Content-Type이 기대 형식과 일치하지 않습니다.',
-        };
-      }
+      const controller = new AbortController();
+      this.activeAborts.add(controller);
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, this.requestTimeoutMs);
+      timer.unref?.();
 
-      if (!response.body) {
+      try {
+        const response = await this.transport(requestUrl, {
+          method: options.method,
+          redirect: 'error',
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            ...(options.headers ?? {}),
+          },
+          ...(options.body !== undefined ? { body: options.body } : {}),
+        });
+
+        const cancelBody = async () => {
+          try {
+            await response.body?.cancel();
+          } catch {
+            // 스트림 정리 예외 무시
+          }
+        };
+
+        if (
+          response.redirected ||
+          (response.status >= 300 && response.status < 400) ||
+          response.headers.get('location') !== null
+        ) {
+          await cancelBody();
+          return {
+            ok: false,
+            reasonCode: 'UPSTREAM_REDIRECT_BLOCKED',
+            httpStatus: response.status,
+            detail: '외부 응답 리다이렉트가 보안 정책에 의해 차단되었습니다.',
+          };
+        }
+
+        if (
+          typeof response.url === 'string' &&
+          response.url.length > 0 &&
+          !isAllowedEtfPdfUpstreamUrl(response.url, parsedReqUrl.hostname)
+        ) {
+          await cancelBody();
+          return {
+            ok: false,
+            reasonCode: 'UPSTREAM_RESPONSE_URL_MISMATCH',
+            httpStatus: response.status,
+            detail: '외부 응답 최종 URL 출처 검증에 실패했습니다.',
+          };
+        }
+
+        const cfMitigated = response.headers.get('cf-mitigated');
+        const hasCfMitigated = typeof cfMitigated === 'string' && cfMitigated.trim().length > 0;
+        if (response.status === 429 || hasCfMitigated) {
+          await cancelBody();
+          const reason =
+            response.status === 429
+              ? 'HTTP 429'
+              : `cf-mitigated:${cfMitigated!.trim()}`;
+          this.tripHostCircuitBreaker(parsedReqUrl.hostname, response.status, reason);
+          return {
+            ok: false,
+            reasonCode: 'UPSTREAM_HTTP_ERROR',
+            httpStatus: response.status,
+            detail: `외부 원천 제한·챌린지(${reason})가 감지되어 호스트 서킷브레이커를 작동했습니다.`,
+          };
+        }
+
+        if (response.status === 404) {
+          await cancelBody();
+          return {
+            ok: false,
+            reasonCode: 'UPSTREAM_HTTP_404',
+            httpStatus: 404,
+            detail: '외부 원천에서 대상 ETF 문서를 찾지 못했습니다(HTTP 404).',
+          };
+        }
+
+        if (!response.ok) {
+          const errorSnippet = await this.peekBoundedBodyText(
+            response,
+            controller.signal,
+            CLOUDFLARE_PEEK_MAX_BYTES,
+          );
+          if (CLOUDFLARE_CHALLENGE_BODY_RE.test(errorSnippet)) {
+            this.tripHostCircuitBreaker(
+              parsedReqUrl.hostname,
+              response.status,
+              `HTTP ${response.status} Cloudflare challenge`,
+            );
+            return {
+              ok: false,
+              reasonCode: 'UPSTREAM_HTTP_ERROR',
+              httpStatus: response.status,
+              detail: `외부 원천 Cloudflare 챌린지(HTTP ${response.status})가 감지되어 호스트 서킷브레이커를 작동했습니다.`,
+            };
+          }
+          return {
+            ok: false,
+            reasonCode: 'UPSTREAM_HTTP_ERROR',
+            httpStatus: response.status,
+            detail: `외부 원천이 비정상 상태 코드(HTTP ${response.status})를 반환했습니다.`,
+          };
+        }
+
+        const contentType = response.headers.get('content-type') ?? '';
+        const ctValid =
+          options.expectedContentType === 'json'
+            ? /\bapplication\/json\b|\+json\b/i.test(contentType)
+            : /\btext\/html\b/i.test(contentType);
+        if (!ctValid) {
+          if (/\btext\/html\b/i.test(contentType)) {
+            const htmlSnippet = await this.peekBoundedBodyText(
+              response,
+              controller.signal,
+              CLOUDFLARE_PEEK_MAX_BYTES,
+            );
+            if (CLOUDFLARE_CHALLENGE_EXPLICIT_BODY_RE.test(htmlSnippet)) {
+              this.tripHostCircuitBreaker(
+                parsedReqUrl.hostname,
+                response.status,
+                'Cloudflare challenge HTML',
+              );
+              return {
+                ok: false,
+                reasonCode: 'UPSTREAM_HTTP_ERROR',
+                httpStatus: response.status,
+                detail: '외부 원천 Cloudflare 챌린지 본문이 감지되어 호스트 서킷브레이커를 작동했습니다.',
+              };
+            }
+          } else {
+            await cancelBody();
+          }
+          return {
+            ok: false,
+            reasonCode: 'CONTENT_TYPE_MISMATCH',
+            httpStatus: response.status,
+            detail: '외부 응답 Content-Type이 기대 형식과 일치하지 않습니다.',
+          };
+        }
+
+        if (!response.body) {
+          return {
+            ok: true,
+            status: response.status,
+            contentType,
+            bodyText: '',
+            byteLength: 0,
+          };
+        }
+
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+
+        for (;;) {
+          if (controller.signal.aborted) {
+            await reader.cancel().catch(() => {});
+            return {
+              ok: false,
+              reasonCode: timedOut ? 'UPSTREAM_TIMEOUT' : 'SERVICE_CLOSED',
+              detail: timedOut
+                ? '외부 원천 응답 수신 시간이 초과되었습니다.'
+                : '서비스 종료로 스트림 수신을 중단했습니다.',
+            };
+          }
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            totalBytes += value.byteLength;
+            if (totalBytes > this.maxStreamBytes) {
+              await reader.cancel().catch(() => {});
+              return {
+                ok: false,
+                reasonCode: 'UPSTREAM_PAYLOAD_TOO_LARGE',
+                detail: '외부 응답 압축 해제 크기가 허용 상한(1 MiB)을 초과했습니다.',
+              };
+            }
+            chunks.push(value);
+          }
+        }
+
+        const bodyText = Buffer.concat(chunks).toString('utf8');
+        if (options.expectedContentType === 'html' && CLOUDFLARE_CHALLENGE_BODY_RE.test(bodyText)) {
+          this.tripHostCircuitBreaker(
+            parsedReqUrl.hostname,
+            response.status,
+            'Cloudflare challenge HTML',
+          );
+          return {
+            ok: false,
+            reasonCode: 'UPSTREAM_HTTP_ERROR',
+            httpStatus: response.status,
+            detail: '외부 원천 Cloudflare 챌린지 본문이 감지되어 호스트 서킷브레이커를 작동했습니다.',
+          };
+        }
+
         return {
           ok: true,
           status: response.status,
           contentType,
-          bodyText: '',
-          byteLength: 0,
+          bodyText,
+          byteLength: totalBytes,
         };
-      }
-
-      const reader = response.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let totalBytes = 0;
-
-      for (;;) {
-        if (controller.signal.aborted) {
-          await reader.cancel().catch(() => {});
+      } catch {
+        if (timedOut) {
           return {
             ok: false,
-            reasonCode: timedOut ? 'UPSTREAM_TIMEOUT' : 'SERVICE_CLOSED',
-            detail: timedOut
-              ? '외부 원천 응답 수신 시간이 초과되었습니다.'
-              : '서비스 종료로 스트림 수신을 중단했습니다.',
+            reasonCode: 'UPSTREAM_TIMEOUT',
+            detail: '외부 원천 요청이 제한 시간(10초)을 초과했습니다.',
           };
         }
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          totalBytes += value.byteLength;
-          if (totalBytes > this.maxStreamBytes) {
-            await reader.cancel().catch(() => {});
-            return {
-              ok: false,
-              reasonCode: 'UPSTREAM_PAYLOAD_TOO_LARGE',
-              detail: '외부 응답 압축 해제 크기가 허용 상한(1 MiB)을 초과했습니다.',
-            };
-          }
-          chunks.push(value);
+        if (this.closed) {
+          return {
+            ok: false,
+            reasonCode: 'SERVICE_CLOSED',
+            detail: '서비스 종료로 외부 요청이 취소되었습니다.',
+          };
         }
-      }
-
-      const bodyText = Buffer.concat(chunks).toString('utf8');
-      return {
-        ok: true,
-        status: response.status,
-        contentType,
-        bodyText,
-        byteLength: totalBytes,
-      };
-    } catch {
-      if (timedOut) {
         return {
           ok: false,
-          reasonCode: 'UPSTREAM_TIMEOUT',
-          detail: '외부 원천 요청이 제한 시간(10초)을 초과했습니다.',
+          reasonCode: 'UPSTREAM_NETWORK_ERROR',
+          detail: '외부 원천 통신 실패 또는 리다이렉트 차단 오류가 발생했습니다.',
         };
+      } finally {
+        clearTimeout(timer);
+        this.activeAborts.delete(controller);
       }
-      if (this.closed) {
-        return {
-          ok: false,
-          reasonCode: 'SERVICE_CLOSED',
-          detail: '서비스 종료로 외부 요청이 취소되었습니다.',
-        };
-      }
-      return {
-        ok: false,
-        reasonCode: 'UPSTREAM_NETWORK_ERROR',
-        detail: '외부 원천 통신 실패 또는 리다이렉트 차단 오류가 발생했습니다.',
-      };
-    } finally {
-      clearTimeout(timer);
-      this.activeAborts.delete(controller);
-    }
+    });
   }
 
   private async resolveKodexFidFromProductApi(
@@ -1053,7 +1244,13 @@ export class EtfPdfSyncService {
     expectedIsin: string,
     expectedEtfCode: string,
   ):
-    | { readonly kind: 'ok'; readonly fixDate: string; readonly totCnt: number }
+    | {
+        readonly kind: 'ok';
+        readonly asOfDate: string;
+        readonly pdfBaseDate: string | null;
+        readonly fixDate: string | null;
+        readonly totCnt: number;
+      }
     | { readonly kind: 'empty_unpublished' }
     | { readonly kind: 'binding_error'; readonly reasonCode: string; readonly detail: string }
     | { readonly kind: 'error'; readonly reasonCode: string; readonly detail: string } {
@@ -1143,21 +1340,27 @@ export class EtfPdfSyncService {
       };
     }
 
+    const rawPdfBaseDate = normalizePdfText(String(rtnData.pdfBaseDate ?? ''));
+    const normalizedPdfBaseDate = rawPdfBaseDate ? normalizeEtfAsOfDate(rawPdfBaseDate) : null;
     const rawFixDate = normalizePdfText(String(rtnData.fixDate ?? ''));
-    if (!rawFixDate) {
+    const normalizedFixDate = rawFixDate ? normalizeEtfAsOfDate(rawFixDate) : null;
+
+    if (!rawPdfBaseDate && !rawFixDate) {
       return { kind: 'empty_unpublished' };
     }
-    const normalizedFixDate = normalizeEtfAsOfDate(rawFixDate);
-    if (!normalizedFixDate) {
+    const asOfDate = normalizedPdfBaseDate ?? normalizedFixDate;
+    if (!asOfDate) {
       return {
         kind: 'error',
         reasonCode: 'INVALID_AS_OF_DATE',
-        detail: 'TIGER 메타 응답의 기준일(fixDate) 형식이 유효하지 않습니다.',
+        detail: 'TIGER 메타 응답의 기준일(pdfBaseDate/fixDate) 형식이 유효하지 않습니다.',
       };
     }
 
     return {
       kind: 'ok',
+      asOfDate,
+      pdfBaseDate: normalizedPdfBaseDate,
       fixDate: normalizedFixDate,
       totCnt,
     };
@@ -1213,13 +1416,14 @@ export class EtfPdfSyncService {
       return metaParsed;
     }
 
-    const metaFixDate = metaParsed.fixDate;
+    const metaAsOfDate = metaParsed.asOfDate;
+    const pinnedQueryDate = metaParsed.pdfBaseDate ?? metaAsOfDate;
     const totCnt = metaParsed.totCnt;
 
-    // 메타 응답에서 확정된 fixDate로 본문(HTML) 요청 파라미터를 고정해 2요청 사이 기준일 교체를 차단한다.
+    // 메타 응답에서 확정된 pdfBaseDate(부재·비정상 시 fixDate 폴백)로 2차 HTML 및 3차 확인 요청 파라미터를 동일 고정한다.
     const pinnedFormBody = new URLSearchParams({
       ksdFund: params.isin,
-      fixDate: metaFixDate,
+      fixDate: pinnedQueryDate,
       pageIndex: '1',
       listCnt: String(TIGER_LIST_CNT),
     }).toString();
@@ -1240,28 +1444,42 @@ export class EtfPdfSyncService {
     }
 
     const html = htmlRes.bodyText;
-    let sawExplicitHtmlFixDate = false;
-    const htmlDateAttrMatches = [
-      ...html.matchAll(
-        /\bdata-(?:fix-date|base-date|pdf-base-date|std-dt|as-of-date)=["']([^"']+)["']/gi,
-      ),
-      ...html.matchAll(
-        /<input\b[^>]*\bname=["'](?:fixDate|pdfBaseDate|stdDt|gijunYMD)["'][^>]*\bvalue=["']([^"']+)["'][^>]*>/gi,
-      ),
-      ...html.matchAll(
-        /<input\b[^>]*\bvalue=["']([^"']+)["'][^>]*\bname=["'](?:fixDate|pdfBaseDate|stdDt|gijunYMD)["'][^>]*>/gi,
-      ),
+    const htmlDateAttrMatches: Array<{ readonly field: string; readonly value: string }> = [
+      ...[
+        ...html.matchAll(
+          /\bdata-(fix-date|base-date|pdf-base-date|std-dt|as-of-date)=["']([^"']+)["']/gi,
+        ),
+      ].map((m) => ({ field: (m[1] ?? '').toLowerCase(), value: m[2] ?? '' })),
+      ...[
+        ...html.matchAll(
+          /<input\b[^>]*\bname=["'](fixDate|pdfBaseDate|stdDt|gijunYMD)["'][^>]*\bvalue=["']([^"']+)["'][^>]*>/gi,
+        ),
+      ].map((m) => ({ field: (m[1] ?? '').toLowerCase(), value: m[2] ?? '' })),
+      ...[
+        ...html.matchAll(
+          /<input\b[^>]*\bvalue=["']([^"']+)["'][^>]*\bname=["'](fixDate|pdfBaseDate|stdDt|gijunYMD)["'][^>]*>/gi,
+        ),
+      ].map((m) => ({ field: (m[2] ?? '').toLowerCase(), value: m[1] ?? '' })),
     ];
     for (const dm of htmlDateAttrMatches) {
-      const markerVal = normalizePdfText(dm[1] ?? '');
+      const markerVal = normalizePdfText(dm.value);
       if (!markerVal) continue;
-      sawExplicitHtmlFixDate = true;
       const normalizedHtmlDate = normalizeEtfAsOfDate(markerVal);
-      if (!normalizedHtmlDate || normalizedHtmlDate !== metaFixDate) {
+      const isFixDateMarker = dm.field === 'fix-date' || dm.field === 'fixdate';
+      const isPdfBaseDateMarker = dm.field === 'pdf-base-date' || dm.field === 'pdfbasedate';
+      const matchesExpected =
+        normalizedHtmlDate !== null &&
+        (isPdfBaseDateMarker
+          ? normalizedHtmlDate === (metaParsed.pdfBaseDate ?? metaAsOfDate)
+          : isFixDateMarker
+            ? normalizedHtmlDate === metaAsOfDate ||
+              (metaParsed.fixDate !== null && normalizedHtmlDate === metaParsed.fixDate)
+            : normalizedHtmlDate === metaAsOfDate);
+      if (!matchesExpected) {
         return {
           kind: 'error',
           reasonCode: 'TIGER_SNAPSHOT_DRIFT',
-          detail: `TIGER HTML 본문 기준일(${markerVal})이 메타 fixDate(${metaFixDate})와 일치하지 않습니다.`,
+          detail: `TIGER HTML 본문 기준일(${markerVal})이 메타 기준일(${metaAsOfDate})과 일치하지 않습니다.`,
         };
       }
     }
@@ -1338,50 +1556,51 @@ export class EtfPdfSyncService {
       };
     }
 
-    // HTML 본문에 명시적 기준일 표기가 없는 구조에서는 동일 고정 fixDate로 메타를 사후 재확인(ABA 결속 검증)해
-    // 2요청 사이 공시 전환(fixDate·totCnt 변동)에 의한 불일치 혼합을 차단한다.
-    if (!sawExplicitHtmlFixDate) {
-      const confirmMetaRes = await this.fetchSafeUpstream(url, {
-        method: 'POST',
-        expectedContentType: 'json',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          Accept: 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: pinnedFormBody,
-      });
-      if (!confirmMetaRes.ok) {
-        return {
-          kind: 'error',
-          reasonCode: confirmMetaRes.reasonCode,
-          detail: confirmMetaRes.detail,
-        };
-      }
-      const confirmParsed = this.parseTigerMetaPayload(
-        confirmMetaRes.bodyText,
-        params.isin,
-        params.etfCode,
-      );
-      if (confirmParsed.kind === 'binding_error') {
-        return confirmParsed;
-      }
-      if (
-        confirmParsed.kind !== 'ok' ||
-        confirmParsed.fixDate !== metaFixDate ||
-        confirmParsed.totCnt !== totCnt
-      ) {
-        return {
-          kind: 'error',
-          reasonCode: 'TIGER_SNAPSHOT_DRIFT',
-          detail: 'TIGER 메타·본문 수신 사이 기준일(fixDate) 또는 총건수(totCnt) 변동이 감지되어 거부합니다.',
-        };
-      }
+    // 3차 사후 메타 재확인(ABA 결속 검증): 동일 고정 날짜(pdfBaseDate 우선, 누락·비정상 시 fixDate 폴백)로 재조회해
+    // (pdfBaseDate, fixDate, totCnt) 3중 일치를 검증하며 불일치 시 TIGER_SNAPSHOT_DRIFT로 거부한다.
+    const confirmMetaRes = await this.fetchSafeUpstream(url, {
+      method: 'POST',
+      expectedContentType: 'json',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        Accept: 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: pinnedFormBody,
+    });
+    if (!confirmMetaRes.ok) {
+      return {
+        kind: 'error',
+        reasonCode: confirmMetaRes.reasonCode,
+        detail: confirmMetaRes.detail,
+      };
+    }
+    const confirmParsed = this.parseTigerMetaPayload(
+      confirmMetaRes.bodyText,
+      params.isin,
+      params.etfCode,
+    );
+    if (confirmParsed.kind === 'binding_error') {
+      return confirmParsed;
+    }
+    if (
+      confirmParsed.kind !== 'ok' ||
+      confirmParsed.asOfDate !== metaParsed.asOfDate ||
+      confirmParsed.pdfBaseDate !== metaParsed.pdfBaseDate ||
+      confirmParsed.fixDate !== metaParsed.fixDate ||
+      confirmParsed.totCnt !== totCnt
+    ) {
+      return {
+        kind: 'error',
+        reasonCode: 'TIGER_SNAPSHOT_DRIFT',
+        detail:
+          'TIGER 메타·본문 수신 사이 기준일(pdfBaseDate/fixDate) 또는 총건수(totCnt) 변동이 감지되어 거부합니다.',
+      };
     }
 
     return {
       kind: 'rows',
-      asOfDate: metaFixDate,
+      asOfDate: metaAsOfDate,
       rows,
     };
   }
@@ -1955,6 +2174,7 @@ export class EtfPdfSyncService {
     const startedAt = new Date(this.now()).toISOString();
 
     const runPromise = (async (): Promise<EtfPdfSyncRunSummary> => {
+      this.trippedHostsInRun.clear();
       const master = this.store.masterData();
       const state = this.store.read();
       const seedEtfNames = new Map<string, string>(
@@ -2060,6 +2280,7 @@ export class EtfPdfSyncService {
     })();
 
     const trackedPromise: Promise<EtfPdfSyncRunSummary> = runPromise.finally(() => {
+      this.trippedHostsInRun.clear();
       if (this.activeRun?.promise === trackedPromise) {
         this.activeRun = null;
       }

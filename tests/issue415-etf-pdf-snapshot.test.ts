@@ -10,6 +10,8 @@ import { gzipSync } from 'node:zlib';
 
 import {
   ALLOWED_EXACT_KRW_CASH_NAMES,
+  ETF_PDF_HOST_PACING_JITTER_MS,
+  ETF_PDF_HOST_PACING_MS,
   KRX_NON_EQUITY_BAND_CODE_REGEX,
   classifyEtfPdfRow,
   evaluateEtfSnapshotFreshness,
@@ -37,6 +39,7 @@ import {
   decodeBasicHtmlEntities,
   isAllowedEtfPdfUpstreamUrl,
   isContentEtfRejectReason,
+  isExcludedFromTier3AutoSync,
   isTransientTransportEtfRejectReason,
   resolveEtfBasketThreeTier,
   resolveFreshVerifiedEtfBasketSync,
@@ -3120,4 +3123,658 @@ test(
     assert.equal(dryExistingRes.ok, true);
     assert.equal(store.read().playing, true);
   }),
+);
+
+test(
+  '457-1. [조건 1] TIGER pdfBaseDate 우선 고정(20261214/fixDate 20261211 회귀), 3차 (pdfBaseDate, fixDate, totCnt) 3중 일치 및 폴백 드리프트 검증',
+  withTempStore(async (store) => {
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', isin: 'KR7005930003', kind: 'stock', sector: '전기·전자' },
+      { code: '000660', name: 'SK하이닉스', isin: 'KR7000660001', kind: 'stock', sector: '전기·전자' },
+      { code: '102110', name: 'TIGER 200', isin: 'KR7102110004', kind: 'etf' },
+    ]);
+
+    type Tiger457Scenario =
+      | 'real_pdf_base_ahead_of_fix'
+      | 'drift_fix_date_on_confirm'
+      | 'drift_pdf_base_on_confirm'
+      | 'drift_tot_cnt_on_confirm'
+      | 'missing_pdf_base_fallback_drift'
+      | 'malformed_pdf_base_fallback_ok'
+      | 'malformed_pdf_base_fallback_drift';
+
+    let scenario: Tiger457Scenario = 'real_pdf_base_ahead_of_fix';
+    let jsonSeq = 0;
+    const observedReqFixDates: Array<{ accept: string; fixDate: string }> = [];
+
+    const transport: typeof fetch = async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      const accept = headers.get('accept') ?? '';
+      const form = new URLSearchParams(typeof init?.body === 'string' ? init.body : '');
+      const reqFixDate = form.get('fixDate') ?? '';
+      observedReqFixDates.push({ accept, fixDate: reqFixDate });
+
+      if (accept.includes('application/json')) {
+        jsonSeq += 1;
+        if (scenario === 'real_pdf_base_ahead_of_fix') {
+          // 실제 TIGER 응답 모사: 요청 fixDate=20261214에 대해 pdfBaseDate=20261214, fixDate=20261211 반환.
+          // 만약 클라이언트가 fixDate(20261211)를 재전송하면 서버가 1거래일 더 밀어 20261210을 반환하는 드리프트를 재현한다.
+          const effectiveFixDate = reqFixDate === '20261214' ? '20261211' : '20261210';
+          return new Response(
+            JSON.stringify({
+              rtnData: {
+                ksdFund: 'KR7102110004',
+                pdfBaseDate: reqFixDate === '20261214' ? '20261214' : '20261211',
+                fixDate: effectiveFixDate,
+                totCnt: 2,
+                paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' } },
+          );
+        }
+
+        if (scenario === 'drift_fix_date_on_confirm') {
+          return new Response(
+            JSON.stringify({
+              rtnData: {
+                ksdFund: 'KR7102110004',
+                pdfBaseDate: '20261214',
+                fixDate: jsonSeq >= 2 ? '20261210' : '20261211',
+                totCnt: 2,
+                paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' } },
+          );
+        }
+
+        if (scenario === 'drift_pdf_base_on_confirm') {
+          return new Response(
+            JSON.stringify({
+              rtnData: {
+                ksdFund: 'KR7102110004',
+                pdfBaseDate: jsonSeq >= 2 ? '20261215' : '20261214',
+                fixDate: '20261211',
+                totCnt: 2,
+                paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' } },
+          );
+        }
+
+        if (scenario === 'drift_tot_cnt_on_confirm') {
+          const cnt = jsonSeq >= 2 ? 3 : 2;
+          return new Response(
+            JSON.stringify({
+              rtnData: {
+                ksdFund: 'KR7102110004',
+                pdfBaseDate: '20261214',
+                fixDate: '20261211',
+                totCnt: cnt,
+                paginationInfo: { totalRecordCount: cnt, totalPageCount: 1 },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' } },
+          );
+        }
+
+        if (scenario === 'missing_pdf_base_fallback_drift') {
+          return new Response(
+            JSON.stringify({
+              rtnData: {
+                ksdFund: 'KR7102110004',
+                fixDate: jsonSeq >= 2 ? '20261214' : '20261211',
+                totCnt: 2,
+                paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' } },
+          );
+        }
+
+        if (scenario === 'malformed_pdf_base_fallback_ok') {
+          return new Response(
+            JSON.stringify({
+              rtnData: {
+                ksdFund: 'KR7102110004',
+                pdfBaseDate: 'INVALID-DATE',
+                fixDate: '20261211',
+                totCnt: 2,
+                paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' } },
+          );
+        }
+
+        // malformed_pdf_base_fallback_drift
+        return new Response(
+          JSON.stringify({
+            rtnData: {
+              ksdFund: 'KR7102110004',
+              pdfBaseDate: 'INVALID-DATE',
+              fixDate: jsonSeq >= 2 ? '20261214' : '20261211',
+              totCnt: 2,
+              paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' } },
+        );
+      }
+
+      return new Response(
+        buildTigerHtmlRows(
+          [
+            { code: '005930', name: '삼성전자', shares: '100', evalA: '990,000', ratio: '99.00' },
+            { code: 'KRD010010001', name: '원화예금', shares: '10,000', evalA: '10,000', ratio: '1.00' },
+          ],
+          2,
+        ),
+        { status: 200, headers: { 'Content-Type': 'text/html; charset=UTF-8' } },
+      );
+    };
+
+    const svc = new EtfPdfSyncService({
+      store,
+      transport,
+      now: () => Date.parse('2026-12-14T18:00:00+09:00'),
+      hostPacingMs: 0,
+    });
+
+    // 1) 실제 TIGER 응답(pdfBaseDate=20261214, fixDate=20261211): asOfDate=20261214 채택, 2차 HTML 및 3차 확인 모두 20261214 고정 전송 → verified
+    scenario = 'real_pdf_base_ahead_of_fix';
+    jsonSeq = 0;
+    observedReqFixDates.length = 0;
+    const okRes = await svc.sync({ codes: ['102110'], targetDate: '20261214' });
+    assert.equal(okRes.verifiedCount, 1);
+    assert.equal(okRes.results[0].asOfDate, '20261214');
+    assert.deepEqual(
+      observedReqFixDates.map((r) => r.fixDate),
+      ['20261214', '20261214', '20261214'],
+    );
+    assert.equal(observedReqFixDates[1].accept, 'text/html');
+    assert.equal(observedReqFixDates[2].accept, 'application/json');
+
+    // 2) 3차 확인에서 fixDate / pdfBaseDate / totCnt 중 하나라도 변동되면 TIGER_SNAPSHOT_DRIFT 거부
+    for (const driftCase of [
+      'drift_fix_date_on_confirm',
+      'drift_pdf_base_on_confirm',
+      'drift_tot_cnt_on_confirm',
+    ] as const) {
+      scenario = driftCase;
+      jsonSeq = 0;
+      const driftRes = await svc.sync({ codes: ['102110'], targetDate: '20261214' });
+      assert.equal(driftRes.results[0].outcome, 'rejected', driftCase);
+      assert.equal(driftRes.results[0].reasonCode, 'TIGER_SNAPSHOT_DRIFT', driftCase);
+    }
+
+    // 3) pdfBaseDate 누락·비정상 폴백 시에도 fixDate로 고정 전송하며 드리프트 검증을 생략하지 않음
+    scenario = 'malformed_pdf_base_fallback_ok';
+    jsonSeq = 0;
+    observedReqFixDates.length = 0;
+    const fallbackOk = await svc.sync({ codes: ['102110'], targetDate: '20261214' });
+    assert.equal(fallbackOk.verifiedCount, 1);
+    assert.equal(fallbackOk.results[0].asOfDate, '20261211');
+    assert.deepEqual(
+      observedReqFixDates.map((r) => r.fixDate),
+      ['20261214', '20261211', '20261211'],
+    );
+
+    for (const fallbackDriftCase of [
+      'missing_pdf_base_fallback_drift',
+      'malformed_pdf_base_fallback_drift',
+    ] as const) {
+      scenario = fallbackDriftCase;
+      jsonSeq = 0;
+      const res = await svc.sync({ codes: ['102110'], targetDate: '20261214' });
+      assert.equal(res.results[0].outcome, 'rejected', fallbackDriftCase);
+      assert.equal(res.results[0].reasonCode, 'TIGER_SNAPSHOT_DRIFT', fallbackDriftCase);
+    }
+  }),
+);
+
+test(
+  '457-2. [조건 2] scheduleHostSlot 응답 완료 후 최소 1500ms + jitter 페이싱 및 긴 RTT에서도 0ms 연사 차단(가짜 타이머 검증)',
+  withTempStore(async (store, _dir, t) => {
+    assert.equal(ETF_PDF_HOST_PACING_MS, 1_500);
+    assert.ok(ETF_PDF_HOST_PACING_JITTER_MS > 0);
+
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', isin: 'KR7005930003', kind: 'stock', sector: '전기·전자' },
+      { code: '069500', name: 'KODEX 200', isin: 'KR7069500007', kind: 'etf' },
+    ]);
+
+    const baseNow = Date.parse('2026-12-14T18:00:00+09:00');
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: baseNow });
+
+    try {
+      const callEvents: Array<{ url: string; startedAt: number; finishedAt: number }> = [];
+      const firstRttMs = 4_000; // 1500ms 페이싱보다 훨씬 긴 RTT
+      const expectedJitterMs = Math.floor(0.5 * ETF_PDF_HOST_PACING_JITTER_MS); // 250ms
+      const expectedMinGapMs = ETF_PDF_HOST_PACING_MS + expectedJitterMs; // 1750ms
+
+      const slowTransport: typeof fetch = async (input) => {
+        const url = String(input);
+        const startedAt = Date.now();
+        const isFirst = callEvents.length === 0;
+        const rttMs = isFirst ? firstRttMs : 200;
+
+        await new Promise<void>((resolveDelay) => {
+          setTimeout(resolveDelay, rttMs);
+        });
+
+        const finishedAt = Date.now();
+        callEvents.push({ url, startedAt, finishedAt });
+
+        if (url.includes('/api/v1/kodex/product.do')) {
+          return new Response(
+            JSON.stringify([{ fId: '2ETF01', stkTicker: '069500', fNm: 'KODEX 200' }]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            gijunYMD: '20261214',
+            pdf: {
+              list: [
+                { itmNo: '005930', secNm: '삼성전자', applyQ: 100, evalA: 99_500_000, ratio: 99.5 },
+                { itmNo: 'KRD010010001', secNm: '원화예금', applyQ: 0, evalA: 500_000, ratio: 0.5 },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+
+      // 기본 hostPacingMs(1500ms) + hostPacingJitterMs(500ms) 사용, randomFn=0.5로 결정론적 지터(250ms) 검증
+      const svc = new EtfPdfSyncService({
+        store,
+        transport: slowTransport,
+        now: () => baseNow,
+        randomFn: () => 0.5,
+      });
+
+      const syncPromise = svc.sync({ codes: ['069500'], targetDate: '20261214' });
+
+      // t=0: 1차 요청(product.do) 시작, 아직 완료 전
+      await Promise.resolve();
+      assert.equal(callEvents.length, 0);
+
+      // t=4000ms: 긴 RTT(4000ms) 후 1차 응답 완료
+      t.mock.timers.tick(firstRttMs);
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      assert.equal(callEvents.length, 1);
+      assert.equal(callEvents[0].startedAt, baseNow);
+      assert.equal(callEvents[0].finishedAt, baseNow + firstRttMs);
+
+      // 응답 완료 직후 + (expectedMinGapMs - 1)ms 시점까지 2차 요청(product-pdf)은 아직 시작되지 않아야 함 (0ms 연사 차단!)
+      t.mock.timers.tick(expectedMinGapMs - 1);
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      assert.equal(callEvents.length, 1);
+
+      // 정확히 1ms 더 경과(응답 완료 후 1750ms) → 2차 요청 시작, 200ms RTT 후 완료
+      t.mock.timers.tick(1);
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      t.mock.timers.tick(200);
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+
+      const summary = await syncPromise;
+      assert.equal(summary.verifiedCount, 1);
+      assert.equal(callEvents.length, 2);
+
+      const postCompletionGapMs = callEvents[1].startedAt - callEvents[0].finishedAt;
+      assert.equal(
+        postCompletionGapMs,
+        expectedMinGapMs,
+        `1차 응답 완료 후 2차 요청 시작 간격이 ${expectedMinGapMs}ms여야 함(실측 ${postCompletionGapMs}ms)`,
+      );
+      assert.ok(postCompletionGapMs >= 1_500);
+    } finally {
+      t.mock.timers.reset();
+    }
+  }),
+);
+
+test(
+  '457-3. [조건 3] HTTP 429 · cf-mitigated · Cloudflare challenge 본문 감지 시 동일 호스트 즉시 서킷브레이커 중단 및 타 호스트 정상 유지',
+  withTempStore(async (store) => {
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', isin: 'KR7005930003', kind: 'stock', sector: '전기·전자' },
+      { code: '069500', name: 'KODEX 200', isin: 'KR7069500007', kind: 'etf' },
+      { code: '091160', name: 'KODEX 반도체', isin: 'KR7091160002', kind: 'etf' },
+      { code: '102110', name: 'TIGER 200', isin: 'KR7102110004', kind: 'etf' },
+    ]);
+
+    const tigerSuccessResponse = (accept: string): Response => {
+      if (accept.includes('application/json')) {
+        return new Response(
+          JSON.stringify({
+            rtnData: {
+              ksdFund: 'KR7102110004',
+              pdfBaseDate: '20261214',
+              fixDate: '20261211',
+              totCnt: 2,
+              paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' } },
+        );
+      }
+      return new Response(
+        buildTigerHtmlRows(
+          [
+            { code: '005930', name: '삼성전자', shares: '100', evalA: '990,000', ratio: '99.00' },
+            { code: 'KRD010010001', name: '원화예금', shares: '10,000', evalA: '10,000', ratio: '1.00' },
+          ],
+          2,
+        ),
+        { status: 200, headers: { 'Content-Type': 'text/html; charset=UTF-8' } },
+      );
+    };
+
+    const cases: Array<{
+      name: string;
+      makeKodexBlockResponse: () => Response;
+    }> = [
+      {
+        name: 'http_429',
+        makeKodexBlockResponse: () =>
+          new Response('Too Many Requests', { status: 429, headers: { 'Content-Type': 'text/plain' } }),
+      },
+      {
+        name: 'cf_mitigated_header',
+        makeKodexBlockResponse: () =>
+          new Response('Blocked', {
+            status: 403,
+            headers: { 'Content-Type': 'text/html; charset=UTF-8', 'cf-mitigated': 'challenge' },
+          }),
+      },
+      {
+        name: 'cloudflare_challenge_body_403',
+        makeKodexBlockResponse: () =>
+          new Response(
+            '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>',
+            { status: 403, headers: { 'Content-Type': 'text/html; charset=UTF-8' } },
+          ),
+      },
+    ];
+
+    for (const tc of cases) {
+      let kodexFetchCalls = 0;
+      let tigerFetchCalls = 0;
+
+      const svc = new EtfPdfSyncService({
+        store,
+        now: () => Date.parse('2026-12-14T18:00:00+09:00'),
+        hostPacingMs: 0,
+        transport: async (input, init) => {
+          const url = new URL(String(input));
+          if (url.hostname === 'www.samsungfund.com') {
+            kodexFetchCalls += 1;
+            return tc.makeKodexBlockResponse();
+          }
+          if (url.hostname === 'investments.miraeasset.com') {
+            tigerFetchCalls += 1;
+            const accept = new Headers(init?.headers).get('accept') ?? '';
+            return tigerSuccessResponse(accept);
+          }
+          throw new Error(`unexpected host: ${url.hostname}`);
+        },
+      });
+
+      const res = await svc.sync({
+        codes: ['069500', '091160', '102110'],
+        targetDate: '20261214',
+      });
+
+      // 첫 KODEX 차단 감지 후 동일 호스트(091160)는 transport 호출 0회로 즉시 서킷브레이커 중단(재시도·우회 없음)
+      assert.equal(kodexFetchCalls, 1, `${tc.name}: KODEX transport 호출은 1회여야 함`);
+      assert.equal(res.results[0].code, '069500');
+      assert.equal(res.results[0].outcome, 'rejected');
+      assert.equal(res.results[0].reasonCode, 'UPSTREAM_HTTP_ERROR');
+      assert.equal(res.results[1].code, '091160');
+      assert.equal(res.results[1].outcome, 'rejected');
+      assert.equal(res.results[1].reasonCode, 'UPSTREAM_HTTP_ERROR');
+
+      // 타 호스트(TIGER 102110)는 서킷브레이커 영향 없이 정상 수집·검증 완료
+      assert.equal(tigerFetchCalls, 3, `${tc.name}: TIGER 3단계 요청 정상 수행`);
+      assert.equal(res.results[2].code, '102110');
+      assert.equal(res.results[2].outcome, 'verified');
+      assert.equal(res.verifiedCount, 1);
+      assert.equal(res.rejectedCount, 2);
+    }
+  }),
+);
+
+test(
+  '457-4. [조건 4] 3순위 자동수집 풀에서 해외·커버드콜·채권·TDF 제외 및 국내주식 ETF 우선 편입 + 명시적 단건 요청 허용 유지',
+  withTempStore(async (store) => {
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', isin: 'KR7005930003', kind: 'stock', sector: '전기·전자' },
+      // 3순위 후보: 코드 오름차순으로 비-국내주식 ETF가 앞번호, 국내주식 ETF가 뒷번호에 위치
+      { code: '110001', name: 'TIGER 미국S&P500', isin: 'KR7110001001', kind: 'etf' },
+      { code: '110002', name: 'KODEX 차이나항셍테크', isin: 'KR7110002002', kind: 'etf' },
+      { code: '110003', name: 'KODEX 200타겟위클리커버드콜', isin: 'KR7110003003', kind: 'etf' },
+      { code: '110004', name: 'KODEX 국고채3년', isin: 'KR7110004004', kind: 'etf' },
+      { code: '110005', name: 'KODEX CD금리액티브(합성)', isin: 'KR7110005005', kind: 'etf' },
+      { code: '110006', name: 'KODEX TDF2050액티브', isin: 'KR7110006006', kind: 'etf' },
+      { code: '110007', name: 'TIGER 배당+7%프리미엄다우존스', isin: 'KR7110007007', kind: 'etf' },
+      { code: '410001', name: 'KODEX 반도체', isin: 'KR7410001001', kind: 'etf' },
+      { code: '410002', name: 'TIGER 200 IT', isin: 'KR7410002002', kind: 'etf' },
+      { code: '410003', name: 'KODEX MSCI Korea TR', isin: 'KR7410003003', kind: 'etf' },
+      { code: '410004', name: 'KODEX 은행', isin: 'KR7410004004', kind: 'etf' },
+    ]);
+
+    assert.equal(isExcludedFromTier3AutoSync('TIGER 미국S&P500'), true);
+    assert.equal(isExcludedFromTier3AutoSync('KODEX 200타겟위클리커버드콜'), true);
+    assert.equal(isExcludedFromTier3AutoSync('KODEX 국고채3년'), true);
+    assert.equal(isExcludedFromTier3AutoSync('KODEX TDF2050액티브'), true);
+    assert.equal(isExcludedFromTier3AutoSync('KODEX 반도체'), false);
+    assert.equal(isExcludedFromTier3AutoSync('KODEX MSCI Korea TR'), false);
+    assert.equal(isExcludedFromTier3AutoSync('KODEX 은행'), false);
+
+    let explicitFetchCalled = false;
+    const svc = new EtfPdfSyncService({
+      store,
+      now: () => Date.parse('2026-12-14T18:00:00+09:00'),
+      hostPacingMs: 0,
+      transport: async (input) => {
+        explicitFetchCalled = true;
+        const url = String(input);
+        if (url.includes('/api/v1/kodex/product.do')) {
+          return new Response(
+            JSON.stringify([{ fId: '2ETDF6', stkTicker: '110006', fNm: 'KODEX TDF2050액티브' }]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            gijunYMD: '20261214',
+            pdf: {
+              list: [
+                { itmNo: '005930', secNm: '삼성전자', applyQ: 100, evalA: 99_500_000, ratio: 99.5 },
+                { itmNo: 'KRD010010001', secNm: '원화예금', applyQ: 0, evalA: 500_000, ratio: 0.5 },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    // 3순위 자동수집 풀에서 해외·커버드콜·채권·TDF 제외, 국내주식 ETF 편입 확인
+    const autoCodes = svc.selectAutoSyncEtfCodes('20261214');
+    for (const excludedCode of ['110001', '110002', '110003', '110004', '110005', '110006', '110007']) {
+      assert.equal(autoCodes.includes(excludedCode), false, `3순위 제외 대상 ${excludedCode}`);
+    }
+    for (const domesticCode of ['410001', '410002', '410003', '410004']) {
+      assert.equal(autoCodes.includes(domesticCode), true, `국내주식 ETF ${domesticCode} 편입`);
+    }
+
+    // 명시적 단건 코드 요청은 3순위 필터와 무관하게 기존 허용 동작 그대로 수행
+    const explicitRes = await svc.sync({ codes: ['110006'], targetDate: '20261214' });
+    assert.equal(explicitFetchCalled, true);
+    assert.equal(explicitRes.verifiedCount, 1);
+    assert.equal(explicitRes.results[0].code, '110006');
+  }),
+);
+
+test(
+  '457-5. [조건 5·6] eval_amount 전행 evalA 존재 시 부분 reportedRatio 보완, 1%p 괴리·불변식·파생/재간접/해외 차단, reported_ratio PARTIAL_REPORTED_RATIO 및 NEGATIVE_EVAL_AMOUNT Fail-Closed 유지',
+  () => {
+    const knownStockCodes = new Set(['005930', '000660']);
+    const knownEtfCodes = new Set(['069500', '148020']);
+
+    // 1) basis === 'eval_amount' & hasAllEval === true: 현금/일부 행 reportedRatio 누락을 evalA 비중으로 보완해 verified 통과
+    const partialEvalOk = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261214',
+      refDay: '20261214',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 60_000_000, reportedRatio: 60.0 },
+        { rawCode: '000660', name: 'SK하이닉스', shares: 50, evalAmount: 39_000_000, reportedRatio: null },
+        { rawCode: 'KRD010010001', name: '설정현금', shares: 0, evalAmount: 1_000_000, reportedRatio: null },
+      ],
+    });
+    assert.equal(partialEvalOk.status, 'verified');
+    if (partialEvalOk.status === 'verified') {
+      assert.equal(partialEvalOk.basis, 'eval_amount');
+      assert.ok(Math.abs(partialEvalOk.equityWeight - 0.99) < 1e-9);
+      assert.ok(Math.abs(partialEvalOk.cashWeight - 0.01) < 1e-9);
+      assert.equal(partialEvalOk.nonEquityWeight, 0);
+      assert.ok(
+        partialEvalOk.reportedRatioSum !== null && Math.abs(partialEvalOk.reportedRatioSum - 100) < 1e-9,
+      );
+    }
+
+    // 2) 부분 reportedRatio 상황에서도 reportedRatio !== null 행의 1%p 괴리 검증은 그대로 유지
+    const partialEvalDivergence = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261214',
+      refDay: '20261214',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 60_000_000, reportedRatio: 58.0 },
+        { rawCode: '000660', name: 'SK하이닉스', shares: 50, evalAmount: 39_000_000, reportedRatio: 41.0 },
+        { rawCode: 'KRD010010001', name: '원화예금', shares: 0, evalAmount: 1_000_000, reportedRatio: null },
+      ],
+    });
+    assert.equal(partialEvalDivergence.status, 'rejected');
+    if (partialEvalDivergence.status === 'rejected') {
+      assert.equal(partialEvalDivergence.rejectReasonCode, 'RATIO_EVAL_DIVERGENCE');
+    }
+
+    // 3) 부분 reportedRatio 상황에서도 nonEquity <= 0.005, 파생/재간접/해외주식 즉시 차단 불변식 100% 유지
+    const partialWithNonEquityExceeded = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261214',
+      refDay: '20261214',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 99_000_000, reportedRatio: 99.0 },
+        { rawCode: 'KRD010010002', name: '미수배당금', shares: 0, evalAmount: 1_000_000, reportedRatio: null },
+      ],
+    });
+    assert.equal(partialWithNonEquityExceeded.status, 'rejected');
+    if (partialWithNonEquityExceeded.status === 'rejected') {
+      assert.equal(partialWithNonEquityExceeded.rejectReasonCode, 'NON_EQUITY_WEIGHT_OUT_OF_RANGE');
+    }
+
+    // 보완 합계(reportedRatioSum)가 [99.5, 100.5]를 벗어나면 REPORTED_RATIO_SUM_OUT_OF_RANGE 거부
+    const partialRatioSumOutOfRange = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261214',
+      refDay: '20261214',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 50_000_000, reportedRatio: 50.8 },
+        { rawCode: '000660', name: 'SK하이닉스', shares: 50, evalAmount: 49_000_000, reportedRatio: 49.8 },
+        { rawCode: 'KRD010010001', name: '원화예금', shares: 0, evalAmount: 1_000_000, reportedRatio: null },
+      ],
+    });
+    assert.equal(partialRatioSumOutOfRange.status, 'rejected');
+    if (partialRatioSumOutOfRange.status === 'rejected') {
+      assert.equal(partialRatioSumOutOfRange.rejectReasonCode, 'REPORTED_RATIO_SUM_OUT_OF_RANGE');
+    }
+
+    const partialWithDerivative = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261214',
+      refDay: '20261214',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 99_900_000, reportedRatio: 99.9 },
+        { rawCode: 'KR4A016C0004', name: '코스피200선물', shares: 1, evalAmount: 100_000, reportedRatio: null },
+      ],
+    });
+    assert.equal(partialWithDerivative.status, 'rejected');
+    if (partialWithDerivative.status === 'rejected') {
+      assert.equal(partialWithDerivative.rejectReasonCode, 'DERIVATIVE_ROW_DETECTED');
+    }
+
+    const partialWithFof = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261214',
+      refDay: '20261214',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 99_900_000, reportedRatio: 99.9 },
+        { rawCode: '148020', name: 'RISE 200', shares: 1, evalAmount: 100_000, reportedRatio: null },
+      ],
+    });
+    assert.equal(partialWithFof.status, 'rejected');
+    if (partialWithFof.status === 'rejected') {
+      assert.equal(partialWithFof.rejectReasonCode, 'FUND_OF_FUNDS_CONSTITUENT');
+    }
+
+    const partialWithOverseas = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261214',
+      refDay: '20261214',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 99_900_000, reportedRatio: 99.9 },
+        { rawCode: 'US0378331005', name: 'APPLE INC', shares: 1, evalAmount: 100_000, reportedRatio: null },
+      ],
+    });
+    assert.equal(partialWithOverseas.status, 'rejected');
+    if (partialWithOverseas.status === 'rejected') {
+      assert.equal(partialWithOverseas.rejectReasonCode, 'NON_EQUITY_NONZERO_SHARES');
+    }
+
+    // 4) basis === 'reported_ratio'(evalAmount 전행 부재)에서는 PARTIAL_REPORTED_RATIO Fail-Closed 그대로 유지
+    const ratioBasisPartial = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261214',
+      refDay: '20261214',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: null, reportedRatio: 99.0 },
+        { rawCode: 'KRD010010001', name: '원화예금', shares: 0, evalAmount: null, reportedRatio: null },
+      ],
+    });
+    assert.equal(ratioBasisPartial.status, 'rejected');
+    if (ratioBasisPartial.status === 'rejected') {
+      assert.equal(ratioBasisPartial.rejectReasonCode, 'PARTIAL_REPORTED_RATIO');
+    }
+
+    // 5) [조건 6] NEGATIVE_EVAL_AMOUNT(229200 등 4건)는 원시 JSON 실측 전까지 기존 Fail-Closed 유지
+    const negativeEvalFailClosed = validateAndNormalizeEtfPdfRows({
+      asOfDate: '20261214',
+      refDay: '20261214',
+      knownStockCodes,
+      knownEtfCodes,
+      rows: [
+        { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: 101_000_000, reportedRatio: 101.0 },
+        { rawCode: 'KRD010010001', name: '설정현금', shares: 0, evalAmount: -1_000_000, reportedRatio: null },
+      ],
+    });
+    assert.equal(negativeEvalFailClosed.status, 'rejected');
+    if (negativeEvalFailClosed.status === 'rejected') {
+      assert.equal(negativeEvalFailClosed.rejectReasonCode, 'NEGATIVE_EVAL_AMOUNT');
+    }
+  },
 );
