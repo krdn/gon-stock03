@@ -5,9 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import {
+  FLAT_NEUTRALIZE_STATEFUL_SELL_RULES,
   alignPortfolioLegsByDate,
   allocateSignalBookBudgets,
   buildAutopilotSignalBook,
+  evaluateDecorrelatedFamilies,
+  evaluateSafeRule,
+  evaluateStudioBridgeForSymbol,
   hasTrustedEtfBasket,
   isConfirmedConnectionBalance,
   loadConfirmedPriorBars,
@@ -15,6 +19,7 @@ import {
   normalizeCanonicalBarDate,
   reclampSignalBook,
   resolvePositionValuationPrice,
+  resolveSignalBookRuleVote,
   type PromotedStudioCandidateInput,
 } from '../server/autopilot/signal-book.ts';
 import { PaperAutopilot } from '../server/autopilot/service.ts';
@@ -39,6 +44,13 @@ import {
 } from '../shared/paper-autopilot.ts';
 import { fromLegacyStrategy } from '../shared/quant/genome.ts';
 import type { StrategyGenomeV1 } from '../shared/quant/types.ts';
+import {
+  STRATEGY_CATALOG,
+  evaluateClose,
+  warmup,
+  type Holding,
+  type StrategyRule,
+} from '../shared/strategy-rules.ts';
 
 function makeKrxTradingBars(
   code: string,
@@ -3976,5 +3988,599 @@ test(
       autopilot.close();
       realtime.stop(true);
     }
+  }),
+);
+
+// ============================================================================
+// #458. SignalBook 미보유(!holding) 6종 상태성 sell(-1) 중립화 · 보유 rule_exit 보존 · 스튜디오 단일 규칙 경로 정렬
+// ============================================================================
+
+/** 지정 KRX 거래일 시퀀스에 OHLCV 픽스처를 결합해 StoredBar[]를 생성한다. */
+function attachKrxDates(
+  code: string,
+  endDateCompact: string,
+  ohlcv: ReadonlyArray<{ open: number; high: number; low: number; close: number; volume: number }>,
+): StoredBar[] {
+  const dates: string[] = [];
+  let cursor = endDateCompact;
+  for (let guard = 0; guard < ohlcv.length * 4 + 60 && dates.length < ohlcv.length; guard++) {
+    if (isKrxTradingDay(isoDay(cursor))) dates.push(cursor);
+    cursor = addDays(cursor, -1);
+  }
+  dates.reverse();
+  return ohlcv.map((b, idx) => ({
+    code,
+    date: dates[idx]!,
+    open: b.open,
+    high: b.high,
+    low: b.low,
+    close: b.close,
+    volume: b.volume,
+    adjustment: 'raw',
+    source: 'kis-rest',
+    collectedAt: '2026-12-02T10:00:00.000Z',
+  }));
+}
+
+/** 규칙별 실제 buy/sell 시그널을 발생시키는 OHLCV 시계열을 생성한다. */
+function makeRuleSignalFixture(
+  code: string,
+  rule: StrategyRule,
+  endDateCompact = '20261202',
+): { buyBars: StoredBar[]; sellBars: StoredBar[] } {
+  const bar = (close: number, volume = 100_000) => ({
+    open: close - 1,
+    high: close + 1,
+    low: close - 1,
+    close,
+    volume,
+  });
+  const count = warmup(rule);
+  const history = Array.from({ length: count - 1 }, () => bar(100));
+  let buy = bar(120);
+  let sell = bar(80);
+
+  switch (rule.kind) {
+    case 'adx_dmi_trend':
+      for (let i = 0; i < 5; i++) history[count - 6 + i] = bar(101 + i);
+      break;
+    case 'bollinger_squeeze':
+      buy = bar(120, 130_000);
+      break;
+    case 'bollinger_percent_b':
+      history[count - 2] = bar(70);
+      buy = bar(72);
+      sell = bar(120);
+      break;
+    case 'low_volume_pullback':
+      history.forEach((_, i) => {
+        history[i] = bar(50 + i);
+      });
+      for (let i = 1; i <= 3; i++) history[count - 1 - i] = bar(101, 40_000);
+      break;
+    case 'disparity_reversion':
+      buy = bar(80);
+      sell = bar(101);
+      break;
+    case 'donchian_breakout':
+      buy = bar(120, 200_000);
+      sell = bar(80);
+      break;
+    case 'ma_crossover': {
+      // 직전 봉까지 상승(fast >= slow) 후 마지막 봉 급락으로 데드크로스(sell), 반대로 하락 후 급등으로 골든크로스(buy)
+      const upHist = Array.from({ length: count - 1 }, (_, i) => bar(100 + i * 2));
+      const downHist = Array.from({ length: count - 1 }, (_, i) => bar(200 - i * 2));
+      return {
+        buyBars: attachKrxDates(code, endDateCompact, [...downHist, bar(500, 200_000)]),
+        sellBars: attachKrxDates(code, endDateCompact, [...upHist, bar(10)]),
+      };
+    }
+    case 'ttm_squeeze':
+    case 'macd_momentum':
+    default:
+      break;
+  }
+
+  return {
+    buyBars: attachKrxDates(code, endDateCompact, [...history, buy]),
+    sellBars: attachKrxDates(code, endDateCompact, [...history, sell]),
+  };
+}
+
+test('#458-1. 6종 상태성 규칙 각각 미보유(!holding) 중립화(vote=0, buy=+1 불변) 및 보유 청산(sell=-1) 보존 검증', () => {
+  const statefulKinds = [
+    'bollinger_percent_b',
+    'disparity_reversion',
+    'adx_dmi_trend',
+    'bollinger_squeeze',
+    'ttm_squeeze',
+    'low_volume_pullback',
+  ] as const;
+
+  assert.equal(FLAT_NEUTRALIZE_STATEFUL_SELL_RULES.size, 6, '상태성 중립화 규칙 집합은 정확히 6종이어야 한다');
+  for (const kind of statefulKinds) {
+    assert.equal(FLAT_NEUTRALIZE_STATEFUL_SELL_RULES.has(kind), true, `${kind} 포함 확인`);
+  }
+
+  const holding: Holding = { barsHeld: 3, entryPrice: 100 };
+
+  for (const kind of statefulKinds) {
+    const rule = STRATEGY_CATALOG[kind].presets.basic;
+    const { buyBars, sellBars } = makeRuleSignalFixture('005930', rule);
+
+    // 1) shared/strategy-rules.ts 원천 계약 불변 확인(미보유에서도 sell/buy 원시 시그널 생성)
+    assert.equal(evaluateClose(buyBars, rule, undefined).signal, 'buy', `${kind} 원시 buy 확인`);
+    assert.equal(evaluateClose(sellBars, rule, undefined).signal, 'sell', `${kind} 원시 sell 확인`);
+
+    // 2) 단일 공용 중립화 헬퍼 검증
+    assert.equal(
+      resolveSignalBookRuleVote(kind, { signal: 'sell', reason: '원시 매도' }, undefined).vote,
+      0,
+      `${kind} 공용 헬퍼 미보유 sell → 0`,
+    );
+    assert.equal(
+      resolveSignalBookRuleVote(kind, { signal: 'buy', reason: '원시 매수' }, undefined).vote,
+      1,
+      `${kind} 공용 헬퍼 미보유 buy → +1`,
+    );
+    assert.equal(
+      resolveSignalBookRuleVote(kind, { signal: 'sell', reason: '원시 매도' }, holding).vote,
+      -1,
+      `${kind} 공용 헬퍼 보유 sell → -1`,
+    );
+
+    // 3) evaluateSafeRule 경유 검증: 미보유 sell=0, 미보유 buy=+1, 보유 sell=-1
+    const flatSell = evaluateSafeRule(sellBars, rule, undefined);
+    assert.equal(flatSell.vote, 0, `${kind} evaluateSafeRule 미보유 sell 중립화(0)`);
+
+    const flatBuy = evaluateSafeRule(buyBars, rule, undefined);
+    assert.equal(flatBuy.vote, 1, `${kind} evaluateSafeRule 미보유 buy(+1) 불변`);
+
+    const heldSell = evaluateSafeRule(sellBars, rule, holding);
+    assert.equal(heldSell.vote, -1, `${kind} evaluateSafeRule 보유 청산 sell(-1) 보존`);
+  }
+});
+
+test('#458-2. 비대상 4종(donchian_breakout, morning_20d, ma_crossover, macd_momentum) 미보유(!holding) -1 유지 검증', () => {
+  const nonTargetRuleKinds = ['donchian_breakout', 'ma_crossover', 'macd_momentum'] as const;
+
+  for (const kind of nonTargetRuleKinds) {
+    assert.equal(FLAT_NEUTRALIZE_STATEFUL_SELL_RULES.has(kind), false, `${kind}는 중립화 비대상`);
+    const rule = STRATEGY_CATALOG[kind].presets.basic;
+    const { sellBars } = makeRuleSignalFixture('005930', rule);
+
+    assert.equal(evaluateClose(sellBars, rule, undefined).signal, 'sell', `${kind} 원시 sell 확인`);
+    assert.equal(
+      resolveSignalBookRuleVote(kind, { signal: 'sell', reason: '하락 이벤트' }, undefined).vote,
+      -1,
+      `${kind} 공용 헬퍼 미보유 -1 유지`,
+    );
+    assert.equal(
+      evaluateSafeRule(sellBars, rule, undefined).vote,
+      -1,
+      `${kind} evaluateSafeRule 미보유 -1 유지`,
+    );
+  }
+
+  // morning_20d 단독 -1 검증: 10일 저점(donchian exitLookback=10)은 깨지 않되 직전 5일 저점(low5)만 하향 이탈
+  const ohlcv: Array<{ open: number; high: number; low: number; close: number; volume: number }> = [];
+  for (let i = 0; i < 65; i++) {
+    ohlcv.push({ open: 10_000, high: 10_200, low: 9_800, close: 10_000, volume: 100_000 });
+  }
+  // 8봉 전(10일 윈도우 내, 5일 윈도우 밖)에 더 낮은 저점(9,000)을 배치해 donchian_breakout sell 방지
+  ohlcv[ohlcv.length - 8] = { open: 9_500, high: 9_600, low: 9_000, close: 9_500, volume: 100_000 };
+  // 직전 5봉 저점은 9,800, 마지막 봉 종가를 9,700으로 마감(9,000 < 9,700 <= 9,800)
+  ohlcv.push({ open: 9_900, high: 9_950, low: 9_650, close: 9_700, volume: 100_000 });
+  const morning20dBars = attachKrxDates('005930', '20261202', ohlcv);
+
+  assert.equal(
+    evaluateClose(morning20dBars, STRATEGY_CATALOG.donchian_breakout.presets.basic, undefined).signal,
+    'hold',
+    'donchian_breakout은 미발동(hold) 상태여야 morning_20d 단독 검증이 성립한다',
+  );
+  const fam = evaluateDecorrelatedFamilies(morning20dBars, undefined);
+  assert.equal(fam.breakout, -1, 'morning_20d 직전 5일 저가 이탈은 미보유에서도 breakout=-1 유지');
+  assert.ok(
+    fam.reasons.some((r) => r.includes('[돌파:morning_20d] 직전 5일 저가 하향 이탈')),
+    'morning_20d 이탈 사유 기록 확인',
+  );
+});
+
+test(
+  '#458-3. 보유(holding) 청산 totalScore<=-2 및 rule_exit 100% 보존 + 미보유 반등 상쇄 해소 통합 검증',
+  withTempStore(async (store) => {
+    // 1) 완만 지속 하락 시계열: 이벤트형 크로스(ma_crossover/macd_momentum)와 이격도 과매도(disparity_reversion)는 모두 hold이지만
+    //    상태성 청산 규칙(adx_dmi_trend, bollinger_squeeze, ttm_squeeze, low_volume_pullback)이 모두 sell 발동
+    const bearOhlcv = Array.from({ length: 70 }, (_, i) => {
+      const close = 100_000 - i * 200;
+      return { open: close + 100, high: close + 200, low: close - 150, close, volume: 100_000 };
+    });
+    // 직전 4봉 전 저점만 더 낮게 배치해 마지막 봉이 donchian/morning_20d 하락 표 없이도
+    // 순수 상태성 청산 규칙만으로 보유 totalScore <= -2를 충족하도록 구성한다.
+    const lowRef = bearOhlcv.at(-1)!.close - 2_000;
+    bearOhlcv[bearOhlcv.length - 4] = {
+      ...bearOhlcv[bearOhlcv.length - 4]!,
+      low: lowRef,
+    };
+    const bearBars = attachKrxDates('005930', '20261202', bearOhlcv);
+    const holding: Holding = { barsHeld: 5, entryPrice: 90_000 };
+
+    const famHeld = evaluateDecorrelatedFamilies(bearBars, holding);
+    const heldScore = famHeld.trend + famHeld.squeeze + famHeld.meanReversion + famHeld.breakout;
+    assert.equal(famHeld.trend, -1, '보유 중 adx_dmi_trend sell → trend=-1 보존');
+    assert.equal(famHeld.squeeze, -1, '보유 중 bollinger_squeeze/ttm_squeeze sell → squeeze=-1 보존');
+    assert.equal(famHeld.meanReversion, -1, '보유 중 low_volume_pullback sell → meanReversion=-1 보존');
+    assert.ok(heldScore <= -2, `보유 중 rule_exit 기준(totalScore <= -2) 100% 보존 (actual=${heldScore})`);
+
+    const famFlat = evaluateDecorrelatedFamilies(bearBars, undefined);
+    assert.equal(famFlat.trend, 0, '미보유 시 상태성 adx_dmi_trend sell 중립화(trend=0)');
+    assert.equal(famFlat.squeeze, 0, '미보유 시 상태성 bollinger_squeeze/ttm_squeeze sell 중립화(squeeze=0)');
+    assert.equal(famFlat.meanReversion, 0, '미보유 시 상태성 low_volume_pullback sell 중립화(meanReversion=0)');
+
+    // 2) buildAutopilotSignalBook 통합 검증: 동일 약세 봉에서 보유 계좌는 totalScore<=-2(rule_exit 조건 충족), 미보유는 0
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '068270', name: '셀트리온', sector: '바이오' },
+    ]);
+    store.saveMorningScanSymbol('005930', '20261202', 'cal-v1', 'passed', bearBars);
+
+    // 3) #458 실측 반등 상쇄 해소 시나리오: disparity_reversion(buy=+1)과 ttm_squeeze(sell) 공존 시
+    //    과거에는 squeeze=-1 상쇄로 totalScore=0이었으나 중립화 후 squeeze=0, totalScore=+1로 진입 가능
+    const reboundOhlcv = Array.from({ length: 69 }, () => ({
+      open: 100_000,
+      high: 100_500,
+      low: 99_500,
+      close: 100_000,
+      volume: 100_000,
+    }));
+    // 마지막 봉: 20일 이격도 급락 후 하단 반등 마감(disparity_reversion buy) + ttm_squeeze/bollinger_squeeze sell 동시 성립
+    reboundOhlcv.push({ open: 89_000, high: 91_000, low: 88_000, close: 90_000, volume: 100_000 });
+    // 직전 10일 안에 87,000 저점을 넣어 donchian/morning_20d 하락 표를 배제하고 순수 상태성 상쇄만 격리
+    reboundOhlcv[reboundOhlcv.length - 4] = {
+      open: 99_500,
+      high: 100_000,
+      low: 87_000,
+      close: 99_500,
+      volume: 100_000,
+    };
+    const reboundBars = attachKrxDates('068270', '20261202', reboundOhlcv);
+    assert.equal(
+      evaluateClose(reboundBars, STRATEGY_CATALOG.disparity_reversion.presets.basic, undefined).signal,
+      'buy',
+      '반등 후보에서 disparity_reversion 원시 buy(+1) 확인',
+    );
+    assert.equal(
+      evaluateClose(reboundBars, STRATEGY_CATALOG.ttm_squeeze.presets.basic, undefined).signal,
+      'sell',
+      '반등 후보에서 ttm_squeeze 원시 sell 확인',
+    );
+    store.saveMorningScanSymbol('068270', '20261202', 'cal-v1', 'passed', reboundBars);
+
+    const bookHeld = await buildAutopilotSignalBook({
+      store,
+      kis: createFakeKis(),
+      account: 'acc-issue458-held',
+      day: '2026-12-03',
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      openTime: '09:00',
+      policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+      connection: makeConnection({
+        positions: [{ code: '005930', name: '삼성전자', qty: 5, average: 90_000, price: 40_000 }],
+      }),
+    });
+
+    const heldCand = bookHeld.candidates.find((c) => c.code === '005930')!;
+    assert.ok(
+      heldCand.votes.totalScore <= -2,
+      `SignalBook 보유 종목 rule_exit(totalScore <= -2) 100% 보존 (actual=${heldCand.votes.totalScore})`,
+    );
+
+    const reboundCand = bookHeld.candidates.find((c) => c.code === '068270')!;
+    assert.equal(reboundCand.votes.meanReversion, 1, '반등 후보 meanReversion=+1 유지');
+    assert.equal(reboundCand.votes.squeeze, 0, '반등 후보 ttm_squeeze/bollinger_squeeze 미보유 sell 중립화(0)');
+    assert.equal(reboundCand.votes.totalScore, 1, '반등 후보 totalScore 0→+1 상쇄 편향 해소');
+    assert.ok(reboundCand.allocatedBudget > 0, 'totalScore=+1 복원 시 신규 진입 예산 정상 배정');
+
+    // 4) PaperAutopilot 실제 rule_exit 트리거 보존 확인: 보유 포지션에 totalScore<=-2 SignalBook 저장 후 WS 틱 수신 → rule_exit 매도 주문 실행
+    const tickNowMs = Date.parse('2026-12-03T09:30:00+09:00');
+    const exitReasons: string[] = [];
+    const kis = new KisClient(
+      {
+        key: 'PS_TEST_APP_KEY_1234567890',
+        secret: 'PS_TEST_APP_SECRET_1234567890',
+        account: '50123456',
+        product: '01',
+      },
+      async () => Response.json({ rt_cd: '0', output: [], output1: [], output2: [] }),
+      0,
+    );
+    kis.connection = () =>
+      makeConnection({
+        positions: [{ code: '005930', name: '삼성전자', qty: 5, average: 90_000, price: 40_000 }],
+      });
+    const account = kis.accountFingerprint();
+    const paper = new PaperBroker(store, kis);
+    const realtime = new Realtime(store, paper, undefined, undefined, () => tickNowMs);
+    const market = new MarketData(store, kis, fetch, () => false);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store,
+      kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: () => tickNowMs,
+    });
+    try {
+      store.saveAutopilotSignalBook(account, '2026-12-03', bookHeld.inputsHash, bookHeld, bookHeld.generatedAt);
+      store.replaceAutopilotPositions(account, [
+        {
+          code: '005930',
+          name: '삼성전자',
+          kind: 'stock',
+          qty: 5,
+          sellableQty: 5,
+          averagePrice: 86_200,
+          currentPrice: 86_200,
+          highestPrice: 86_200,
+          atrValue: null,
+          stopLossPrice: 82_000,
+          chandelierStopPrice: null,
+          effectiveStopPrice: 82_000,
+          takeProfitPrice: 96_000,
+          distanceToStopPct: 4.87,
+          entryDay: '2026-12-01',
+          carriedOver: true,
+          managedByAutopilot: true,
+          managedQty: 5,
+          updatedAt: new Date(tickNowMs - 5_000).toISOString(),
+        },
+      ]);
+      (realtime as unknown as { socketOwner: () => string }).socketOwner = () => 'autopilot';
+      const internals = autopilot as unknown as {
+        armed: boolean;
+        wsMode: string;
+        protectiveOnlyLatch: boolean;
+        enqueueExitOrder: (pos: unknown, reason: string) => Promise<void>;
+        handleWsTick: (tick: {
+          code: string;
+          price: number;
+          volume: number;
+          time: number;
+          receivedAtMs: number;
+          revision: number;
+          reconciledRevision: number;
+          stopped: boolean;
+        }) => Promise<void>;
+      };
+      internals.armed = true;
+      internals.wsMode = 'live_ws';
+      internals.protectiveOnlyLatch = false;
+      internals.enqueueExitOrder = async (_pos, reason) => {
+        exitReasons.push(reason);
+      };
+
+      // 손절가(82,000) 위 & 익절가(96,000) 아래 중립 가격(86,200)에서 totalScore <= -2로 rule_exit 발동 검증
+      await internals.handleWsTick({
+        code: '005930',
+        price: 86_200,
+        volume: 100_000,
+        time: tickNowMs,
+        receivedAtMs: tickNowMs,
+        revision: 1,
+        reconciledRevision: 1,
+        stopped: false,
+      });
+      assert.deepEqual(exitReasons, ['rule_exit'], '보유 종목 totalScore <= -2 시 rule_exit 정상 호출');
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+    }
+  }),
+);
+
+test(
+  '#458-4. 스튜디오 단일 규칙(single) 6종 중립화(거짓 매도 chosenReason 미기록) vs 비대상 -1 유지 & portfolio 분기 불변',
+  withTempStore(async (store) => {
+    const code = '005930';
+    const holding: Holding = { barsHeld: 3, entryPrice: 100 };
+    const makePromoted = (id: string, rule: StrategyRule): PromotedStudioCandidateInput => {
+      const genome: StrategyGenomeV1 = fromLegacyStrategy({
+        code,
+        rule,
+        origin: `issue458_studio_${id}`,
+      });
+      return {
+        candidateId: `studio-cand-${id}`,
+        genomeId: genome.id,
+        stage: 'candidate',
+        eligible: true,
+        artifactHash: 'a'.repeat(64),
+        datasetSha: 'b'.repeat(64),
+        genome,
+      };
+    };
+
+    // 1) 6종 상태성 규칙: 미보유(!holding) 시 vote=0 + 거짓 매도 chosenReason(null) 미기록, 보유 시 vote=-1 + 매도 사유 기록, buy는 +1 불변
+    const statefulKinds = [
+      'bollinger_percent_b',
+      'disparity_reversion',
+      'adx_dmi_trend',
+      'bollinger_squeeze',
+      'ttm_squeeze',
+      'low_volume_pullback',
+    ] as const;
+
+    for (const kind of statefulKinds) {
+      const rule = STRATEGY_CATALOG[kind].presets.basic;
+      const { buyBars, sellBars } = makeRuleSignalFixture(code, rule);
+      const promoted = [makePromoted(kind, rule)];
+
+      const flatSellRes = evaluateStudioBridgeForSymbol(code, new Map([[code, sellBars]]), undefined, promoted);
+      assert.equal(flatSellRes.vote, 0, `스튜디오 ${kind} 미보유 sell → vote=0`);
+      assert.equal(flatSellRes.reason, null, `스튜디오 ${kind} 미보유 중립화 시 거짓 매도 chosenReason 미기록`);
+
+      const heldSellRes = evaluateStudioBridgeForSymbol(code, new Map([[code, sellBars]]), holding, promoted);
+      assert.equal(heldSellRes.vote, -1, `스튜디오 ${kind} 보유 sell → vote=-1 보존`);
+      assert.ok(
+        heldSellRes.reason?.startsWith(`[스튜디오:${kind}]`),
+        `스튜디오 ${kind} 보유 sell 사유 기록 확인 (actual=${heldSellRes.reason})`,
+      );
+
+      const flatBuyRes = evaluateStudioBridgeForSymbol(code, new Map([[code, buyBars]]), undefined, promoted);
+      assert.equal(flatBuyRes.vote, 1, `스튜디오 ${kind} 미보유 buy → vote=+1 불변`);
+      assert.ok(
+        flatBuyRes.reason?.startsWith(`[스튜디오:${kind}]`),
+        `스튜디오 ${kind} 미보유 buy 사유 기록 확인`,
+      );
+    }
+
+    // 2) 비대상 3종(donchian_breakout, ma_crossover, macd_momentum): 미보유에서도 vote=-1 및 매도 사유 유지
+    const nonTargetKinds = ['donchian_breakout', 'ma_crossover', 'macd_momentum'] as const;
+    for (const kind of nonTargetKinds) {
+      const rule = STRATEGY_CATALOG[kind].presets.basic;
+      const { sellBars } = makeRuleSignalFixture(code, rule);
+      const promoted = [makePromoted(kind, rule)];
+
+      const flatSellRes = evaluateStudioBridgeForSymbol(code, new Map([[code, sellBars]]), undefined, promoted);
+      assert.equal(flatSellRes.vote, -1, `스튜디오 비대상 ${kind} 미보유 sell → vote=-1 유지`);
+      assert.ok(
+        flatSellRes.reason?.startsWith(`[스튜디오:${kind}]`),
+        `스튜디오 비대상 ${kind} 미보유 매도 사유 기록 유지`,
+      );
+    }
+
+    // 3) 복수 스튜디오 후보 결합: 선행 buy(+1) 뒤에 중립화된 상태성 sell(0)이 와도 buy 사유·표가 오염되지 않고,
+    //    중립화된 상태성 sell(0) 뒤에 비대상 sell(-1)이 오면 비대상 매도 사유가 정상 기록된다.
+    const ttmRule = STRATEGY_CATALOG.ttm_squeeze.presets.basic;
+    const donchianRule = STRATEGY_CATALOG.donchian_breakout.presets.basic;
+    const dispRule = STRATEGY_CATALOG.disparity_reversion.presets.basic;
+    // ttm_squeeze(warmup=22)와 donchian_breakout(warmup=21) 모두 충족하도록 25봉 시계열로 구성
+    const sharedSellBars = attachKrxDates(code, '20261202', [
+      ...Array.from({ length: 24 }, () => ({ open: 99, high: 101, low: 99, close: 100, volume: 100_000 })),
+      { open: 79, high: 81, low: 79, close: 80, volume: 100_000 },
+    ]);
+    assert.equal(evaluateClose(sharedSellBars, ttmRule, undefined).signal, 'sell');
+    assert.equal(evaluateClose(sharedSellBars, donchianRule, undefined).signal, 'sell');
+
+    const neutralThenNonTarget = evaluateStudioBridgeForSymbol(
+      code,
+      new Map([[code, sharedSellBars]]),
+      undefined,
+      [makePromoted('ttm-first', ttmRule), makePromoted('donchian-second', donchianRule)],
+    );
+    assert.equal(neutralThenNonTarget.vote, -1);
+    assert.ok(neutralThenNonTarget.reason?.startsWith('[스튜디오:donchian_breakout]'));
+
+    const { buyBars: dispBuyBars } = makeRuleSignalFixture(code, dispRule);
+    // dispBuyBars(20봉=평탄100 후 80)는 길이가 20이므로 ttm(22봉)도 평가되도록 25봉으로 확장
+    const comboBuyBars = attachKrxDates(code, '20261202', [
+      ...Array.from({ length: 24 }, () => ({ open: 99, high: 101, low: 99, close: 100, volume: 100_000 })),
+      { open: 79, high: 81, low: 79, close: 80, volume: 100_000 },
+    ]);
+    assert.equal(evaluateClose(comboBuyBars, dispRule, undefined).signal, 'buy');
+    assert.equal(evaluateClose(comboBuyBars, ttmRule, undefined).signal, 'sell');
+    assert.ok(dispBuyBars.length >= 20);
+
+    const buyThenNeutral = evaluateStudioBridgeForSymbol(
+      code,
+      new Map([[code, comboBuyBars]]),
+      undefined,
+      [makePromoted('disp-buy', dispRule), makePromoted('ttm-neutral', ttmRule)],
+    );
+    assert.equal(buyThenNeutral.vote, 1, '선행 buy(+1) 뒤 중립화 sell(0)은 합계 +1 유지');
+    assert.ok(
+      buyThenNeutral.reason?.startsWith('[스튜디오:disparity_reversion]'),
+      '중립화 후보가 선행 buy 사유를 덮어쓰지 않는다',
+    );
+
+    // 4) buildAutopilotSignalBook E2E: useStudioCandidates=true에서 중립화 시 cand.reasons에 [스튜디오:*] 거짓 매도 사유 미기록
+    seedMasters(store, [
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+      { code: '000660', name: 'SK하이닉스', sector: '반도체' },
+    ]);
+    const { sellBars: ttmSellBars } = makeRuleSignalFixture('005930', ttmRule);
+    store.saveMorningScanSymbol('005930', '20261202', 'cal-v1', 'passed', ttmSellBars);
+
+    const bookStudioFlat = await buildAutopilotSignalBook({
+      store,
+      kis: createFakeKis(),
+      account: 'acc-issue458-studio-flat',
+      day: '2026-12-03',
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      openTime: '09:00',
+      policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, useStudioCandidates: true },
+      connection: makeConnection(),
+      promotedStudioCandidates: [makePromoted('ttm-e2e', ttmRule)],
+    });
+    const studioFlatCand = bookStudioFlat.candidates.find((c) => c.code === '005930')!;
+    assert.equal(studioFlatCand.votes.studio, 0, 'E2E 스튜디오 ttm_squeeze 미보유 vote=0');
+    assert.equal(
+      studioFlatCand.reasons.some((r) => r.startsWith('[스튜디오:')),
+      false,
+      'E2E 스튜디오 중립화 시 cand.reasons에 거짓 매도 사유 미기록',
+    );
+
+    const bookStudioHeld = await buildAutopilotSignalBook({
+      store,
+      kis: createFakeKis(),
+      account: 'acc-issue458-studio-held',
+      day: '2026-12-03',
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      openTime: '09:00',
+      policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, useStudioCandidates: true },
+      connection: makeConnection({
+        positions: [{ code: '005930', name: '삼성전자', qty: 3, average: 100, price: 80 }],
+      }),
+      promotedStudioCandidates: [makePromoted('ttm-e2e-held', ttmRule)],
+    });
+    const studioHeldCand = bookStudioHeld.candidates.find((c) => c.code === '005930')!;
+    assert.equal(studioHeldCand.votes.studio, -1, 'E2E 스튜디오 ttm_squeeze 보유 vote=-1 보존');
+    assert.equal(
+      studioHeldCand.reasons.some((r) => r.startsWith('[스튜디오:ttm_squeeze]')),
+      true,
+      'E2E 스튜디오 보유 청산 매도 사유 기록 확인',
+    );
+
+    // 5) projection.kind === 'portfolio' 분기 불변 확인: 미보유 상태에서도 탈락 자산 weight=0 → vote=-1 유지
+    const winnerBars = makeKrxTradingBars('005930', '20261202', 40, { mode: 'uptrend_breakout', basePrice: 60_000 });
+    const loserBars = attachKrxDates(
+      '000660',
+      '20261202',
+      Array.from({ length: 40 }, (_, i) => {
+        const close = 100_000 - i * 1_000;
+        return { open: close + 200, high: close + 300, low: close - 300, close, volume: 100_000 };
+      }),
+    );
+    const portfolioGenome: StrategyGenomeV1 = fromLegacyStrategy({
+      code: '005930',
+      rule: {
+        kind: 'dual_momentum',
+        assets: ['005930', '000660'],
+        safeAsset: null,
+        lookbackDays: 20,
+        rebalanceDays: 20,
+      },
+      origin: 'issue458_portfolio_unchanged',
+    });
+    const portfolioPromoted: PromotedStudioCandidateInput[] = [
+      {
+        candidateId: 'studio-port-1',
+        genomeId: portfolioGenome.id,
+        stage: 'candidate',
+        eligible: true,
+        artifactHash: 'c'.repeat(64),
+        datasetSha: 'd'.repeat(64),
+        genome: portfolioGenome,
+      },
+    ];
+    const portfolioBarsMap = new Map<string, StoredBar[]>([
+      ['005930', winnerBars],
+      ['000660', loserBars],
+    ]);
+    const portfolioLoserRes = evaluateStudioBridgeForSymbol('000660', portfolioBarsMap, undefined, portfolioPromoted);
+    assert.equal(portfolioLoserRes.vote, -1, 'portfolio 분기 미보유 탈락 자산 vote=-1 불변');
+    assert.ok(portfolioLoserRes.reason?.startsWith('[스튜디오:dual_momentum]'), 'portfolio 분기 사유 기록 불변');
   }),
 );
