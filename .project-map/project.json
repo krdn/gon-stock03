@@ -3,10 +3,10 @@
   "project": {
     "id": "gon-stock03",
     "title": "GON Stock · 개발 지도",
-    "description": "국내 주식·ETF 개인 트레이딩 웹앱의 조사 → 화면 → 기능 → KIS 실증 → 2차 UI/UX → 장전 운용·하드닝 → 전략 스튜디오(18종) → CI/E2E 하드닝 → 전 화면 16/16 v2 → 화면 고도화·/guide(17라우트) → 7탭 연구실·RSI·원장 단일화 → PaperAutopilot·Phase 0~1B 하드닝 과정",
-    "basis": "2026-12-07 · main 5724d0e2",
+    "description": "국내 주식·ETF 개인 트레이딩 웹앱의 조사 → 화면 → 기능 → KIS 실증 → 2차 UI/UX → 장전 운용·하드닝 → 전략 스튜디오(18종) → CI/E2E 하드닝 → 전 화면 16/16 v2 → 화면 고도화·/guide → 7탭 연구실·RSI·원장 단일화 → PaperAutopilot·Phase 0~1B → 윌리엄스/전진검증·애널리스트 통합 차트·D+2 정산예정금/UX(18라우트) 과정",
+    "basis": "2026-12-14 · main e2e6c2e3",
     "source_label": "사용자 요구·공식 KIS 자료·로컬 실행 및 GitHub PR/CI 근거",
-    "initial_node": "autopilot-phase0-1b-hardening"
+    "initial_node": "williams-chart-autopilot-hardening"
   },
   "nodes": [
     {
@@ -884,23 +884,78 @@
       ]
     },
     {
-      "id": "next-phase-roadmap",
+      "id": "williams-chart-autopilot-hardening",
       "step": "15",
-      "title": "다음 단계 · 정규장 Shadow 실증 · Phase 2/3 · OPEN 16건",
-      "short": "#334 정규장 실증 · #346 Phase 2 대통합 · #347 Phase 3 Docker 배포",
-      "state": "대기 · OPEN 이슈 16건 (2026-12-07 기준)",
-      "summary": "정규장 /paper shadow 무주문 리허설 및 체결 피드백 실증(#334), Phase 2 paper_probation 포워드 승격 폐루프·중복/UI/문서 대통합(#346), Phase 3 192.168.0.5 표준 Docker 배포·Lease 검증·Go/No-Go(#347), 장전 승인 기반 모의 운용 수용(#197)과 기능·감사 후속 12건이 남아 있다.",
-      "quote": "2026-12-07 원격 GitHub OPEN 이슈 16건 실측 기준: 실거래(Plane L) 영구 잠금·수익성 보장 금지 원칙 아래 주문·전략 기동·운영 배포는 별도 승인 후 진행한다.",
-      "decision": "평일 KRX 정규장 shadow 실증(#334)으로 체결·피드백 관측 근거를 확보한 뒤 Phase 2(#346)와 Phase 3(#347)로 단계 진행한다. 비차단 Minor 8건은 관련 영역 변경 시 일괄 정리한다.",
-      "before": "Phase 0·1A·1B 오프라인 구현·하드닝과 ResearchStore 단일 연결(#376)이 main 5724d0e2에 병합된 상태다.",
-      "after": "정규장 실증(#334·#197), 포워드 승격 폐루프(#346), 운영 서버 Docker 배포(#347) 및 후속 이슈 12건의 수용·종결을 목표로 한다.",
+      "title": "윌리엄스·전진검증 · 애널리스트 통합 차트 · D+2 정산/UX",
+      "short": "18번째 라우트 /backtest/williams · 통합 차트 3화면 · systemd/08:40 자동무장 · P0~P2 정산·UX",
+      "state": "main 병합 완료(e2e6c2e3 · PR #388~#454)",
+      "summary": "윌리엄스 돌파 리서치 3모드(/backtest/williams/*, #403·#406)와 무스누핑 알파(#422)·모의 전진 검증 Slice 1~3(#426~#430)으로 18개 라우트를 완성했다. systemd 듀얼 루프백 리스너 분리(runtime-listeners.ts)·평일 08:40 자동 무장·KRX 중간가·H0STCNI9(#388~#443), 애널리스트형 통합 차트 3화면(/paper #445·/strategies #446·/backtest #448, shared/analyst-chart/* 9파일, server/chart-data.ts), KIS 모의 자동매매 P0 예산 절사·7곳 쓰로틀·매수 TTL 분리(#452), P1 D+2 가수도정산금 단일 가용현금(resolveAutopilotTradableCash)·체결 정산 잔여 예산 재배분(#454), P2 /paper UX(#450)를 main에 병합했다.",
+      "quote": "PR #388~#454 기준: 연구(무주문 그림자 원장·통합 차트 KIS API 0건)와 운영(systemd 리스너 분리·D+2 가용현금·P0 예산/쓰로틀 가드)을 정합화한다.",
+      "decision": "일봉·전략 미리보기 차트는 저장 일봉 기반 server/chart-data.ts(KIS API 0건)로 제공하고 /paper 분봉만 /api/kis/intraday로 전환한다. 자율매매 가용현금은 resolveAutopilotTradableCash로 D+2 가수도정산금과 체결 정산 잔여 예산을 단일 판정한다.",
+      "before": "17개 라우트였으며 통합 차트·윌리엄스 전진 검증 화면·systemd 리스너 분리·D+2 정산예정금 단일 헬퍼가 없었다.",
+      "after": "18개 라우트, shared/analyst-chart/*(9파일), shared/research/alpha-forward-paper-*, server/chart-data.ts, server/runtime-listeners.ts, server/autopilot/tradable-cash.ts를 main e2e6c2e3에 통합했다.",
       "points": [
-        "로드맵·실증(4건): #334(정규장 /paper shadow·체결 피드백 실증), #346(Phase 2 paper_probation 폐루프·중복/UI/문서 대통합), #347(Phase 3 192.168.0.5 Docker·Lease·Go/No-Go), #197(장전 승인 모의 운용 수용)",
-        "기능·운영 후속(4건): #333(기업행위 원장·진단 상위 추적), #337(2027 KRX 공식 공고 대조), #316(CI/E2E 후속·2026-12-15 필수 체크 재검토), #320(#346 연계 /orders 항목 7)",
-        "감사 비차단 Minor(8건): #368(e2e) · #369(orders) · #370(sync-adjusted-daily) · #371(redact) · #372(research-store) · #373(trade) · #375(테스트 시계) · #377(PR #376)"
+        "#398·#403·#406·#422·#426~#430: ClockContext/usePageVisibility 폴링 지혈, 18번째 라우트 /backtest/williams/* 3모드(basic·exante FRED·forward-paper 무주문 그림자 원장) 구축",
+        "#388·#392·#397·#421·#431~#443: systemd 리스너 분리(runtime-listeners.ts), ETF PDF 스냅샷, 28종목·평일 08:40 자동 무장·KRX 중간가·H0STCNI9 체결통보 정규화",
+        "#436·#445·#446·#448: /settings/trading 한도 요약 카드, /paper·/strategies·/backtest 3화면 애널리스트 통합 차트(shared/analyst-chart/* 9파일·server/chart-data.ts KIS API 0건)",
+        "#449·#450·#452·#454: E2E teardown 경합 해소, /paper 보유·체결 요약 및 WS 정상/REST 지연 분리 UX, P0 단주 미만 절사·7곳 쓰로틀·매수 TTL 분리, P1 D+2 가수도정산금 단일 가용현금·체결 정산 잔여 예산 재배분"
       ],
       "limits": [
-        "16건 모두 OPEN 상태이며 정규장 실증·운영 Docker 배포·실거래 전환은 미검증·미승인.",
+        "정규장 /paper shadow 무주문 리허설 및 실체결 피드백 실증은 대기(#334).",
+        "전진 검증(Forward Paper) T_0 활성화 전 호스트 격리·달력 점검(#435) 및 #450·#452·#454 감사 후속(#451·#453·#455) OPEN."
+      ],
+      "cost": [],
+      "sources": [
+        [
+          "PR #406 윌리엄스 조건부 알파",
+          "https://github.com/krdn/gon-stock03/pull/406",
+          "/backtest/williams exante·FRED 브리지"
+        ],
+        [
+          "PR #430 전진 검증 외부 증인",
+          "https://github.com/krdn/gon-stock03/pull/430",
+          "AlphaForwardPaperPanel 무주문 그림자 원장"
+        ],
+        [
+          "PR #448 통합 차트 3화면 완성",
+          "https://github.com/krdn/gon-stock03/pull/448",
+          "/paper·/strategies·/backtest 애널리스트 차트"
+        ],
+        [
+          "PR #450 /paper UX 개선",
+          "https://github.com/krdn/gon-stock03/pull/450",
+          "보유·당일 체결 요약·WS/REST 분리"
+        ],
+        [
+          "PR #452 P0 예산·쓰로틀·TTL 분리",
+          "https://github.com/krdn/gon-stock03/pull/452",
+          "단주 절사·7곳 쓰로틀·매수 시세 TTL"
+        ],
+        [
+          "PR #454 P1 D+2 가용현금·재배분",
+          "https://github.com/krdn/gon-stock03/pull/454",
+          "resolveAutopilotTradableCash · e2e6c2e3"
+        ]
+      ]
+    },
+    {
+      "id": "next-phase-roadmap",
+      "step": "16",
+      "title": "다음 단계 · 정규장 Shadow 실증 · Phase 2/3 · OPEN 20건",
+      "short": "#334 정규장 실증 · #346 Phase 2 대통합 · #347 Phase 3 Docker 배포",
+      "state": "대기 · OPEN 이슈 20건 (2026-12-14 기준)",
+      "summary": "정규장 /paper shadow 무주문 리허설 및 체결 피드백 실증(#334), Phase 2 paper_probation 포워드 승격 폐루프·중복/UI/문서 대통합(#346), Phase 3 192.168.0.5 표준 Docker 배포·Lease 검증·Go/No-Go(#347), 장전 승인 기반 모의 운용 수용(#197)과 기능·정책·감사 후속 16건이 남아 있다.",
+      "quote": "2026-12-14 원격 GitHub OPEN 이슈 20건 실측 기준: 실거래(Plane L) 영구 잠금·수익성 보장 금지 원칙 아래 주문·전략 기동·운영 배포는 별도 승인 후 진행한다.",
+      "decision": "평일 KRX 정규장 shadow 실증(#334)으로 체결·피드백 관측 근거를 확보한 뒤 Phase 2(#346)와 Phase 3(#347)로 단계 진행한다. 비차단 감사 후속 11건은 관련 영역 변경 시 일괄 정리한다.",
+      "before": "윌리엄스/전진검증(18라우트)·애널리스트 통합 차트 3화면·P0~P2 정산/UX(#450·#452·#454)가 main e2e6c2e3에 병합된 상태다.",
+      "after": "정규장 실증(#334·#197), 포워드 승격 폐루프(#346), 운영 서버 Docker 배포(#347) 및 후속 이슈 16건의 수용·종결을 목표로 한다.",
+      "points": [
+        "로드맵·실증(4건): #334(정규장 /paper shadow·체결 피드백 실증), #346(Phase 2 paper_probation 폐루프·중복/UI/문서 대통합), #347(Phase 3 192.168.0.5 Docker·Lease·Go/No-Go), #197(장전 승인 모의 운용 수용)",
+        "기능·정책 후속(5건): #333(기업행위 원장 상위 추적), #337(2027 KRX 공식 공고 대조), #320(#346 연계 /orders 항목 7), #423(08:30 장전 가드 스크립트), #440(2027 KRX 세션·신규주 수집, 기한 2026-12-28)",
+        "감사·CI·위생 후속(11건): #455(#454) · #453(#452) · #451(#450) · #444(#443) · #442(#439) · #441(#438·#432) · #437(#431·#436) · #435(Forward Paper T_0) · #428 · #427 · #424"
+      ],
+      "limits": [
+        "20건 모두 OPEN 상태이며 정규장 실증·운영 Docker 배포·실거래 전환은 미검증·미승인.",
         "주문·취소·전략 기동·운영 배포는 별도 승인 필수."
       ],
       "cost": [],

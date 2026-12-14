@@ -1,45 +1,57 @@
 # 1차 화면 함께 보기 {#workbench-guide}
 
-궁금한 일을 고르면 1차 화면 캡처와 `main`(`5724d0e2`)에 병합된 전 화면 UI/UX v2(업무 16개 + 우측 상단바 읽기 전용 `/guide` 1개, 총 **17개 라우트**), 자율 모의매매(`PaperAutopilot`), 7탭 전략 스튜디오·연구 원장, Phase 0·1A·1B 안전·KIS IPC·보안 하드닝 변경을 함께 볼 수 있습니다. 2차 UI/UX 통합([#187](https://github.com/krdn/gon-stock03/pull/187)·[#194](https://github.com/krdn/gon-stock03/pull/194)·[#195](https://github.com/krdn/gon-stock03/pull/195))과 전 화면 16/16 v2([#259](https://github.com/krdn/gon-stock03/pull/259)~[#300](https://github.com/krdn/gon-stock03/pull/300)) 이후, [#304](https://github.com/krdn/gon-stock03/pull/304)~[#376](https://github.com/krdn/gon-stock03/pull/376)으로 `/trade` 호가·분봉, `/dashboard`·`/orders` 클린 라이트, `/paper` 자율 관제판, `/strategies` 7탭 연구실, `/guide` 읽기 전용 가이드가 반영됐습니다. 기존 16개 화면 캡처 PNG는 2026년 11월 17~20일 검증 참고 기록으로 보존하며 `/guide`는 캡처 없이 텍스트와 링크로 안내합니다. 로컬 예시 링크(`127.0.0.1:4486`)는 검토 서버가 실행 중인 PC에서만 열립니다.
+궁금한 일을 고르면 1차 화면 캡처와 `main`(`e2e6c2e3`)에 병합된 전 화면 UI/UX v2(업무 17개 + 우측 상단바 읽기 전용 `/guide` 1개, 총 **18개 라우트**), 자율 모의매매(`PaperAutopilot`), 애널리스트형 통합 차트(3화면), 윌리엄스 돌파 리서치(`/backtest/williams`), 7탭 전략 스튜디오·연구 원장, Phase 0·1A·1B 안전·KIS IPC·D+2 정산예정금·보안 하드닝 변경을 함께 볼 수 있습니다. 2차 UI/UX 통합([#187](https://github.com/krdn/gon-stock03/pull/187)·[#194](https://github.com/krdn/gon-stock03/pull/194)·[#195](https://github.com/krdn/gon-stock03/pull/195))과 전 화면 v2([#259](https://github.com/krdn/gon-stock03/pull/259)~[#300](https://github.com/krdn/gon-stock03/pull/300)) 이후, [#304](https://github.com/krdn/gon-stock03/pull/304)~[#454](https://github.com/krdn/gon-stock03/pull/454)로 `/trade` 호가·분봉, `/dashboard`·`/orders` 클린 라이트, `/paper` 자율 관제판·통합 차트·WS/REST 분리 표시, `/strategies`·`/backtest` 애널리스트 차트, `/backtest/williams` 3모드 실험실, `/guide` 읽기 전용 가이드가 반영됐습니다. 기존 16개 화면 캡처 PNG는 2026년 11월 17~20일 검증 참고 기록으로 보존하며 `/guide`·`/backtest/williams`는 캡처 없이 텍스트와 링크로 안내합니다. 로컬 예시 링크(`127.0.0.1:4486`)는 검토 서버가 실행 중인 PC에서만 열립니다.
 
 - [전체 화면 목차](block:contents)
 - [사용 가이드 (`/guide`)](block:guide)
 - [화면 뒤에서 일하는 곳](block:system)
 - [이 화면에 의견 남기기](block:feedback)
 
-@answer scope="국내 주식·ETF · 17개 라우트 · 1차 캡처(2026-11-17~20) 및 main 5724d0e2 기준 · 2026년 12월 7일"
-@meta locale=ko style=editorial repo_url=https://github.com/krdn/gon-stock03 repo_revision=5724d0e22fff83a6f6d9c27b5423f3ff09dd4ade
-@source local-save title="종목 메모 저장" path=server/http.ts lines=1186:1192
-@source watch-save title="관심 종목 저장" path=server/http.ts lines=1150:1155
-@source http title="화면 요청을 받는 로컬 서버" path=server/http.ts lines=674:686
-@source reconcile title="KIS 모의 주문과 주문 대조·복구" path=server/http.ts lines=1040:1051
-@source db title="PC에 주문을 저장하는 SQLite 원장" path=server/store.ts lines=346:366
+@answer scope="국내 주식·ETF · 18개 라우트 · 1차 캡처(2026-11-17~20) 및 main e2e6c2e3 기준 · 2026년 12월 14일"
+@meta locale=ko style=editorial repo_url=https://github.com/krdn/gon-stock03 repo_revision=e2e6c2e31b1c75695ac99c83164a388b32721f6d
+@source local-save title="종목 메모 저장" path=server/http.ts lines=1570:1575
+@source watch-save title="관심 종목 저장" path=server/http.ts lines=1534:1538
+@source http title="화면 요청을 받는 로컬 서버" path=server/http.ts lines=274:300
+@source reconcile title="KIS 모의 주문과 주문 대조·복구" path=server/http.ts lines=1424:1430
+@source db title="PC에 주문을 저장하는 SQLite 원장" path=server/store.ts lines=441:462
 @source acceptance title="1차 수용과 실제 주문 대조" path=docs/verification/2026-11-20-paper-acceptance.md lines=3:11
 @source plan title="다음 실행 조건의 초안과 고정" path=server/trading-plans.ts lines=224:258
 @source settings-history title="일반 설정과 고정된 실행의 적용 범위" path=docs/tasks/122-trading-settings.md lines=5:16
-@source storage title="모의 주문 원장에 남는 기록" path=server/store.ts lines=1212:1236
-@source screen-dashboard title="대시보드 동작" path=src/pages/Dashboard.tsx lines=160:215
+@source storage title="모의 주문 원장에 남는 기록" path=server/store.ts lines=1529:1560
+@source screen-dashboard title="대시보드 동작" path=src/pages/Dashboard.tsx lines=160:216
 @source screen-market title="시장 탐색 동작" path=src/pages/MarketExplorer.tsx lines=134:185
 @source screen-watchlist title="관심종목 동작" path=src/pages/Workspace.tsx lines=17:19
 @source screen-trade title="트레이딩 동작" path=src/pages/LiveTrading.tsx lines=43:95
-@source screen-paper title="KIS 모의 매매 동작" path=src/pages/Paper.tsx lines=171:220
+@source screen-paper title="KIS 모의 매매 동작" path=src/pages/Paper.tsx lines=180:229
 @source screen-orders title="주문·체결 동작" path=src/pages/Orders.tsx lines=156:215
 @source screen-portfolio title="포트폴리오 동작" path=src/pages/Workspace.tsx lines=54:105
 @source screen-settings title="연결·설정 동작" path=src/pages/Settings.tsx lines=311:365
 @source screen-limits title="매매 설정 동작" path=src/components/PaperQuantitySetting.tsx lines=10:59
-@source screen-risk title="위험관리 동작" path=src/pages/Operations.tsx lines=125:175
+@source screen-risk title="위험관리 동작" path=src/pages/Operations.tsx lines=126:176
 @source screen-strategies title="전략 스튜디오 동작" path=src/components/research/StrategiesView.tsx lines=87:140
 @source screen-backtest title="백테스트 동작" path=src/components/research/BacktestView.tsx lines=38:95
+@source screen-williams title="윌리엄스 돌파 리서치 3모드 실험실" path=src/pages/WilliamsResearch.tsx lines=658:700
+@source alpha-forward-paper title="모의 전진 검증 무주문 그림자 원장 패널" path=src/pages/AlphaForwardPaperPanel.tsx lines=429:480
 @source screen-data title="데이터 상태 동작" path=src/pages/DataInventory.tsx lines=917:965
 @source screen-alerts title="알림·이벤트 동작" path=src/pages/Alerts.tsx lines=348:395
-@source screen-journal title="매매일지 동작" path=src/pages/Operations.tsx lines=1101:1150
+@source screen-journal title="매매일지 동작" path=src/pages/Operations.tsx lines=1136:1185
 @source screen-design title="설계실 동작" path=src/pages/Design.tsx lines=101:145
 @source screen-guide title="사용 가이드 읽기 전용 화면" path=src/pages/Guide.tsx lines=39:95
-@source paper-autopilot title="자율 모의매매 통합 관제판" path=src/components/PaperAutopilotCockpit.tsx lines=87:145
+@source paper-autopilot title="자율 모의매매 통합 관제판" path=src/components/PaperAutopilotCockpit.tsx lines=97:155
+@source analyst-chart-core title="애널리스트형 통합 차트 워크벤치" path=src/components/charts/AnalystChartWorkbench.tsx lines=87:140
+@source paper-analyst-chart title="/paper 일봉·분봉 애널리스트 차트 연동" path=src/components/charts/PaperAnalystChartSection.tsx lines=23:75
+@source strategy-analyst-chart title="/strategies 20종 전략 원리 도해·KRX 미리보기" path=src/components/charts/StrategyAnalystVisualizerBody.tsx lines=22:70
+@source backtest-analyst-chart title="/backtest 매매 타점·다종목 비중 차트 연동" path=src/components/charts/BacktestAnalystChartSection.tsx lines=1:61
+@source paper-ux-summary title="/paper 보유·체결 요약 스트립과 판단 로그 필터" path=src/components/PaperAutopilotCockpit.tsx lines=1102:1145
+@source paper-ux-realtime title="/paper WS 정상·REST 지연 분리 표시" path=src/pages/paper-helpers.ts lines=1690:1745
+@source trading-autopilot-limits title="/settings/trading 자율매매 정책 한도 요약 카드" path=src/pages/TradingSettings.tsx lines=507:568
 @source strategies-tabs title="전략 스튜디오 7탭 메타데이터" path=src/components/research/research-helpers.ts lines=47:92
 @source strategies-playbook title="전략 스튜디오 진행과정·수동 재현 플레이북" path=src/components/research/PlaybookGuideSection.tsx lines=93:155
-@source morning-briefing title="장전 포트폴리오 운용과 Step 0 브리핑" path=src/components/MorningPortfolio.tsx lines=89:138
+@source morning-briefing title="장전 포트폴리오 운용과 Step 0 브리핑" path=src/components/MorningPortfolio.tsx lines=90:139
 @source infisical-auth title="Infisical Machine Identity 무인 인증" path=scripts/infisical-dev.ts lines=212:245
+@source chart-data title="저장 일봉·공통 지표 차트 API (KIS API 0건)" path=server/chart-data.ts lines=344:415
+@source runtime-listeners title="systemd 듀얼 루프백 리스너 분리" path=server/runtime-listeners.ts lines=346:390
+@source tradable-cash title="D+2 가수도정산금 단일 가용현금·잔여 예산 재배분" path=server/autopilot/tradable-cash.ts lines=47:88
 
 ## 무엇을 하고 싶으세요? {#contents}
 
@@ -48,7 +60,7 @@
 | 오늘 상태와 종목 살펴보기 | [대시보드](block:dashboard) · [시장 탐색](block:market) · [관심종목](block:watchlist) · [트레이딩](block:trade) |
 | 주문 준비와 결과 확인 | [KIS 모의 매매](block:paper) · [주문·체결](block:orders) · [포트폴리오](block:portfolio) |
 | 연결과 한도 바꾸기 | [연결·설정](block:settings) · [매매 설정](block:limits) · [위험관리](block:risk) |
-| 전략과 데이터 살펴보기 | [전략 스튜디오](block:strategies) · [백테스트](block:backtest) · [데이터 상태](block:data) |
+| 전략과 데이터 살펴보기 | [전략 스튜디오](block:strategies) · [백테스트](block:backtest) · [윌리엄스 돌파 리서치](block:williams) · [데이터 상태](block:data) |
 | 이유를 찾거나 기록 남기기 | [알림·이벤트](block:alerts) · [매매일지](block:journal) · [설계실](block:design) |
 | 처음 시작하거나 차단 사유 찾기 (우측 상단바) | [사용 가이드](block:guide) |
 
@@ -170,6 +182,8 @@ KIS 모의 주문으로 이동하면 종목 코드가 이어집니다. 시세 �
 
 **최신 자율 모의매매 반영(`#327`·`#328`·`#331`)**  `PaperAutopilotCockpit` 통합 관제판을 추가했습니다.[](source:paper-autopilot) `Shadow 관찰`과 `KIS 모의 자동발주` 간 명시적 확인 전환, 후보·포지션·로그 3탭, Arm/Disarm 제어, 세션 자가갱신, 장후 요약을 제공하며, Phase 0~1B(`#343`·`#348`~`#350`·`#353`~`#359`)로 정규화 체결 원장·`position_owners`·`foreign_orders`·KIS 4레인 큐와 연동됩니다. [PR #327](https://github.com/krdn/gon-stock03/pull/327) · [PR #328](https://github.com/krdn/gon-stock03/pull/328)
 
+**통합 차트·UX·정산 가드 반영(`#436`·`#445`·`#450`·`#452`·`#454`)**  `PaperAnalystChartSection` 상시 차트가 일봉(`GET /api/chart/symbol`, KIS API 0건)과 분봉 전환(`/api/kis/intraday`)·체결 마커·손익비 진단을 표시합니다.[](source:paper-analyst-chart)[](source:chart-data) 관제판 상단의 보유·당일 체결 요약 스트립, 포착 기회 큐 `heldQty`·`장중 매수` 배지, 판단 로그 3단 필터와 WS 정상·REST 지연 분리 표시를 추가했고, `#paper-autopilot-policy` 해시 진입 시 정책 패널을 자동으로 펼칩니다.[](source:paper-ux-summary)[](source:paper-ux-realtime) 백엔드는 단주 미만 예산 절사·쓰로틀·매수 시세 TTL 분리(`#452`)와 D+2 가수도정산금 단일 가용현금 헬퍼(`resolveAutopilotTradableCash`)·체결 정산 잔여 예산 재배분(`#454`)을 적용했습니다.[](source:tradable-cash) [PR #445](https://github.com/krdn/gon-stock03/pull/445) · [PR #450](https://github.com/krdn/gon-stock03/pull/450) · [PR #452](https://github.com/krdn/gon-stock03/pull/452) · [PR #454](https://github.com/krdn/gon-stock03/pull/454)
+
 **이 화면에서 물어볼 수 있는 것**  접수됐다는 표시와 체결됐다는 표시를 어디에서 구별해?
 
 [주문·체결 보기](block:orders) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/paper?code=005930&sample=166) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/166#issuecomment-new)
@@ -232,6 +246,8 @@ DEMO 또는 KIS 모의를 선택해 현금, 보유 수량, 평가손익을 봅�
 
 **2차 통합 반영(`main`)**  주문에서 일반 수량 설정을 열면 저장 결과 바로 아래의 링크로 주문 입력에 돌아갈 수 있습니다. 한정 실행과 전략 계약은 저장된 초안을 열어 대상·한도·검토를 거치고, 고정 결과에서 다음 실행에 적용할 조건을 읽습니다. [매매 설정 #152](https://github.com/krdn/gon-stock03/issues/152) · [PR #160](https://github.com/krdn/gon-stock03/pull/160)
 
+**자율매매 한도 요약 반영(`#436`)**  `AutopilotLimitsSummaryCard`가 현재 자율매매 정책 한도를 요약하고 `/paper#paper-autopilot-policy` 직행 링크를 제공합니다.[](source:trading-autopilot-limits) [PR #436](https://github.com/krdn/gon-stock03/pull/436)
+
 **이 화면에서 물어볼 수 있는 것**  저장 버튼 옆에 이번 주문에 적용되는 수량도 보여줘.
 
 [KIS 모의 매매 보기](block:paper) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/settings/trading) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/152#issuecomment-new)
@@ -264,6 +280,8 @@ DEMO 또는 KIS 모의를 선택해 현금, 보유 수량, 평가손익을 봅�
 
 **최신 7탭 연구실 반영(`#321`·`#324`~`#326`·`#329`·`#352`·`#376`)**  `StrategiesView` 7탭(개요·진화 랩·게놈 빌더·가드레일·검증·아레나·운영 전략)으로 확장했습니다.[](source:strategies-tabs) 격리 원장(`.local/research.sqlite`)과 워커 스레드 풀 위에서 진행과정·수동 재현 5단계·정기 자동화 CLI 프리셋, 읽기 전용 `autopilot-status`·`paper-feedback`을 연동하며 실거래 평면(Plane L)은 영구 잠금입니다.[](source:strategies-playbook) [PR #325](https://github.com/krdn/gon-stock03/pull/325) · [PR #326](https://github.com/krdn/gon-stock03/pull/326) · [PR #329](https://github.com/krdn/gon-stock03/pull/329) · [PR #376](https://github.com/krdn/gon-stock03/pull/376)
 
+**애널리스트형 통합 차트 반영(`#446`)**  `StrategyAnalystVisualizer` 동적 청크가 20종 전략 원리 도해, 다종목 비중 차트, 실제 KRX 미리보기(`GET /api/chart/symbols`·`/api/chart/symbol`, KIS API 0건)를 제공합니다.[](source:strategy-analyst-chart)[](source:analyst-chart-core) [PR #446](https://github.com/krdn/gon-stock03/pull/446)
+
 **이 화면에서 물어볼 수 있는 것**  전략이 이번에는 왜 주문하지 않았는지 보고 싶어.
 
 [알림·이벤트 보기](block:alerts) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/strategies?environment=kis-paper) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/175#issuecomment-new)
@@ -278,9 +296,23 @@ DEMO 또는 KIS 모의를 선택해 현금, 보유 수량, 평가손익을 봅�
 
 **2차 통합 반영(`main`)**  데이터 상태에서 고른 저장 일봉이나 DEMO 출처로 들어옵니다. 기간과 비용을 확인한 뒤 실험을 실행하면 결과가 보입니다. ‘저장 실험 불러오기’로 고정 입력을 확인하고 같은 조건의 결과를 다시 계산할 수 있습니다. [백테스트 #180](https://github.com/krdn/gon-stock03/issues/180) · [PR #183](https://github.com/krdn/gon-stock03/pull/183)
 
+**애널리스트형 통합 차트 반영(`#448`)**  `BacktestAnalystChartSection` 동적 청크로 단일 종목 매매 타점·보유 손익 음영, 다종목 리밸런싱 비중 전환 차트, `<Trades>`·`<Rebalances>` 양방향 포커스 복기를 지원합니다.[](source:backtest-analyst-chart) [PR #448](https://github.com/krdn/gon-stock03/pull/448)
+
 **이 화면에서 물어볼 수 있는 것**  이 곡선이 어떤 일봉과 비용으로 계산됐는지 어디서 봐?
 
 [데이터 상태 보기](block:data) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/backtest?source=stored) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/180#issuecomment-new)
+
+## 윌리엄스 돌파 리서치 · 장전 조건부 알파와 전진 검증은 어디서 볼까? {#williams}
+
+`/backtest/williams/*`는 18번째 라우트로 추가된 3모드 전용 연구 실험실입니다.[](source:screen-williams) 100% 읽기 전용 연구 영역으로 KIS 실주문은 실행하지 않습니다.
+
+- **기본 분석 (`basic`, PR `#403`)**: 윌리엄스 변동성 돌파 모수의 기간별 성과와 KIS 저장 일봉 기반 민감도를 비교합니다.
+- **장전 조건부 알파 (`exante`, PR `#406`)**: `GET /api/data/macro-series`로 FRED 4종 거시 시계열을 브리지해 장전 조건부 알파를 검증합니다.
+- **모의 전진 검증 (`forward-paper`, PR `#426`·`#429`·`#430`)**: `AlphaForwardPaperPanel`이 무주문 그림자 원장(`GET /api/research/alpha-forward-paper`)과 18:15 이중 시세·외부 증인 기록을 표시합니다.[](source:alpha-forward-paper)
+
+**이 화면에서 물어볼 수 있는 것**  장전 조건부 알파와 모의 전진 검증 결과는 실제 모의계좌에 주문을 보내?
+
+[백테스트 보기](block:backtest) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/backtest/williams)
 
 ## 데이터 상태 · 어떤 종목과 날짜의 자료가 들어 있나? {#data}
 
@@ -342,7 +374,7 @@ DEMO 또는 KIS 모의를 선택해 현금, 보유 수량, 평가손익을 봅�
 
 ## 사용 가이드 · 처음 써보거나 주문이 안 나갈 때 어디부터 볼까? {#guide}
 
-우측 상단바의 ‘사용 가이드’ 버튼에서 여는 17번째 라우트(`/guide`)입니다.[](source:screen-guide) 추가 `fetch`와 `POST` 요청이 0건인 100% 읽기 전용 안내 화면이며, 이미 로드된 워크벤치 상태만 읽어 현재 안전 요약과 조치 링크를 표시합니다.
+우측 상단바의 ‘사용 가이드’ 버튼에서 여는 읽기 전용 라우트(`/guide`)입니다.[](source:screen-guide) 추가 `fetch`와 `POST` 요청이 0건인 100% 읽기 전용 안내 화면이며, 이미 로드된 워크벤치 상태만 읽어 현재 안전 요약과 조치 링크를 표시합니다.
 
 별도 캡처 이미지는 두지 않고 5개 섹션으로 핵심 흐름을 시각화합니다.
 
