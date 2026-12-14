@@ -1667,10 +1667,11 @@ export function reallocateSignalBookAfterSettlement(
   const excludedCodes: string[] = [];
   const lockedCodes: string[] = [];
   const promotedCodes: string[] = [];
+  const lockedTopUpIndices: number[] = [];
   const deferred: number[] = [];
   let lockedSum = 0;
 
-  // 1차: 보유·기진입 제외 및 미진입 유효 상위 후보 잠금(C2)
+  // 1차: 보유·기진입 제외 및 미진입 유효 상위 후보 잠금(C2 · 부분 스냅샷 originalAllocatedBudget 누락 후보는 하향 전용 유지)
   for (let idx = 0; idx < next.length; idx++) {
     const cand = next[idx];
     if (options.heldCodes.has(cand.code) || options.entryClaimedCodes.has(cand.code)) {
@@ -1683,12 +1684,24 @@ export function reallocateSignalBookAfterSettlement(
       next[idx] = { ...cand, allocatedBudget: 0 };
       continue;
     }
+    const candidateDownwardOnly = cand.originalAllocatedBudget === undefined;
     if (cand.allocatedBudget <= 0) {
-      deferred.push(idx);
+      if (!candidateDownwardOnly) {
+        deferred.push(idx);
+      } else {
+        next[idx] = {
+          ...cand,
+          exposureRoom: Math.max(0, Math.floor(Math.min(cand.exposureRoom, computeRoom(cand).room))),
+          allocatedBudget: 0,
+        };
+      }
       continue;
     }
     const exposure = computeRoom(cand);
-    const exposureRoom = Math.max(0, Math.floor(Math.min(cand.exposureRoom, exposure.room)));
+    const exposureRoom = Math.max(
+      0,
+      Math.floor(candidateDownwardOnly ? Math.min(cand.exposureRoom, exposure.room) : exposure.room),
+    );
     const isSlotExempt = slotExemptCodes.has(cand.code);
     let budget = Math.max(
       0,
@@ -1702,6 +1715,9 @@ export function reallocateSignalBookAfterSettlement(
       lockedSum += budget;
       if (!isSlotExempt) openPositionSlots = Math.max(0, openPositionSlots - 1);
       applyExposure(budget, exposure);
+      if (!candidateDownwardOnly && budget < Math.min(macroScaledMaxOrder, exposureRoom)) {
+        lockedTopUpIndices.push(idx);
+      }
     }
   }
 
@@ -1712,6 +1728,28 @@ export function reallocateSignalBookAfterSettlement(
     ),
   );
   const initialPool = pool;
+
+  // 1-b차(Minor-2): C2 비감액 잠금 완료 후, 아침 가용현금 꼬리로 부분 배정(0 < budget < 상한)되었던 상위 잠금 후보를 우선순위 순으로 먼저 증액(top-up)한다.
+  for (const idx of lockedTopUpIndices) {
+    if (pool <= 0) break;
+    const cand = next[idx];
+    const extraExposure = computeRoom(cand);
+    const extraRoom = Math.max(0, Math.floor(extraExposure.room));
+    const totalExposureRoom = Math.min(cand.exposureRoom, cand.allocatedBudget + extraRoom);
+    const targetCap = Math.min(macroScaledMaxOrder, totalExposureRoom);
+    const topUp = Math.max(0, Math.floor(Math.min(targetCap - cand.allocatedBudget, pool)));
+    if (topUp <= 0) continue;
+    const nextBudget = cand.allocatedBudget + topUp;
+    next[idx] = {
+      ...cand,
+      exposureRoom: totalExposureRoom,
+      allocatedBudget: nextBudget,
+      originalAllocatedBudget: Math.max(cand.originalAllocatedBudget ?? 0, nextBudget),
+    };
+    promotedCodes.push(cand.code);
+    pool = Math.max(0, pool - topUp);
+    applyExposure(topUp, extraExposure);
+  }
 
   // 2차: 남는 풀만 차순위 후보(초기 0원 절사 후보 포함)에 현재 유효 위험 한도 내에서 배분
   for (const idx of deferred) {

@@ -250,7 +250,9 @@ export function resolveLocalLinkedBrokerOrderMap(
         loc.brokerId !== undefined &&
         loc.brokerId.trim().length > 0 &&
         sameId(row.brokerId, loc.brokerId) &&
-        (!loc.organization || sameId(row.organization, loc.organization)),
+        (loc.organization && loc.organization.trim().length > 0
+          ? sameId(row.organization, loc.organization)
+          : loc.code === row.code && loc.side === row.side),
     );
     if (directLocal) {
       linkedByComposite.set(brokerOrderCompositeKey(row), directLocal);

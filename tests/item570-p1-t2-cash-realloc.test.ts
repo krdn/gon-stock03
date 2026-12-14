@@ -1557,3 +1557,1292 @@ test('item570-A2 [3-F]: service 체결 정산 재배분 — 부분 체결 중 �
     h.cleanup();
   }
 });
+
+// ============================================================================
+// 4. R2 반전 교차 감사 회귀 검증 (Major-1 · Major-2 · Minor-1 · Minor-2 · Nit-1)
+// ============================================================================
+
+test('item570-A2 [R2-Major-1a]: 이월·기존 보유 종목(qty=20) 추가 매수(filled=15) 시 잔고 미반영(qty=20) stale 정확 감지·과다 배정 차단 후 최신 잔고(qty=35) 확정 시 1회 정확 재배분', async (t) => {
+  const h = createItem570Harness(t);
+  // 아침 무장 전 이월 보유: 006800 20주(단가 50,000원 = 1,000,000원), D+2 가수도정산금 6,500,000원, 총평가 7,500,000원
+  h.mockState.cash = 6_500_000;
+  h.mockState.totalEquity = 7_500_000;
+  h.mockState.settlementRaw = '6500000';
+  h.mockState.positions = [
+    { pdno: '006800', prdt_name: '미래에셋증권', hldg_qty: '20', ord_psbl_qty: '20', pchs_avg_pric: '50000', prpr: '50000' },
+  ];
+  {
+    h.store.update((s) => {
+      s.risk = { ...s.risk, maxOrder: 10_000_000, maxPosition: 10_000_000, dailyLoss: 300_000, halted: false };
+    });
+    const cfg = h.store.autopilotConfig();
+    h.store.updateAutopilotPolicy(cfg.revision, { maxOrderAmount: 2_500_000, maxPositionAmount: 3_000_000 });
+  }
+  seedMasters(h, [
+    { code: '006800', name: '미래에셋증권', sector: '증권', close: 50_000 },
+    { code: '207940', name: '삼성바이오로직스', sector: '제약', close: 1_450_000 },
+    { code: '005380', name: '현대차', sector: '운수장비', close: 271_500 },
+  ]);
+  const { autopilot } = createAutopilotFor(h);
+  try {
+    await autopilot.arm({});
+    const existingRow = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!;
+    const initialCandidates: PaperAutopilotCandidate[] = [
+      makeCandidate({
+        code: '006800',
+        sector: '증권',
+        heldQty: 20,
+        lastClose: 50_000,
+        entryTriggerPrice: 49_500,
+        stopPrice: 48_000,
+        takeProfitPrice: 54_000,
+        allocatedBudget: 1_500_000,
+        originalAllocatedBudget: 1_500_000,
+        exposureRoom: 2_000_000,
+      }),
+      makeCandidate({
+        code: '207940',
+        sector: '제약',
+        lastClose: 1_450_000,
+        entryTriggerPrice: 1_440_000,
+        stopPrice: 1_390_000,
+        takeProfitPrice: 1_560_000,
+        allocatedBudget: 2_500_000,
+        originalAllocatedBudget: 2_500_000,
+        exposureRoom: 3_000_000,
+      }),
+      makeCandidate({
+        code: '005380',
+        sector: '운수장비',
+        lastClose: 271_500,
+        entryTriggerPrice: 270_000,
+        stopPrice: 262_000,
+        takeProfitPrice: 293_000,
+        allocatedBudget: 0,
+        originalAllocatedBudget: 0,
+        exposureRoom: 3_000_000,
+      }),
+    ];
+    h.store.saveAutopilotSignalBook(
+      h.account,
+      TEST_DAY_ISO,
+      existingRow.inputsHash,
+      {
+        ...makeBook(initialCandidates),
+        day: TEST_DAY_ISO,
+        inputsHash: existingRow.inputsHash,
+        generatedAt: existingRow.book.generatedAt,
+      },
+      new Date(h.now()).toISOString(),
+    );
+
+    // 006800 자율 추가 진입 15주(750,000원) 전량 체결 · 그러나 잔고는 아직 체결 전(qty=20, settlementCash=6,500,000원 미차감)
+    const entryKey006800 = computeAutopilotSignalKey({
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '006800',
+      intent: 'entry',
+      signalBucket: 'entry:20261209',
+    });
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey006800,
+      requestId: 'req-r2-m1a-006800',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '006800',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 750_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    const localOrders: PaperOrder[] = [
+      {
+        requestId: 'req-r2-m1a-006800',
+        code: '006800',
+        side: 'buy',
+        qty: 15,
+        price: 50_000,
+        fillAmount: 750_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: '00057101',
+        organization: '01234',
+        filled: 15,
+        remaining: 0,
+        message: '전량 체결',
+      },
+    ];
+    h.store.paperOrders = () => localOrders.map((o) => ({ ...o }));
+
+    const internal = autopilot as unknown as {
+      runSettlementReallocation(
+        account: string,
+        day: string,
+        connectionHint?: ConnectionState,
+        brokerOrders?: readonly BrokerOrder[],
+      ): SettlementReallocationRun;
+    };
+    const readBook = () => h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!.book;
+
+    // (1) balanceQty(20) >= filled(15)이지만 openingQty(20) + todayBuy(15) = 35 > 20 이므로 stale 판정·보류
+    const staleRun = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(staleRun.status, 'skipped_stale_balance');
+    assert.equal(budgetOf(readBook(), '005380'), 0, '잔고 미반영 구간 차순위 과다 배정 차단');
+
+    // (2) 최신 잔고 확정: qty = 35주(1,750,000원), settlementCash = 5,750,000원(750,000원 차감 반영), 총평가 7,500,000원
+    h.mockState.settlementRaw = '5750000';
+    h.mockState.positions = [
+      { pdno: '006800', prdt_name: '미래에셋증권', hldg_qty: '35', ord_psbl_qty: '35', pchs_avg_pric: '50000', prpr: '50000' },
+    ];
+    await h.kis.balance(true);
+
+    const freshRun = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(freshRun.status, 'committed', freshRun.reason);
+    assert.equal(freshRun.result!.deduction, 0, '최신 D+2 잔고 반영 후 이중 차감 없음');
+    // 잔여 풀 = 5,750,000 - ceil(7,500,000 * 0.15 = 1,125,000) - 잠금(207940 2,500,000) = 2,125,000원
+    assert.equal(freshRun.result!.pool, 2_125_000);
+    assert.equal(budgetOf(readBook(), '005380'), 2_125_000, '실제 차감 반영된 잔여 풀만 정확 배분');
+    assert.equal(originalOf(readBook(), '005380'), 2_125_000);
+    assert.equal(internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []).status, 'skipped_no_trigger');
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
+
+test('item570-A2 [R2-Major-1b]: 선행 stale 체결 R1 직후 무체결 취소 R2 실행 시 보수 차감 역전·과다 배정 없음 + 최신 잔고 확정 시 1회 정확 재배분', async (t) => {
+  const h = createItem570Harness(t);
+  // 체결 전 초기 잔고(stale): settlementCash = 6,500,000원, 총평가 = 6,500,000원, 보유 0주
+  h.mockState.cash = 6_500_000;
+  h.mockState.totalEquity = 6_500_000;
+  h.mockState.settlementRaw = '6500000';
+  h.mockState.positions = [];
+  {
+    h.store.update((s) => {
+      s.risk = { ...s.risk, maxOrder: 10_000_000, maxPosition: 10_000_000, dailyLoss: 300_000, halted: false };
+    });
+    const cfg = h.store.autopilotConfig();
+    h.store.updateAutopilotPolicy(cfg.revision, { maxOrderAmount: 2_500_000, maxPositionAmount: 3_000_000 });
+  }
+  seedMasters(h, [
+    { code: '207940', name: '삼성바이오로직스', sector: '제약', close: 1_450_000 },
+    { code: '006800', name: '미래에셋증권', sector: '증권', close: 25_000 },
+    { code: '005380', name: '현대차', sector: '운수장비', close: 271_500 },
+  ]);
+  const { autopilot } = createAutopilotFor(h);
+  try {
+    await autopilot.arm({});
+    const existingRow = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!;
+    h.store.saveAutopilotSignalBook(
+      h.account,
+      TEST_DAY_ISO,
+      existingRow.inputsHash,
+      {
+        ...makeBook(scenarioCandidates()),
+        day: TEST_DAY_ISO,
+        inputsHash: existingRow.inputsHash,
+        generatedAt: existingRow.book.generatedAt,
+      },
+      new Date(h.now()).toISOString(),
+    );
+    const entryKey = (code: string) =>
+      computeAutopilotSignalKey({ account: h.account, day: TEST_DAY_ISO, code, intent: 'entry', signalBucket: 'entry:20261209' });
+
+    // 주문 1(207940, 2주 = 2,912,000원 체결) · 잔고는 아직 qty=0, settlementCash=6,500,000원(stale)
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey('207940'),
+      requestId: 'req-r2-m1b-1',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 2_912_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    let localOrders: PaperOrder[] = [
+      {
+        requestId: 'req-r2-m1b-1',
+        code: '207940',
+        side: 'buy',
+        qty: 2,
+        price: 1_456_000,
+        fillAmount: 2_912_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: '00057102',
+        organization: '01234',
+        filled: 2,
+        remaining: 0,
+        message: '전량 체결',
+      },
+    ];
+    h.store.paperOrders = () => localOrders.map((o) => ({ ...o }));
+
+    const internal = autopilot as unknown as {
+      runSettlementReallocation(
+        account: string,
+        day: string,
+        connectionHint?: ConnectionState,
+        brokerOrders?: readonly BrokerOrder[],
+      ): SettlementReallocationRun;
+    };
+    const readBook = () => h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!.book;
+
+    // R1: stale 감지 → 커밋·markDone 보류
+    const r1 = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(r1.status, 'skipped_stale_balance');
+    assert.equal(budgetOf(readBook(), '005380'), 0);
+
+    // R2: 같은 stale 잔고 구간에서 주문 2(006800, filled=0 무체결 취소) 종료 → 여전히 207940 체결 미반영이므로 보류 유지(역전·과다 배정 0건)
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey('006800'),
+      requestId: 'req-r2-m1b-2',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '006800',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 2_500_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    localOrders = [
+      ...localOrders,
+      {
+        requestId: 'req-r2-m1b-2',
+        code: '006800',
+        side: 'buy',
+        qty: 100,
+        price: 25_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'cancelled',
+        brokerId: '00057103',
+        organization: '01234',
+        filled: 0,
+        remaining: 0,
+        confirmedCancelQty: 100,
+        message: '무체결 취소',
+      },
+    ];
+    const r2 = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(r2.status, 'skipped_stale_balance');
+    assert.equal(budgetOf(readBook(), '005380'), 0, '무체결 취소 R2가 선행 미반영 체결액을 풀어 과다 배정하지 않음');
+
+    // R3: 최신 잔고 확정(207940 2주 반영, settlementCash = 6,500,000 - 2,912,000 = 3,588,000원, 총평가 = 6,500,000원)
+    h.mockState.settlementRaw = '3588000';
+    h.mockState.positions = [
+      { pdno: '207940', prdt_name: '삼성바이오로직스', hldg_qty: '2', ord_psbl_qty: '2', pchs_avg_pric: '1456000', prpr: '1456000' },
+    ];
+    await h.kis.balance(true);
+
+    const r3 = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(r3.status, 'committed', r3.reason);
+    assert.deepEqual(r3.triggerRequestIds, ['req-r2-m1b-1', 'req-r2-m1b-2']);
+    // 잔여 풀 = 3,588,000 - ceil(6,500,000 * 0.15 = 975,000) = 2,613,000원 → maxOrderAmount 2,500,000원(만약 2,912,000원이 미차감됐으면 5,525,000원 풀 오산)
+    assert.equal(r3.result!.pool, 2_613_000);
+    assert.equal(r3.result!.deduction, 0);
+    assert.equal(budgetOf(readBook(), '005380'), 2_500_000);
+    assert.equal(internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []).status, 'skipped_no_trigger');
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
+
+test('item570-A2 [R2-Major-1c]: 당일 2차 매수 체결 시 선행 기정산 체결액 이중 차감 없음 + markDone 조기 영구 소모 없음 + 당일 매수 후 보호매도 청산 시 이중 차감 없음', async (t) => {
+  const h = createItem570Harness(t);
+  // 초기 현금 7,000,000원, 총평가 7,000,000원(예비현금 15% = 1,050,000원)
+  h.mockState.cash = 7_000_000;
+  h.mockState.totalEquity = 7_000_000;
+  h.mockState.settlementRaw = '7000000';
+  h.mockState.positions = [];
+  {
+    h.store.update((s) => {
+      s.risk = { ...s.risk, maxOrder: 10_000_000, maxPosition: 10_000_000, dailyLoss: 300_000, halted: false };
+    });
+    const cfg = h.store.autopilotConfig();
+    h.store.updateAutopilotPolicy(cfg.revision, { maxOrderAmount: 2_500_000, maxPositionAmount: 3_000_000 });
+  }
+  seedMasters(h, [
+    { code: '207940', name: '삼성바이오로직스', sector: '제약', close: 2_000_000 },
+    { code: '006800', name: '미래에셋증권', sector: '증권', close: 50_000 },
+    { code: '005380', name: '현대차', sector: '운수장비', close: 271_500 },
+    { code: '035420', name: 'NAVER', sector: '서비스업', close: 200_000 },
+  ]);
+  const { autopilot } = createAutopilotFor(h);
+  try {
+    await autopilot.arm({});
+    const existingRow = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!;
+    const candidates: PaperAutopilotCandidate[] = [
+      makeCandidate({
+        code: '207940',
+        sector: '제약',
+        lastClose: 2_000_000,
+        entryTriggerPrice: 1_990_000,
+        stopPrice: 1_920_000,
+        takeProfitPrice: 2_160_000,
+        allocatedBudget: 2_500_000,
+        originalAllocatedBudget: 2_500_000,
+        exposureRoom: 3_000_000,
+      }),
+      makeCandidate({
+        code: '006800',
+        sector: '증권',
+        lastClose: 50_000,
+        entryTriggerPrice: 49_500,
+        stopPrice: 48_000,
+        takeProfitPrice: 54_000,
+        allocatedBudget: 2_500_000,
+        originalAllocatedBudget: 2_500_000,
+        exposureRoom: 3_000_000,
+      }),
+      makeCandidate({
+        code: '005380',
+        sector: '운수장비',
+        lastClose: 271_500,
+        entryTriggerPrice: 270_000,
+        stopPrice: 262_000,
+        takeProfitPrice: 293_000,
+        allocatedBudget: 0,
+        originalAllocatedBudget: 0,
+        exposureRoom: 3_000_000,
+      }),
+      makeCandidate({
+        code: '035420',
+        sector: '서비스업',
+        lastClose: 200_000,
+        entryTriggerPrice: 199_000,
+        stopPrice: 192_000,
+        takeProfitPrice: 216_000,
+        allocatedBudget: 0,
+        originalAllocatedBudget: 0,
+        exposureRoom: 3_000_000,
+      }),
+    ];
+    h.store.saveAutopilotSignalBook(
+      h.account,
+      TEST_DAY_ISO,
+      existingRow.inputsHash,
+      {
+        ...makeBook(candidates),
+        day: TEST_DAY_ISO,
+        inputsHash: existingRow.inputsHash,
+        generatedAt: existingRow.book.generatedAt,
+      },
+      new Date(h.now()).toISOString(),
+    );
+
+    const entryKey = (code: string) =>
+      computeAutopilotSignalKey({ account: h.account, day: TEST_DAY_ISO, code, intent: 'entry', signalBucket: 'entry:20261209' });
+    const internal = autopilot as unknown as {
+      runSettlementReallocation(
+        account: string,
+        day: string,
+        connectionHint?: ConnectionState,
+        brokerOrders?: readonly BrokerOrder[],
+      ): SettlementReallocationRun;
+    };
+    const readBook = () => h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!.book;
+
+    // 1차 매수 체결(207940 1주 = 2,000,000원) + 잔고 정산 완료(settlementCash = 5,000,000원)
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey('207940'),
+      requestId: 'req-r2-m1c-1',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 2_500_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    let localOrders: PaperOrder[] = [
+      {
+        requestId: 'req-r2-m1c-1',
+        code: '207940',
+        side: 'buy',
+        qty: 1,
+        price: 2_000_000,
+        fillAmount: 2_000_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: '00057111',
+        organization: '01234',
+        filled: 1,
+        remaining: 0,
+        message: '1차 체결',
+      },
+    ];
+    h.store.paperOrders = () => localOrders.map((o) => ({ ...o }));
+    h.mockState.settlementRaw = '5000000';
+    h.mockState.positions = [
+      { pdno: '207940', prdt_name: '삼성바이오로직스', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '2000000', prpr: '2000000' },
+    ];
+    await h.kis.balance(true);
+
+    const r1 = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(r1.status, 'committed', r1.reason);
+    // 1차 후: 006800(2,500,000 잠금), 풀 = 5,000,000 - 1,050,000 - 2,500,000 = 1,450,000원 → 005380에 1,450,000원 배정
+    assert.equal(budgetOf(readBook(), '005380'), 1_450_000);
+
+    // 2차 매수 체결(006800 30주 = 1,500,000원) · 잔고는 아직 1차 직후 캐시(006800 미반영, settlementCash = 5,000,000원)
+    h.advanceMs(1_000);
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey('006800'),
+      requestId: 'req-r2-m1c-2',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '006800',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 2_500_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    localOrders = [
+      ...localOrders,
+      {
+        requestId: 'req-r2-m1c-2',
+        code: '006800',
+        side: 'buy',
+        qty: 30,
+        price: 50_000,
+        fillAmount: 1_500_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: '00057112',
+        organization: '01234',
+        filled: 30,
+        remaining: 0,
+        message: '2차 체결',
+      },
+    ];
+
+    // stale 구간: todayFilledBuyAmount(3,500,000원) 전체를 빼서 1차 체결액(2,000,000원)을 이중 차감+markDone 영구 고착시키지 않고 보류해야 한다!
+    const r2Stale = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(r2Stale.status, 'skipped_stale_balance');
+
+    // 최신 잔고 도착: settlementCash = 3,500,000원(1차 2,000,000 + 2차 1,500,000 차감 완료), 207940 1주 + 006800 30주
+    h.mockState.settlementRaw = '3500000';
+    h.mockState.positions = [
+      { pdno: '207940', prdt_name: '삼성바이오로직스', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '2000000', prpr: '2000000' },
+      { pdno: '006800', prdt_name: '미래에셋증권', hldg_qty: '30', ord_psbl_qty: '30', pchs_avg_pric: '50000', prpr: '50000' },
+    ];
+    await h.kis.balance(true);
+
+    const r2Fresh = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(r2Fresh.status, 'committed', r2Fresh.reason);
+    assert.equal(r2Fresh.result!.deduction, 0, '선행 기정산 체결액 이중 차감 0원');
+    // 가용액 = 3,500,000 - 1,050,000 = 2,450,000원 · 005380이 1,450,000원 → 2,450,000원으로 증액(Minor-2 top-up)되어 2,000,000원 풀 상실 없음!
+    assert.equal(budgetOf(readBook(), '005380'), 2_450_000);
+
+    // 추가 검증: 이후 207940이 보호매도로 전량 청산(qty=0)된 뒤 005380 무체결 취소가 발생해도(todayBuy=1, todaySell=1 → expectedQty=0 === actualQty=0) 이중 차감 없음
+    h.advanceMs(1_000);
+    localOrders = [
+      ...localOrders,
+      {
+        requestId: 'req-r2-m1c-sell-207940',
+        code: '207940',
+        side: 'sell',
+        qty: 1,
+        price: 2_000_000,
+        fillAmount: 2_000_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: '00057113',
+        organization: '01234',
+        filled: 1,
+        remaining: 0,
+        message: '보호매도 청산',
+      },
+      {
+        requestId: 'req-r2-m1c-cancel-005380',
+        code: '005380',
+        side: 'buy',
+        qty: 9,
+        price: 270_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'cancelled',
+        brokerId: '00057114',
+        organization: '01234',
+        filled: 0,
+        remaining: 0,
+        confirmedCancelQty: 9,
+        message: '무체결 취소',
+      },
+    ];
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey('005380'),
+      requestId: 'req-r2-m1c-cancel-005380',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '005380',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 2_430_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    h.mockState.settlementRaw = '5500000';
+    h.mockState.positions = [
+      { pdno: '006800', prdt_name: '미래에셋증권', hldg_qty: '30', ord_psbl_qty: '30', pchs_avg_pric: '50000', prpr: '50000' },
+    ];
+    await h.kis.balance(true);
+
+    const r3AfterSell = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(r3AfterSell.status, 'committed', r3AfterSell.reason);
+    assert.equal(r3AfterSell.result!.deduction, 0, '보호매도 청산 후에도 기정산 매수액 재차감 없음');
+    assert.equal(budgetOf(readBook(), '035420'), 2_500_000);
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
+
+test('item570-A2 [R2-Major-2a]: 전일(20261209) 또는 타 조직(org)에 동일 odno 로컬 주문이 있어도 당일 외부 미체결 시장가 매수 주문이 Fail-Closed로 차단됨', async (t) => {
+  const h = createItem570Harness(t);
+  configureMeasuredAccount(h, String(MEASURED.settlementCash));
+  {
+    const cfg = h.store.autopilotConfig();
+    h.store.updateAutopilotPolicy(cfg.revision, { maxOrderAmount: 2_500_000, maxPositionAmount: 3_000_000 });
+  }
+  seedMasters(h, [
+    { code: '207940', name: '삼성바이오로직스', sector: '제약', close: 1_450_000 },
+    { code: '006800', name: '미래에셋증권', sector: '증권', close: 25_000 },
+    { code: '005380', name: '현대차', sector: '운수장비', close: 271_500 },
+  ]);
+  const { autopilot } = createAutopilotFor(h);
+  try {
+    await autopilot.arm({});
+    h.mockState.positions = [
+      { pdno: '207940', prdt_name: '삼성바이오로직스', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '1456000', prpr: '1447000' },
+    ];
+    await h.kis.balance(true);
+
+    const existingRow = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!;
+    h.store.saveAutopilotSignalBook(
+      h.account,
+      TEST_DAY_ISO,
+      existingRow.inputsHash,
+      {
+        ...makeBook(scenarioCandidates()),
+        day: TEST_DAY_ISO,
+        inputsHash: existingRow.inputsHash,
+        generatedAt: existingRow.book.generatedAt,
+      },
+      new Date(h.now()).toISOString(),
+    );
+
+    const entryKey207940 = computeAutopilotSignalKey({
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      intent: 'entry',
+      signalBucket: 'entry:20261209',
+    });
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey207940,
+      requestId: 'req-r2-m2a-today-org1234',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 1_456_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    // 동일 odno '00000002'를 가진 당일 타 조직('01234') 로컬 미체결 시장가 주문(claim 예약액 존재)도 함께 적재해 예약액 맵 키 충돌까지 검증
+    const entryKey006800 = computeAutopilotSignalKey({
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '006800',
+      intent: 'entry',
+      signalBucket: 'entry:20261209',
+    });
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey006800,
+      requestId: 'req-r2-m2a-open-mkt-org1234',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '006800',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 325_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+
+    const localOrders: PaperOrder[] = [
+      // (a) 미회전 전일(20261209) 동일 조직('01234')·동일 odno('00000001') 로컬 주문
+      {
+        requestId: 'req-r2-m2a-prevday',
+        code: '006800',
+        side: 'buy',
+        qty: 10,
+        price: 25_000,
+        createdAt: '2026-12-09T01:00:00.000Z',
+        tradeDate: '20261209',
+        status: 'filled',
+        brokerId: '00000001',
+        organization: '01234',
+        filled: 10,
+        remaining: 0,
+        message: '전일 체결',
+      },
+      // (b) 당일(20261210) 조직 '01234'의 odno '00000002' 로컬 미체결 시장가 주문
+      {
+        requestId: 'req-r2-m2a-open-mkt-org1234',
+        code: '006800',
+        side: 'buy',
+        qty: 10,
+        price: 0,
+        orderType: 'market',
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'accepted',
+        brokerId: '00000002',
+        organization: '01234',
+        filled: 0,
+        remaining: 10,
+        message: '접수',
+      },
+      // (c) 당일(20261210) 트리거 종료 주문(조직 '01234', odno '00000003')
+      {
+        requestId: 'req-r2-m2a-today-org1234',
+        code: '207940',
+        side: 'buy',
+        qty: 1,
+        price: 1_456_000,
+        fillAmount: 1_456_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: '00000003',
+        organization: '01234',
+        filled: 1,
+        remaining: 0,
+        message: '당일 체결',
+      },
+    ];
+    h.store.paperOrders = () => localOrders.map((o) => ({ ...o }));
+
+    const internal = autopilot as unknown as {
+      runSettlementReallocation(
+        account: string,
+        day: string,
+        connectionHint?: ConnectionState,
+        brokerOrders?: readonly BrokerOrder[],
+      ): SettlementReallocationRun;
+    };
+    const readBook = () => h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!.book;
+
+    // 케이스 1: 전일 로컬 주문과 동일 조직('01234')·동일 odno('1')인 당일 외부 미체결 시장가 주문 → Fail-Closed
+    const sameOdnoAsPrevDay: BrokerOrder[] = [
+      {
+        brokerId: '1',
+        organization: '01234',
+        date: TEST_DAY_COMPACT,
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 5,
+        price: 0,
+        orderType: 'market',
+        filled: 0,
+        remaining: 5,
+        cancelled: false,
+      },
+    ];
+    const runPrevDayCollision = internal.runSettlementReallocation(
+      h.account,
+      TEST_DAY_ISO,
+      undefined,
+      sameOdnoAsPrevDay,
+    );
+    assert.equal(runPrevDayCollision.status, 'fail_closed');
+    assert.equal(budgetOf(readBook(), '005380'), 0, '전일 동일 odno 충돌로 외부 시장가 Fail-Closed가 우회되지 않음');
+
+    // 케이스 2: 당일 로컬 미체결 시장가 주문(org '01234', odno '00000002')과 동일 odno('2')를 쓰는 타 조직(org '09999') 외부 미체결 시장가 주문 → Fail-Closed
+    const sameOdnoOtherOrg: BrokerOrder[] = [
+      {
+        brokerId: '00000002',
+        organization: '01234',
+        date: TEST_DAY_COMPACT,
+        code: '006800',
+        name: '미래에셋증권',
+        side: 'buy',
+        qty: 10,
+        price: 0,
+        orderType: 'market',
+        filled: 0,
+        remaining: 10,
+        cancelled: false,
+      },
+      {
+        brokerId: '2',
+        organization: '09999',
+        date: TEST_DAY_COMPACT,
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 4,
+        price: 0,
+        orderType: 'market',
+        filled: 0,
+        remaining: 4,
+        cancelled: false,
+      },
+    ];
+    const runOtherOrgCollision = internal.runSettlementReallocation(
+      h.account,
+      TEST_DAY_ISO,
+      undefined,
+      sameOdnoOtherOrg,
+    );
+    assert.equal(runOtherOrgCollision.status, 'fail_closed');
+    assert.equal(budgetOf(readBook(), '005380'), 0, '타 조직 동일 odno가 로컬 claim 예약액을 도용하지 않고 Fail-Closed 차단됨');
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
+
+test('item570-A2 [R2-Major-2b]: 14일 autopilotBrokerOrders에 과거 거래일 만료 미체결(지정가·시장가) 행이 남아 있어도 당일 예약액·슬롯·Fail-Closed에 영향 0건', async (t) => {
+  const h = createItem570Harness(t);
+  configureMeasuredAccount(h, String(MEASURED.settlementCash));
+  {
+    const cfg = h.store.autopilotConfig();
+    h.store.updateAutopilotPolicy(cfg.revision, {
+      maxOrderAmount: 2_500_000,
+      maxPositionAmount: 3_000_000,
+      maxPositions: 3,
+    });
+  }
+  seedMasters(h, [
+    { code: '207940', name: '삼성바이오로직스', sector: '제약', close: 1_450_000 },
+    { code: '006800', name: '미래에셋증권', sector: '증권', close: 25_000 },
+    { code: '005380', name: '현대차', sector: '운수장비', close: 271_500 },
+  ]);
+  const { autopilot } = createAutopilotFor(h);
+  try {
+    await autopilot.arm({});
+    h.mockState.positions = [
+      { pdno: '207940', prdt_name: '삼성바이오로직스', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '1456000', prpr: '1447000' },
+    ];
+    await h.kis.balance(true);
+
+    const existingRow = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!;
+    h.store.saveAutopilotSignalBook(
+      h.account,
+      TEST_DAY_ISO,
+      existingRow.inputsHash,
+      {
+        ...makeBook(scenarioCandidates()),
+        day: TEST_DAY_ISO,
+        inputsHash: existingRow.inputsHash,
+        generatedAt: existingRow.book.generatedAt,
+      },
+      new Date(h.now()).toISOString(),
+    );
+
+    const entryKey207940 = computeAutopilotSignalKey({
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      intent: 'entry',
+      signalBucket: 'entry:20261209',
+    });
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey207940,
+      requestId: 'req-r2-m2b-207940',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 1_456_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    const localOrders: PaperOrder[] = [
+      // 미회전 과거일 로컬 미체결 행도 함께 존재하더라도 당일 예약·슬롯에 산입되면 안 됨
+      {
+        requestId: 'req-r2-m2b-stale-local',
+        code: '000660',
+        side: 'buy',
+        qty: 10,
+        price: 150_000,
+        createdAt: '2026-12-02T01:00:00.000Z',
+        tradeDate: '20261202',
+        status: 'accepted',
+        brokerId: '00009001',
+        organization: '01234',
+        filled: 0,
+        remaining: 10,
+        message: '과거일 미회전',
+      },
+      {
+        requestId: 'req-r2-m2b-207940',
+        code: '207940',
+        side: 'buy',
+        qty: 1,
+        price: 1_456_000,
+        fillAmount: 1_456_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: '00057201',
+        organization: '01234',
+        filled: 1,
+        remaining: 0,
+        message: '당일 체결',
+      },
+    ];
+    h.store.paperOrders = () => localOrders.map((o) => ({ ...o }));
+
+    // 14일 기간 조회 결과에 장 마감 자연 만료된 과거 거래일 미체결(시장가 price=0 및 고액 지정가) 행 포함
+    const rangeBrokerOrders: BrokerOrder[] = [
+      {
+        brokerId: '00008001',
+        organization: '01234',
+        date: '20261201',
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 5,
+        price: 0,
+        orderType: 'market',
+        filled: 0,
+        remaining: 5,
+        cancelled: false,
+      },
+      {
+        brokerId: '00008002',
+        organization: '01234',
+        date: '20261205',
+        code: '035420',
+        name: 'NAVER',
+        side: 'buy',
+        qty: 20,
+        price: 200_000,
+        filled: 0,
+        remaining: 20,
+        cancelled: false,
+      },
+    ];
+
+    const internal = autopilot as unknown as {
+      runSettlementReallocation(
+        account: string,
+        day: string,
+        connectionHint?: ConnectionState,
+        brokerOrders?: readonly BrokerOrder[],
+      ): SettlementReallocationRun;
+    };
+    const run = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, rangeBrokerOrders);
+    assert.equal(run.status, 'committed', run.reason);
+    assert.equal(run.result!.deduction, 0, '과거일 만료 미체결 예약액 차감 0원');
+    assert.equal(run.result!.pool, 4_487_616);
+    // maxPositions=3(보유 207940 1 + 잠금 006800 1 + 신규 005380 1): 과거일 만료 주문이 슬롯을 잠식했다면 005380이 0원이 되었을 것
+    const saved = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!.book;
+    assert.equal(budgetOf(saved, '005380'), 2_500_000, '과거일 만료 미체결이 당일 포지션 슬롯을 잠식하지 않음');
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
+
+test('item570-A2 [R2-Minor-1]: settlementReallocQueued 대기 중 후속 brokerOrders 스냅샷 도착 시 최신 스냅샷 병합 보존으로 신규 외부 미체결 누락 방지', async (t) => {
+  const h = createItem570Harness(t);
+  configureMeasuredAccount(h, String(MEASURED.settlementCash));
+  {
+    const cfg = h.store.autopilotConfig();
+    h.store.updateAutopilotPolicy(cfg.revision, { maxOrderAmount: 2_500_000, maxPositionAmount: 3_000_000 });
+  }
+  seedMasters(h, [
+    { code: '207940', name: '삼성바이오로직스', sector: '제약', close: 1_450_000 },
+    { code: '006800', name: '미래에셋증권', sector: '증권', close: 25_000 },
+    { code: '005380', name: '현대차', sector: '운수장비', close: 271_500 },
+  ]);
+  const { autopilot } = createAutopilotFor(h);
+  try {
+    await autopilot.arm({});
+    h.mockState.positions = [
+      { pdno: '207940', prdt_name: '삼성바이오로직스', hldg_qty: '1', ord_psbl_qty: '1', pchs_avg_pric: '1456000', prpr: '1447000' },
+    ];
+    await h.kis.balance(true);
+
+    const existingRow = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!;
+    h.store.saveAutopilotSignalBook(
+      h.account,
+      TEST_DAY_ISO,
+      existingRow.inputsHash,
+      {
+        ...makeBook(scenarioCandidates()),
+        day: TEST_DAY_ISO,
+        inputsHash: existingRow.inputsHash,
+        generatedAt: existingRow.book.generatedAt,
+      },
+      new Date(h.now()).toISOString(),
+    );
+
+    const entryKey207940 = computeAutopilotSignalKey({
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      intent: 'entry',
+      signalBucket: 'entry:20261209',
+    });
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey207940,
+      requestId: 'req-r2-min1-207940',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 1_456_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    const localOrders: PaperOrder[] = [
+      {
+        requestId: 'req-r2-min1-207940',
+        code: '207940',
+        side: 'buy',
+        qty: 1,
+        price: 1_456_000,
+        fillAmount: 1_456_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: '00057301',
+        organization: '01234',
+        filled: 1,
+        remaining: 0,
+        message: '당일 체결',
+      },
+    ];
+    h.store.paperOrders = () => localOrders.map((o) => ({ ...o }));
+
+    const internal = autopilot as unknown as {
+      queue: { enqueue<T>(priority: 1 | 2, fn: () => Promise<T>): Promise<T> };
+      scheduleSettlementReallocation(day: string, connection: ConnectionState, brokerOrders?: readonly BrokerOrder[]): void;
+      runSettlementReallocation(
+        account: string,
+        day: string,
+        connectionHint?: ConnectionState,
+        brokerOrders?: readonly BrokerOrder[],
+      ): SettlementReallocationRun;
+    };
+    const runs: SettlementReallocationRun[] = [];
+    const origRun = internal.runSettlementReallocation.bind(autopilot);
+    internal.runSettlementReallocation = (acc, day, hint, orders) => {
+      const r = origRun(acc, day, hint, orders);
+      runs.push(r);
+      return r;
+    };
+
+    // 선행 우선순위-1 작업이 큐를 점유하는 동안 대조 #1(빈 주문) → 대조 #2(신규 외부 미체결 시장가 포함) 연속 도착
+    let releaseBlocker!: () => void;
+    const blocker = new Promise<void>((resolve) => {
+      releaseBlocker = resolve;
+    });
+    const p1 = internal.queue.enqueue(1, () => blocker);
+
+    const conn1 = h.kis.connection();
+    internal.scheduleSettlementReallocation(TEST_DAY_ISO, conn1, []);
+    internal.scheduleSettlementReallocation(TEST_DAY_ISO, conn1, [
+      {
+        brokerId: '00099901',
+        organization: '01234',
+        date: TEST_DAY_COMPACT,
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 3,
+        price: 0,
+        orderType: 'market',
+        filled: 0,
+        remaining: 3,
+        cancelled: false,
+      },
+    ]);
+    // 후속 호출에서 brokerOrders가 undefined여도 직전 병합된 외부 미체결 주문이 소실되지 않아야 한다
+    internal.scheduleSettlementReallocation(TEST_DAY_ISO, conn1, undefined);
+
+    releaseBlocker();
+    await p1;
+    await autopilot.flushQueue();
+
+    assert.equal(runs.length, 1, '단일 큐 1회 실행 유지');
+    assert.equal(runs[0]!.status, 'fail_closed', '대기 중 도착한 최신 brokerOrders의 외부 미체결 시장가가 반영되어 Fail-Closed');
+    const saved = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!.book;
+    assert.equal(budgetOf(saved, '005380'), 0);
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
+
+test('item570-A2 [R2-Minor-2]: 꼬리 예산(0 < allocatedBudget < 상한) 상위 잠금 후보 우선 증액(점수 역전·마지막 슬롯 잔여 풀 사장 해소) 및 C2·downwardOnly 불변식 보존', () => {
+  // 1순위(207940, 체결 제외) · 2순위(006800, 2,500,000) · 3순위(035420, 2,500,000) · 4순위(051910, 아침 꼬리 예산 445,822원) · 5순위(005380, 0원)
+  const makeFiveCandidates = (partialLegacyFourth = false): PaperAutopilotCandidate[] => {
+    const fourth = makeCandidate({
+      code: '051910',
+      sector: '화학',
+      lastClose: 300_000,
+      entryTriggerPrice: 298_000,
+      stopPrice: 288_000,
+      takeProfitPrice: 324_000,
+      votes: { trend: 1, squeeze: 1, meanReversion: 0, breakout: 1, studio: 0, totalScore: 3 },
+      allocatedBudget: 445_822,
+      originalAllocatedBudget: 445_822,
+      exposureRoom: 3_000_000,
+    });
+    if (partialLegacyFourth) {
+      delete fourth.originalAllocatedBudget;
+    }
+    return [
+      makeCandidate({
+        code: '207940',
+        sector: '제약',
+        lastClose: 1_450_000,
+        entryTriggerPrice: 1_440_000,
+        stopPrice: 1_390_000,
+        takeProfitPrice: 1_560_000,
+        votes: { trend: 1, squeeze: 1, meanReversion: 1, breakout: 1, studio: 0, totalScore: 4 },
+        allocatedBudget: 2_500_000,
+        originalAllocatedBudget: 2_500_000,
+        exposureRoom: 3_000_000,
+      }),
+      makeCandidate({
+        code: '006800',
+        sector: '증권',
+        lastClose: 25_000,
+        entryTriggerPrice: 24_800,
+        stopPrice: 24_000,
+        takeProfitPrice: 27_000,
+        votes: { trend: 1, squeeze: 1, meanReversion: 0, breakout: 1, studio: 0, totalScore: 3 },
+        allocatedBudget: 2_500_000,
+        originalAllocatedBudget: 2_500_000,
+        exposureRoom: 3_000_000,
+      }),
+      makeCandidate({
+        code: '035420',
+        sector: '서비스업',
+        lastClose: 200_000,
+        entryTriggerPrice: 198_000,
+        stopPrice: 192_000,
+        takeProfitPrice: 216_000,
+        votes: { trend: 1, squeeze: 1, meanReversion: 0, breakout: 1, studio: 0, totalScore: 3 },
+        allocatedBudget: 2_500_000,
+        originalAllocatedBudget: 2_500_000,
+        exposureRoom: 3_000_000,
+      }),
+      fourth,
+      makeCandidate({
+        code: '005380',
+        sector: '운수장비',
+        lastClose: 271_500,
+        entryTriggerPrice: 270_000,
+        stopPrice: 262_000,
+        takeProfitPrice: 293_000,
+        votes: { trend: 1, squeeze: 0, meanReversion: 0, breakout: 1, studio: 0, totalScore: 2 },
+        allocatedBudget: 0,
+        originalAllocatedBudget: 0,
+        exposureRoom: 3_000_000,
+      }),
+    ];
+  };
+
+  // 잠금 합 = 2,500,000 + 2,500,000 + 445,822 = 5,445,822원 · 잔여 풀 = 1,044,000원이 되도록 tradableCash 설정
+  const totalEquity = 10_000_000;
+  const minReserve = Math.ceil(totalEquity * 0.15); // 1,500,000원
+  const tradableCash = minReserve + 5_445_822 + 1_044_000; // 7,989,822원
+  const resolveSec = (code: string) =>
+    ({ '207940': '제약', '006800': '증권', '035420': '서비스업', '051910': '화학', '005380': '운수장비' })[code];
+
+  // (1) maxPositions = 4(보유 1 + 잠금 3 = 슬롯 만석): 4순위 051910이 마지막 슬롯을 보유한 채 445,822 + 1,044,000 = 1,489,822원으로 증액되어 잔여 풀 사장 해소
+  const maxPos4 = reallocateSignalBookAfterSettlement(
+    makeBook(makeFiveCandidates()),
+    reallocOptions({
+      policy: { ...SCENARIO_POLICY, maxPositions: 4 },
+      totalEquity,
+      tradableCash,
+      resolveSector: resolveSec,
+    }),
+  );
+  assert.equal(maxPos4.ok, true, maxPos4.reason);
+  assert.equal(maxPos4.pool, 1_044_000);
+  assert.equal(budgetOf(maxPos4.book, '006800'), 2_500_000, 'C2 잠금 비감액');
+  assert.equal(budgetOf(maxPos4.book, '035420'), 2_500_000, 'C2 잠금 비감액');
+  assert.equal(budgetOf(maxPos4.book, '051910'), 1_489_822, '상위 꼬리 예산 후보 증액(잔여 풀 사장 0원)');
+  assert.equal(originalOf(maxPos4.book, '051910'), 1_489_822);
+  assert.equal(budgetOf(maxPos4.book, '005380'), 0);
+
+  // (2) maxPositions = 5이고 잔여 풀이 2,500,000원일 때: 4순위 051910이 먼저 상한(2,500,000원)까지 +2,054,178원 증액되고, 남은 445,822원이 5순위 005380에 배분(점수 역전 방지)
+  const largerPool = reallocateSignalBookAfterSettlement(
+    makeBook(makeFiveCandidates()),
+    reallocOptions({
+      policy: { ...SCENARIO_POLICY, maxPositions: 5 },
+      totalEquity,
+      tradableCash: minReserve + 5_445_822 + 2_500_000,
+      resolveSector: resolveSec,
+    }),
+  );
+  assert.equal(largerPool.ok, true);
+  assert.equal(budgetOf(largerPool.book, '051910'), 2_500_000);
+  assert.equal(budgetOf(largerPool.book, '005380'), 445_822);
+
+  // (3) downwardOnly 불변식 100% 보존: originalAllocatedBudget이 누락된 부분 스냅샷 후보는 증액 금지, 이후 일반 reclampSignalBook(balanceConfirmed=false / 한도 상향)도 승격 기준선 초과 불가
+  const partialSnap = reallocateSignalBookAfterSettlement(
+    makeBook(makeFiveCandidates(true)),
+    reallocOptions({
+      policy: { ...SCENARIO_POLICY, maxPositions: 4 },
+      totalEquity,
+      tradableCash,
+      resolveSector: resolveSec,
+    }),
+  );
+  assert.equal(partialSnap.ok, true);
+  assert.equal(budgetOf(partialSnap.book, '051910'), 445_822, 'originalAllocatedBudget 누락 부분 스냅샷은 하향 전용 유지');
+
+  const reclampedUnconfirmed = reclampSignalBook(maxPos4.book, {
+    policy: { ...SCENARIO_POLICY, maxPositions: 4, maxOrderAmount: 10_000_000, maxPositionAmount: 10_000_000 },
+    risk: { maxOrder: 10_000_000, maxPosition: 10_000_000 },
+    holdings: [{ code: '207940', value: MEASURED.value207940, kind: 'stock', slotExempt: true }],
+    totalEquity: 50_000_000,
+    availableCash: 50_000_000,
+    balanceConfirmed: false,
+    resolveSector: resolveSec,
+  });
+  assert.equal(budgetOf(reclampedUnconfirmed, '051910'), 1_489_822, 'downwardOnly 재클램프 상향 금지 보존');
+
+  const reclampedConfirmedRaise = reclampSignalBook(maxPos4.book, {
+    policy: { ...SCENARIO_POLICY, maxPositions: 4, maxOrderAmount: 10_000_000, maxPositionAmount: 10_000_000 },
+    risk: { maxOrder: 10_000_000, maxPosition: 10_000_000 },
+    holdings: [{ code: '207940', value: MEASURED.value207940, kind: 'stock', slotExempt: true }],
+    totalEquity: 50_000_000,
+    availableCash: 50_000_000,
+    balanceConfirmed: true,
+    resolveSector: resolveSec,
+  });
+  assert.equal(budgetOf(reclampedConfirmedRaise, '051910'), 1_489_822, 'capByOriginalBudget 상향 복원 금지 보존');
+});
+
+test('item570-A2 [R2-Nit-1]: 사후 거래소 거부(!notSent && status===rejected)로 entry claim이 소비된 주문이 단독 재배분 트리거로 포함되어 잠금 예산이 즉시 환원됨', async (t) => {
+  const h = createItem570Harness(t);
+  configureMeasuredAccount(h, String(MEASURED.settlementCash));
+  {
+    const cfg = h.store.autopilotConfig();
+    h.store.updateAutopilotPolicy(cfg.revision, { maxOrderAmount: 2_500_000, maxPositionAmount: 3_000_000 });
+  }
+  seedMasters(h, [
+    { code: '207940', name: '삼성바이오로직스', sector: '제약', close: 1_450_000 },
+    { code: '006800', name: '미래에셋증권', sector: '증권', close: 25_000 },
+    { code: '005380', name: '현대차', sector: '운수장비', close: 271_500 },
+  ]);
+  const { autopilot } = createAutopilotFor(h);
+  try {
+    await autopilot.arm({});
+    await h.kis.balance(true);
+
+    const existingRow = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!;
+    h.store.saveAutopilotSignalBook(
+      h.account,
+      TEST_DAY_ISO,
+      existingRow.inputsHash,
+      {
+        ...makeBook(scenarioCandidates()),
+        day: TEST_DAY_ISO,
+        inputsHash: existingRow.inputsHash,
+        generatedAt: existingRow.book.generatedAt,
+      },
+      new Date(h.now()).toISOString(),
+    );
+
+    const internal = autopilot as unknown as {
+      runSettlementReallocation(
+        account: string,
+        day: string,
+        connectionHint?: ConnectionState,
+        brokerOrders?: readonly BrokerOrder[],
+      ): SettlementReallocationRun;
+    };
+    const readBook = () => h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!.book;
+
+    // (1) 전송 전 거부(notSent: true · claim 미보유/해제) 주문만 있을 때는 트리거되지 않는다
+    let localOrders: PaperOrder[] = [
+      {
+        requestId: 'req-r2-nit1-unsent',
+        code: '207940',
+        side: 'buy',
+        qty: 1,
+        price: 1_456_000,
+        notSent: true,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'rejected',
+        filled: 0,
+        remaining: 0,
+        message: '전송 전 사전검사 거부',
+      },
+    ];
+    h.store.paperOrders = () => localOrders.map((o) => ({ ...o }));
+    assert.equal(internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []).status, 'skipped_no_trigger');
+
+    // (2) 접수 후 거래소 사후 거부(!notSent && status === 'rejected' · entry claim 소비 유지) → 단독 트리거로 재배분 커밋
+    const entryKey207940 = computeAutopilotSignalKey({
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      intent: 'entry',
+      signalBucket: 'entry:20261209',
+    });
+    h.store.reserveAutopilotClaim({
+      signalKey: entryKey207940,
+      requestId: 'req-r2-nit1-post-reject',
+      account: h.account,
+      day: TEST_DAY_ISO,
+      code: '207940',
+      side: 'buy',
+      intent: 'entry',
+      reservedAmount: 2_500_000,
+      createdAt: new Date(h.now()).toISOString(),
+    });
+    localOrders = [
+      ...localOrders,
+      {
+        requestId: 'req-r2-nit1-post-reject',
+        code: '207940',
+        side: 'buy',
+        qty: 1,
+        price: 1_456_000,
+        createdAt: new Date(h.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'rejected',
+        brokerId: '00057401',
+        organization: '01234',
+        filled: 0,
+        remaining: 0,
+        rejectedQty: 1,
+        message: '거래소 사후 거부',
+      },
+    ];
+
+    const rejectedRun = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []);
+    assert.equal(rejectedRun.status, 'committed', rejectedRun.reason);
+    assert.deepEqual(rejectedRun.triggerRequestIds, ['req-r2-nit1-post-reject']);
+    assert.equal(budgetOf(readBook(), '207940'), 0, 'claim 소비된 사후 거부 종목 잠금 예산 해제');
+    assert.equal(originalOf(readBook(), '207940'), 0);
+    assert.equal(budgetOf(readBook(), '006800'), 2_500_000);
+    assert.equal(budgetOf(readBook(), '005380'), 2_500_000, '해제된 예산이 차순위 005380에 즉시 환원됨');
+    assert.equal(internal.runSettlementReallocation(h.account, TEST_DAY_ISO, undefined, []).status, 'skipped_no_trigger');
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
