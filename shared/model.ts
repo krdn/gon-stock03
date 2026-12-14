@@ -38,7 +38,9 @@ export interface ConnectionState extends Connection {
   failure: ConnectionFailure | null;
 }
 export interface InconsistentBrokerOrderSummary { brokerId: string; organization: string; code: string; side: 'buy' | 'sell' }
-export interface PaperRiskSnapshot { day: string; baselineEquity: number | null; unresolvedCount: number; inconsistentBrokerOrderCount?: number; inconsistentBrokerOrders?: InconsistentBrokerOrderSummary[]; warning?: string | null; orders: { observedAt: string; rows: Pick<BrokerOrder, 'code' | 'side' | 'price' | 'remaining' | 'cancelled'>[]; inconsistentBrokerOrders?: InconsistentBrokerOrderSummary[] } | null }
+/** 모의매매 당일 기준자산(`paperRisk.baselineEquity`) 채택 출처. `baselineEquity === null`일 때는 생략한다. */
+export type PaperRiskBaselineSource = 'autopilot_latch' | 'verified_opening' | 'paper_first_order';
+export interface PaperRiskSnapshot { day: string; baselineEquity: number | null; baselineSource?: PaperRiskBaselineSource; unresolvedCount: number; inconsistentBrokerOrderCount?: number; inconsistentBrokerOrders?: InconsistentBrokerOrderSummary[]; warning?: string | null; orders: { observedAt: string; rows: Pick<BrokerOrder, 'code' | 'side' | 'price' | 'remaining' | 'cancelled'>[]; inconsistentBrokerOrders?: InconsistentBrokerOrderSummary[] } | null }
 export interface ExecutionBuyHaltSummary {
   locked: boolean;
   reason: string | null;
