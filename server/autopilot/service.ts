@@ -5276,8 +5276,36 @@ export class PaperAutopilot {
         if ((this.wsMode as PaperAutopilotWsMode) === 'defense_only_rest') {
           const heldCount = this.store.autopilotPositions(account).length;
           const minIntervalMs = Math.max(heldCount * 2_500, 6_000);
-          if (this.now() - this.lastDefensePollMs >= minIntervalMs) {
-            await this.runDefensePollOnce();
+          const defenseNowMs = this.now();
+          if (defenseNowMs - this.lastDefensePollMs >= minIntervalMs) {
+            if (heldCount > 0) {
+              await this.runDefensePollOnce();
+            } else {
+              // 무보유(heldCount === 0) 시 활성 로컬 미체결 주문이 0건이면 불필요한 REST 잔고·체결 전수조회를 생략한다(#460).
+              // 활성 로컬 미체결 주문이 존재하더라도 1차 단기 재연결(1초 창) 타이머가 유효하면 곧 수행될 WS 재연결 및
+              // autoReconcile(paper.refresh(true))에 양보해 supervisorRunning 장기 점유와 EGW00215 경합을 방지한다.
+              const hasActiveLocalOpenOrder = this.store
+                .paperOrders()
+                .some(
+                  (o) =>
+                    !o.notSent &&
+                    ['sending', 'accepted', 'partial', 'unknown'].includes(o.status),
+                );
+              if (hasActiveLocalOpenOrder) {
+                const remainingMs = this.nextWsReconnectAtMs - defenseNowMs;
+                const yieldToInitialWsReconnect =
+                  this.wsReconnectAttempts === 1 &&
+                  this.hasActiveWsReconnectTimer() &&
+                  Number.isFinite(this.nextWsReconnectAtMs) &&
+                  remainingMs > 0 &&
+                  remainingMs <= AUTOPILOT_WS_INITIAL_RECONNECT_MS &&
+                  Boolean(htsId) &&
+                  codes.length > 0;
+                if (!yieldToInitialWsReconnect) {
+                  await this.runDefensePollOnce();
+                }
+              }
+            }
           }
         }
       } else if (this.wsMode === 'connecting') {

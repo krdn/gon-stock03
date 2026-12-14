@@ -1443,3 +1443,144 @@ test('이슈 #434: WsContractError 및 JSON.parse/복호화 예외 시 민감정
     }
   }
 });
+
+test('이슈 #460: kis_ws_close 구조화 로깅 — generation 중복 차단·무인자/다형성 정규화·자격증명/복호화키 마스킹·200자 서로게이트 안전 절단·예외 격리', async t => {
+  const warnLines: string[] = [];
+  let shouldThrowInLogger = false;
+  t.mock.method(console, 'warn', (...args: unknown[]) => {
+    if (shouldThrowInLogger) {
+      throw new Error('simulated console.warn EPIPE');
+    }
+    warnLines.push(args.map(a => String(a)).join(' '));
+  });
+
+  const loneSurrogatePattern =
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const secrets = ['fixture-approval-secret', 'fixture-hts', key, iv] as const;
+
+  const f = fixture();
+  try {
+    // 1) 무인자 emit('close') 안전성 + detach() 내 재진입 terminate() 및 구세대 중복 emit 차단 + 정상 stop() 비로깅
+    const ws1 = f.start();
+    await f.realtime.reconcile();
+    assert.equal(f.realtime.status().phase, 'ready');
+
+    ws1.emit('close');
+    ws1.emit('close', 1006, Buffer.from('stale generation duplicate close'));
+    assert.equal(warnLines.length, 1, '동일 세대 close는 재진입·중복 발화 시에도 정확히 1회만 기록되어야 한다');
+    const close0 = JSON.parse(warnLines[0]!) as Record<string, unknown>;
+    assert.equal(close0.event, 'kis_ws_close');
+    assert.equal(close0.code, null);
+    assert.equal(close0.reason, '');
+    assert.equal(close0.owner, 'manual');
+    assert.equal(close0.phase, 'ready');
+    assert.equal(typeof close0.timestamp, 'string');
+
+    const wsIntentionalStop = f.start();
+    assert.ok(wsIntentionalStop);
+    f.realtime.stop(true);
+    assert.equal(warnLines.length, 1, '의도적 stop/detach에 의한 소켓 종료는 kis_ws_close를 남기면 안 된다');
+
+    // 2) Buffer / Uint8Array / string reason 정규화 및 detach() 전 approvalKey·htsId·key·iv 마스킹 검증
+    const wsBuf = f.start();
+    wsBuf.emit(
+      'close',
+      1006,
+      Buffer.from(
+        `hourly broker reset approval=fixture-approval-secret user=fixture-hts aesKey=${key} aesIv=${iv}`,
+        'utf8',
+      ),
+    );
+    assert.equal(warnLines.length, 2);
+    const closeBuf = JSON.parse(warnLines[1]!) as Record<string, unknown>;
+    assert.equal(closeBuf.code, 1006);
+    assert.equal(typeof closeBuf.reason, 'string');
+    assert.equal(String(closeBuf.reason).includes('hourly broker reset'), true);
+    assert.equal(String(closeBuf.reason).includes('[REDACTED]'), true);
+
+    const wsUint8 = f.start();
+    wsUint8.emit(
+      'close',
+      1001,
+      new TextEncoder().encode(`uint8 going away hts=fixture-hts iv=${iv}`),
+    );
+    assert.equal(warnLines.length, 3);
+    const closeUint8 = JSON.parse(warnLines[2]!) as Record<string, unknown>;
+    assert.equal(closeUint8.code, 1001);
+    assert.equal(String(closeUint8.reason).includes('uint8 going away'), true);
+
+    const wsStr = f.start();
+    (wsStr as EventEmitter).emit(
+      'close',
+      1000,
+      `normal string close key=${key} approval=fixture-approval-secret`,
+    );
+    assert.equal(warnLines.length, 4);
+    const closeStr = JSON.parse(warnLines[3]!) as Record<string, unknown>;
+    assert.equal(closeStr.code, 1000);
+    assert.equal(String(closeStr.reason).includes('normal string close'), true);
+
+    for (const line of warnLines) {
+      for (const secret of secrets) {
+        assert.equal(line.includes(secret), false, `kis_ws_close 로그에 민감값(${secret})이 노출되면 안 된다`);
+      }
+    }
+
+    // 3) 200자 코드포인트(이모지/서로게이트 쌍) 경계 안전 절단 및 절단 경계 비밀값·[REDACTED] 부분 절단 비노출 검증
+    const tornRedactedExpansionReason = `${'G'.repeat(187)} token=s9z`; // 입력 197자(<=200) -> 확장 후 204자(>200), [REDACTED](194..203)가 200자 경계에서 부분 절단되는 케이스
+    assert.equal(tornRedactedExpansionReason.length, 197);
+    const boundaryReasons = [
+      `${'A'.repeat(199)}🚀${'Z'.repeat(30)}`, // 인덱스 199..200에 걸친 서로게이트 쌍
+      `${'B'.repeat(198)}🚀${'Z'.repeat(30)}`, // 인덱스 198..199 직후 말줄임표 추가 시 201자 초과 방지
+      `token=s9z ${'F'.repeat(182)}🚀X`, // 입력 195자(<=200)가 token=[REDACTED] 확장(202자) 후 정확히 199..200 경계에 이모지 배치
+      tornRedactedExpansionReason,
+      `${'D'.repeat(189)} fixture-approval-secret_TAIL`, // 200자 절단 경계에 걸친 비밀값
+    ];
+
+    for (const rawReason of boundaryReasons) {
+      const beforeLen: number = warnLines.length;
+      const wsBoundary = f.start();
+      wsBoundary.emit('close', 1006, Buffer.from(rawReason, 'utf8'));
+      assert.equal(warnLines.length, beforeLen + 1);
+      const rawLine = warnLines.at(-1)!;
+      const parsed = JSON.parse(rawLine) as { reason: string };
+      assert.equal(
+        parsed.reason.length <= 200,
+        true,
+        `절단된 reason 길이(${parsed.reason.length})는 200 UTF-16 코드 유닛 이하여야 한다`,
+      );
+      assert.equal(
+        loneSurrogatePattern.test(parsed.reason),
+        false,
+        '서로게이트 쌍 경계 절단 시 고립 서로게이트가 발생하면 안 된다',
+      );
+      assert.equal(
+        /\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D)?)?)?)?)?)?)?)?$/.test(parsed.reason),
+        false,
+        '200자 절단 경계에 잘린 [REDACTED] 조각이 남으면 안 된다',
+      );
+      if (rawReason === tornRedactedExpansionReason) {
+        assert.equal(parsed.reason, `${'G'.repeat(187)} token=`);
+      }
+      for (const secret of [...secrets, 's9z']) {
+        assert.equal(rawLine.includes(secret), false, `경계 절단 로그에 민감값(${secret})이 남으면 안 된다`);
+      }
+    }
+
+    // 4) console.warn 예외 발생 시에도 try/catch 격리로 Fail-Closed(disconnected · ordersAllowed=false) 전이 보장
+    const wsThrow = f.start();
+    wsThrow.frame(priceFrame());
+    await f.realtime.reconcile();
+    assert.equal(f.realtime.status().ordersAllowed, true);
+    shouldThrowInLogger = true;
+    assert.doesNotThrow(() => {
+      wsThrow.emit('close', 1011, Buffer.from('logger throw isolation test', 'utf8'));
+    });
+    shouldThrowInLogger = false;
+    assert.equal(f.realtime.status().phase, 'disconnected');
+    assert.equal(f.realtime.status().ordersAllowed, false);
+  } finally {
+    shouldThrowInLogger = false;
+    f.close();
+  }
+});

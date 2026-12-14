@@ -14,6 +14,7 @@ import { sessionBounds, type ExchangeNotice } from '../shared/trading-policy.ts'
 import { createDecipheriv, createHash, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { z } from 'zod';
+import { redactSensitive, sliceCodePointSafe } from './redact.ts';
 import { isSqliteBusyError, Store } from './store.ts';
 import { PaperBroker } from './paper.ts';
 import { KisNotSent, resolveEffectiveExchangeNotice } from './kis.ts';
@@ -57,6 +58,50 @@ type Socket = Pick<WebSocket, 'on' | 'send' | 'pong' | 'terminate'> & {
 const CLIENT_WS_PING_INTERVAL_MS = 20_000;
 const CLIENT_WS_PONG_TIMEOUT_MS = 12_000;
 const MAX_AUTO_RECONCILE_ATTEMPTS = 3;
+const MAX_WS_CLOSE_REASON_UNITS = 200;
+
+/**
+ * WebSocket `close` 이벤트의 `reason`(`string`·`Buffer`·`Uint8Array`·`ArrayBufferView`·`undefined`)을
+ * UTF-8 문자열로 안전하게 정규화한다(#460).
+ */
+function normalizeWsCloseReason(reason: unknown): string {
+  if (typeof reason === 'string') return reason;
+  if (Buffer.isBuffer(reason)) return reason.toString('utf8');
+  if (reason instanceof Uint8Array) return Buffer.from(reason).toString('utf8');
+  if (ArrayBuffer.isView(reason)) {
+    return Buffer.from(reason.buffer, reason.byteOffset, reason.byteLength).toString('utf8');
+  }
+  if (reason instanceof ArrayBuffer) return Buffer.from(reason).toString('utf8');
+  return '';
+}
+
+/**
+ * 종료 사유 문자열에서 세션 자격증명·복호화 키를 마스킹하고 UTF-16 서로게이트 쌍 경계를 보존해
+ * 최대 200 코드 유닛 이하로 절단한다(#460).
+ */
+function sanitizeWsCloseReason(
+  rawReason: string,
+  extraSecrets: readonly (string | undefined | null)[],
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (!rawReason) return '';
+  const redacted = redactSensitive(rawReason, extraSecrets, env, MAX_WS_CLOSE_REASON_UNITS);
+  if (redacted.length <= MAX_WS_CLOSE_REASON_UNITS) return redacted;
+  let truncated = sliceCodePointSafe(redacted, MAX_WS_CLOSE_REASON_UNITS);
+  const lastBracket = truncated.lastIndexOf('[');
+  if (
+    lastBracket >= 0 &&
+    lastBracket > truncated.length - '[REDACTED]'.length &&
+    redacted.slice(lastBracket, lastBracket + '[REDACTED]'.length) === '[REDACTED]'
+  ) {
+    const prefix = truncated.slice(0, lastBracket);
+    truncated =
+      prefix.length + '[REDACTED]'.length <= MAX_WS_CLOSE_REASON_UNITS
+        ? `${prefix}[REDACTED]`
+        : prefix;
+  }
+  return truncated;
+}
 
 type SafeWsTr = 'H0STCNT0' | 'H0STCNI9' | 'PINGPONG' | 'unknown';
 type WsContractReasonCode =
@@ -937,7 +982,35 @@ export class Realtime {
       }
     });
     socket.on('error', () => this.failed(generation));
-    socket.on('close', () => this.failed(generation));
+    socket.on('close', (code: unknown, reason: unknown) => {
+      if (generation !== this.generation) return;
+      // this.failed(generation) 내부 detach()가 this.key / this.iv를 지우기 전에 마스킹 로깅을 먼저 수행하고,
+      // 어떤 로깅 예외도 Fail-Closed 상태 전이를 막지 못하도록 격리한다(#460).
+      try {
+        const safeCode =
+          typeof code === 'number' && Number.isFinite(code) ? Math.trunc(code) : null;
+        const rawReason = normalizeWsCloseReason(reason);
+        const safeReason = sanitizeWsCloseReason(rawReason, [
+          this.config?.approvalKey,
+          this.config?.htsId,
+          this.key?.toString('utf8'),
+          this.iv?.toString('utf8'),
+        ]);
+        console.warn(
+          JSON.stringify({
+            event: 'kis_ws_close',
+            timestamp: new Date(this.now()).toISOString(),
+            code: safeCode,
+            reason: safeReason,
+            owner: this.owner,
+            phase: this.state.phase,
+          }),
+        );
+      } catch {
+        // 로깅 예외 격리: Fail-Closed 전이(this.failed) 보장
+      }
+      this.failed(generation);
+    });
     this.watchdog = setInterval(() => {
       const currentNow = this.now();
       const silenceMs = (this.paper.timingPolicy?.silenceSeconds ?? 45) * 1000;
