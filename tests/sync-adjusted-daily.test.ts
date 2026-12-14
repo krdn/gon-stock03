@@ -497,12 +497,17 @@ test('정상 전체 수집 완료 시 전 종목 calendar 전달·다중 스텝�
   let datasetReadCount = 0;
   const holdControl: { release: (() => void) | null } = { release: null };
   let holdGate: Promise<void> | null = null;
+  let notifyEnteredSyncGate: (() => void) | null = null;
 
   const server = createServer(async (req, res) => {
     const urlPath = req.url ?? '/';
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (req.method === 'GET' && urlPath === '/api/data/sync') {
-      if (holdGate) await holdGate;
+      if (holdGate) {
+        notifyEnteredSyncGate?.();
+        notifyEnteredSyncGate = null;
+        await holdGate;
+      }
       res.end(JSON.stringify({ active: null, runs: [] }));
       return;
     }
@@ -632,10 +637,18 @@ test('정상 전체 수집 완료 시 전 종목 calendar 전달·다중 스텝�
   const tmp = mkdtempSync(path.join(tmpdir(), 'sync-daily-e2e-'));
   const kisLock = path.join(tmp, '.local', 'kis.lock');
   const autoLock = path.join(tmp, '.local', 'autopilot.lock');
+  let p1: Promise<SyncDailyReport> | null = null;
   try {
-    // 1) 동시 2중 락 경합 검증: 첫 실행이 sync 응답 대기 중일 때 두 번째 실행은 SKIPPED_LOCK_HELD
+    // 1) 동시 2중 락 경합 검증: 첫 실행이 2중 락을 모두 획득하고 sync 응답 대기 게이트에 진입한 뒤 후속 경합 실행
     holdGate = new Promise<void>((resolve) => {
       holdControl.release = resolve;
+    });
+    let syncGateEntered = false;
+    const enteredSyncGate = new Promise<void>((resolve) => {
+      notifyEnteredSyncGate = () => {
+        syncGateEntered = true;
+        resolve();
+      };
     });
 
     const opts = parseSyncDailyArgs(
@@ -658,25 +671,39 @@ test('정상 전체 수집 완료 시 전 종목 calendar 전달·다중 스텝�
       { cwd: tmp, now: AFTER_CLOSE_NOW },
     );
 
-    const p1 = runSyncAdjustedDaily(opts);
-    // 첫 번째 인스턴스가 2중 커널 락을 잡고 서버 응답을 기다릴 짧은 시간 대기
-    await new Promise((r) => setTimeout(r, 40));
-    const p2 = runSyncAdjustedDaily(opts);
-    const secondReport = await p2;
-    assert.equal(secondReport.status, 'SKIPPED_LOCK_HELD');
-    assert.equal(secondReport.exitCode, 0);
+    p1 = runSyncAdjustedDaily(opts);
+    try {
+      // p1이 kisLock -> autopilotLock을 모두 획득하고 GET /api/data/sync의 holdGate에 진입할 때까지 결정론적으로 대기
+      await Promise.race([
+        enteredSyncGate,
+        p1.then((report) => {
+          if (!syncGateEntered) {
+            throw new Error(
+              `p1이 GET /api/data/sync 게이트 진입 전에 종료되었습니다(status=${report.status}, detail=${report.detail})`,
+            );
+          }
+        }),
+      ]);
 
-    // autopilotLockPath만 겹치는 경합(서로 다른 kisLockPath)도 SKIPPED_LOCK_HELD + 자체 kisLock 해제 확인
-    const altKisLock = path.join(tmp, '.local', 'kis-alt.lock');
-    const p3 = runSyncAdjustedDaily({ ...opts, kisLockPath: altKisLock });
-    const thirdReport = await p3;
-    assert.equal(thirdReport.status, 'SKIPPED_LOCK_HELD');
-    assert.equal(thirdReport.exitCode, 0);
-    assert.equal(existsSync(altKisLock), false, 'autopilotLock 경합 시 선획득 kisLock은 즉시 해제되어야 합니다.');
+      const p2 = runSyncAdjustedDaily(opts);
+      const secondReport = await p2;
+      assert.equal(secondReport.status, 'SKIPPED_LOCK_HELD');
+      assert.equal(secondReport.exitCode, 0);
 
-    holdControl.release?.();
-    holdControl.release = null;
-    holdGate = null;
+      // autopilotLockPath만 겹치는 경합(서로 다른 kisLockPath)도 SKIPPED_LOCK_HELD + 자체 kisLock 해제 확인
+      const altKisLock = path.join(tmp, '.local', 'kis-alt.lock');
+      const p3 = runSyncAdjustedDaily({ ...opts, kisLockPath: altKisLock });
+      const thirdReport = await p3;
+      assert.equal(thirdReport.status, 'SKIPPED_LOCK_HELD');
+      assert.equal(thirdReport.exitCode, 0);
+      assert.equal(existsSync(altKisLock), false, 'autopilotLock 경합 시 선획득 kisLock은 즉시 해제되어야 합니다.');
+    } finally {
+      holdControl.release?.();
+      holdControl.release = null;
+      holdGate = null;
+      notifyEnteredSyncGate = null;
+    }
+
     const firstReport = await p1;
 
     assert.equal(firstReport.status, 'COMPLETED');
@@ -705,6 +732,10 @@ test('정상 전체 수집 완료 시 전 종목 calendar 전달·다중 스텝�
     assert.equal(existsSync(autoLock), false, '종료 후 autopilotLock은 해제되어야 합니다.');
   } finally {
     holdControl.release?.();
+    holdControl.release = null;
+    holdGate = null;
+    notifyEnteredSyncGate = null;
+    await p1?.catch(() => {});
     await closeServer(server);
     rmSync(tmp, { recursive: true, force: true });
   }
