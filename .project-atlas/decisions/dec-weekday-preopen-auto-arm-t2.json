@@ -1,0 +1,45 @@
+{
+  "id": "dec-weekday-preopen-auto-arm-t2",
+  "title": "평일 08:40 KIS 모의 결정론적 자동 무장 및 D+2 가용현금 단일 정합화",
+  "date": "2026-12-14",
+  "milestoneId": "m6-analyst-charts-t2-cash",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "autopilot-execution-core",
+    "job-weekday-systemd-timers",
+    "screen-paper-cockpit",
+    "gate-kis-account-lease-lock"
+  ],
+  "easy": {
+    "oneLine": "소유자 Opt-In 평일 08:40 결정론적 자동 무장과 D+2 가수도정산금 단일 가용현금·예산 재배분·신호 중립화를 적용했습니다.",
+    "why": "매일 아침 수동 무장 누락을 줄이되 지연 추격 무장, 결제 전 현금 오산, 단주 미만 낭비, 미보유 매도 신호 오작동을 막아야 했습니다.",
+    "impact": "장전 창(08:35~08:55) 외 자동 무장 거부, D+2 단일 가용현금 계산, 체결 정산 잔여 예산 재배분으로 장중 모의매매 정밀도가 크게 높아졌습니다."
+  },
+  "alternatives": [
+    "Persistent=true 타이머 사용: 지연 부팅 시 09:00 개장 후 추격 무장 위험이 있어 Persistent=false 고정",
+    "단순 예수금만으로 매수 가능 금액 계산: T+2 결제 대기 금액 오산으로 매수 거절·예산 낭비가 발생해 D+2 단일 헬퍼로 교체"
+  ],
+  "tradeoffs": [
+    "08:40 타이머는 코드 배포만으로 켜지지 않으며 소유자 TIER_2 승인 후 수동 활성화(Opt-In)가 필요함"
+  ],
+  "gate": "TIER_2_OWNER_LOCK",
+  "ledgerRef": "PR #432 · PR #452 · PR #454 · PR #461",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#432",
+      "note": "평일 08:40 KIS 모의 결정론적 자동 무장 및 2차 Fail-Closed 가드"
+    },
+    {
+      "type": "pr",
+      "ref": "#454",
+      "note": "D+2 가수도정산금 단일 가용현금 헬퍼 및 체결 정산 잔여 예산 재배분"
+    },
+    {
+      "type": "pr",
+      "ref": "#461",
+      "note": "signalBook 미보유 상태성 sell(-1) 공용 중립화 헬퍼 정렬"
+    }
+  ]
+}

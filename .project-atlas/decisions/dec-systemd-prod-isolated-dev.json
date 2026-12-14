@@ -1,0 +1,40 @@
+{
+  "id": "dec-systemd-prod-isolated-dev",
+  "title": "상시 운영(4303/4304)과 장중 격리 개발(4323/4324) 물리 분리 및 장후 1명령 배포",
+  "date": "2026-12-07",
+  "milestoneId": "m5-systemd-williams-alpha",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "ops-systemd-prod-ctl",
+    "ops-isolated-dev-e2e",
+    "db-online-backup",
+    "gate-sqlite-live-isolation"
+  ],
+  "easy": {
+    "oneLine": "상시 운영 서버(4303/4304)를 개발 폴더 밖 systemd 서비스로 분리하고 장중 개발은 순수 DEMO(4323/4324)로 완전 격리했습니다.",
+    "why": "장중 코드 수정·브랜치 전환·테스트가 운영 서버 재시작이나 KIS 계좌 충돌로 이어지는 사고를 없애야 했기 때문입니다.",
+    "impact": "장후 16:46 이후 prod:ctl deploy 1명령으로 백업·빌드·원자 교체·4중 헬스체크·실패 시 2초 자동 롤백을 안전하게 수행합니다."
+  },
+  "alternatives": [
+    "개발 폴더에서 npm run dev로 운영과 개발을 겸용: 브랜치 전환·빌드 중 모의매매 중단 위험으로 기각",
+    "심볼릭 링크(current -> releases) 교체: 저장소 assertNoSymlinkInChain 보안 불변식과 충돌하므로 실제 디렉터리 rename 채택"
+  ],
+  "tradeoffs": [
+    "장중(08:00~16:45 KST)에는 운영 배포가 Fail-Closed 차단되므로 장후 승인 창구에서 반영해야 함"
+  ],
+  "gate": "TIER_2_OWNER_LOCK",
+  "ledgerRef": "PR #388 · PR #392 · PR #397",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#388",
+      "note": "로컬 systemd 상시 운영/개발 분리 및 장후 배포·복원 도구"
+    },
+    {
+      "type": "doc",
+      "ref": "docs/operations/systemd-supervision.md",
+      "note": "운영 루트·실제 디렉터리 원자 교체·7중 배포 가드 절차"
+    }
+  ]
+}

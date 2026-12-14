@@ -1,0 +1,27 @@
+{
+  "id": "evt-300-ui-v2-all-screens",
+  "pr": 300,
+  "commitSha": "6ebdcdc10dd9285742cf773bc4c937d8899b3cd9",
+  "date": "2026-11-30",
+  "milestoneId": "m3-strategy-studio-ui-v2",
+  "type": "feature",
+  "status": "done",
+  "affectedNodes": [
+    "screen-shell-dashboard",
+    "screen-market-watchlist",
+    "screen-trade-orders",
+    "screen-portfolio-ops",
+    "screen-strategy-studio",
+    "screen-paper-cockpit"
+  ],
+  "decisionRefs": [
+    "dec-live-trading-permanent-lock"
+  ],
+  "easy": {
+    "oneLine": "설계실(/design) v2 완성을 끝으로 16개 전 화면의 UI/UX v2(4탭 도움말·관제 HUD·검색·경계 매트릭스) 업그레이드를 달성했습니다.",
+    "why": "화면마다 제각각이던 도움말과 상태 표시를 통일해 초보자도 안전 경계와 다음 행동을 쉽게 파악하도록 하기 위해서입니다.",
+    "impact": "전 화면 16/16 v2 기준선과 자동 시크릿 스캔·병렬 E2E 검증 체계가 확립됐습니다."
+  },
+  "before": "초기 1차 화면은 기능별로 레이아웃과 도움말 구조가 달랐고 전 화면 통합 관제 HUD가 없었습니다.",
+  "after": "16개 전 화면이 4탭 WAI-ARIA 도움말, 상태 HUD, 안전 경계 매트릭스를 갖춘 일관된 v2 인터페이스로 정렬됐습니다."
+}

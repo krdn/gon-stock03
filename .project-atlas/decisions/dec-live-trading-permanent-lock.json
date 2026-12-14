@@ -1,0 +1,39 @@
+{
+  "id": "dec-live-trading-permanent-lock",
+  "title": "실거래(Plane L) 영구 잠금 및 KIS 모의투자(VTS) 전용 실행 경계 고정",
+  "date": "2026-11-16",
+  "milestoneId": "m1-workbench-kis-bootstrap",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "gate-live-trading-permanent-lock",
+    "ext-kis-vts-adapter",
+    "autopilot-execution-core",
+    "screen-paper-cockpit"
+  ],
+  "easy": {
+    "oneLine": "실제 자금이 움직이는 실거래(Plane L)는 코드·정책·승격 게이트 전 구간에서 영구 잠그고 모의(VTS)만 허용합니다.",
+    "why": "개인 연구·자동매매 검증 단계에서 어떤 버그나 AI 오판도 실제 금전 손실로 이어지지 않게 물리적으로 차단해야 하기 때문입니다.",
+    "impact": "주문·정정·취소·전략 기동은 모의 계좌에서도 소유자 승인이 필요하며 실거래 자동 전환 경로는 존재하지 않습니다."
+  },
+  "alternatives": [
+    "환경변수 토글로 실거래 전환 허용: 설정 실수나 자동화 오남용 위험이 치명적이어서 영구 기각"
+  ],
+  "tradeoffs": [
+    "모의투자(VTS) 특유의 호가·체결 한계가 있으나 안전 불변식이 최우선 원칙임"
+  ],
+  "gate": "TIER_2_OWNER_LOCK",
+  "ledgerRef": "이슈 #1 · PR #25 · PR #432",
+  "evidence": [
+    {
+      "type": "doc",
+      "ref": "docs/STATE.md",
+      "note": "실거래(Plane L) 영구 잠금 및 수익성 보장 금지 원칙"
+    },
+    {
+      "type": "file",
+      "ref": "server/research/promotion.ts",
+      "note": "Plane L 승격 차단 경계"
+    }
+  ]
+}

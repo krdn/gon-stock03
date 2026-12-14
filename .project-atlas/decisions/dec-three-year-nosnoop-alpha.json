@@ -1,0 +1,40 @@
+{
+  "id": "dec-three-year-nosnoop-alpha",
+  "title": "2024~2026 3개년 무스누핑 검증 및 18:15 무주문 그림자 전진검증 확립",
+  "date": "2026-12-10",
+  "milestoneId": "m5-systemd-williams-alpha",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "engine-quant-rsi-research",
+    "screen-williams-forward-lab",
+    "db-research-store",
+    "job-weekday-systemd-timers"
+  ],
+  "easy": {
+    "oneLine": "전략 평가는 2024~2026 3개년 무스누핑 검증과 장후 18:15 이중 시세 무주문 그림자 전진검증을 표준으로 삼습니다.",
+    "why": "미래정보 누수나 특정 장세 과최적화를 원천 배제하고 세제·거래비용을 반영한 현실적 성과 기준을 세우기 위해서입니다.",
+    "impact": "실제 모의 발주 전에 무주문 그림자 원장과 외부 증인 대조를 거쳐 검증된 전략만 후보로 올릴 수 있습니다."
+  },
+  "alternatives": [
+    "2026년 단일 구간 수익률로 바로 모의 발주 투입: 과최적화 위험이 커 기각",
+    "실제 모의 계좌로 바로 전략 탐색: 계좌 오염·호출 한도 소모로 기각"
+  ],
+  "tradeoffs": [
+    "3개년 캐시 수집과 매일 18:15 장후 이중 시세 배치·외부 증인 검증 유지 비용이 추가됨"
+  ],
+  "gate": "TRACK_A_BLIND_2",
+  "ledgerRef": "PR #422 · #426 · #429 · #430",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#422",
+      "note": "2024-2026 다중자산·양방향 무스누핑 알파 검증 및 세제별 상한선"
+    },
+    {
+      "type": "pr",
+      "ref": "#430",
+      "note": "18:15 KST 장후 이중 시세 무주문 전진검증 Opt-In 타이머"
+    }
+  ]
+}

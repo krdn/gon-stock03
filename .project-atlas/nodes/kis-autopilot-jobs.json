@@ -1,0 +1,277 @@
+{
+  "group": "kis-autopilot-jobs",
+  "nodes": [
+    {
+      "id": "ext-kis-vts-adapter",
+      "title": "한국투자증권 모의투자(VTS) REST · WebSocket · IPC 4레인 어댑터",
+      "humanTitle": "KIS 모의(VTS) REST·WebSocket 어댑터",
+      "controlMode": "safety_gate",
+      "kind": "external-api",
+      "group": "kis-autopilot-jobs",
+      "layer": "external",
+      "paths": [
+        "server/kis.ts",
+        "server/kis-ipc.ts",
+        "server/realtime.ts",
+        "shared/realtime.ts",
+        "scripts/check-kis.ts",
+        "scripts/vts-runner.ts",
+        "docs/operations/kis-auto-injection.md"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": false,
+      "introducedIn": "m1-workbench-kis-bootstrap",
+      "updatedIn": [
+        "m2-morning-ops-hardening",
+        "m4-guide-quant-autopilot-ledger",
+        "m5-systemd-williams-alpha",
+        "m6-analyst-charts-t2-cash"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "한국투자증권 모의 서버(VTS)와 REST 주문·잔고 조회 및 실시간 WebSocket 시세·체결통보를 주고받습니다.",
+        "why": "증권사 호출 제한(EGW00201)과 토큰 경합(EGW00133)을 막고 정각 WS 단절에서도 빠르게 복구해야 하기 때문입니다.",
+        "impact": "4레인 우선순위 큐(P0~P3), 프로세스 간 IPC 토큰 캐시, H0STCNI9 체결 정규화로 안정적 모의 연동을 보장합니다."
+      },
+      "detail": {
+        "summary": "VTS 전용 인증·4레인 우선순위 큐(1.1초 직렬 펌프, 멱등 GET 8종 제한 재시도, POST 무재시도), 호스트 전역 IPC 토큰/예산 WAL(kis-ipc.ts), 실시간 WS·H0STCNI9 체결통보 재수렴(realtime.ts)을 구현합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "server/kis.ts",
+            "note": "VTS 전용 어댑터 및 4레인 우선순위 큐"
+          },
+          {
+            "type": "pr",
+            "ref": "#443",
+            "note": "H0STCNI9 체결통보 계약 정규화 및 정각 WS 재연결"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "gate-live-trading-permanent-lock",
+          "type": "gated_by",
+          "label": "모의(VTS) 전용 도메인 강제"
+        },
+        {
+          "to": "gate-kis-account-lease-lock",
+          "type": "gated_by",
+          "label": "계좌 Lease · IPC 토큰/호출 직렬화"
+        },
+        {
+          "to": "gate-secret-redact-infisical",
+          "type": "gated_by",
+          "label": "Infisical 주입 및 응답·로그 마스킹"
+        }
+      ]
+    },
+    {
+      "id": "autopilot-execution-core",
+      "title": "자율 모의매매 실행기 · D+2 가용현금 · 신호 중립화 · 보호청산 엔진",
+      "humanTitle": "자율 모의매매·D+2 가용현금 엔진",
+      "controlMode": "owner_approval",
+      "kind": "capability",
+      "group": "kis-autopilot-jobs",
+      "layer": "core",
+      "paths": [
+        "server/paper.ts",
+        "server/autopilot/**",
+        "shared/paper-autopilot.ts"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": false,
+      "introducedIn": "m4-guide-quant-autopilot-ledger",
+      "updatedIn": [
+        "m5-systemd-williams-alpha",
+        "m6-analyst-charts-t2-cash"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "Shadow 관찰과 KIS 모의 자동발주를 제어하며 D+2 가용현금, 단주 절사, 매도 신호 중립화, 보호청산을 실행합니다.",
+        "why": "결제 대기 현금 초과, 고가주 1주 청산 교착, 미보유 상태성 매도 오작동을 원천 차단해야 하기 때문입니다.",
+        "impact": "sending 선기록, 1회 주문 상한·손실 한도, 8대 protective_only 게이트로 안전한 모의 자동매매를 운영합니다."
+      },
+      "detail": {
+        "summary": "paper.ts 사전조회·원장 대조, autopilot/service.ts·execution-planner.ts·signal-book.ts(미보유 sell -1 중립화 #461)·tradable-cash.ts(D+2 가수도정산금 단일 가용현금 #454, P0 절사/쓰로틀/TTL 분리 #452)를 담당합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#454",
+            "note": "D+2 가수도정산금 단일 가용현금 및 잔여 예산 재배분"
+          },
+          {
+            "type": "pr",
+            "ref": "#461",
+            "note": "signalBook 미보유 상태성 sell(-1) 공용 중립화 정렬"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "ext-kis-vts-adapter",
+          "type": "calls",
+          "label": "모의 사전조회·주문 접수·체결 대조"
+        },
+        {
+          "to": "db-workspace-ledger",
+          "type": "writes",
+          "label": "sending·accepted·소유권 원장 기록"
+        },
+        {
+          "to": "gate-live-trading-permanent-lock",
+          "type": "gated_by",
+          "label": "실거래 차단 및 모의 계좌 검증"
+        },
+        {
+          "to": "gate-kis-account-lease-lock",
+          "type": "gated_by",
+          "label": "단일 계좌 배타 Lease 확인"
+        }
+      ]
+    },
+    {
+      "id": "job-morning-briefing-replay",
+      "title": "장전 일봉 스캔 · 한국은행/공시 뉴스 브리핑 · 장후 성과 리플레이",
+      "humanTitle": "장전 브리핑·뉴스·장후 리플레이",
+      "controlMode": "auto",
+      "kind": "scheduler-job",
+      "group": "kis-autopilot-jobs",
+      "layer": "core",
+      "paths": [
+        "server/morning.ts",
+        "server/morning-analysis.ts",
+        "server/morning-close.ts",
+        "server/morning-exposure.ts",
+        "server/morning-news.ts",
+        "server/morning-replay.ts",
+        "server/morning-scan.ts",
+        "shared/morning.ts",
+        "scripts/morning-replay.ts"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m2-morning-ops-hardening",
+      "updatedIn": [
+        "m4-guide-quant-autopilot-ledger",
+        "m5-systemd-williams-alpha"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "매일 아침 KOSPI·KOSDAQ 스캔, 한국은행 RSS·OpenDART 공시·ETF 노출 점검을 수행하고 장후 성과를 복기합니다.",
+        "why": "장전 반대 근거와 위험 공시·중복 ETF 노출을 먼저 점검해 무리한 진입을 막고 하루 성적을 기록하기 위해서입니다.",
+        "impact": "주말 생성 차단, 허용 호스트 RSS 검증, 보유 ETF 최악 상한 노출 차감으로 브리핑 신뢰도를 높였습니다."
+      },
+      "detail": {
+        "summary": "장전 스캔(morning-scan.ts), 뉴스/공시/FRED 지연 표기(morning-news.ts), 보유 ETF 최악 상한 노출(morning-exposure.ts), 장후 마감·비용 차감 리플레이(morning-close.ts·morning-replay.ts)를 제공합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#414",
+            "note": "보유 ETF 최악 상한 노출 차감 및 실패 사유 가시화"
+          },
+          {
+            "type": "file",
+            "ref": "server/morning.ts",
+            "note": "장전 포트폴리오 브리핑·승인 오케스트레이터"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "data-market-sync-feeds",
+          "type": "reads",
+          "label": "확정 일봉·ETF PDF·KRX 달력 참조"
+        },
+        {
+          "to": "db-workspace-ledger",
+          "type": "writes",
+          "label": "장전 스캔·리플레이 결과 기록"
+        }
+      ]
+    },
+    {
+      "id": "job-weekday-systemd-timers",
+      "title": "평일 08:40 KIS 모의 자동 무장 · 18:15 전진검증 Opt-In 타이머",
+      "humanTitle": "평일 08:40 자동 무장·18:15 전진검증 타이머",
+      "controlMode": "owner_approval",
+      "kind": "scheduler-job",
+      "group": "kis-autopilot-jobs",
+      "layer": "core",
+      "paths": [
+        "scripts/pre-open-auto-arm.ts",
+        "scripts/run-alpha-forward-paper-daily.ts",
+        "deploy/systemd/gon-stock03-auto-arm.service",
+        "deploy/systemd/gon-stock03-auto-arm.timer",
+        "deploy/systemd/gon-stock03-alpha-forward-paper.service",
+        "deploy/systemd/gon-stock03-alpha-forward-paper.timer"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m5-systemd-williams-alpha",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "소유자 승인 시 평일 08:40 KIS 모의 자동 무장과 18:15 장후 이중 시세 무주문 전진검증을 자동 실행합니다.",
+        "why": "매일 정해진 장전 창(08:35~08:55)에만 결정론적으로 무장하고 개장 후 지연 추격 무장을 원천 차단해야 하기 때문입니다.",
+        "impact": "SQLite를 직접 열지 않고 루프백 HTTP만 호출하며 Persistent=false와 외부 잠금으로 안전하게 작동합니다."
+      },
+      "detail": {
+        "summary": "Opt-In systemd 타이머 2종: 08:40 pre-open-auto-arm.ts(Persistent=false, 서버 2차 Fail-Closed, 비민감 JSON 로그) 및 18:15 run-alpha-forward-paper-daily.ts(이중 시세·외부 증인).",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#432",
+            "note": "평일 08:40 KIS 모의 결정론적 자동 무장 및 2차 가드"
+          },
+          {
+            "type": "pr",
+            "ref": "#430",
+            "note": "18:15 KST 장후 이중 시세 전진검증 Opt-In 타이머"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "api-http-gateway",
+          "type": "calls",
+          "label": "루프백 HTTP POST /api/autopilot/arm · GET /api/state"
+        },
+        {
+          "to": "gate-kis-account-lease-lock",
+          "type": "gated_by",
+          "label": "외부 스크립트 /tmp/gon-stock03-kis.lock 직렬화"
+        },
+        {
+          "to": "engine-quant-rsi-research",
+          "type": "triggers",
+          "label": "18:15 장후 무주문 전진검증 배치 실행"
+        }
+      ]
+    }
+  ]
+}

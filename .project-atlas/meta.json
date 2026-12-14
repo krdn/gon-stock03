@@ -1,0 +1,499 @@
+{
+  "schema_version": 2,
+  "project": {
+    "id": "gon-stock03",
+    "title": "GON Stock · 국내 주식·ETF 개인 투자 연구소 & KIS 모의 자동매매 웹앱",
+    "description": "18개 웹 화면, TV 해설식 통합 차트, 3개년 무스누핑 백테스트·전진검증, SQLite 원장, 한국투자증권 모의투자(VTS) 자동매매, 상시 운영·격리 개발 분리 및 4중 Hard Gate를 갖춘 개인 트레이딩 웹앱",
+    "visibility": "public",
+    "domainProfile": "fullstack-trading-webapp"
+  },
+  "domainKinds": [
+    "route-screen",
+    "api-endpoint",
+    "db-table",
+    "scheduler-job",
+    "external-api",
+    "trading-constraint"
+  ],
+  "story": {
+    "analogy": "GON Stock은 내 PC 안에 차린 '개인 투자 연구소 + TV 해설식 차트실 + 안전장치 달린 모의 자동매매 조종석'입니다. 20종 전략을 3년치 실제 데이터로 먼저 시험해 보고, 실돈이 절대 나가지 않는 한국투자증권 모의 계좌에서만 안전하게 굴려 보며 매일 복기할 수 있습니다.",
+    "audienceNote": "18개 화면과 수많은 서버 모듈이 어떻게 이어져 있는지 몰라도, 지금 바로 쓸 수 있는 화면, 내 허락 없이 AI가 절대 못 하는 영역, 아침부터 장마감까지의 흐름을 30초 만에 한눈에 이해할 수 있습니다.",
+    "canDoNow": [
+      "대시보드(/dashboard)와 시장 탐색·관심종목(/market · /watchlist)에서 오늘의 장전 브리핑, 종목 시세, 할 일 최대 3건을 바로 훑어봅니다.",
+      "전략 스튜디오(/strategies)와 백테스트(/backtest · /backtest/williams)에서 20종 전략 원리 도해, 3개년 무스누핑 검증, 무주문 전진검증을 실행합니다.",
+      "TV 해설식 애널리스트 통합 차트로 /paper · /strategies · /backtest 어디서나 매매 타점, 보유 손익 음영, 다종목 비중 변화를 한눈에 봅니다.",
+      "KIS 모의 매매 관제판(/paper)에서 Shadow 관찰과 KIS 모의 자동발주를 전환하며 당일 체결, D+2 가용현금, 실시간 WebSocket 상태를 점검합니다.",
+      "트레이딩 10호가(/trade), 주문·체결 타임라인(/orders), 위험 한도·긴급정지(/risk), 사용 가이드(/guide)로 수동 주문과 안전 통제를 수행합니다."
+    ],
+    "ownerApprovalOnly": [
+      "실거래(Plane L) 주문과 계좌 연동은 코드 수준에서 영구 잠금되어 어떤 AI나 자동화도 절대 실행할 수 없습니다.",
+      "KIS 모의 주문 접수·정정·취소, 자율매매 무장/전략 기동, 평일 08:40 자동 무장 타이머 활성화는 소유자 명시 승인 없이는 실행되지 않습니다.",
+      "상시 운영 서버(4303/4304) 배포·재기동·코드 롤백은 장중(08:00~16:45 KST) 자동 차단되며 장후 소유자 승인 후에만 수행합니다.",
+      "영속 SQLite 거래·연구 원장(workspace.sqlite · research.sqlite) 초기화·복원 및 직접 파일 열기는 영구 금지(읽기 전용 HTTP API 단일화)입니다."
+    ],
+    "recentWins": [
+      "상시 운영 서비스(4303/4304, systemd)와 장중 격리 개발(4323/4324, 순수 DEMO)을 물리 분리해 평일 장중에도 운영 서버를 건드리지 않고 개발·테스트할 수 있게 됐습니다.",
+      "/paper · /strategies · /backtest 3개 화면에 TV 해설식 애널리스트 통합 차트를 도입해 매매 타점·보유 음영·다종목 리밸런싱을 직관적으로 시각화했습니다.",
+      "KIS 모의 자동매매에 D+2 가수도정산금 단일 가용현금 계산, 단주 미만 절사·체결 정산 잔여 예산 재배분, 평일 08:40 결정론적 자동 무장, 미보유 상태성 매도 신호 중립화를 완료했습니다.",
+      "2024~2026 3개년 무스누핑 알파 검증과 18:15 장후 이중 시세 무주문 그림자 전진검증 파이프라인을 구축했습니다."
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "owner-explore-app-flow",
+      "title": "내가 웹앱을 열어 종목·전략을 확인하는 5단계",
+      "subtitle": "화면 진입부터 로컬 API 조회·전략 분석·TV 해설식 차트·모의 포트폴리오 확인까지의 일상 흐름",
+      "triggerExample": "소유자: \"웹앱(/dashboard)을 열어 오늘 관심종목 흐름과 전략 차트, 내 모의 계좌를 확인해 볼까?\"",
+      "steps": [
+        {
+          "step": 1,
+          "title": "화면 진입 · 대시보드와 관심종목 탐색",
+          "actorLabel": "앱 뼈대·대시보드 · 시장 탐색/관심종목 화면",
+          "controlMode": "auto",
+          "nodeIds": [
+            "screen-shell-dashboard",
+            "screen-market-watchlist"
+          ],
+          "explanation": "브라우저에서 /dashboard로 들어오면 상단 안전 상태바와 오늘 할 일 최대 3건이 보이고, /market · /watchlist에서 국내 주식·ETF 시세와 관심종목을 바로 비교합니다.",
+          "outcome": "추가 주문 위험 없이 읽기 전용으로 오늘의 시장 상황과 관심종목을 30초 만에 파악합니다."
+        },
+        {
+          "step": 2,
+          "title": "로컬 루프백 API로 시세·원장 데이터 조회",
+          "actorLabel": "로컬 HTTP API 창구 · KRX/ETF 데이터 수집기",
+          "controlMode": "auto",
+          "nodeIds": [
+            "api-http-gateway",
+            "data-market-sync-feeds"
+          ],
+          "explanation": "화면은 외부로 직접 나가지 않고 내 PC의 루프백 API(/api/state · /api/chart/symbol)만 호출해 저장된 KRX 일봉, ETF 구성종목(PDF), 거시 지표를 안전하게 받아옵니다.",
+          "outcome": "KIS 호출 한도를 낭비하지 않고도 빠르고 일관된 차트·시세 응답을 받습니다."
+        },
+        {
+          "step": 3,
+          "title": "전략 규칙·3개년 무스누핑 백테스트 분석",
+          "actorLabel": "전략 스튜디오(/strategies · /backtest) · 퀀트 연구 엔진",
+          "controlMode": "auto",
+          "nodeIds": [
+            "screen-strategy-studio",
+            "engine-demo-backtest",
+            "engine-quant-rsi-research"
+          ],
+          "explanation": "/strategies에서 20종 전략의 규칙과 플레이북을 살펴보고, /backtest에서 저장된 실제 KRX 일봉(SHA256 고정 입력)으로 3개년 성과를 미래정보 없이 재현 검증합니다.",
+          "outcome": "감이나 추측이 아니라 재현 가능한 수익률·낙폭·거래비용 근거를 확보합니다."
+        },
+        {
+          "step": 4,
+          "title": "TV 해설식 통합 차트로 타점·보유 구간 확인",
+          "actorLabel": "TV 해설식 애널리스트 통합 차트 · 윌리엄스 연구실",
+          "controlMode": "auto",
+          "nodeIds": [
+            "screen-analyst-charts",
+            "screen-williams-forward-lab"
+          ],
+          "explanation": "애널리스트 통합 차트가 매수·매도 화살표, 보유 손익 음영, 이동평균·보조지표, 다종목 리밸런싱 비중을 TV 시황 해설처럼 읽기 쉽게 겹쳐 보여 줍니다.",
+          "outcome": "숫자 표만 볼 때 놓치기 쉬운 진입·청산 타이밍과 손익 이유를 직관적으로 이해합니다."
+        },
+        {
+          "step": 5,
+          "title": "모의 포트폴리오·위험 한도 최종 확인",
+          "actorLabel": "포트폴리오·위험관리 · KIS 모의 관제판 · SQLite 원장",
+          "controlMode": "owner_approval",
+          "nodeIds": [
+            "screen-portfolio-ops",
+            "screen-paper-cockpit",
+            "db-workspace-ledger"
+          ],
+          "explanation": "/portfolio · /risk · /paper에서 KIS 모의 계좌 잔고, 보유 비중, 일일 손실 한도를 DEMO 자산과 분리 확인하고 필요할 때만 소유자가 직접 주문이나 긴급정지를 결정합니다.",
+          "outcome": "모의 자산과 데모 자산이 섞이지 않으며 모든 매매 개입은 소유자 판단 아래 통제됩니다."
+        }
+      ]
+    },
+    {
+      "id": "weekday-autopilot-replay-flow",
+      "title": "평일 아침 자동매매가 안전하게 작동하고 복기하는 5단계",
+      "subtitle": "장전 08:40 자동 무장부터 시세·신호 계산, KIS 단일 잠금 통과, 모의 원장 기록, 장후 복기까지",
+      "triggerExample": "평일 08:40 KST 타이머 기동 → 정규장 자율 모의매매 → 16:10 온라인 백업 · 18:15 리플레이",
+      "steps": [
+        {
+          "step": 1,
+          "title": "장전 스캔·브리핑 및 08:40 KIS 모의 자동 무장",
+          "actorLabel": "장전 브리핑·리플레이 · 평일 자동 무장 타이머",
+          "controlMode": "owner_approval",
+          "nodeIds": [
+            "job-morning-briefing-replay",
+            "job-weekday-systemd-timers"
+          ],
+          "explanation": "소유자가 Opt-In 승인한 평일 08:40 타이머가 장전 창(08:35~08:55)에서만 루프백 HTTP로 자동 무장을 요청하고, Persistent=false 규칙으로 개장 후 추격 무장을 차단합니다.",
+          "outcome": "정상 거래일 장전에만 결정론적으로 모의 자율 관제판이 준비 상태(ARMED_READY)에 들어갑니다."
+        },
+        {
+          "step": 2,
+          "title": "실시간 시세 수신 · 전략 신호 · D+2 가용현금 계산",
+          "actorLabel": "KIS 모의 어댑터 · 자율 모의매매 실행 엔진",
+          "controlMode": "auto",
+          "nodeIds": [
+            "ext-kis-vts-adapter",
+            "autopilot-execution-core"
+          ],
+          "explanation": "WebSocket 실시간 시세·체결통보(H0STCNI9)와 저장 일봉으로 매매 신호를 계산하고, D+2 가수도정산금 단일 헬퍼와 단주 절사·쓰로틀 규칙으로 안전한 주문 수량을 산출합니다.",
+          "outcome": "미보유 상태성 매도 오발주나 결제 전 현금 초과 주문 없이 정확한 모의 주문 계획이 만들어집니다."
+        },
+        {
+          "step": 3,
+          "title": "실거래 영구 차단 · KIS 단일 잠금 · 비밀 마스킹 통과",
+          "actorLabel": "4중 절대 안전장치 (Hard Gate)",
+          "controlMode": "safety_gate",
+          "nodeIds": [
+            "gate-live-trading-permanent-lock",
+            "gate-kis-account-lease-lock",
+            "gate-secret-redact-infisical"
+          ],
+          "explanation": "모든 주문 직전 실거래(Plane L) 영구 차단, 단일 계좌 Lease·4레인 우선순위 큐(P0~P3)·외부 잠금(/tmp/gon-stock03-kis.lock), 민감 키 마스킹 게이트를 강제 통과합니다.",
+          "outcome": "실돈 계좌 호출, 중복 프로세스 경합, 로그 비밀값 유출이 물리적·논리적으로 원천 차단됩니다."
+        },
+        {
+          "step": 4,
+          "title": "KIS 모의 주문 접수 및 SQLite 원장 영속 기록",
+          "actorLabel": "자율 모의매매 엔진 · SQLite 원장 · /paper 관제판",
+          "controlMode": "owner_approval",
+          "nodeIds": [
+            "autopilot-execution-core",
+            "db-workspace-ledger",
+            "screen-paper-cockpit"
+          ],
+          "explanation": "전송 직전 상태를 sending으로 먼저 원장에 기록한 뒤 VTS 모의 서버로 1회 전송하고, 체결·소유권·판단 근거를 SQLite WAL과 /paper 관제판 타임라인에 남깁니다.",
+          "outcome": "응답 유실이나 불명(unknown) 주문이 생겨도 추가 매수를 자동 차단해 중복 주문을 막습니다."
+        },
+        {
+          "step": 5,
+          "title": "장후 16:10 온라인 백업 · 18:15 성과 리플레이·전진검증",
+          "actorLabel": "온라인 백업 · 장후 리플레이 · 격리 연구 DB",
+          "controlMode": "auto",
+          "nodeIds": [
+            "db-online-backup",
+            "job-morning-briefing-replay",
+            "db-research-store"
+          ],
+          "explanation": "장마감 뒤 16:10에 온라인 백업과 격리 복원 리허설(integrity_check)을 자동 수행하고, 18:15에는 이중 시세 무주문 그림자 원장과 장후 성과 리플레이로 하루 결과를 검증합니다.",
+          "outcome": "데이터 손실 위험을 없애고 실제 모의 성적과 무주문 기준선을 매일 객관적으로 대조합니다."
+        }
+      ]
+    },
+    {
+      "id": "isolated-dev-safe-deploy-flow",
+      "title": "장중에도 운영 서비스를 건드리지 않고 새 기능을 개발·배포하는 4단계",
+      "subtitle": "격리 개발 실행부터 자동 테스트·PR 교차 감사·장후 승인 후 운영 배포까지의 무사고 파이프라인",
+      "triggerExample": "평일 장중: 운영 서버(4303/4304)는 그대로 두고 격리 모드(4323/4324)에서 기능 개발·검증",
+      "steps": [
+        {
+          "step": 1,
+          "title": "운영과 물리 분리된 격리 개발 서버 실행",
+          "actorLabel": "격리 개발·E2E 환경 · 운영 SQLite 보호 게이트",
+          "controlMode": "safety_gate",
+          "nodeIds": [
+            "ops-isolated-dev-e2e",
+            "gate-sqlite-live-isolation"
+          ],
+          "explanation": "npm run dev:isolated는 KIS 키·Infisical을 완전히 제거한 순수 DEMO 모드(4323/4324)로 열리며 운영 4303/4304 포트나 영속 SQLite 파일에 절대 접촉하지 않습니다.",
+          "outcome": "평일 장중 모의매매가 돌아가는 동안에도 운영 장애나 SIGBUS 위험 0건으로 새 화면·기능을 개발합니다."
+        },
+        {
+          "step": 2,
+          "title": "자동 단위 테스트 · 빌드 · Playwright 격리 E2E 검증",
+          "actorLabel": "격리 개발·E2E 하네스 · 로컬 HTTP API",
+          "controlMode": "auto",
+          "nodeIds": [
+            "ops-isolated-dev-e2e",
+            "api-http-gateway"
+          ],
+          "explanation": "인메모리 DB(:memory:)와 전용 E2E 포트 블록(4314..4316) 위에서 단위 테스트, TypeScript 빌드, 브라우저 E2E 테스트를 자동으로 돌려 회귀 결함을 걸러냅니다.",
+          "outcome": "운영 DB를 건드리지 않고도 화면 렌더링·API 계약·보안 격리가 깨지지 않았음을 실측합니다."
+        },
+        {
+          "step": 3,
+          "title": "문서·아틀라스 정합 점검 및 Draft PR 교차 감사",
+          "actorLabel": "인수인계·설계 문서 · 비밀 스캔/마스킹 게이트",
+          "controlMode": "auto",
+          "nodeIds": [
+            "docs-architecture-state",
+            "gate-secret-redact-infisical"
+          ],
+          "explanation": "GitHub Actions가 Infisical 시크릿 스캔·단위 테스트·E2E 2-shard·프로덕션 기동 스모크를 자동 검증하고, 변경된 구조·결정은 초안 PR과 이종 모델 교차 감사로 확인합니다.",
+          "outcome": "비밀값 유출이나 문서 드리프트가 없는 검증된 PR만 소유자 검토 대기열에 올라갑니다."
+        },
+        {
+          "step": 4,
+          "title": "장후(16:46 이후) 소유자 승인 후 1명령 배포·자동 백업",
+          "actorLabel": "상시 운영 서비스·배포 제어기 · 온라인 백업 · 운영 보호 게이트",
+          "controlMode": "owner_approval",
+          "nodeIds": [
+            "ops-systemd-prod-ctl",
+            "db-online-backup",
+            "gate-sqlite-live-isolation"
+          ],
+          "explanation": "평일 16:46 KST 이후 자율매매 해제·미체결 0건을 3중 확인한 뒤 prod:ctl deploy가 사전 백업→스테이징 빌드→active/previous 원자 교체→4중 헬스체크(실패 시 2초 자동 롤백)를 수행합니다.",
+          "outcome": "다운타임 수 초 이내로 안전하게 새 버전을 반영하고 이상 시 원장 손상 없이 직전 버전으로 복구합니다."
+        }
+      ]
+    }
+  ],
+  "glossary": [
+    {
+      "term": "모의투자(Paper)",
+      "plainName": "가상 자금 증권사 모의 매매",
+      "oneLine": "실제 돈이 나가지 않는 한국투자증권 모의투자(VTS) 계좌에서 실제 시장 시세로 주문과 전략을 시험하는 방식입니다."
+    },
+    {
+      "term": "실거래 잠금",
+      "plainName": "실제 돈 주문 영구 차단(Plane L Lock)",
+      "oneLine": "실거래 도메인·주문 경로를 코드 수준에서 영구 잠가 어떤 AI나 자동화도 실제 계좌 주문을 못 내게 막는 장치입니다."
+    },
+    {
+      "term": "T+2 결제",
+      "plainName": "이틀 뒤 현금 정산 (D+2 가수도정산금)",
+      "oneLine": "주식을 팔아도 실제 출금·재매수 가능한 현금은 2영업일 뒤 정산되므로, 가용현금 단일 헬퍼로 결제 전 과매수를 방지합니다."
+    },
+    {
+      "term": "3개년 백테스트",
+      "plainName": "2024~2026 과거 실제 일봉 모의 시험",
+      "oneLine": "미래 시세를 훔쳐보지 않는(무스누핑) 규칙으로 3년치 KRX 실제 일봉과 거래비용·세금을 적용해 전략 실력을 검증합니다."
+    },
+    {
+      "term": "SQLite WAL",
+      "plainName": "고장에도 안전한 단일 파일 원장",
+      "oneLine": "주문·체결·연구 데이터를 단일 SQLite 파일의 Write-Ahead Log 모드로 기록해 읽기와 쓰기가 안전하게 공존합니다."
+    },
+    {
+      "term": "KIS 단일 잠금",
+      "plainName": "계좌·호출 동시 충돌 방지 자물쇠",
+      "oneLine": "계좌 Lease, 프로세스 간 IPC 토큰 캐시, 4레인 우선순위 큐(P0~P3), 외부 잠금 파일로 중복 계좌 점유와 API 초당 제한 초과를 막습니다."
+    },
+    {
+      "term": "격리 개발",
+      "plainName": "운영과 떨어진 안전 개발실(4323/4324)",
+      "oneLine": "KIS 키와 운영 DB를 완전히 끊어 낸 순수 DEMO 전용 모드로, 평일 장중에도 운영 서버에 0% 영향으로 코드를 고칩니다."
+    },
+    {
+      "term": "운영 배포",
+      "plainName": "장후 1명령 안전 업데이트(prod:ctl)",
+      "oneLine": "평일 16:46 이후 사전 백업·스테이징 빌드·원자 교체·4중 헬스체크를 거쳐 상시 서버(4303/4304)를 무사고 갱신합니다."
+    },
+    {
+      "term": "Hard Gate",
+      "plainName": "AI도 우회 못 하는 절대 차단 관문",
+      "oneLine": "실거래 잠금, 운영 SQLite 직접 열기 금지, 장중 배포 차단, 비밀값 마스킹처럼 무조건 강제되는 안전 규칙입니다."
+    },
+    {
+      "term": "WebSocket 시세",
+      "plainName": "실시간 틱·10호가·체결통보 스트림",
+      "oneLine": "한국투자증권 모의 서버와 실시간 연결해 호가·체결(H0STCNI9)을 즉시 받아오고 정각 단절 시 자동 재연결합니다."
+    },
+    {
+      "term": "리플레이",
+      "plainName": "장후 하루 매매·전략 복기 재생",
+      "oneLine": "장마감 뒤 당일 시세·신호·체결·비용을 다시 재생해 예상과 실제 결과 차이를 비교 점검하는 기능입니다."
+    },
+    {
+      "term": "드리프트",
+      "plainName": "실제 코드와 문서·지도 간 어긋남",
+      "oneLine": "코드는 바뀌었는데 문서나 지도가 옛날 설명으로 남아 있는 상태로, audit와 주간 동기화로 0건을 유지합니다."
+    },
+    {
+      "term": "TV 해설식 차트",
+      "plainName": "타점·보유 음영·비중 통합 시각화",
+      "oneLine": "/paper · /strategies · /backtest에서 매매 화살표·보유 손익 음영·리밸런싱 비중을 초보자도 바로 읽게 그린 통합 차트입니다."
+    },
+    {
+      "term": "Infisical 비밀 주입",
+      "plainName": "비밀키 평문 저장 없는 메모리 주입",
+      "oneLine": "KIS 앱키·시크릿을 코드나 .env에 적지 않고 실행 시점에만 단일 프로세스 메모리로 주입한 뒤 즉시 소거합니다."
+    }
+  ],
+  "groupMeta": {
+    "market-screens": {
+      "humanTitle": "① 시장·종목·주문 화면",
+      "oneLine": "대시보드·시장 탐색·관심종목·트레이딩 10호가·주문 체결·포트폴리오·위험관리·사용 가이드 등 일상 투자 화면 묶음입니다.",
+      "roleTag": "일상 관찰 · 수동 주문",
+      "order": 1
+    },
+    "strategy-paper-screens": {
+      "humanTitle": "② 전략·백테스트·모의매매·TV 차트 화면",
+      "oneLine": "20종 전략 도해·3개년 백테스트·윌리엄스 전진검증 연구실·TV 해설식 통합 차트와 KIS 모의 자율 관제판 화면입니다.",
+      "roleTag": "연구 · 차트 · 자율 관제",
+      "order": 2
+    },
+    "backend-api-data": {
+      "humanTitle": "③ 백엔드 API·퀀트 엔진·데이터 수집",
+      "oneLine": "웹 화면이 부르는 로컬 루프백 API, 3개년 무스누핑 퀀트·RSI 연구 엔진, KRX 일봉·ETF PDF·거시 수집기를 담당합니다.",
+      "roleTag": "로컬 서버 · 시세 · 검증",
+      "order": 3
+    },
+    "ledger-database": {
+      "humanTitle": "④ SQLite 원장·데이터베이스·백업",
+      "oneLine": "DEMO 상태, KIS 주문·체결·소유권 원장, 격리 연구 DB를 SQLite WAL로 저장하고 평일 16:10 온라인 백업·검증합니다.",
+      "roleTag": "영속 기록 · 복구",
+      "order": 4
+    },
+    "kis-autopilot-jobs": {
+      "humanTitle": "⑤ KIS 모의 자동매매·장전/장후 자동화",
+      "oneLine": "한국투자증권 모의(VTS) REST·WebSocket, D+2 가용현금 자율매매 엔진, 평일 장전 08:40 자동 무장·장후 복기를 담당합니다.",
+      "roleTag": "모의 VTS · 스케줄",
+      "order": 5
+    },
+    "ops-isolated-dev": {
+      "humanTitle": "⑥ 상시 운영·격리 개발·배포 도구",
+      "oneLine": "상시 운영(4303/4304)과 장중 격리 개발(4323/4324) 분리, Playwright E2E, 장후 1명령 배포·롤백, 기준 문서를 관리합니다.",
+      "roleTag": "운영 · 격리 개발",
+      "order": 6
+    },
+    "safety-hard-gates": {
+      "humanTitle": "⑦ 절대 안전장치 · Hard Gate",
+      "oneLine": "실거래 영구 차단, KIS 계좌 단일 잠금, 운영 SQLite 직접 접근 금지·장중 배포 차단, 비밀값 마스킹 4중 안전 울타리입니다.",
+      "roleTag": "영구 잠금 · 승인 필수",
+      "order": 7
+    }
+  },
+  "milestones": [
+    {
+      "id": "m1-workbench-kis-bootstrap",
+      "order": 1,
+      "title": "초기 트레이딩 워크벤치·SQLite 원장·KIS 모의 실증",
+      "date": "2026-11-16",
+      "easy": {
+        "oneLine": "개인 PC용 React·Node 24·SQLite 기반 15+1 화면과 KIS 모의투자(VTS) 공식 연동·장중 실증을 구축했습니다.",
+        "why": "실제 돈 위험 없이 국내 주식·ETF 수동·전략 모의매매를 안전하게 시험할 첫 기반이 필요했습니다.",
+        "impact": "실거래 영구 잠금, DEMO/KIS 출처 분리, 영구 주문 원장을 갖춘 모의 워크벤치 1차 수용을 완료했습니다."
+      },
+      "prRefs": [
+        "#25",
+        "#66",
+        "#123"
+      ]
+    },
+    {
+      "id": "m2-morning-ops-hardening",
+      "order": 2,
+      "title": "2차 UI/UX 통합·장전 브리핑·Infisical 무인 인증",
+      "date": "2026-11-21",
+      "easy": {
+        "oneLine": "전 화면 2차 UI/UX를 통합하고 장전 포트폴리오 스캔·한국은행/공시 수집·Infisical 무인 인증을 완성했습니다.",
+        "why": "매일 아침 사람이 수동으로 키를 넣거나 뉴스를 찾아 헤매지 않고 안전하게 장전 계획을 세워야 했습니다.",
+        "impact": "평문 키 없는 자동 인증과 일봉 장후 동기화·장전 브리핑 파이프라인이 주력 흐름으로 정착했습니다."
+      },
+      "prRefs": [
+        "#187",
+        "#197",
+        "#203",
+        "#212"
+      ]
+    },
+    {
+      "id": "m3-strategy-studio-ui-v2",
+      "order": 3,
+      "title": "전략 스튜디오 18종·전 화면 16/16 UI/UX v2 완성",
+      "date": "2026-11-30",
+      "easy": {
+        "oneLine": "18종 전략 규칙·백테스트 스튜디오와 전 화면 16/16 v2(4탭 도움말·관제 HUD·시크릿 스캔·병렬 E2E)를 완성했습니다.",
+        "why": "기능이 늘수록 초보자가 길을 잃기 쉬워 모든 화면을 일관된 도움말·안전 HUD·자동 회귀 테스트로 정돈해야 했습니다.",
+        "impact": "16개 전 화면 v2 완성과 GitHub Actions 시크릿 스캔·병렬 E2E 격리 하네스가 표준 품질 게이트로 자리 잡았습니다."
+      },
+      "prRefs": [
+        "#232",
+        "#254",
+        "#280",
+        "#300"
+      ]
+    },
+    {
+      "id": "m4-guide-quant-autopilot-ledger",
+      "order": 4,
+      "title": "사용 가이드·자율 관제판·정규화 원장·KIS 4레인·연구 DB 단일화",
+      "date": "2026-12-06",
+      "easy": {
+        "oneLine": "읽기 전용 /guide, /paper 자율 관제판, 정규화 체결·소유권 원장, KIS 4레인 IPC 큐, 7탭 퀀트·RSI 연구실을 구축했습니다.",
+        "why": "모의 자동매매를 실제로 돌리려면 체결 추적, API 호출 경합 방지, 연구·원장 격리가 필수였습니다.",
+        "impact": "Phase 0~1B 안전 불변식과 ResearchStore 단일 연결 통합으로 운영 신뢰도와 전략 연구 속도가 크게 높아졌습니다."
+      },
+      "prRefs": [
+        "#327",
+        "#338",
+        "#348",
+        "#353",
+        "#376"
+      ]
+    },
+    {
+      "id": "m5-systemd-williams-alpha",
+      "order": 5,
+      "title": "상시 운영/격리 개발 분리·윌리엄스·3개년 전진검증·08:40 자동 무장",
+      "date": "2026-12-10",
+      "easy": {
+        "oneLine": "로컬 systemd 상시 운영(4303/4304)과 격리 개발(4323/4324)을 분리하고 윌리엄스 3모드·3개년 무스누핑 전진검증·08:40 자동 무장을 도입했습니다.",
+        "why": "장중에도 운영 서버를 멈추지 않고 개발하며, 단기 과최적화를 넘어 3개년 검증과 무주문 전진 검증으로 전략을 걸러야 했습니다.",
+        "impact": "18개 라우트 완성, 장후 1명령 배포·2초 롤백, 평일 08:40 자동 무장·18:15 이중 시세 검증 체계를 확립했습니다."
+      },
+      "prRefs": [
+        "#388",
+        "#403",
+        "#406",
+        "#422",
+        "#426",
+        "#430",
+        "#432"
+      ]
+    },
+    {
+      "id": "m6-analyst-charts-t2-cash",
+      "order": 6,
+      "title": "TV 해설식 통합 차트 3화면·D+2 가용현금 정합화·신호 중립화",
+      "date": "2026-12-14",
+      "easy": {
+        "oneLine": "/paper·/strategies·/backtest에 애널리스트 통합 차트를 올리고 D+2 가수도정산금 단일 현금·예산 재배분·신호 중립화를 반영했습니다.",
+        "why": "전략·백테스트·모의매매 결과를 눈으로 바로 이해하고, 장중 결제 대기 현금과 미보유 매도 신호 오작동을 원천 제거해야 했습니다.",
+        "impact": "3개 핵심 화면의 TV 해설식 차트 통합과 KIS 모의 자동매매 예산·UX·신호 정합성이 한 단계 완성됐습니다."
+      },
+      "prRefs": [
+        "#445",
+        "#446",
+        "#448",
+        "#450",
+        "#452",
+        "#454",
+        "#461"
+      ]
+    },
+    {
+      "id": "m7-project-atlas-adoption",
+      "order": 7,
+      "title": "project-atlas 웹앱 스토리 가이드·2단계 맵·AI 2KB 기억 도입",
+      "date": "2026-12-14",
+      "easy": {
+        "oneLine": "분할 JSON 기반 project-atlas v2를 도입해 소유자 30초 스토리 가이드, 2단계 맵, AI 2KB Hard Gate 기억을 구축했습니다.",
+        "why": "웹앱 기능이 18개 화면·280개 모듈로 커지면서 사람과 AI 모두 전체 그림과 안전 경계를 놓치지 않는 살아 있는 지도가 필요했습니다.",
+        "impact": "코드-지도 고아 파일 0개, 2KB 이하 Hard Gate 자동 우선 조회, 오프라인 대화형 HTML 가이드를 상시 검증할 수 있습니다."
+      },
+      "prRefs": []
+    }
+  ],
+  "trackedRoots": [
+    "src",
+    "server",
+    "shared",
+    "scripts",
+    "deploy",
+    "rsi",
+    "docs/STATE.md",
+    "docs/WORKFLOW.md",
+    "docs/INFISICAL.md",
+    "docs/architecture/screen-inventory.md",
+    "docs/architecture/workbench.md",
+    "docs/operations/systemd-supervision.md",
+    "docs/operations/orca-dev-testing.md",
+    "docs/operations/kis-auto-injection.md"
+  ],
+  "basis": {
+    "rev": "0a6f082",
+    "checkedAt": "2026-12-14"
+  }
+}

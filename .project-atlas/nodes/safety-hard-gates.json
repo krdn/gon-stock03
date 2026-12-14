@@ -1,0 +1,204 @@
+{
+  "group": "safety-hard-gates",
+  "nodes": [
+    {
+      "id": "gate-live-trading-permanent-lock",
+      "title": "실거래(Plane L) 영구 차단 · KIS 모의투자(VTS) 전용 Hard Gate",
+      "humanTitle": "실거래(Plane L) 영구 차단 잠금",
+      "controlMode": "safety_gate",
+      "kind": "trading-constraint",
+      "group": "safety-hard-gates",
+      "layer": "constraint",
+      "paths": [
+        "server/kis.ts",
+        "server/paper.ts",
+        "server/autopilot/service.ts",
+        "server/research/promotion.ts",
+        "shared/trading-policy.ts"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m1-workbench-kis-bootstrap",
+      "updatedIn": [
+        "m4-guide-quant-autopilot-ledger",
+        "m5-systemd-williams-alpha"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "실제 돈이 오가는 실거래(Plane L) 경로와 주문 전송을 영구 잠그고 KIS 모의투자(VTS) 전용으로만 허용합니다.",
+        "why": "어떤 AI 버그나 설정 실수, 전략 자동 승격이 일어나도 소유자의 실제 증권 계좌에 주문이 나가지 않게 원천 봉쇄해야 합니다.",
+        "impact": "실거래 승격·주문 호출은 코드·정책·서버 2차 가드에서 모두 Fail-Closed 거부되며 예외 해제 경로가 없습니다."
+      },
+      "detail": {
+        "summary": "VTS 모의 엔드포인트 고정(kis.ts), paper.ts 모의 사전조회·전송 전 긴급정지 검사, PaperAutopilot.arm() requirePaperAccount·live_paper 2차 가드, 연구실 Plane L 영구 잠금(promotion.ts)을 강제합니다.",
+        "evidence": [
+          {
+            "type": "doc",
+            "ref": "docs/STATE.md",
+            "note": "실거래(Plane L) 영구 잠금·주문 승인 필수 불변식"
+          },
+          {
+            "type": "pr",
+            "ref": "#432",
+            "note": "서버 최상단 모의 계좌·실행 모드 2차 Fail-Closed 가드"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    },
+    {
+      "id": "gate-kis-account-lease-lock",
+      "title": "KIS 계좌 배타 Lease · 호스트 IPC 4레인 큐 · 외부 잠금 Hard Gate",
+      "humanTitle": "KIS 계좌 단일 잠금(Lease)·4레인 보호",
+      "controlMode": "safety_gate",
+      "kind": "trading-constraint",
+      "group": "safety-hard-gates",
+      "layer": "constraint",
+      "paths": [
+        "server/account-lease.ts",
+        "server/kis-ipc.ts",
+        "server/kis.ts",
+        "scripts/pre-open-auto-arm.ts"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m4-guide-quant-autopilot-ledger",
+      "updatedIn": [
+        "m5-systemd-williams-alpha"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "같은 모의 계좌를 두 프로세스가 동시에 점유하지 못하게 배타 Lease와 4레인 호출 큐·외부 잠금으로 직렬화합니다.",
+        "why": "서버와 배치·자동 무장 스크립트가 동시에 KIS를 두드리면 토큰 만료(EGW00133), 호출 초과(EGW00201), 중복 주문이 터집니다.",
+        "impact": "계좌 중복 점유와 IPC 손상 시 P1~P3 요청은 즉시 Fail-Closed 차단되고 P0 보호청산만 제한 폴백합니다."
+      },
+      "detail": {
+        "summary": "호스트 전역 account-leases.sqlite 배타 임대(account-lease.ts), kis-ipc.ts 0700/0600 symlink 거부·토큰 CAS·WAL 예산, 4레인 큐(P0~P3), 외부 스크립트 /tmp/gon-stock03-kis.lock flock을 강제합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "server/account-lease.ts",
+            "note": "단일 호스트 KIS 계좌 배타 Lease 원장"
+          },
+          {
+            "type": "file",
+            "ref": "server/kis-ipc.ts",
+            "note": "프로세스 간 토큰·호출 예산 IPC 및 Fail-Closed"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    },
+    {
+      "id": "gate-sqlite-live-isolation",
+      "title": "운영 SQLite 직접 접근 금지(SIGBUS) · 장중 운영 배포 차단 Hard Gate",
+      "humanTitle": "운영 SQLite 직접 열기 금지·장중 배포 차단",
+      "controlMode": "owner_approval",
+      "kind": "trading-constraint",
+      "group": "safety-hard-gates",
+      "layer": "constraint",
+      "paths": [
+        "server/store.ts",
+        "server/backup.ts",
+        "scripts/prod-ctl.ts",
+        "docs/operations/systemd-supervision.md"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m5-systemd-williams-alpha",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "외부 도구가 운영 SQLite 파일을 직접 여는 행위와 평일 08:00~16:45 장중 배포·재기동을 원천 차단합니다.",
+        "why": "실행 중인 SQLite WAL 파일에 외부 프로세스가 직접 접근하면 SIGBUS 손상이 나고, 장중 재기동은 미체결 사고를 유발합니다.",
+        "impact": "조회는 루프백 HTTP API로만 단일화하고 배포·복원은 장후 미체결 0건·소유자 승인·자동 백업 후에만 허용됩니다."
+      },
+      "detail": {
+        "summary": "운영 workspace.sqlite 외부 직접 접근 금지, prod-ops.lock·kis.lock 고정 순서 획득, KRX 장중(08:00~16:45) 배포 차단, 심볼릭 링크 전체 체인 거부(assertNoSymlinkInChain)를 강제합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "scripts/prod-ctl.ts",
+            "note": "7중 안전 가드 장후 배포·자동 롤백·복원 제어기"
+          },
+          {
+            "type": "doc",
+            "ref": "docs/operations/systemd-supervision.md",
+            "note": "운영 원장 격리·잠금 경계 및 장후 배포 절차"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    },
+    {
+      "id": "gate-secret-redact-infisical",
+      "title": "Infisical 메모리 전용 비밀 주입 · 로그/API 민감정보 선형 마스킹 Hard Gate",
+      "humanTitle": "Infisical 비밀 주입·민감정보 마스킹",
+      "controlMode": "safety_gate",
+      "kind": "trading-constraint",
+      "group": "safety-hard-gates",
+      "layer": "constraint",
+      "paths": [
+        "server/redact.ts",
+        "server/redact-json-cursor.ts",
+        "scripts/start-prod.ts",
+        "scripts/infisical-dev.ts",
+        "docs/INFISICAL.md"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": true,
+      "introducedIn": "m2-morning-ops-hardening",
+      "updatedIn": [
+        "m3-strategy-studio-ui-v2",
+        "m4-guide-quant-autopilot-ledger",
+        "m5-systemd-williams-alpha"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "KIS 키·계좌번호·토큰을 평문 저장 없이 Infisical로 메모리에만 주입하고 모든 응답·로그에서 자동 마스킹합니다.",
+        "why": "공개 저장소와 화면·알림·에러 로그 어디에도 API 키, 인증 토큰, 계좌번호가 1글자도 새지 않게 막아야 하기 때문입니다.",
+        "impact": "선형 마스킹(JsonDepthCursor)과 CI 시크릿 스캔 게이트가 이중 직렬화 문자열·Authorization 헤더까지 차단합니다."
+      },
+      "detail": {
+        "summary": "Infisical Machine Identity 메모리 주입(start-prod.ts O_NOFOLLOW·즉시 소거), redact.ts·redact-json-cursor.ts(Authorization·appsecret·acct_pw·crtfc_key 선형 마스킹) 및 GitHub Actions 시크릿 스캔을 강제합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#408",
+            "note": "이중 직렬화 appsecret 및 민감 키 선형 마스킹 보강"
+          },
+          {
+            "type": "doc",
+            "ref": "docs/INFISICAL.md",
+            "note": "Infisical 비밀 주입 및 비노출 연결 지침"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    }
+  ]
+}

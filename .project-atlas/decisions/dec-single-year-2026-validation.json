@@ -1,0 +1,37 @@
+{
+  "id": "dec-single-year-2026-validation",
+  "title": "2026년 단일 구간 중심 백테스트·실증 검증 (과거 결정)",
+  "date": "2026-12-09",
+  "milestoneId": "m5-systemd-williams-alpha",
+  "status": "superseded",
+  "supersededBy": "dec-three-year-nosnoop-alpha",
+  "affectedNodes": [
+    "screen-williams-forward-lab",
+    "engine-quant-rsi-research"
+  ],
+  "easy": {
+    "oneLine": "초기 윌리엄스 돌파 실험은 2026년 단일 연도 KODEX 200·장전 조건부 표본을 중심으로 빠르게 타당성을 확인했습니다.",
+    "why": "장전 사전정보 아이디어의 첫 작동 여부를 짧은 기간 데이터로 신속하게 프로토타입 검증하기 위해서였습니다.",
+    "impact": "단일 연도 상승장 편향과 과최적화 위험을 피하기 위해 2024~2026 3개년 무스누핑·무주문 전진검증 기준으로 승격 교체했습니다."
+  },
+  "alternatives": [
+    "합성 DEMO 봉만으로 전략 성과 판정: 실제 시장 변동성·세금·체결 마찰을 반영하지 못해 기각"
+  ],
+  "tradeoffs": [
+    "단기 단일 연도 표본은 레짐 변화(하락·횡보장)와 세제별 실질 수익 상한을 검증하기에 표본이 부족함"
+  ],
+  "gate": "TRACK_A_BLIND_2",
+  "ledgerRef": "PR #403 · #406",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#403",
+      "note": "/backtest/williams 초기 KODEX 200 실증"
+    },
+    {
+      "type": "pr",
+      "ref": "#406",
+      "note": "장전 사전정보 조건부 알파 2026 실증(이후 3개년 기준으로 확장)"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "evt-454-t2-tradable-cash-reallocation",
+  "pr": 454,
+  "commitSha": "e2e6c2e31b1c75695ac99c83164a388b32721f6d",
+  "date": "2026-12-14",
+  "milestoneId": "m6-analyst-charts-t2-cash",
+  "type": "feature",
+  "status": "done",
+  "affectedNodes": [
+    "autopilot-execution-core",
+    "ext-kis-vts-adapter",
+    "screen-paper-cockpit",
+    "db-workspace-ledger"
+  ],
+  "decisionRefs": [
+    "dec-weekday-preopen-auto-arm-t2"
+  ],
+  "easy": {
+    "oneLine": "D+2 가수도정산금 단일 가용현금 헬퍼와 체결 정산 잔여 예산 재배분을 도입하고 미보유 매도 신호 중립화까지 정렬했습니다.",
+    "why": "장중 매도 후 결제 대기 현금 오산과 단주 미만 예산 낭비, 미보유 상태성 매도(-1) 오작동을 없애야 했기 때문입니다.",
+    "impact": "P0 절사·쓰로틀(#452), P1 D+2 가용현금(#454), P2 /paper UX(#450), 신호 중립화(#461)로 자율매매 정밀도를 완성했습니다."
+  },
+  "before": "T+2 결제 대기 금액과 단주 미만 잔여 예산 계산이 분산되어 가용현금 오산이나 불필요한 예산 유휴가 발생할 수 있었습니다.",
+  "after": "resolveAutopilotTradableCash 단일 헬퍼와 잔여 예산 재배분, 미보유 상태성 매도 중립화로 장중 자금 집행이 정합화됐습니다."
+}

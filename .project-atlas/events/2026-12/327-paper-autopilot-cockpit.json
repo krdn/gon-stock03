@@ -1,0 +1,25 @@
+{
+  "id": "evt-327-paper-autopilot-cockpit",
+  "pr": 327,
+  "commitSha": "54e0d9d19ba957e09db9ddd919abd995baa2a2e6",
+  "date": "2026-12-03",
+  "milestoneId": "m4-guide-quant-autopilot-ledger",
+  "type": "feature",
+  "status": "done",
+  "affectedNodes": [
+    "autopilot-execution-core",
+    "screen-paper-cockpit",
+    "db-workspace-ledger",
+    "gate-live-trading-permanent-lock"
+  ],
+  "decisionRefs": [
+    "dec-live-trading-permanent-lock"
+  ],
+  "easy": {
+    "oneLine": "Shadow 관찰과 KIS 모의 자동발주를 전환·감시하는 자율 모의매매 백엔드와 /paper 통합 관제판을 도입했습니다.",
+    "why": "수동 주문을 넘어 전략 신호 기반 모의 자동매매를 안전하게 시험하고 모든 판단 로그를 원장에 남기기 위해서입니다.",
+    "impact": "모의 전용 경계와 정규화 체결 원장·계좌 Lease·4레인 IPC 큐로 이어지는 자율매매 기반이 구축됐습니다."
+  },
+  "before": "모의 매매 화면에서는 단건 수동 주문과 제한적 전략 실행만 가능해 연속 자율 운용과 판단 추적이 어려웠습니다.",
+  "after": "Shadow 관찰↔KIS 모의 자동발주 관제판과 원장 대조·세션 자가갱신 백엔드가 통합돼 안전하게 자율매매를 검증할 수 있습니다."
+}

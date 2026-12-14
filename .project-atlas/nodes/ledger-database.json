@@ -1,0 +1,174 @@
+{
+  "group": "ledger-database",
+  "nodes": [
+    {
+      "id": "db-workspace-ledger",
+      "title": "영속 SQLite WAL 워크스페이스 · KIS 주문/체결/소유권 원장",
+      "humanTitle": "워크스페이스·KIS 주문/체결 SQLite 원장",
+      "controlMode": "safety_gate",
+      "kind": "db-table",
+      "group": "ledger-database",
+      "layer": "data",
+      "paths": [
+        "server/store.ts",
+        "server/db-paths.ts"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": false,
+      "introducedIn": "m1-workbench-kis-bootstrap",
+      "updatedIn": [
+        "m4-guide-quant-autopilot-ledger",
+        "m5-systemd-williams-alpha",
+        "m6-analyst-charts-t2-cash"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "DEMO 상태, KIS 주문·정규화 체결·포지션 소유권·외부 주문·저장 일봉을 단일 SQLite WAL 원장에 영구 기록합니다.",
+        "why": "서버가 재시작돼도 미결 주문과 보유 소유권 기록이 1건도 유실되지 않고 중복 주문을 막아야 하기 때문입니다.",
+        "impact": "코드 폴더 밖 영속 경로(0600)에 격리 저장되며 2중 세대 캐시로 빠르고 일관된 읽기를 제공합니다."
+      },
+      "detail": {
+        "summary": "Node 내장 node:sqlite WAL 모드, 정규화 체결 원장·position_owners·foreign_orders, sending→accepted/unknown 상태 전이, Store.read() 2중 세대 캐시 및 감사 이벤트 보호를 구현합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#348",
+            "note": "Phase 1A 정규화 체결 원장·기준호가·실현 슬리피지"
+          },
+          {
+            "type": "file",
+            "ref": "server/store.ts",
+            "note": "SQLite WAL 트랜잭션 및 KIS 원장 저장소"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "gate-sqlite-live-isolation",
+          "type": "gated_by",
+          "label": "외부 프로세스 직접 파일 열기(SIGBUS) 금지"
+        }
+      ]
+    },
+    {
+      "id": "db-research-store",
+      "title": "격리 연구 원장 · 기업행위 원장 · 전진검증 SQLite 저장소",
+      "humanTitle": "격리 연구·기업행위·전진검증 DB",
+      "controlMode": "auto",
+      "kind": "db-table",
+      "group": "ledger-database",
+      "layer": "data",
+      "paths": [
+        "server/research/research-store.ts",
+        "server/research/ablation-db.ts",
+        "server/research/db-paths.ts"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m4-guide-quant-autopilot-ledger",
+      "updatedIn": [
+        "m5-systemd-williams-alpha"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "전략 실험, 7탭 연구 기록, append-only 기업행위(액면분할 등), 무주문 전진검증 스냅샷을 별도 DB에 보관합니다.",
+        "why": "무거운 전략 연구 쓰기 작업이 라이브 거래 원장(workspace.sqlite)을 느리게 하거나 오염시키지 않게 분리해야 합니다.",
+        "impact": "ResearchStore 단일 연결 통합으로 WAL 경합과 손상 JSON을 Fail-Closed로 안전하게 방어합니다."
+      },
+      "detail": {
+        "summary": "ablation-db CAS·승격 검증을 단일 DatabaseSync 연결(research-store.ts)로 통합하고, 손상 ablation_json Fail-Closed 표기 및 append-only 기업행위 원장을 관리합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#376",
+            "note": "ResearchStore 단일 연결 통합 및 CAS 정리"
+          },
+          {
+            "type": "pr",
+            "ref": "#393",
+            "note": "손상 ablation_json Fail-Closed 방어"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "gate-sqlite-live-isolation",
+          "type": "gated_by",
+          "label": "운영 거래 원장과 파일 물리 분리"
+        }
+      ]
+    },
+    {
+      "id": "db-online-backup",
+      "title": "평일 16:10 SQLite 온라인 백업 · 격리 복원 리허설",
+      "humanTitle": "평일 16:10 온라인 백업·복원 리허설",
+      "controlMode": "auto",
+      "kind": "scheduler-job",
+      "group": "ledger-database",
+      "layer": "data",
+      "paths": [
+        "server/backup.ts",
+        "scripts/backup-sqlite.ts",
+        "deploy/systemd/gon-stock03-backup.service",
+        "deploy/systemd/gon-stock03-backup.timer"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m4-guide-quant-autopilot-ledger",
+      "updatedIn": [
+        "m5-systemd-williams-alpha"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "평일 16:10 장마감 뒤와 배포 직전마다 SQLite 원장을 온라인 백업하고 사본 복원 무결성까지 자동 검증합니다.",
+        "why": "단순 파일 복사는 WAL 손상을 부를 수 있고, 백업 파일이 실제로 복원되는지 매일 검증해야 안심할 수 있기 때문입니다.",
+        "impact": "심볼릭 링크 차단과 prod-ops.lock 직렬화로 서비스 중단 없이 복원 가능한 스냅샷을 매일 확보합니다."
+      },
+      "detail": {
+        "summary": "systemd 타이머(평일 16:10 KST)가 prod-ops.lock 배타 잠금 아래 backup-sqlite.ts --and-verify를 실행해 온라인 스냅샷 생성 및 0700 리허설 integrity_check·행 수 검증 후 임시 사본을 삭제합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "server/backup.ts",
+            "note": "온라인 백업 및 assertNoSymlinkInChain 무결성 검증"
+          },
+          {
+            "type": "file",
+            "ref": "deploy/systemd/gon-stock03-backup.timer",
+            "note": "평일 16:10 KST 정기 백업 타이머"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "db-workspace-ledger",
+          "type": "reads",
+          "label": "워크스페이스 원장 온라인 스냅샷"
+        },
+        {
+          "to": "db-research-store",
+          "type": "reads",
+          "label": "연구 원장 온라인 스냅샷"
+        }
+      ]
+    }
+  ]
+}
