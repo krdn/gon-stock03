@@ -1,0 +1,39 @@
+{
+  "id": "dec-readonly-api-no-direct-sqlite",
+  "title": "운영 SQLite 직접 접근 금지 및 읽기 전용 루프백 HTTP API 단일화",
+  "date": "2026-12-10",
+  "milestoneId": "m5-systemd-williams-alpha",
+  "status": "accepted",
+  "supersededBy": null,
+  "affectedNodes": [
+    "gate-sqlite-live-isolation",
+    "db-workspace-ledger",
+    "api-http-gateway",
+    "job-weekday-systemd-timers"
+  ],
+  "easy": {
+    "oneLine": "운영 중인 SQLite 원장을 외부 스크립트나 에이전트가 직접 열지 못하게 막고 루프백 HTTP API 조회로 단일화했습니다.",
+    "why": "상시 서버가 열어 둔 WAL DB 파일에 외부 프로세스가 직접 접근하면 SIGBUS 크래시나 잠금 경합이 발생할 수 있기 때문입니다.",
+    "impact": "08:40 자동 무장과 차트·모니터링 도구 모두 DB 모듈을 로드하지 않고 127.0.0.1 HTTP API만 호출해 원장을 안전하게 지킵니다."
+  },
+  "alternatives": [
+    "외부 CLI가 workspace.sqlite를 read-only 모드로 직접 열기: WAL shm 매핑 경합 및 SIGBUS 위험으로 기각"
+  ],
+  "tradeoffs": [
+    "오프라인 점검이 필요할 때는 라이브 파일 대신 온라인 백업 스냅샷(0700 리허설 사본)을 사용해야 함"
+  ],
+  "gate": "TIER_2_OWNER_LOCK",
+  "ledgerRef": "PR #388 · PR #432 · PR #445",
+  "evidence": [
+    {
+      "type": "file",
+      "ref": "scripts/pre-open-auto-arm.ts",
+      "note": "node:sqlite 미로드·순수 127.0.0.1 HTTP 클라이언트 설계"
+    },
+    {
+      "type": "file",
+      "ref": "server/chart-data.ts",
+      "note": "서버 경유 읽기 전용 차트 API(KIS 0건)"
+    }
+  ]
+}

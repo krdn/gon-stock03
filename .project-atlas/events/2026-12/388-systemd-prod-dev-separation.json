@@ -1,0 +1,26 @@
+{
+  "id": "evt-388-systemd-prod-dev-separation",
+  "pr": 388,
+  "commitSha": "f118ad3bb5bbe038f335293475815ea2635e3bde",
+  "date": "2026-12-07",
+  "milestoneId": "m5-systemd-williams-alpha",
+  "type": "architecture",
+  "status": "done",
+  "affectedNodes": [
+    "ops-systemd-prod-ctl",
+    "ops-isolated-dev-e2e",
+    "db-online-backup",
+    "gate-sqlite-live-isolation"
+  ],
+  "decisionRefs": [
+    "dec-systemd-prod-isolated-dev",
+    "dec-readonly-api-no-direct-sqlite"
+  ],
+  "easy": {
+    "oneLine": "로컬 비루트 systemd 상시 운영(4303/4304)과 장중 격리 개발(4323/4324), 장후 1명령 배포·롤백 도구를 구현했습니다.",
+    "why": "장중 기능 개발과 테스트가 실행 중인 모의매매 서버와 SQLite 원장에 영향을 주지 못하도록 물리 분리해야 했습니다.",
+    "impact": "장중 배포 차단, 사전 온라인 백업·복원 리허설, 실제 디렉터리 원자 교체, 실패 시 2초 자동 롤백이 완성됐습니다."
+  },
+  "before": "개발 작업 폴더에서 직접 서버를 띄워 운영과 개발이 같은 포트·폴더를 공유해 브랜치 전환·테스트가 위험했습니다.",
+  "after": "상시 운영(4303/4304)과 순수 DEMO 격리 개발(4323/4324)이 물리 분리되고 장후 prod:ctl deploy 1명령으로 안전 반영합니다."
+}

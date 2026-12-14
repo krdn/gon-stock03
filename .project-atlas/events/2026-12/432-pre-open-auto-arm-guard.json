@@ -1,0 +1,26 @@
+{
+  "id": "evt-432-pre-open-auto-arm-guard",
+  "pr": 432,
+  "commitSha": "ff3d9e984b4a02a127bbf102837f03892fdf08ef",
+  "date": "2026-12-10",
+  "milestoneId": "m5-systemd-williams-alpha",
+  "type": "safety",
+  "status": "done",
+  "affectedNodes": [
+    "job-weekday-systemd-timers",
+    "autopilot-execution-core",
+    "gate-live-trading-permanent-lock",
+    "gate-kis-account-lease-lock"
+  ],
+  "decisionRefs": [
+    "dec-weekday-preopen-auto-arm-t2",
+    "dec-readonly-api-no-direct-sqlite"
+  ],
+  "easy": {
+    "oneLine": "평일 08:40 KIS 모의 전용 결정론적 자동 무장 타이머(Opt-In)와 서버 최상단 2차 Fail-Closed 가드를 구현했습니다.",
+    "why": "장전 수동 무장 누락을 줄이되 개장 후 추격 무장과 DB 직접 접근(SIGBUS), 비모의 계좌 오작동을 이중 봉쇄해야 했습니다.",
+    "impact": "Persistent=false·루프백 HTTP 전용·ARMED_READY/DEGRADED 분리 기록으로 안전한 장전 자동 무장이 가능해졌습니다."
+  },
+  "before": "매일 아침 사용자가 직접 /paper에서 무장 버튼을 눌러야 했고 장전 시각 창 전용 서버 2차 가드가 없었습니다.",
+  "after": "소유자 승인 시 평일 08:40 장전 창(08:35~08:55)에서만 루프백 HTTP로 안전하게 모의 자동 무장을 수행합니다."
+}

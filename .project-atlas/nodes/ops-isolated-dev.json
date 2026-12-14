@@ -1,0 +1,182 @@
+{
+  "group": "ops-isolated-dev",
+  "nodes": [
+    {
+      "id": "ops-systemd-prod-ctl",
+      "title": "상시 운영 systemd 서비스(4303/4304) · 장후 1명령 배포·롤백 제어기",
+      "humanTitle": "상시 운영(4303/4304)·장후 배포/롤백",
+      "controlMode": "owner_approval",
+      "kind": "scheduler-job",
+      "group": "ops-isolated-dev",
+      "layer": "core",
+      "paths": [
+        "deploy/systemd/gon-stock03.service",
+        "scripts/start-prod.ts",
+        "scripts/prod-ctl.ts",
+        "docs/operations/systemd-supervision.md"
+      ],
+      "status": "active",
+      "riskClass": "critical",
+      "hardGate": false,
+      "introducedIn": "m5-systemd-williams-alpha",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "개발 폴더와 분리된 상시 운영 서버(4303/4304)를 비루트 systemd로 띄우고 장후 1명령 배포·2초 롤백을 수행합니다.",
+        "why": "터미널을 꺼도 모의매매 서비스가 안정적으로 유지되고, 새 버전 이상 시 원장 손상 없이 즉시 되돌려야 하기 때문입니다.",
+        "impact": "장중 배포 차단, 사전 백업·스테이징 빌드·실제 디렉터리 원자 교체·4중 헬스체크로 무사고 운영을 보장합니다."
+      },
+      "detail": {
+        "summary": "systemd --user 유닛(UMask=0077·PrivateTmp=yes), start-prod.ts(0600 O_NOFOLLOW Infisical 메모리 주입), prod-ctl.ts(7중 안전 가드 deploy/rollback/restore/status)를 제공합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#388",
+            "note": "1단계 로컬 systemd 운영/개발 분리 및 장후 배포·복원 도구"
+          },
+          {
+            "type": "doc",
+            "ref": "docs/operations/systemd-supervision.md",
+            "note": "상시 운영 전환·배포·롤백·복원 표준 절차"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "api-http-gateway",
+          "type": "triggers",
+          "label": "4303/4304 듀얼 루프백 운영 기동"
+        },
+        {
+          "to": "db-online-backup",
+          "type": "triggers",
+          "label": "배포 직전 온라인 백업·복원 리허설"
+        },
+        {
+          "to": "gate-sqlite-live-isolation",
+          "type": "gated_by",
+          "label": "08:00~16:45 장중 배포 차단 · 미체결 0건 검증"
+        },
+        {
+          "to": "gate-secret-redact-infisical",
+          "type": "gated_by",
+          "label": "O_NOFOLLOW 단일 PID 메모리 주입"
+        }
+      ]
+    },
+    {
+      "id": "ops-isolated-dev-e2e",
+      "title": "장중 격리 개발 서버(4323/4324) · Playwright 병렬 E2E · 파일럿 리플레이",
+      "humanTitle": "격리 개발(4323/4324)·E2E·파일럿 검증",
+      "controlMode": "auto",
+      "kind": "capability",
+      "group": "ops-isolated-dev",
+      "layer": "core",
+      "paths": [
+        "scripts/dev.ts",
+        "scripts/e2e-server.ts",
+        "scripts/infisical-dev.ts",
+        "scripts/pilot/**",
+        "docs/operations/orca-dev-testing.md"
+      ],
+      "status": "active",
+      "riskClass": "low",
+      "hardGate": false,
+      "introducedIn": "m3-strategy-studio-ui-v2",
+      "updatedIn": [
+        "m4-guide-quant-autopilot-ledger",
+        "m5-systemd-williams-alpha"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "운영 포트·KIS 키·운영 DB와 100% 분리된 격리 개발(4323/4324)과 워커별 인메모리 Playwright E2E 하네스입니다.",
+        "why": "평일 장중 모의매매가 돌아가는 도중에도 운영 계좌나 DB 충돌 걱정 없이 새 기능을 만들고 자동 시험하기 위해서입니다.",
+        "impact": "4303/4304 점유 시 dev 실행을 즉시 차단하고, 격리 포트(4314..4316)와 :memory: DB로 안전한 회귀 검증을 보장합니다."
+      },
+      "detail": {
+        "summary": "dev.ts(dev:isolated STOCK_DEV_DEMO_ONLY=1 및 4303/4304 충돌 차단), e2e-server.ts(STOCK_DB=:memory:, KIS 자격증명 격리), infisical-dev.ts, scripts/pilot 검증 도구를 포함합니다.",
+        "evidence": [
+          {
+            "type": "doc",
+            "ref": "docs/operations/orca-dev-testing.md",
+            "note": "격리 개발(4323/4324) 및 Playwright E2E 포트 블록 가이드"
+          },
+          {
+            "type": "pr",
+            "ref": "#361",
+            "note": "Playwright 병렬 격리 하네스 및 테스트 정리"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "gate-sqlite-live-isolation",
+          "type": "gated_by",
+          "label": "운영 4303/4304·라이브 SQLite 완전 격리"
+        }
+      ]
+    },
+    {
+      "id": "docs-architecture-state",
+      "title": "인수인계(STATE) · 화면 기준표 · 시스템 설계 · 워크플로 · Infisical 지침",
+      "humanTitle": "인수인계·화면 기준표·설계·워크플로 문서",
+      "controlMode": "auto",
+      "kind": "capability",
+      "group": "ops-isolated-dev",
+      "layer": "core",
+      "paths": [
+        "docs/STATE.md",
+        "docs/WORKFLOW.md",
+        "docs/INFISICAL.md",
+        "docs/architecture/screen-inventory.md",
+        "docs/architecture/workbench.md"
+      ],
+      "status": "active",
+      "riskClass": "low",
+      "hardGate": false,
+      "introducedIn": "m1-workbench-kis-bootstrap",
+      "updatedIn": [
+        "m5-systemd-williams-alpha",
+        "m6-analyst-charts-t2-cash",
+        "m7-project-atlas-adoption"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "현재 진행 상태(STATE.md), 18개 화면 실측 기준표, 시스템 아키텍처, 워크플로, Infisical 연결 기준 문서입니다.",
+        "why": "새 작업이나 에이전트가 시작할 때 과거 기록을 헤매지 않고 최신 사실과 안전 경계만 빠르게 확인하기 위해서입니다.",
+        "impact": "STATE.md 2,000자 압축과 project-atlas 분할 원본이 함께 코드-문서 드리프트를 0건으로 유지합니다."
+      },
+      "detail": {
+        "summary": "2,000자 압축 인수인계(STATE.md), 18개 라우트 정적 실측표(screen-inventory.md), 기술 결정·상태 계약(workbench.md), 워크플로·Infisical 연결 문서를 단일 기준으로 유지합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#456",
+            "note": "주간 구조·산출물 드리프트 일괄 갱신(18개 라우트·통합 차트)"
+          },
+          {
+            "type": "doc",
+            "ref": "docs/STATE.md",
+            "note": "최신 인수인계 목차 및 안전 경계"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": []
+    }
+  ]
+}

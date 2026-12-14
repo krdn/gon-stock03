@@ -1,0 +1,25 @@
+{
+  "id": "evt-445-analyst-integrated-charts",
+  "pr": 445,
+  "commitSha": "26faab8d50ffd855c4bdb767ba048ebdef01b874",
+  "date": "2026-12-11",
+  "milestoneId": "m6-analyst-charts-t2-cash",
+  "type": "feature",
+  "status": "done",
+  "affectedNodes": [
+    "screen-analyst-charts",
+    "screen-paper-cockpit",
+    "screen-strategy-studio",
+    "api-http-gateway"
+  ],
+  "decisionRefs": [
+    "dec-readonly-api-no-direct-sqlite"
+  ],
+  "easy": {
+    "oneLine": "TV 해설식 애널리스트 통합 차트 코어와 읽기 전용 차트 API(/api/chart/symbol), /paper·/strategies·/backtest 3화면 패널을 구축했습니다.",
+    "why": "숫자 표 중심 화면을 벗어나 매매 타점, 보유 손익 음영, 20종 전략 원리, 다종목 비중을 눈으로 바로 이해해야 했습니다.",
+    "impact": "KIS API 추가 호출 0건으로 3개 핵심 화면에서 동일한 애널리스트 통합 차트를 부드럽게 탐색할 수 있습니다."
+  },
+  "before": "/paper·/strategies·/backtest에 공통 애널리스트 차트 코어가 없어 매매 타점과 보유 구간 직관성이 부족했습니다.",
+  "after": "shared/analyst-chart 9모듈과 읽기 전용 차트 API로 3개 화면에 TV 해설식 통합 차트가 일괄 제공됩니다."
+}

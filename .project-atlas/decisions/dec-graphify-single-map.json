@@ -1,0 +1,36 @@
+{
+  "id": "dec-graphify-single-map",
+  "title": "구 graphify / GRAPH_REPORT 정적 구조 요약 단일화 (과거 결정)",
+  "date": "2026-12-07",
+  "milestoneId": "m4-guide-quant-autopilot-ledger",
+  "status": "superseded",
+  "supersededBy": "dec-project-atlas-v2-adoption",
+  "affectedNodes": [
+    "docs-architecture-state"
+  ],
+  "easy": {
+    "oneLine": "과거에는 자동 생성 graphify-out 보고서와 .project-map 단일 JSON으로 코드 구조를 요약하려 했습니다.",
+    "why": "저장소가 커지면서 문서와 실제 파일 목록의 드리프트를 줄일 초기 시각화 도구가 필요했기 때문입니다.",
+    "impact": "비개발자 이해와 AI 2KB Hard Gate 자동 조회에 한계가 있어 graphify-out을 폐기하고 project-atlas v2로 대체했습니다."
+  },
+  "alternatives": [
+    "수동 마크다운 구조 문서만 유지: 파일 변경마다 쉽게 낡아 자동 감사 불가"
+  ],
+  "tradeoffs": [
+    "graphify-out 산출물이 비대하고 안전 경계(Hard Gate)나 소유자 스토리 가이드를 구조적으로 표현하지 못함"
+  ],
+  "gate": "TRACK_A_BLIND_2",
+  "ledgerRef": "PR #379",
+  "evidence": [
+    {
+      "type": "pr",
+      "ref": "#379",
+      "note": "구 주간 구조 드리프트 갱신 및 graphify 단일화(이후 폐기)"
+    },
+    {
+      "type": "doc",
+      "ref": "docs/STATE.md",
+      "note": "graphify-out 폐기 및 단일 기준 문서 경계 기록"
+    }
+  ]
+}

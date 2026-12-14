@@ -1,0 +1,76 @@
+{
+  "items": [
+    {
+      "id": "rm-paper-shadow-rehearsal",
+      "title": "정규장 /paper shadow 무주문 리허설 및 체결 피드백 실증 (#334)",
+      "status": "in_progress",
+      "priority": "P1",
+      "affectedNodes": [
+        "screen-paper-cockpit",
+        "autopilot-execution-core",
+        "db-workspace-ledger",
+        "ext-kis-vts-adapter"
+      ],
+      "easy": {
+        "oneLine": "정규장 시간대에 무주문 shadow 관찰과 실제 모의 체결 피드백을 장기간 대조해 자율매매 안정성을 검증합니다.",
+        "why": "오프라인 테스트만으로 잡히지 않는 장중 시세 지연, 정각 WS 재연결, 체결통보 정합성을 실전 모의 환경에서 확인해야 하기 때문입니다.",
+        "impact": "자율 모의매매의 실전 신뢰 기준선을 확정하고 연구실 피드백 루프의 실측 근거를 쌓습니다."
+      },
+      "nextStep": "정규장 shadow 관찰 로그와 H0STCNI9 체결통보·D+2 가용현금 대조 기록 수집 및 이슈 #334 점검"
+    },
+    {
+      "id": "rm-phase2-paper-probation",
+      "title": "Phase 2 paper_probation 포워드 승격 폐루프·UI/문서 대통합 (#346)",
+      "status": "planned",
+      "priority": "P1",
+      "affectedNodes": [
+        "screen-strategy-studio",
+        "screen-williams-forward-lab",
+        "engine-quant-rsi-research",
+        "db-research-store"
+      ],
+      "easy": {
+        "oneLine": "3개년 검증을 통과한 전략이 무주문 전진검증(paper_probation)을 거쳐 후보로 승격되는 폐루프를 완성합니다.",
+        "why": "과거 백테스트 성적만 보고 바로 모의 발주에 올리지 않고, 장후 실제 시세 전진검증으로 한 번 더 걸러야 하기 때문입니다.",
+        "impact": "전략 발굴 → 3개년 검증 → 무주문 전진검증 → 모의 관제판 제안까지 이어지는 표준 승격 파이프라인이 완성됩니다."
+      },
+      "nextStep": "18:15 전진검증 누적 스냅샷 기준 승격 게이트 규칙 확정 및 #346 하위 구현 분해"
+    },
+    {
+      "id": "rm-phase3-remote-docker-lease",
+      "title": "Phase 3 원격 운영 서버 표준 Docker 배포·계좌 Lease 검증 (#347)",
+      "status": "planned",
+      "priority": "P2",
+      "affectedNodes": [
+        "ops-systemd-prod-ctl",
+        "gate-kis-account-lease-lock",
+        "db-online-backup",
+        "gate-sqlite-live-isolation"
+      ],
+      "easy": {
+        "oneLine": "로컬 systemd 상시 운영을 넘어 원격 운영 서버의 표준 Docker 배포와 호스트 간 계좌 배타 잠금을 검증합니다.",
+        "why": "개인 PC가 꺼져 있어도 안정적으로 장전·장후 모의 운용을 이어 가면서 동일 계좌 이중 점유를 막아야 하기 때문입니다.",
+        "impact": "로컬 개발 환경과 원격 상시 운영 서버 간 무충돌 운영 경계와 Go/No-Go 배포 기준이 확립됩니다."
+      },
+      "nextStep": "루프백 포트·Host 바인드 볼륨·계좌 Lease 이관 검증 체크리스트 수립 후 소유자 승인 진행"
+    },
+    {
+      "id": "rm-preopen-guard-krx-2027",
+      "title": "08:30 장전 관찰 가드(#423) 및 2027 KRX 달력·신규주 대조(#337·#440)",
+      "status": "planned",
+      "priority": "P2",
+      "affectedNodes": [
+        "job-morning-briefing-replay",
+        "job-weekday-systemd-timers",
+        "data-market-sync-feeds",
+        "gate-kis-account-lease-lock"
+      ],
+      "easy": {
+        "oneLine": "평일 08:30 장전 관찰 생성 가드를 연결하고 2027년 KRX 휴장일·세션·신규주 대조표를 사전 반영합니다.",
+        "why": "KRX 달력이 만료되면 Fail-Closed로 배포·자동매매가 멈추므로 연말 전 공식 거래일과 장전 잠금 경로를 정렬해야 하기 때문입니다.",
+        "impact": "2027년 개장일에도 자동 무장·장전 브리핑·일봉 수집이 중단 없이 정확하게 작동합니다."
+      },
+      "nextStep": "공식 2027 KRX 휴장일 대조 및 08:30 장전 가드와 08:40 자동 무장 잠금 직렬화 통합"
+    }
+  ]
+}
