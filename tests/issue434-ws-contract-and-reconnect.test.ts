@@ -1725,3 +1725,400 @@ test('#434-7: [R2 M1 회귀] 구독 ACK 및 체결통보(H0STCNI9) 경로에서 
     }
   }
 });
+
+test('#460-1: [10:00:01 KST 정각 단절 재현 · heldCount=0 · 미체결 0건] 1차 1초 창 및 장기 방어 대기 중 runDefensePollOnce를 0회 생략하고 1초 만에 블로킹 없이 재연결한다', async (t) => {
+  const h = createIssue434Harness({
+    t,
+    initialNowMs: Date.parse('2026-12-10T09:59:50+09:00'),
+    sessionDate: '2026-12-10',
+    fakeAllTimers: true,
+  });
+  try {
+    seedMasterAndHistory(
+      h.store,
+      [{ code: '000660', name: 'SK하이닉스', sector: '반도체' }],
+      '20261210',
+    );
+    seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-10', 10_000_000);
+
+    await h.autopilot.arm({});
+    const subscribedCodes = h.autopilot.snapshot().signalBook!.subscribedCodes;
+    const ws1 = h.sockets[0]!;
+    ws1.emit('open');
+    ws1.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await flushMicrotasks(30);
+    await h.autopilot.flushQueue();
+    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+    assert.equal(h.store.autopilotPositions(h.kis.accountFingerprint()).length, 0);
+
+    // 종결 주문(filled/cancelled/rejected)과 미전송 주문(notSent: true)만 존재 → 활성 로컬 미체결 주문 0건
+    for (const status of ['filled', 'cancelled', 'rejected'] as const) {
+      h.store.savePaper({
+        requestId: randomUUID(),
+        code: '000660',
+        side: 'buy',
+        price: 85_000,
+        qty: 1,
+        status,
+        tradeDate: '20261210',
+        createdAt: new Date(h.now()).toISOString(),
+        filled: status === 'filled' ? 1 : 0,
+        remaining: 0,
+        message: `${status} 종결 주문`,
+      });
+    }
+    h.store.savePaper({
+      requestId: randomUUID(),
+      code: '000660',
+      side: 'buy',
+      price: 85_000,
+      qty: 1,
+      status: 'sending',
+      notSent: true,
+      tradeDate: '20261210',
+      createdAt: new Date(h.now()).toISOString(),
+      filled: 0,
+      remaining: 0,
+      message: '전송 전 차단된 notSent 주문',
+    });
+
+    // 11초 경과(10:00:01 KST, lastDefensePollMs로부터 6초 이상 경과 보장) 후 정시 외부 WS 단절
+    h.advanceMs(11_000);
+    await flushMicrotasks(15);
+    ws1.terminate();
+    assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+    assert.equal(h.autopilot.hasActiveWsReconnectTimer(), true);
+
+    const balanceCallsAtDisconnect = h.restCalls.filter((c) =>
+      c.path.endsWith('/inquire-balance'),
+    ).length;
+
+    // 1초 재연결 창 내부(+500ms)에서 수퍼바이저 틱 발화 → heldCount=0 & 활성 미체결 0건이므로 runDefensePollOnce 0회
+    h.advanceMs(500);
+    await h.autopilot.runSupervisorTick();
+    await flushMicrotasks(15);
+    assert.equal(
+      h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
+      balanceCallsAtDisconnect,
+      'heldCount=0·미체결 0건일 때 1초 창 내부 수퍼바이저 틱이 runDefensePollOnce를 호출하면 안 된다',
+    );
+    assert.equal(h.sockets.length, 1);
+
+    // 남은 500ms(총 1,000ms = AUTOPILOT_WS_INITIAL_RECONNECT_MS) 경과 즉시 블로킹 없이 ws2 재연결 시작
+    h.advanceMs(500);
+    await flushMicrotasks(25);
+    assert.equal(h.sockets.length, 2, '1,000ms 정각에 pendingReconnect 지연 없이 즉시 ws2가 열려야 한다');
+    assert.equal(h.mockState.approvalKeySeq, 1, '1차 재연결은 당일 approval_key를 재사용해야 한다');
+
+    // 2차 장기 백오프 구간에서도 heldCount=0 & 미체결 0건이면 6초 이상 경과 후에도 불필요한 방어 폴링 0회 유지
+    const ws2 = h.sockets[1]!;
+    ws2.terminate();
+    assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+    const balanceCallsInSecondBackoff = h.restCalls.filter((c) =>
+      c.path.endsWith('/inquire-balance'),
+    ).length;
+    h.advanceMs(7_000);
+    await h.autopilot.runSupervisorTick();
+    await flushMicrotasks(15);
+    assert.equal(
+      h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
+      balanceCallsInSecondBackoff,
+      'heldCount=0·미체결 0건이면 2차+ 백오프에서도 불필요한 runDefensePollOnce를 생략해야 한다',
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('#460-2: [heldCount=0 · 활성 미체결 > 0건] 1차 1초 창에서는 재연결·autoReconcile에 양보하고, 2차+ 장기 백오프·approvalCooldown(60초)·재연결 불가(codes=0·타이머 부재) 및 heldCount>0(#434-4 비회귀)에서는 정상 실행한다', async (t) => {
+  // (1) 1차 1초 창 양보 vs 2차+ 장기 백오프 vs 재연결 불가(codes.length === 0) 정상 실행
+  {
+    const h = createIssue434Harness({
+      t,
+      initialNowMs: Date.parse('2026-12-10T11:00:00+09:00'),
+      sessionDate: '2026-12-10',
+    });
+    try {
+      seedMasterAndHistory(
+        h.store,
+        [{ code: '000660', name: 'SK하이닉스', sector: '반도체' }],
+        '20261210',
+      );
+      seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-10', 10_000_000);
+
+      await h.autopilot.arm({});
+      const account = h.kis.accountFingerprint();
+      const subscribedCodes = h.autopilot.snapshot().signalBook!.subscribedCodes;
+      const ws1 = h.sockets[0]!;
+      ws1.emit('open');
+      ws1.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+      await flushMicrotasks(30);
+      await h.autopilot.flushQueue();
+      assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+      // 활성 로컬 미체결 주문(accepted, notSent 아님) 등록 + 브로커 미체결 행 유지
+      const openReqId = randomUUID();
+      h.mockState.brokerOrders.push({
+        odno: '0000460001',
+        ord_dt: '20261210',
+        pdno: '000660',
+        prdt_name: 'SK하이닉스',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '1',
+        ord_unpr: '85000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '0',
+        rmn_qty: '1',
+        cncl_yn: 'N',
+        ord_gno_brno: '01234',
+      });
+      h.store.savePaper({
+        requestId: openReqId,
+        brokerId: '0000460001',
+        organization: '01234',
+        code: '000660',
+        side: 'buy',
+        price: 85_000,
+        qty: 1,
+        status: 'accepted',
+        tradeDate: '20261210',
+        createdAt: new Date(h.now()).toISOString(),
+        filled: 0,
+        remaining: 1,
+        message: '접수 상태 활성 미체결 주문',
+      });
+
+      h.advanceMs(10_000);
+      ws1.terminate();
+      assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+      assert.equal(h.autopilot.hasActiveWsReconnectTimer(), true);
+
+      const balanceBefore1sWindow = h.restCalls.filter((c) =>
+        c.path.endsWith('/inquire-balance'),
+      ).length;
+
+      // (a) 1차 1초 창 내부(+500ms, remainingMs=500 <= AUTOPILOT_WS_INITIAL_RECONNECT_MS): 양보하여 방어 폴링 0회
+      h.advanceMs(500);
+      await h.autopilot.runSupervisorTick();
+      await h.autopilot.flushQueue();
+      assert.equal(
+        h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
+        balanceBefore1sWindow,
+        'heldCount=0·활성 미체결 존재 시 1차 1초 재연결 창 내부에서는 autoReconcile에 양보해야 한다',
+      );
+
+      // 1초 경과 후 1차 재연결 시도(ws2) → 연결 중 다시 끊겨 2차 백오프(wsReconnectAttempts=2, 60초 쿨다운) 진입
+      h.advanceMs(600);
+      await h.autopilot.runSupervisorTick();
+      assert.equal(h.sockets.length, 2);
+      const ws2 = h.sockets[1]!;
+      ws2.terminate();
+      assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+
+      // (b) 2차+ 장기 백오프 구간(remainingMs > 1s 및 마지막 500ms 잔여 창 모두): 양보하지 않고 정상 방어 폴링 실행
+      const balanceBefore2ndBackoff = h.restCalls.filter((c) =>
+        c.path.endsWith('/inquire-balance'),
+      ).length;
+      h.advanceMs(6_500);
+      await h.autopilot.runSupervisorTick();
+      await h.autopilot.flushQueue();
+      assert.equal(
+        h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
+        balanceBefore2ndBackoff + 1,
+        '2차+ 장기 백오프에서는 미체결 대조를 위해 runDefensePollOnce가 정상 실행되어야 한다',
+      );
+
+      // 2차 백오프 만료 500ms 직전(t=59,500ms, remainingMs=500 <= 1000이나 wsReconnectAttempts === 2)에도 양보하지 않고 정상 실행
+      h.advanceMs(41_900);
+      const balanceNearEndOf2ndBackoff = h.restCalls.filter((c) =>
+        c.path.endsWith('/inquire-balance'),
+      ).length;
+      await h.autopilot.runSupervisorTick();
+      await h.autopilot.flushQueue();
+      assert.equal(
+        h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
+        balanceNearEndOf2ndBackoff + 1,
+        '2차 백오프 말미(remainingMs <= 1000)라도 wsReconnectAttempts >= 2이면 정상 실행되어야 한다',
+      );
+
+      // 2차 재연결 복구(ws3)로 wsReconnectAttempts=0 리셋
+      h.advanceMs(1_000);
+      await h.autopilot.runSupervisorTick();
+      const ws3 = h.sockets[2]!;
+      ws3.emit('open');
+      ws3.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+      await flushMicrotasks(30);
+      await h.autopilot.flushQueue();
+      assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+      // (c) 타이머 부재(hasActiveWsReconnectTimer() === false) 상태에서는 1차 1초 창 내부(+400ms)라도 정상 실행
+      h.advanceMs(7_000);
+      ws3.terminate();
+      assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+      const timerStub = t.mock.method(h.autopilot, 'hasActiveWsReconnectTimer', () => false);
+      const balanceBeforeNoTimer = h.restCalls.filter((c) =>
+        c.path.endsWith('/inquire-balance'),
+      ).length;
+      h.advanceMs(400);
+      await h.autopilot.runSupervisorTick();
+      await h.autopilot.flushQueue();
+      timerStub.mock.restore();
+      assert.equal(
+        h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
+        balanceBeforeNoTimer + 1,
+        '활성 wsReconnectTimer가 없을 때는 1초 창 내에서도 양보하지 않고 정상 실행되어야 한다',
+      );
+
+      // 타이머 복원 후 1초 경과하여 ws4 복구 → wsReconnectAttempts=0 리셋
+      h.advanceMs(700);
+      await h.autopilot.runSupervisorTick();
+      const ws4 = h.sockets[3]!;
+      ws4.emit('open');
+      ws4.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+      await flushMicrotasks(30);
+      await h.autopilot.flushQueue();
+      assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+      // (d) 재연결 불가(codes.length === 0) 상태에서는 1차 1초 창 내부(+500ms)라도 양보하지 않고 즉시 정상 실행
+      h.advanceMs(7_000);
+      ws4.terminate();
+      assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+      const storedBook = h.store.autopilotSignalBook(account, '2026-12-10')!;
+      h.store.saveAutopilotSignalBook(
+        account,
+        '2026-12-10',
+        storedBook.inputsHash,
+        { ...storedBook.book, subscribedCodes: [] },
+        storedBook.createdAt,
+      );
+      const balanceBeforeEmptyCodes = h.restCalls.filter((c) =>
+        c.path.endsWith('/inquire-balance'),
+      ).length;
+      h.advanceMs(500);
+      await h.autopilot.runSupervisorTick();
+      await h.autopilot.flushQueue();
+      assert.equal(
+        h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
+        balanceBeforeEmptyCodes + 1,
+        '구독 대상 종목이 0건(codes.length === 0)이어서 WS 재연결이 불가능할 때는 1초 창 내에서도 정상 실행되어야 한다',
+      );
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // (2) 1차 시도이나 당일 재사용 키 부재로 approvalCooldown(60초)이 적용된 경우(wsReconnectAttempts=1, remainingMs > 1000) 정상 실행
+  {
+    const h = createIssue434Harness({
+      t,
+      initialNowMs: Date.parse('2026-12-10T12:00:00+09:00'),
+      sessionDate: '2026-12-10',
+    });
+    try {
+      seedMasterAndHistory(
+        h.store,
+        [{ code: '000660', name: 'SK하이닉스', sector: '반도체' }],
+        '20261210',
+      );
+      seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-10', 10_000_000);
+
+      let failFirstApproval = true;
+      h.mockState.beforeEndpoint = (pathname) => {
+        if (pathname === '/oauth2/Approval' && failFirstApproval) {
+          failFirstApproval = false;
+          throw new Error('simulated initial approval failure');
+        }
+      };
+      t.mock.method(h.kis, 'approvalCooldownRemainingMs', () => 60_000);
+
+      await h.autopilot.arm({});
+      h.mockState.beforeEndpoint = null;
+      assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+      assert.equal(h.autopilot.hasActiveWsReconnectTimer(), true);
+
+      h.store.savePaper({
+        requestId: randomUUID(),
+        code: '000660',
+        side: 'buy',
+        price: 85_000,
+        qty: 1,
+        status: 'sending',
+        tradeDate: '20261210',
+        createdAt: new Date(h.now()).toISOString(),
+        filled: 0,
+        remaining: 1,
+        message: '60초 approvalCooldown 중 sending 주문',
+      });
+
+      const balanceBeforeCooldownPoll = h.restCalls.filter((c) =>
+        c.path.endsWith('/inquire-balance'),
+      ).length;
+      h.advanceMs(6_500); // remainingMs = 53,500 > AUTOPILOT_WS_INITIAL_RECONNECT_MS(1,000)
+      await h.autopilot.runSupervisorTick();
+      await h.autopilot.flushQueue();
+      assert.equal(
+        h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
+        balanceBeforeCooldownPoll + 1,
+        'wsReconnectAttempts=1이더라도 60초 approvalCooldown 대기 중에는 양보하지 않고 runDefensePollOnce를 실행해야 한다',
+      );
+    } finally {
+      await h.cleanup();
+    }
+  }
+
+  // (3) #434-4 비회귀: heldCount > 0이면 미체결 주문이 0건이어도 1차 1초 창 내부(+500ms)에서 즉시 runDefensePollOnce 실행
+  {
+    const h = createIssue434Harness({
+      t,
+      initialNowMs: Date.parse('2026-12-10T13:00:00+09:00'),
+      sessionDate: '2026-12-10',
+    });
+    try {
+      seedMasterAndHistory(
+        h.store,
+        [{ code: '000660', name: 'SK하이닉스', sector: '반도체' }],
+        '20261210',
+      );
+      seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-10', 10_000_000);
+      h.mockState.positions = [
+        {
+          pdno: '000660',
+          prdt_name: 'SK하이닉스',
+          hldg_qty: '2',
+          ord_psbl_qty: '2',
+          pchs_avg_pric: '85000',
+          prpr: '85500',
+        },
+      ];
+
+      await h.autopilot.arm({ adoptExistingHoldings: ['000660'] });
+      const subscribedCodes = h.autopilot.snapshot().signalBook!.subscribedCodes;
+      const ws1 = h.sockets[0]!;
+      ws1.emit('open');
+      ws1.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+      await flushMicrotasks(30);
+      await h.autopilot.flushQueue();
+      assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+      assert.equal(h.store.autopilotPositions(h.kis.accountFingerprint()).length, 1);
+      assert.equal(h.store.paperOrders().length, 0);
+
+      h.advanceMs(10_000);
+      ws1.terminate();
+      assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+
+      const balanceBeforeHeldPoll = h.restCalls.filter((c) =>
+        c.path.endsWith('/inquire-balance'),
+      ).length;
+      h.advanceMs(500);
+      await h.autopilot.runSupervisorTick();
+      await h.autopilot.flushQueue();
+      assert.equal(
+        h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
+        balanceBeforeHeldPoll + 1,
+        'heldCount > 0일 때는 미체결 주문이 0건이고 1초 창 내부여도 기존 방어 폴링 불변식이 100% 유지되어야 한다',
+      );
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
