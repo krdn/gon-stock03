@@ -96,7 +96,39 @@ function signalToVote(signal: 'buy' | 'sell' | 'hold'): VoteValue {
   return 0;
 }
 
-function evaluateSafeRule(
+/**
+ * 미보유(`!holding`) 후보 평가 시 보유 청산용 상태성 매도(`sell`) 신호를 중립(`0`) 처리할 6종 규칙 집합.
+ * - 평균회귀 목표가·이격도 복원: `bollinger_percent_b`, `disparity_reversion`
+ * - 추세·변동성·눌림목 상태성 청산: `adx_dmi_trend`, `bollinger_squeeze`, `ttm_squeeze`, `low_volume_pullback`
+ * 반대로 이벤트·돌파성 하락 규칙(`ma_crossover`, `macd_momentum`, `donchian_breakout`)은 미보유 시에도 `-1` 표를 유지한다.
+ */
+export const FLAT_NEUTRALIZE_STATEFUL_SELL_RULES: ReadonlySet<StrategyRule['kind']> = new Set([
+  'bollinger_percent_b',
+  'disparity_reversion',
+  'adx_dmi_trend',
+  'bollinger_squeeze',
+  'ttm_squeeze',
+  'low_volume_pullback',
+]);
+
+/**
+ * 단일 전략 규칙의 `evaluateClose` 판정을 SignalBook 투표값(`VoteValue`)과 사유로 변환하는 공용 헬퍼.
+ * `evaluateSafeRule`과 `evaluateStudioBridgeForSymbol`(`projection.kind === 'single'`)이 동일 경로로 공유한다.
+ * - 미보유(`!holding`) 상태에서 6종 상태성 청산 규칙이 `sell`을 반환하면 `vote: 0`으로 중립화해 타 계열 매수 표 상쇄를 방지한다.
+ * - 보유 중(`holding !== undefined`) 청산 `sell(-1)`, 모든 규칙의 `buy(+1)`, 비대상 규칙의 `sell(-1)`은 그대로 보존한다.
+ */
+export function resolveSignalBookRuleVote(
+  ruleKind: StrategyRule['kind'],
+  decision: { signal: 'buy' | 'sell' | 'hold'; reason: string },
+  holding?: Holding,
+): { vote: VoteValue; reason: string } {
+  if (!holding && decision.signal === 'sell' && FLAT_NEUTRALIZE_STATEFUL_SELL_RULES.has(ruleKind)) {
+    return { vote: 0, reason: '미보유 상태 상태성 청산 신호 중립 처리' };
+  }
+  return { vote: signalToVote(decision.signal), reason: decision.reason };
+}
+
+export function evaluateSafeRule(
   bars: readonly RuleBar[],
   rule: StrategyRule,
   holding?: Holding,
@@ -107,16 +139,7 @@ function evaluateSafeRule(
   }
   try {
     const res = evaluateClose(bars, rule, holding);
-    // 미보유(flat) 후보 평가 시 평균회귀 규칙(bollinger_percent_b, disparity_reversion)의 목표가 복원 'sell'은
-    // 보유 포지션 익절 청산 조건이므로 상승 추세·돌파 진입을 역방향 표로 상쇄하지 않는다.
-    if (
-      !holding &&
-      res.signal === 'sell' &&
-      (rule.kind === 'bollinger_percent_b' || rule.kind === 'disparity_reversion')
-    ) {
-      return { vote: 0, reason: '미보유 상태 평균회귀 익절 신호 중립 처리' };
-    }
-    return { vote: signalToVote(res.signal), reason: res.reason };
+    return resolveSignalBookRuleVote(rule.kind, res, holding);
   } catch {
     return { vote: 0, reason: '봉 필드 부족' };
   }
@@ -334,7 +357,7 @@ export function alignPortfolioLegsByDate(
  * 전략 스튜디오 승격 후보(`candidate` / `paper_probation`, `toLegacyProjection(genome).compatible === true`)의
  * 고정 규칙 투표를 종목별로 최대 `±1`표로 정규화한다.
  */
-function evaluateStudioBridgeForSymbol(
+export function evaluateStudioBridgeForSymbol(
   code: string,
   barsByCode: ReadonlyMap<string, StoredBar[]>,
   holding: Holding | undefined,
@@ -376,7 +399,8 @@ function evaluateStudioBridgeForSymbol(
       if (symbolBars.length < minBars) continue;
       try {
         const decision = evaluateClose(symbolBars, rule, holding, projection.overlay);
-        const v = signalToVote(decision.signal);
+        const resolved = resolveSignalBookRuleVote(rule.kind, decision, holding);
+        const v = resolved.vote;
         voteSum += v;
         if (chosenEvidence === null || v !== 0) {
           chosenEvidence = {
@@ -386,7 +410,8 @@ function evaluateStudioBridgeForSymbol(
             artifactHash: item.artifactHash,
             datasetSha: item.datasetSha,
           };
-          if (v !== 0) chosenReason = `[스튜디오:${rule.kind}] ${decision.reason}`;
+          // 중립화(v === 0) 시 거짓 매도 사유가 후보 reasons에 기록되지 않도록 0이 아닐 때만 사유를 기록한다.
+          if (v !== 0) chosenReason = `[스튜디오:${rule.kind}] ${resolved.reason}`;
         }
       } catch {
         continue;
