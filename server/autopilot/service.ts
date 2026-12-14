@@ -50,6 +50,7 @@ import {
   computeAutopilotProtectiveSellQty,
   computeOpenExternalSellQty,
   computeOpenLocalSellQty,
+  mergeBrokerOrderSnapshots,
   resolveLocalLinkedBrokerOrderMap,
   type AutopilotSignalCheckContext,
   type AutopilotSubmitContext,
@@ -75,10 +76,40 @@ import {
   isConfirmedConnectionBalance,
   loadConfirmedPriorBars,
   mergeHoldingsForReclamp,
+  reallocateSignalBookAfterSettlement,
   reclampSignalBook,
   resolvePositionValuationPrice,
   type PromotedStudioCandidateInput,
+  type SettlementReallocationResult,
 } from './signal-book.ts';
+import {
+  computeFilledBuyAmount,
+  computeOpenBuyReserve,
+  resolveAutopilotTradableCash,
+  resolveAutopilotTradableCashSource,
+  type OpenBuyReserveOrder,
+} from './tradable-cash.ts';
+
+/** item:570 PR-A2 설계 C: 체결 정산 재배분 1회 실행 결과(감사·테스트용). */
+export type SettlementReallocationRunStatus =
+  | 'skipped_not_armed'
+  | 'skipped_in_progress'
+  | 'skipped_no_trigger'
+  | 'skipped_no_book'
+  | 'skipped_stale_balance'
+  | 'rejected_risk_generation'
+  | 'fail_closed'
+  | 'no_change'
+  | 'committed'
+  | 'commit_failed';
+
+export interface SettlementReallocationRun {
+  status: SettlementReallocationRunStatus;
+  reason: string;
+  triggerRequestIds: string[];
+  result?: SettlementReallocationResult;
+  wsResubscribeRequested?: boolean;
+}
 
 export class AutopilotHttpError extends Error {
   constructor(
@@ -398,6 +429,27 @@ export class PaperAutopilot {
   private appliedRiskRevision = 0;
   private appliedRiskSig: string | null = null;
   private pendingRiskReclampReason: string | null = null;
+  /** item:570 PR-A2 설계 C: 체결 정산 재배분 멱등 완료 키(`account:day:requestId`). */
+  private readonly settlementReallocDoneKeys = new Set<string>();
+  /** item:570 PR-A2 설계 C: 단일 직렬 큐에 재배분 작업이 이미 대기 중인지 여부(중복 적재 방지). */
+  private settlementReallocQueued = false;
+  /** item:570 PR-A2 Minor-1: 큐 대기 중 도착한 최신 잔고·브로커 주문 스냅샷 병합 버퍼. */
+  private pendingSettlementReallocInput: {
+    account: string;
+    day: string;
+    connection: ConnectionState;
+    brokerOrders?: readonly BrokerOrder[];
+  } | null = null;
+  /** item:570 PR-A2 Major-1: `(account:day)` 시초/무장 시점 기준 보유 수량 및 선행 당일 체결 스냅샷. */
+  private readonly openingHoldingsByAccountDay = new Map<
+    string,
+    {
+      preOpenVerified: boolean;
+      heldByCode: Map<string, number>;
+      armBuyFilledByCode: Map<string, number>;
+      armSellFilledByCode: Map<string, number>;
+    }
+  >();
 
   constructor(options: PaperAutopilotOptions) {
     this.store = options.store;
@@ -1444,6 +1496,7 @@ export class PaperAutopilot {
         !this.inMemoryUnverifiedKeys.has(memKey) &&
         !this.store.autopilotBaselineState(account, day)?.unverified
       ) {
+        this.recordOpeningHoldingsSnapshot(account, day, connection, brokerOrders, true);
         const verifiedCandidate = this.resolveVerifiedOpeningBaseline(account, day);
         const candidateBaseline = Math.max(connection.balance.totalEquity, verifiedCandidate ?? 0);
         this.store.saveAutopilotBaselineState(account, day, {
@@ -2079,6 +2132,10 @@ export class PaperAutopilot {
       contradictedCodes: options?.contradictedCodes,
       bumpPriceObsSeq: !options?.preserveExistingPrices,
     });
+    if (!options?.isInitialArm) {
+      // item:570 PR-A2 설계 C: 체결 대조 확정 직후 단일 직렬 큐에 체결 정산 재배분을 1회 적재한다.
+      this.scheduleSettlementReallocation(day, connection, options?.brokerOrders);
+    }
     if (gapReleasedCodes.length > 0) {
       this.recordEvent(
         'warning',
@@ -2587,6 +2644,8 @@ export class PaperAutopilot {
     if (Number.isFinite(obs) && Number.isFinite(succ)) return Math.max(obs, succ);
     if (Number.isFinite(obs)) return obs;
     if (Number.isFinite(succ)) return succ;
+    const chk = Date.parse(conn.checkedAt ?? '');
+    if (Number.isFinite(chk)) return chk;
     return Number.NaN;
   }
 
@@ -2783,7 +2842,8 @@ export class PaperAutopilot {
       risk: state.risk,
       holdings,
       totalEquity: connBalance?.totalEquity ?? null,
-      availableCash: connBalance?.cash ?? null,
+      // item:570 PR-A2 설계 B: 단일 가용현금 헬퍼(settlementCash 우선 · 음수 0 클램프 · 누락 시 D+0 보수 폴백)
+      availableCash: connBalance ? resolveAutopilotTradableCash(connBalance) : null,
       balanceConfirmed: accountBalanceConfirmed,
       resolveSector,
       resolveKind,
@@ -2846,6 +2906,597 @@ export class PaperAutopilot {
     void this.tryEstablishWsOrFallback(day, nextUnique, expectedGen).catch((err) => {
       this.handleSupervisorError(err, 'SignalBook 재클램프 WS 재구독 예외');
     });
+  }
+
+  /**
+   * 활성 원장(`paperOrders`)과 아카이브 통합 원장(`paperOrdersAll`)을 `requestId` 기준으로 병합한다.
+   * - 당일 대량 주문으로 `rotateSettledPaperOrders`가 당일 종결 주문을 아카이브한 경우에도 누락 없이 조회한다.
+   * - 테스트에서 `store.paperOrders`를 스텁한 경우에도 최신 스텁 상태를 우선 보존한다.
+   */
+  private readAllLocalPaperOrders(): PaperOrder[] {
+    const byReq = new Map<string, PaperOrder>();
+    for (const o of this.store.paperOrders()) {
+      byReq.set(o.requestId, o);
+    }
+    for (const o of this.store.paperOrdersAll()) {
+      if (!byReq.has(o.requestId)) {
+        byReq.set(o.requestId, o);
+      }
+    }
+    return [...byReq.values()];
+  }
+
+  /**
+   * 당일(`dayCompact`) 로컬·브로커 주문을 `${tradeDate}:${normOrg}:${normBrokerId}` 복합 키(`orgn_odno` 정정·취소 연쇄 포함)로
+   * 정규화 대조하여 종목별 당일 매수·매도 체결 수량, 미체결 예약액, 당일 체결 매수액을 일관 산출한다.
+   */
+  private summarizeTodayOrderLedger(
+    account: string,
+    dayCompact: string,
+    brokerOrders?: readonly BrokerOrder[],
+  ): {
+    openOrders: OpenBuyReserveOrder[];
+    knownMarketBuyReserves: Map<string, number>;
+    pendingBuyCodes: Set<string>;
+    pendingBuyReserved: number | null;
+    todayBuyFilledByCode: Map<string, number>;
+    todaySellFilledByCode: Map<string, number>;
+    latestFilledOrderStartMs: number;
+    todayFilledBuyAmount: number | null;
+  } {
+    const normId = (v: string | undefined): string => (v ?? '').trim().replace(/^0+(?=\d)/, '');
+    const parseBrokerOrderStartMs = (row: BrokerOrder): number => {
+      if (
+        !row.orderTime ||
+        !/^(?:[01]\d|2[0-3])[0-5]\d[0-5]\d$/.test(row.orderTime) ||
+        !/^\d{8}$/.test(row.date)
+      ) {
+        return Number.NaN;
+      }
+      return Date.parse(
+        `${row.date.slice(0, 4)}-${row.date.slice(4, 6)}-${row.date.slice(6, 8)}T${row.orderTime.slice(0, 2)}:${row.orderTime.slice(2, 4)}:${row.orderTime.slice(4, 6)}+09:00`,
+      );
+    };
+
+    const allLocalOrders = this.readAllLocalPaperOrders();
+    const todayLocalOrders = allLocalOrders.filter((o) => o.tradeDate === dayCompact && !o.notSent);
+    const todayBrokerOrders = (brokerOrders ?? []).filter((o) => o.date === dayCompact);
+    const localLinkedByComposite = resolveLocalLinkedBrokerOrderMap(
+      todayLocalOrders,
+      todayBrokerOrders,
+    );
+    const linkedBrokerRowsByReq = new Map<string, BrokerOrder[]>();
+    for (const row of todayBrokerOrders) {
+      const linked = localLinkedByComposite.get(brokerOrderCompositeKey(row));
+      if (!linked) continue;
+      const list = linkedBrokerRowsByReq.get(linked.requestId) ?? [];
+      list.push(row);
+      linkedBrokerRowsByReq.set(linked.requestId, list);
+    }
+
+    const claimsByReq = this.store.autopilotClaimsByRequestId(account);
+    const knownMarketBuyReserves = new Map<string, number>();
+    const openOrders: OpenBuyReserveOrder[] = [];
+    const pendingBuyCodes = new Set<string>();
+
+    // Major-2: 당일(dayCompact) 로컬 미체결 매수만 수집하고, 복합 키로 예약액을 격리한다.
+    for (const o of todayLocalOrders) {
+      if (o.side !== 'buy' || o.status !== 'accepted' || o.remaining <= 0) continue;
+      const hasBrokerId = Boolean(o.brokerId && o.brokerId.trim().length > 0);
+      const localKey = hasBrokerId
+        ? `${o.tradeDate}:${normId(o.organization)}:${normId(o.brokerId)}`
+        : `req:${o.requestId}`;
+      const claim = claimsByReq.get(o.requestId);
+      if (claim && claim.reservedAmount > 0) {
+        const proportional = Math.ceil(
+          claim.reservedAmount * (o.remaining / Math.max(1, o.qty)),
+        );
+        knownMarketBuyReserves.set(localKey, proportional);
+      }
+      openOrders.push({
+        brokerId: localKey,
+        side: 'buy',
+        price: o.price,
+        remaining: o.remaining,
+        cancelled: false,
+      });
+      pendingBuyCodes.add(o.code);
+    }
+
+    // Major-2: 당일(dayCompact) 브로커 미체결 중 복합 키 로컬 매칭되지 않은 외부 주문만 수집한다(과거 14일 만료 행 완전 배제).
+    for (const row of todayBrokerOrders) {
+      if (row.side !== 'buy' || row.remaining <= 0 || row.cancelled) continue;
+      const comp = brokerOrderCompositeKey(row);
+      if (localLinkedByComposite.has(comp)) continue;
+      openOrders.push({
+        brokerId: `ext:${comp}`,
+        side: 'buy',
+        price: row.price,
+        remaining: row.remaining,
+        cancelled: false,
+      });
+      pendingBuyCodes.add(row.code);
+    }
+    const pendingBuyReserved = computeOpenBuyReserve(openOrders, knownMarketBuyReserves);
+
+    const todayBuyFilledByCode = new Map<string, number>();
+    const todaySellFilledByCode = new Map<string, number>();
+    let latestFilledOrderStartMs = Number.NaN;
+    const recordStartMs = (ms: number) => {
+      if (!Number.isFinite(ms)) return;
+      latestFilledOrderStartMs = Number.isFinite(latestFilledOrderStartMs)
+        ? Math.max(latestFilledOrderStartMs, ms)
+        : ms;
+    };
+
+    for (const o of todayLocalOrders) {
+      const linkedRows = linkedBrokerRowsByReq.get(o.requestId) ?? [];
+      const linkedFilledSum = linkedRows.reduce(
+        (sum, r) => sum + Math.max(0, Math.floor(r.filled)),
+        0,
+      );
+      const effFilled = Math.max(0, Math.floor(o.filled), linkedFilledSum);
+      if (effFilled <= 0) continue;
+      if (o.side === 'buy') {
+        todayBuyFilledByCode.set(o.code, (todayBuyFilledByCode.get(o.code) ?? 0) + effFilled);
+      } else {
+        todaySellFilledByCode.set(o.code, (todaySellFilledByCode.get(o.code) ?? 0) + effFilled);
+      }
+      recordStartMs(Date.parse(o.createdAt));
+      for (const r of linkedRows) {
+        if (r.filled > 0) recordStartMs(parseBrokerOrderStartMs(r));
+      }
+    }
+    for (const row of todayBrokerOrders) {
+      if (localLinkedByComposite.has(brokerOrderCompositeKey(row))) continue;
+      const effFilled = Math.max(0, Math.floor(row.filled));
+      if (effFilled <= 0) continue;
+      if (row.side === 'buy') {
+        todayBuyFilledByCode.set(row.code, (todayBuyFilledByCode.get(row.code) ?? 0) + effFilled);
+      } else {
+        todaySellFilledByCode.set(row.code, (todaySellFilledByCode.get(row.code) ?? 0) + effFilled);
+      }
+      recordStartMs(parseBrokerOrderStartMs(row));
+    }
+
+    const dedupBuyFillInputs = [
+      ...todayLocalOrders
+        .filter((o) => o.side === 'buy' && o.filled > 0)
+        .map((o) => {
+          const claim = claimsByReq.get(o.requestId);
+          const marketFallback =
+            o.price <= 0 && o.fillAmount === undefined && claim && claim.reservedAmount > 0
+              ? Math.ceil(claim.reservedAmount * (o.filled / Math.max(1, o.qty)))
+              : undefined;
+          return {
+            side: o.side,
+            filled: o.filled,
+            price: o.price,
+            ...(o.fillAmount !== undefined
+              ? { fillAmount: o.fillAmount }
+              : marketFallback !== undefined
+                ? { fillAmount: marketFallback }
+                : {}),
+          };
+        }),
+      ...todayBrokerOrders
+        .filter(
+          (row) =>
+            row.side === 'buy' &&
+            row.filled > 0 &&
+            !localLinkedByComposite.has(brokerOrderCompositeKey(row)),
+        )
+        .map((row) => ({
+          side: row.side,
+          filled: row.filled,
+          price: row.price,
+          ...(row.fillAmount !== undefined ? { fillAmount: row.fillAmount } : {}),
+          ...(row.avgFillPrice !== undefined ? { avgFillPrice: row.avgFillPrice } : {}),
+        })),
+    ];
+    const brokerBuyFillInputs = todayBrokerOrders
+      .filter((row) => row.side === 'buy' && row.filled > 0)
+      .map((row) => {
+        const linked = localLinkedByComposite.get(brokerOrderCompositeKey(row));
+        const claim = linked ? claimsByReq.get(linked.requestId) : undefined;
+        const marketFallback =
+          row.price <= 0 &&
+          row.fillAmount === undefined &&
+          row.avgFillPrice === undefined &&
+          claim &&
+          claim.reservedAmount > 0 &&
+          linked
+            ? Math.ceil(claim.reservedAmount * (row.filled / Math.max(1, linked.qty)))
+            : undefined;
+        return {
+          side: row.side,
+          filled: row.filled,
+          price: row.price,
+          ...(row.fillAmount !== undefined
+            ? { fillAmount: row.fillAmount }
+            : marketFallback !== undefined
+              ? { fillAmount: marketFallback }
+              : {}),
+          ...(row.avgFillPrice !== undefined ? { avgFillPrice: row.avgFillPrice } : {}),
+        };
+      });
+    const dedupFilled = computeFilledBuyAmount(dedupBuyFillInputs);
+    const brokerFilled = computeFilledBuyAmount(brokerBuyFillInputs);
+    const todayFilledBuyAmount =
+      dedupFilled === null || brokerFilled === null ? null : Math.max(dedupFilled, brokerFilled);
+
+    return {
+      openOrders,
+      knownMarketBuyReserves,
+      pendingBuyCodes,
+      pendingBuyReserved,
+      todayBuyFilledByCode,
+      todaySellFilledByCode,
+      latestFilledOrderStartMs,
+      todayFilledBuyAmount,
+    };
+  }
+
+  /**
+   * `(account, day)` 기준 시초/무장 시점의 확정 보유 수량 및 선행 당일 체결 수량을 기록한다(`Major-1`).
+   */
+  private recordOpeningHoldingsSnapshot(
+    account: string,
+    day: string,
+    connection: ConnectionState,
+    brokerOrders?: readonly BrokerOrder[],
+    isPreOpen = false,
+  ): void {
+    if (!connection.balance || !isConfirmedConnectionBalance(connection)) return;
+    const key = `${account}:${day}`;
+    const existing = this.openingHoldingsByAccountDay.get(key);
+    if (existing && (existing.preOpenVerified || !isPreOpen)) return;
+
+    const dayCompact = day.replaceAll('-', '');
+    const ledger = this.summarizeTodayOrderLedger(account, dayCompact, brokerOrders);
+    const heldByCode = new Map<string, number>();
+    for (const pos of connection.balance.positions) {
+      if (pos.qty > 0 && /^\d{6}$/.test(pos.code)) {
+        heldByCode.set(pos.code, Math.max(0, Math.floor(pos.qty)));
+      }
+    }
+    if (this.openingHoldingsByAccountDay.size >= 16 && !this.openingHoldingsByAccountDay.has(key)) {
+      const oldestKey = this.openingHoldingsByAccountDay.keys().next().value;
+      if (oldestKey !== undefined) this.openingHoldingsByAccountDay.delete(oldestKey);
+    }
+    this.openingHoldingsByAccountDay.set(key, {
+      preOpenVerified: isPreOpen,
+      heldByCode,
+      armBuyFilledByCode: ledger.todayBuyFilledByCode,
+      armSellFilledByCode: ledger.todaySellFilledByCode,
+    });
+  }
+
+  /**
+   * item:570 PR-A2 설계 C + Nit-1: 당일 미처리 종료(전량 체결·잔량 취소·사후 거래소 거부) 자율 매수 주문과
+   * 진행 중(부분 체결·전송 중·불명) 매수 주문 여부를 수집한다.
+   */
+  private collectSettlementReallocTriggers(
+    account: string,
+    day: string,
+  ): { inProgress: boolean; triggers: PaperOrder[] } {
+    const dayCompact = day.replaceAll('-', '');
+    const todayOrders = this.readAllLocalPaperOrders().filter((o) => o.tradeDate === dayCompact);
+    const inProgress = todayOrders.some(
+      (o) => o.side === 'buy' && ['sending', 'partial', 'unknown'].includes(o.status),
+    );
+    const claimsByReq = this.store.autopilotClaimsByRequestId(account);
+    const triggers = todayOrders.filter(
+      (o) =>
+        o.side === 'buy' &&
+        !o.notSent &&
+        (o.status === 'filled' || o.status === 'cancelled' || o.status === 'rejected') &&
+        claimsByReq.get(o.requestId)?.side === 'buy' &&
+        !this.settlementReallocDoneKeys.has(`${account}:${day}:${o.requestId}`),
+    );
+    return { inProgress, triggers };
+  }
+
+  /**
+   * Minor-1: `settlementReallocQueued` 대기 중 후속 대조가 도착했을 때 최신 잔고와 브로커 주문 스냅샷을 무손실 병합한다.
+   */
+  private mergePendingSettlementReallocInput(
+    account: string,
+    day: string,
+    connection: ConnectionState,
+    brokerOrders?: readonly BrokerOrder[],
+  ): void {
+    const prev = this.pendingSettlementReallocInput;
+    if (!prev || prev.account !== account || prev.day !== day) {
+      this.pendingSettlementReallocInput = { account, day, connection, brokerOrders };
+      return;
+    }
+    const prevTs = this.connectionTimestampMs(prev.connection);
+    const nextTs = this.connectionTimestampMs(connection);
+    const latestConnection =
+      Number.isFinite(prevTs) && Number.isFinite(nextTs)
+        ? nextTs >= prevTs
+          ? connection
+          : prev.connection
+        : connection.balance !== undefined
+          ? connection
+          : prev.connection;
+    const mergedBrokerOrders =
+      prev.brokerOrders !== undefined && brokerOrders !== undefined
+        ? mergeBrokerOrderSnapshots(prev.brokerOrders, brokerOrders)
+        : (brokerOrders ?? prev.brokerOrders);
+    this.pendingSettlementReallocInput = {
+      account,
+      day,
+      connection: latestConnection,
+      brokerOrders: mergedBrokerOrders,
+    };
+  }
+
+  /**
+   * item:570 PR-A2 설계 C + Minor-1: 체결 종료 확정 시점에만 `this.queue` 단일 직렬 큐에 재배분 작업을 1건 적재하되,
+   * 큐 실행 전 도착한 후속 `connection`·`brokerOrders` 스냅샷을 최신 상태로 병합 보존한다.
+   */
+  private scheduleSettlementReallocation(
+    day: string,
+    connection: ConnectionState,
+    brokerOrders?: readonly BrokerOrder[],
+  ): void {
+    if (this.dedicatedRun || !this.armed || this.activeDay !== day) {
+      return;
+    }
+    const account = this.accountKey();
+    if (account === 'unconfigured') return;
+    if (this.settlementReallocQueued) {
+      this.mergePendingSettlementReallocInput(account, day, connection, brokerOrders);
+      return;
+    }
+    const { inProgress, triggers } = this.collectSettlementReallocTriggers(account, day);
+    if (inProgress || triggers.length === 0) return;
+    const expectedGen = this.armGeneration;
+    this.settlementReallocQueued = true;
+    this.mergePendingSettlementReallocInput(account, day, connection, brokerOrders);
+    void this.queue
+      .enqueue(2, async () => {
+        const input = this.pendingSettlementReallocInput;
+        this.pendingSettlementReallocInput = null;
+        this.settlementReallocQueued = false;
+        if (!this.armed || expectedGen !== this.armGeneration || !input) return;
+        this.runSettlementReallocation(
+          input.account,
+          input.day,
+          input.connection,
+          input.brokerOrders,
+        );
+      })
+      .catch(() => {
+        this.pendingSettlementReallocInput = null;
+        this.settlementReallocQueued = false;
+      });
+  }
+
+  /**
+   * item:570 PR-A2 설계 C: 체결 종료 확정 후 미사용 잔여 예산을 차순위 후보에 재배분한다.
+   * 반드시 `this.queue` 직렬 큐 내부에서 호출되며, 종료 주문 `requestId` 기준 1회 멱등 실행한다.
+   * 커밋은 위험 세대(`appliedRiskRevision`·ABA) 가드와 `commitSignalBookWithRiskGuard`를 통과해야 한다.
+   */
+  private runSettlementReallocation(
+    account: string,
+    day: string,
+    connectionHint?: ConnectionState,
+    brokerOrders?: readonly BrokerOrder[],
+  ): SettlementReallocationRun {
+    if (this.dedicatedRun || !this.armed || this.activeDay !== day) {
+      return { status: 'skipped_not_armed', reason: '자율 운용 비가동 상태', triggerRequestIds: [] };
+    }
+    const { inProgress, triggers } = this.collectSettlementReallocTriggers(account, day);
+    if (inProgress) {
+      return {
+        status: 'skipped_in_progress',
+        reason: '부분 체결·전송 중·응답 불명 매수 주문이 있어 체결 종료 확정 전 재배분을 보류합니다.',
+        triggerRequestIds: [],
+      };
+    }
+    if (triggers.length === 0) {
+      return { status: 'skipped_no_trigger', reason: '미처리 체결 종료 자율 매수 주문 없음', triggerRequestIds: [] };
+    }
+    const triggerRequestIds = triggers.map((o) => o.requestId);
+    const markDone = () => {
+      for (const id of triggerRequestIds) this.settlementReallocDoneKeys.add(`${account}:${day}:${id}`);
+    };
+
+    // 위험 세대 ABA 가드: 관측 세대·반영 세대·시그니처가 계획 시점과 모두 일치할 때만 커밋한다.
+    const plannedObs = this.observeCurrentRisk();
+    const plannedAppliedRev = this.appliedRiskRevision;
+    const riskGenerationCurrent = (): boolean => {
+      const obs = this.observeCurrentRisk();
+      return (
+        obs.observedRev === plannedObs.observedRev &&
+        obs.sig === plannedObs.sig &&
+        this.appliedRiskRevision === plannedAppliedRev &&
+        this.appliedRiskRevision === obs.observedRev &&
+        (this.appliedRiskSig === null || this.appliedRiskSig === obs.sig)
+      );
+    };
+    if (!riskGenerationCurrent()) {
+      return {
+        status: 'rejected_risk_generation',
+        reason: '위험 한도 세대 미반영 또는 ABA 경합으로 체결 정산 재배분 커밋을 거부합니다.',
+        triggerRequestIds,
+      };
+    }
+
+    const existing = this.store.autopilotSignalBook(account, day);
+    if (!existing) {
+      return { status: 'skipped_no_book', reason: '당일 SignalBook 없음', triggerRequestIds };
+    }
+    const cfg = this.store.autopilotConfig();
+    const { conn } = this.selectLatestConnectionForReclamp(connectionHint);
+    const reclampOpts = this.buildReclampOptions(account, day, existing.book, cfg.policy, connectionHint);
+    const balance = conn.balance;
+    const dayCompact = day.replaceAll('-', '');
+
+    const heldCodes = new Set(reclampOpts.holdings.map((h) => h.code));
+    const entryClaimedCodes = new Set(
+      existing.book.candidates
+        .filter((cand) =>
+          this.store.hasAutopilotClaim(
+            computeAutopilotSignalKey({
+              account,
+              day,
+              code: cand.code,
+              intent: 'entry',
+              signalBucket: `entry:${cand.asOfDate}`,
+            }),
+          ),
+        )
+        .map((cand) => cand.code),
+    );
+
+    const ledger = this.summarizeTodayOrderLedger(account, dayCompact, brokerOrders);
+    const cashSource = resolveAutopilotTradableCashSource(balance);
+
+    // Major-1: 당일 전체 체결 원장(이월/시초 보유 수량 + 당일 매수 체결 합 - 당일 매도 체결 합) 및 관측 시각 기준으로 잔고 반영(stale) 여부를 판정한다.
+    const balanceTs = this.connectionTimestampMs(conn);
+    const balanceOlderThanFilledOrder =
+      Number.isFinite(balanceTs) &&
+      Number.isFinite(ledger.latestFilledOrderStartMs) &&
+      balanceTs < ledger.latestFilledOrderStartMs;
+    const openingSnap = this.openingHoldingsByAccountDay.get(`${account}:${day}`);
+    const candHeldByCode = new Map(
+      existing.book.candidates.map((c) => [c.code, Math.max(0, Math.floor(c.heldQty))]),
+    );
+    const balanceQtyByCode = new Map(
+      (balance?.positions ?? []).map((p) => [p.code, Math.max(0, Math.floor(p.qty))]),
+    );
+    const isoToKstCompact = (iso: string): string | null => {
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) return null;
+      return new Date(ms + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
+    };
+    const todayFilledCodes = new Set<string>([
+      ...ledger.todayBuyFilledByCode.keys(),
+      ...ledger.todaySellFilledByCode.keys(),
+    ]);
+    let hasUnreflectedSymbolFill = false;
+    for (const code of todayFilledCodes) {
+      const todayBuy = ledger.todayBuyFilledByCode.get(code) ?? 0;
+      const todaySell = ledger.todaySellFilledByCode.get(code) ?? 0;
+      if (todayBuy <= 0 && todaySell <= 0) continue;
+      const armHeld = openingSnap?.heldByCode.get(code) ?? 0;
+      const armBuy = openingSnap?.armBuyFilledByCode.get(code) ?? 0;
+      const armSell = openingSnap?.armSellFilledByCode.get(code) ?? 0;
+      const candHeld = candHeldByCode.get(code) ?? 0;
+      const ownerRows = this.store.positionOwners(account, code);
+      const priorDayOwnerQty =
+        ownerRows.length > 0 &&
+        ownerRows.every((r) => {
+          const d = isoToKstCompact(r.updatedAt);
+          return d !== null && d < dayCompact;
+        })
+          ? ownerRows.reduce((s, r) => s + Math.max(0, Math.floor(r.qty)), 0)
+          : 0;
+      const baseOpeningQty = openingSnap
+        ? Math.max(0, armHeld - armBuy + armSell, candHeld - armBuy + armSell)
+        : candHeld;
+      const openingQty = Math.max(baseOpeningQty, priorDayOwnerQty);
+      const expectedQty = Math.max(0, openingQty + todayBuy - todaySell);
+      const actualQty = balanceQtyByCode.get(code) ?? 0;
+      const canVerifySellExcess =
+        todaySell > 0 &&
+        (todayBuy > 0 || armHeld > 0 || candHeld > 0 || priorDayOwnerQty > 0 || (brokerOrders !== undefined && brokerOrders.length > 0));
+      if (actualQty < expectedQty || (canVerifySellExcess && actualQty > expectedQty)) {
+        hasUnreflectedSymbolFill = true;
+        break;
+      }
+    }
+    const settlementStale = balanceOlderThanFilledOrder || hasUnreflectedSymbolFill;
+    if (cashSource === 'settlement' && settlementStale) {
+      return {
+        status: 'skipped_stale_balance',
+        reason:
+          'D+2 가수도정산금 잔고 스냅샷이 당일 전체 체결 내역을 아직 반영하지 않아 최신 잔고 확정 시점까지 재배분을 보류합니다.',
+        triggerRequestIds,
+      };
+    }
+
+    const result = reallocateSignalBookAfterSettlement(existing.book, {
+      policy: cfg.policy,
+      risk: reclampOpts.risk,
+      holdings: reclampOpts.holdings,
+      totalEquity: reclampOpts.totalEquity,
+      balanceConfirmed: reclampOpts.balanceConfirmed && balance !== undefined,
+      tradableCash: resolveAutopilotTradableCash(balance),
+      cashSource,
+      settlementStale: false,
+      todayFilledBuyAmount: ledger.todayFilledBuyAmount,
+      pendingBuyReserved: ledger.pendingBuyReserved,
+      heldCodes,
+      entryClaimedCodes,
+      pendingBuyCodes: ledger.pendingBuyCodes,
+      resolveSector: reclampOpts.resolveSector,
+      resolveKind: reclampOpts.resolveKind,
+    });
+    if (!result.ok) {
+      return { status: 'fail_closed', reason: result.reason, triggerRequestIds, result };
+    }
+    if (!result.changed) {
+      markDone();
+      return { status: 'no_change', reason: result.reason, triggerRequestIds, result };
+    }
+    if (!riskGenerationCurrent()) {
+      return {
+        status: 'rejected_risk_generation',
+        reason: '재배분 계산 중 위험 한도 세대 변경(ABA 포함)으로 커밋을 거부합니다.',
+        triggerRequestIds,
+        result,
+      };
+    }
+    const prevSubscribed = new Set(existing.book.subscribedCodes);
+    let saved: PaperAutopilotSignalBook;
+    try {
+      saved = this.commitSignalBookWithRiskGuard({
+        account,
+        day,
+        candidateBook: result.book,
+        buildPolicy: cfg.policy,
+        buildStartRiskRev: plannedObs.observedRev,
+        connection: conn,
+        nowIso: new Date(this.now()).toISOString(),
+      });
+    } catch (err) {
+      return {
+        status: 'commit_failed',
+        reason: err instanceof Error ? err.message : '체결 정산 재배분 커밋 실패',
+        triggerRequestIds,
+        result,
+      };
+    }
+    markDone();
+    const promotedDetail = saved.candidates
+      .filter((c) => result.promotedCodes.includes(c.code))
+      .map((c) => `${c.code} ${c.allocatedBudget.toLocaleString('ko-KR')}원`)
+      .join(', ');
+    this.recordEvent(
+      'info',
+      'signal_book',
+      '체결 정산 잔여 예산 재배분',
+      `체결 종료 확정 후 미사용 잔여 예산을 재배분했습니다(가용 풀 ${result.pool.toLocaleString('ko-KR')}원 · 차감 ${result.deduction.toLocaleString('ko-KR')}원 · 잠금 ${result.lockedCodes.join(', ') || '없음'} · 승격 ${promotedDetail || '없음'} · 제외 ${result.excludedCodes.join(', ') || '없음'}).`,
+    );
+    const nextSubscribed = new Set(saved.subscribedCodes);
+    const subscribedChanged =
+      prevSubscribed.size !== nextSubscribed.size ||
+      [...nextSubscribed].some((code) => !prevSubscribed.has(code));
+    if (subscribedChanged) {
+      this.resubscribeWsIfSubscribedSetChanged(day, saved.subscribedCodes);
+    }
+    return {
+      status: 'committed',
+      reason: result.reason,
+      triggerRequestIds,
+      result: { ...result, book: saved },
+      wsResubscribeRequested: subscribedChanged,
+    };
   }
 
   /**
@@ -3615,6 +4266,13 @@ export class PaperAutopilot {
         nowIso: armIso,
       });
 
+      this.recordOpeningHoldingsSnapshot(
+        account,
+        day,
+        refreshed.connection,
+        refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders,
+        isPreOpen,
+      );
       this.syncPositionsFromConnection(refreshed.connection, day, {
         isInitialArm: true,
         adoptSet,
@@ -4206,6 +4864,7 @@ export class PaperAutopilot {
     this.inFlightSignalKeys.clear();
     this.shadowRecordedKeys.clear();
     this.blockedAlertCooldownUntil.clear();
+    this.pendingSettlementReallocInput = null;
 
     const refreshed = await this.queue.enqueue(1, () => this.paper.refresh(true));
     if (!this.armed || expectedGen !== this.armGeneration) return;
@@ -4314,6 +4973,13 @@ export class PaperAutopilot {
       connection: refreshed.connection,
       nowIso,
     });
+    this.recordOpeningHoldingsSnapshot(
+      account,
+      day,
+      refreshed.connection,
+      refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders,
+      isPreOpen,
+    );
     this.syncPositionsFromConnection(refreshed.connection, day, {
       brokerOrders: refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders,
       rangeMeta: refreshed.autopilotRangeMeta,
@@ -5291,6 +5957,8 @@ export class PaperAutopilot {
       nowMs: this.now(),
       baselineEquity,
       balanceCash: balance.cash,
+      // item:570 PR-A2 설계 B: planner가 단일 헬퍼(resolveAutopilotTradableCash)로 D+2 가용현금을 산출하도록 원천값 전달
+      ...(balance.settlementCash !== undefined ? { settlementCash: balance.settlementCash } : {}),
       heldQty,
       activePositionCodes,
       brokerOrders: openLocalBrokerOrders,

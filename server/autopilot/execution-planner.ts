@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { PaperOrderInput } from '../../shared/contracts.ts';
 import type { BrokerOrder, KisOrderbook, KisQuote, Risk } from '../../shared/model.ts';
+import { resolveAutopilotTradableCash } from './tradable-cash.ts';
 import {
   AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT,
   krxTickSize,
@@ -351,7 +352,10 @@ export interface BuyPlanningParams {
   orderbook: KisOrderbook;
   nowMs: number;
   baselineEquity: number;
+  /** `dnca_tot_amt`(D+0 예수금) 원천값. 단독 전달 시 보수 폴백 기준으로만 사용된다. */
   balanceCash: number;
+  /** item:570 PR-A2: `prvs_rcdl_excc_amt`(D+2 가수도정산금) 원천값. 존재 시 단일 헬퍼가 우선 채택(음수 0 클램프). */
+  settlementCash?: number;
   heldQty: number;
   activePositionCodes: ReadonlySet<string>;
   brokerOrders: readonly BrokerOrder[];
@@ -406,6 +410,13 @@ export async function planAutopilotBuyOrder(
     fetchBuyingPower,
   } = params;
 
+  // item:570 PR-A2 설계 B: 단일 가용현금 헬퍼(settlementCash 우선 · 음수 0 클램프 · 누락 시 D+0 보수 폴백).
+  // 최종 수량은 아래에서 KIS 매수가능조회 `buyingPower.cash`(미수 없는 현금)·`nrcvb_buy_qty`로 다시 하드 캡한다.
+  const tradableCash = resolveAutopilotTradableCash({
+    cash: balanceCash,
+    ...(params.settlementCash !== undefined ? { settlementCash: params.settlementCash } : {}),
+  });
+
   if (!activePositionCodes.has(code) && activePositionCodes.size >= policy.maxPositions) {
     return { ok: false, reasonCode: 'MAX_POSITIONS_REACHED', reason: '동시 보유 종목 수 한도에 도달했습니다.' };
   }
@@ -417,8 +428,8 @@ export async function planAutopilotBuyOrder(
     exposureRoom <= 0 ||
     !Number.isFinite(baselineEquity) ||
     baselineEquity < 0 ||
-    !Number.isFinite(balanceCash) ||
-    balanceCash <= 0
+    !Number.isFinite(tradableCash) ||
+    tradableCash <= 0
   ) {
     return {
       ok: false,
@@ -475,7 +486,7 @@ export async function planAutopilotBuyOrder(
     policy.minCashReservePct,
   );
   const minCashReserve = Math.ceil(baselineEquity * (effectiveMinCashReservePct / 100));
-  const cashAfterReserve = Math.max(0, balanceCash - totalOpenBuyReserve - minCashReserve);
+  const cashAfterReserve = Math.max(0, tradableCash - totalOpenBuyReserve - minCashReserve);
   const conservativeHoldingVal = heldQty * Math.max(quote.price, check.ask1.price);
   const positionRoom = Math.max(0, effectiveMaxPosition - conservativeHoldingVal - pendingSymbolBuy);
 
