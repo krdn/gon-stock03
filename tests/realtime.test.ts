@@ -1526,13 +1526,15 @@ test('이슈 #460: kis_ws_close 구조화 로깅 — generation 중복 차단·�
       }
     }
 
-    // 3) 200자 코드포인트(이모지/서로게이트 쌍) 경계 안전 절단 및 절단 경계 비밀값 비노출 검증
+    // 3) 200자 코드포인트(이모지/서로게이트 쌍) 경계 안전 절단 및 절단 경계 비밀값·[REDACTED] 부분 절단 비노출 검증
+    const tornRedactedExpansionReason = `${'G'.repeat(187)} token=s9z`; // 입력 197자(<=200) -> 확장 후 204자(>200), [REDACTED](194..203)가 200자 경계에서 부분 절단되는 케이스
+    assert.equal(tornRedactedExpansionReason.length, 197);
     const boundaryReasons = [
       `${'A'.repeat(199)}🚀${'Z'.repeat(30)}`, // 인덱스 199..200에 걸친 서로게이트 쌍
       `${'B'.repeat(198)}🚀${'Z'.repeat(30)}`, // 인덱스 198..199 직후 말줄임표 추가 시 201자 초과 방지
-      `token=abc${'F'.repeat(183)}🚀X`, // 입력 195자(<=200)가 token=[REDACTED] 확장(202자) 후 정확히 199..200 경계에 이모지 배치
-      `${'G'.repeat(188)}token=secret123`, // 입력 <=200이 확장되어 200자 경계에 [REDACTED]가 걸치는 케이스
-      `${'D'.repeat(190)}fixture-approval-secret_TAIL`, // 200자 절단 경계에 걸친 비밀값
+      `token=s9z ${'F'.repeat(182)}🚀X`, // 입력 195자(<=200)가 token=[REDACTED] 확장(202자) 후 정확히 199..200 경계에 이모지 배치
+      tornRedactedExpansionReason,
+      `${'D'.repeat(189)} fixture-approval-secret_TAIL`, // 200자 절단 경계에 걸친 비밀값
     ];
 
     for (const rawReason of boundaryReasons) {
@@ -1552,7 +1554,15 @@ test('이슈 #460: kis_ws_close 구조화 로깅 — generation 중복 차단·�
         false,
         '서로게이트 쌍 경계 절단 시 고립 서로게이트가 발생하면 안 된다',
       );
-      for (const secret of secrets) {
+      assert.equal(
+        /\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D)?)?)?)?)?)?)?)?$/.test(parsed.reason),
+        false,
+        '200자 절단 경계에 잘린 [REDACTED] 조각이 남으면 안 된다',
+      );
+      if (rawReason === tornRedactedExpansionReason) {
+        assert.equal(parsed.reason, `${'G'.repeat(187)} token=`);
+      }
+      for (const secret of [...secrets, 's9z']) {
         assert.equal(rawLine.includes(secret), false, `경계 절단 로그에 민감값(${secret})이 남으면 안 된다`);
       }
     }
