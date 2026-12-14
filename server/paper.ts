@@ -12,6 +12,7 @@ import {
 import {
   hasConfirmedKrxSession,
   isCalendarSnapshotFresh,
+  isoDay,
   krxSessionNotice,
   needsSessionNotice,
   resolveConfirmedKrxHours,
@@ -1536,13 +1537,43 @@ export class PaperBroker {
     } = this.approval;
     return { active: true, ...publicTerms };
   }
+  /**
+   * 당일 KST 기준 모의매매 위험 스냅샷을 읽기 전용(외부 KIS 호출 0건 · DB 쓰기 0건)으로 반환한다.
+   * - 기준자산은 설정된 현재 계좌의 1순위 `autopilotLossLatch`, 2순위 `verifiedOpeningBaselineEquity`(유효 양수 `> 0`)를 우선 채택하고,
+   *   부재하거나 KIS 미설정일 때만 3순위 `paperBaselineValue(day)`로 폴백한다.
+   */
   riskSnapshot(): PaperRiskSnapshot {
-    const day = koreaDate();
+    const day = this.kis.currentKstDate();
     const activeOrders = this.riskOrders?.day === day ? this.riskOrders : null;
     const inconsistent = activeOrders?.inconsistentBrokerOrders;
+    let baselineEquity: number | null = null;
+    let baselineSource: PaperRiskSnapshot['baselineSource'];
+    if (this.kis.configured()) {
+      const account = this.kis.accountFingerprint();
+      const dayIso = isoDay(day);
+      const latchBaseline = this.store.autopilotLossLatch(account, dayIso)?.baselineEquity ?? null;
+      if (latchBaseline !== null && Number.isFinite(latchBaseline) && latchBaseline > 0) {
+        baselineEquity = latchBaseline;
+        baselineSource = 'autopilot_latch';
+      } else {
+        const verifiedOpening = this.store.verifiedOpeningBaselineEquity(account, dayIso);
+        if (verifiedOpening !== null && Number.isFinite(verifiedOpening) && verifiedOpening > 0) {
+          baselineEquity = verifiedOpening;
+          baselineSource = 'verified_opening';
+        }
+      }
+    }
+    if (baselineEquity === null) {
+      const paperBaseline = this.store.paperBaselineValue(day);
+      if (paperBaseline !== null && Number.isFinite(paperBaseline) && paperBaseline >= 0) {
+        baselineEquity = paperBaseline;
+        baselineSource = 'paper_first_order';
+      }
+    }
     return {
       day,
-      baselineEquity: this.store.paperBaselineValue(day),
+      baselineEquity,
+      ...(baselineEquity !== null && baselineSource ? { baselineSource } : {}),
       unresolvedCount: this.store.paperOrders().filter(o => o.status === 'unknown' || o.status === 'sending').length,
       orders: activeOrders
         ? {

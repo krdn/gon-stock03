@@ -1,0 +1,249 @@
+{
+  "group": "strategy-paper-screens",
+  "nodes": [
+    {
+      "id": "screen-analyst-charts",
+      "title": "TV 해설식 애널리스트 통합 차트 코어 · 3화면 패널",
+      "humanTitle": "TV 해설식 애널리스트 통합 차트",
+      "controlMode": "auto",
+      "kind": "route-screen",
+      "group": "strategy-paper-screens",
+      "layer": "entry",
+      "paths": [
+        "src/components/charts/**",
+        "shared/analyst-chart/**"
+      ],
+      "status": "active",
+      "riskClass": "low",
+      "hardGate": false,
+      "introducedIn": "m6-analyst-charts-t2-cash",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "매매 타점, 보유 손익 음영, 이동평균·지표, 다종목 리밸런싱 비중을 TV 해설처럼 쉽게 보여 주는 통합 차트입니다.",
+        "why": "복잡한 숫자 표만으로는 전략이 왜 샀고 왜 팔았는지 초보자가 직관적으로 이해하기 어려웠기 때문입니다.",
+        "impact": "/paper · /strategies · /backtest 어디서나 같은 차트 문법으로 종목과 전략 원리를 바로 파악합니다."
+      },
+      "detail": {
+        "summary": "shared/analyst-chart 9개 빌더·레이아웃 모듈과 AnalystChartWorkbench/Canvas 및 Paper·Strategy·Backtest 동적 청크 패널을 제공합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#445",
+            "note": "애널리스트 통합 차트 코어 및 /paper 상시 패널"
+          },
+          {
+            "type": "pr",
+            "ref": "#448",
+            "note": "/backtest 매매 타점·보유 음영·다종목 리밸런싱 통합"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "api-http-gateway",
+          "type": "calls",
+          "label": "GET /api/chart/symbol·/symbols 읽기 전용 조회"
+        }
+      ]
+    },
+    {
+      "id": "screen-strategy-studio",
+      "title": "전략 스튜디오 7탭 · 저장/DEMO 백테스트 (/strategies · /backtest)",
+      "humanTitle": "전략 스튜디오·백테스트(/strategies · /backtest)",
+      "controlMode": "auto",
+      "kind": "route-screen",
+      "group": "strategy-paper-screens",
+      "layer": "entry",
+      "paths": [
+        "src/pages/Research.tsx",
+        "src/pages/research-rule-form.ts",
+        "src/pages/Strategies.css",
+        "src/pages/Backtest.css",
+        "src/components/research/**"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m3-strategy-studio-ui-v2",
+      "updatedIn": [
+        "m4-guide-quant-autopilot-ledger",
+        "m6-analyst-charts-t2-cash"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "18~20종 전략의 원리 도해, 7탭 퀀트·RSI 연구실, 저장 KRX 일봉 고정 입력 백테스트를 실행하는 화면입니다.",
+        "why": "실제 모의매매에 올리기 전에 전략 구조와 과거 성과를 투명하게 비교·검증하기 위해서입니다.",
+        "impact": "합성 데모와 저장 실제 일봉을 엄격히 분리하고 차트와 거래 표를 양방향으로 복기할 수 있습니다."
+      },
+      "detail": {
+        "summary": "StrategiesView 7탭(Overview·Evolution·Genomes·Guardrails·Validation·Arena·Playbook), StrategyAnalystVisualizer 20종 도해, StoredBacktest(SHA256 고정 입력) 및 DemoBacktest를 제공합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#446",
+            "note": "20종 전략 원리 도해·KRX 미리보기·다종목 비중 차트"
+          },
+          {
+            "type": "file",
+            "ref": "src/components/research/StrategiesView.tsx",
+            "note": "7탭 전략 스튜디오 메인 뷰"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "screen-analyst-charts",
+          "type": "calls",
+          "label": "전략 도해·백테스트 타점 차트 렌더링"
+        },
+        {
+          "to": "engine-quant-rsi-research",
+          "type": "calls",
+          "label": "연구실 7탭 API 조회"
+        },
+        {
+          "to": "engine-demo-backtest",
+          "type": "calls",
+          "label": "저장/DEMO 백테스트 실행"
+        }
+      ]
+    },
+    {
+      "id": "screen-williams-forward-lab",
+      "title": "윌리엄스 돌파 · 장전 조건부 알파 · 무주문 전진검증 연구실 (/backtest/williams)",
+      "humanTitle": "윌리엄스·무스누핑 전진검증 연구실",
+      "controlMode": "auto",
+      "kind": "route-screen",
+      "group": "strategy-paper-screens",
+      "layer": "entry",
+      "paths": [
+        "src/pages/WilliamsResearch.tsx",
+        "src/pages/WilliamsResearch.css",
+        "src/pages/williams-*.ts",
+        "src/pages/AlphaForwardPaperPanel.tsx",
+        "src/pages/AlphaForwardPaperPanel.css"
+      ],
+      "status": "active",
+      "riskClass": "low",
+      "hardGate": false,
+      "introducedIn": "m5-systemd-williams-alpha",
+      "updatedIn": [],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "윌리엄스 돌파 분석, 장전 거시 조건부 알파 실험, 무주문 그림자 전진검증 결과를 3개 탭으로 보는 전용 연구실입니다.",
+        "why": "백테스트 과최적화 함정을 피하고 실제 장후 시세로 전략이 통하는지 주문 없이 검증하기 위해서입니다.",
+        "impact": "100% 읽기 전용 연구 영역이므로 KIS 주문 위험 0건으로 3개년·전진검증 근거를 확인할 수 있습니다."
+      },
+      "detail": {
+        "summary": "18번째 라우트 /backtest/williams/*에서 basic(KODEX 200 실증), exante(FRED 4종 장전 조건부 알파), forward-paper(AlphaForwardPaperPanel 무주문 그림자 원장·외부 증인)를 제공합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#406",
+            "note": "2단계 장전 사전정보 조건부 알파 실험실"
+          },
+          {
+            "type": "pr",
+            "ref": "#429",
+            "note": "모의 전진 검증 읽기 전용 API 및 분리 패널 UI"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "engine-quant-rsi-research",
+          "type": "reads",
+          "label": "무스누핑 알파·전진검증 스냅샷 읽기"
+        }
+      ]
+    },
+    {
+      "id": "screen-paper-cockpit",
+      "title": "KIS 모의 매매 · 자율 모의매매 통합 관제판 (/paper)",
+      "humanTitle": "KIS 모의 매매·자율 관제판(/paper)",
+      "controlMode": "owner_approval",
+      "kind": "route-screen",
+      "group": "strategy-paper-screens",
+      "layer": "entry",
+      "paths": [
+        "src/pages/Paper.tsx",
+        "src/pages/paper.css",
+        "src/pages/paper-helpers.ts",
+        "src/components/PaperAutopilotCockpit.tsx",
+        "src/components/PaperAutopilotCockpit.css",
+        "src/components/paper-autopilot-helpers.ts",
+        "src/components/PaperCancellation.tsx",
+        "src/components/PaperHelpPanel.tsx",
+        "src/components/RealtimeStatus.tsx"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-workbench-kis-bootstrap",
+      "updatedIn": [
+        "m3-strategy-studio-ui-v2",
+        "m4-guide-quant-autopilot-ledger",
+        "m6-analyst-charts-t2-cash"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "Shadow 관찰과 KIS 모의 자동발주를 전환하며 상시 차트, 보유 포지션, 당일 체결, WS 상태를 감시하는 조종석입니다.",
+        "why": "자율 모의매매가 지금 무엇을 판단하고 얼마의 현금과 한도로 움직이는지 소유자가 실시간으로 통제하기 위해서입니다.",
+        "impact": "WS 정상과 REST 지연을 분리 표시해 오인을 막고, 무장·해제·취소는 모두 소유자 확인 아래 작동합니다."
+      },
+      "detail": {
+        "summary": "PaperAutopilotCockpit, PaperAnalystChartSection 상시 차트, 보유 포지션·당일 체결 요약 스트립, 판단 로그 3단 필터, 정책 앵커 자동 펼침 및 취소 UI를 제공합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#450",
+            "note": "자율 모의매매 포지션·당일 체결·WS 상태 오인 방지 UX"
+          },
+          {
+            "type": "pr",
+            "ref": "#445",
+            "note": "/paper 상시 애널리스트 차트 패널 통합"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "screen-analyst-charts",
+          "type": "calls",
+          "label": "상시 일봉·분봉 애널리스트 차트 표시"
+        },
+        {
+          "to": "autopilot-execution-core",
+          "type": "calls",
+          "label": "무장·해제·모의 주문·상태 조회"
+        },
+        {
+          "to": "gate-live-trading-permanent-lock",
+          "type": "gated_by",
+          "label": "모의(VTS) 계좌 전용 실행 강제"
+        }
+      ]
+    }
+  ]
+}

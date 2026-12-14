@@ -1,0 +1,298 @@
+{
+  "group": "backend-api-data",
+  "nodes": [
+    {
+      "id": "api-http-gateway",
+      "title": "로컬 루프백 HTTP API · 듀얼 리스너 · 차트 읽기 · 공용 계약",
+      "humanTitle": "로컬 루프백 HTTP API·차트 읽기 창구",
+      "controlMode": "auto",
+      "kind": "api-endpoint",
+      "group": "backend-api-data",
+      "layer": "core",
+      "paths": [
+        "server/index.ts",
+        "server/http.ts",
+        "server/runtime-listeners.ts",
+        "server/chart-data.ts",
+        "server/events.ts",
+        "server/notifier.ts",
+        "shared/model.ts",
+        "shared/contracts.ts",
+        "shared/status.ts",
+        "shared/fixtures.ts",
+        "shared/trading-plan.ts",
+        "shared/trading-policy.ts",
+        "shared/portfolio.ts",
+        "shared/portfolio-rules.ts",
+        "shared/strategy-rules.ts"
+      ],
+      "status": "active",
+      "riskClass": "high",
+      "hardGate": false,
+      "introducedIn": "m1-workbench-kis-bootstrap",
+      "updatedIn": [
+        "m4-guide-quant-autopilot-ledger",
+        "m5-systemd-williams-alpha",
+        "m6-analyst-charts-t2-cash"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "내 PC 루프백(127.0.0.1)에서만 열리는 서버 API 창구로 화면 요청 검증, 차트 조회, 단방향 P0 알림을 처리합니다.",
+        "why": "외부 네트워크 노출을 막고 화면과 서버가 같은 TypeScript·Zod 계약으로 안전하게 통신하기 위해서입니다.",
+        "impact": "Origin/Host 검사와 읽기 전용 차트 API(KIS 호출 0건)로 빠르고 안전한 로컬 웹앱 응답을 보장합니다."
+      },
+      "detail": {
+        "summary": "Node HTTP 서버(127.0.0.1 전용), systemd 듀얼 리스너(4303+4304), /healthz·/readyz, /api/state·/api/chart/symbol(KIS 0건), 단방향 https 웹훅 알림(notifier.ts)과 shared 계약을 담당합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "server/http.ts",
+            "note": "루프백 API 라우팅 및 Origin/Host/크기 검증"
+          },
+          {
+            "type": "file",
+            "ref": "server/chart-data.ts",
+            "note": "GET /api/chart/symbol·/symbols 읽기 전용 차트 API"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "db-workspace-ledger",
+          "type": "reads",
+          "label": "상태·차트·원장 읽기 전용 조회"
+        },
+        {
+          "to": "engine-demo-backtest",
+          "type": "calls",
+          "label": "DEMO 주문·전략·백테스트 위임"
+        },
+        {
+          "to": "autopilot-execution-core",
+          "type": "calls",
+          "label": "KIS 모의 주문·자율매매 위임"
+        },
+        {
+          "to": "gate-secret-redact-infisical",
+          "type": "gated_by",
+          "label": "응답·알림 민감정보 마스킹"
+        }
+      ]
+    },
+    {
+      "id": "engine-demo-backtest",
+      "title": "DEMO 체결 엔진 · 전략 규칙 · 고정 입력 백테스트",
+      "humanTitle": "DEMO 체결·전략 규칙·백테스트 엔진",
+      "controlMode": "auto",
+      "kind": "capability",
+      "group": "backend-api-data",
+      "layer": "core",
+      "paths": [
+        "server/engine.ts",
+        "server/backtest.ts",
+        "server/portfolio-engine.ts",
+        "server/strategy-contract.ts",
+        "server/trading-plans.ts",
+        "server/order-history.ts",
+        "shared/backtest.ts",
+        "shared/indicators.ts"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m1-workbench-kis-bootstrap",
+      "updatedIn": [
+        "m3-strategy-studio-ui-v2",
+        "m6-analyst-charts-t2-cash"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "가상 DEMO 주문·정정·취소, 전략 계약, 매매 계획, SHA256 고정 입력 백테스트를 계산하는 핵심 엔진입니다.",
+        "why": "증권사 연결 없이도 오프라인에서 주문 규칙과 전략 수익률·비용을 정확히 반복 시험하기 위해서입니다.",
+        "impact": "이전 봉 신호→다음 봉 체결 원칙으로 미래정보 훔쳐보기를 막고 거래세·수수료 계산을 일원화합니다."
+      },
+      "detail": {
+        "summary": "DEMO 주문 예약/체결/취소(engine.ts), 다중 전략·포트폴리오 백테스트(backtest.ts·portfolio-engine.ts), 전략 계약·매매 계획 검증을 수행합니다.",
+        "evidence": [
+          {
+            "type": "file",
+            "ref": "server/engine.ts",
+            "note": "DEMO 주문·전략·비용 엔진"
+          },
+          {
+            "type": "file",
+            "ref": "server/backtest.ts",
+            "note": "고정 입력 백테스트 실행기"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "db-workspace-ledger",
+          "type": "writes",
+          "label": "DEMO 원장·백테스트 결과 저장"
+        }
+      ]
+    },
+    {
+      "id": "engine-quant-rsi-research",
+      "title": "3개년 무스누핑 퀀트 코어 · RSI 2단계 하네스 · 무주문 전진검증 엔진",
+      "humanTitle": "3개년 무스누핑 퀀트·RSI·전진검증 엔진",
+      "controlMode": "auto",
+      "kind": "capability",
+      "group": "backend-api-data",
+      "layer": "core",
+      "paths": [
+        "server/research/arena-engine.ts",
+        "server/research/autopilot-status-reader.ts",
+        "server/research/compute-pool.ts",
+        "server/research/compute-worker.ts",
+        "server/research/datasets.ts",
+        "server/research/execution-slippage.ts",
+        "server/research/paper-feedback-reader.ts",
+        "server/research/promotion.ts",
+        "server/research/research-runner.ts",
+        "server/research/research-worker.ts",
+        "server/research/routes.ts",
+        "server/research/rsi-runs-reader.ts",
+        "server/research/types.ts",
+        "server/research/worker-options.ts",
+        "shared/quant/**",
+        "shared/research/**",
+        "rsi/**",
+        "scripts/collect-alpha-2024-2026-cache.ts",
+        "scripts/run-alpha-2024-2026-research.ts",
+        "scripts/alpha-forward-paper-cli.ts",
+        "scripts/research-autopilot.ts",
+        "scripts/research-export.ts"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m4-guide-quant-autopilot-ledger",
+      "updatedIn": [
+        "m5-systemd-williams-alpha"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "2024~2026 3개년 무스누핑 검증, RSI 2단계 전략 탐색, 무주문 그림자 전진검증을 독립 워커로 계산합니다.",
+        "why": "단기 우연에 속지 않고 실제 세금·슬리피지·기업행위까지 반영한 진짜 실력 전략만 가려내기 위해서입니다.",
+        "impact": "실주문 권한이 전혀 없는 격리 연구 엔진이 안전하게 전략 후보를 걸러내고 승격 근거를 만듭니다."
+      },
+      "detail": {
+        "summary": "무의존 shared/quant 퀀트 코어, shared/research 2024~2026 무스누핑·전진검증 코어, rsi/ 2단계 격리 하네스, server/research 워커 풀·읽기 API·승격 게이트를 구성합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#422",
+            "note": "2024-2026 다중자산·양방향 무스누핑 알파 검증"
+          },
+          {
+            "type": "pr",
+            "ref": "#426",
+            "note": "모의 전진 검증 무주문 그림자 원장 코어"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "db-research-store",
+          "type": "writes",
+          "label": "연구 실행·기업행위·전진검증 기록"
+        },
+        {
+          "to": "gate-live-trading-permanent-lock",
+          "type": "gated_by",
+          "label": "Plane L 실거래 승격 영구 차단"
+        }
+      ]
+    },
+    {
+      "id": "data-market-sync-feeds",
+      "title": "KRX 일봉 · ETF 구성종목(PDF) · 거시/달력 · 기업행위 수집기",
+      "humanTitle": "KRX 일봉·ETF PDF·거시/달력 수집기",
+      "controlMode": "auto",
+      "kind": "capability",
+      "group": "backend-api-data",
+      "layer": "core",
+      "paths": [
+        "server/market-data.ts",
+        "server/market-sync.ts",
+        "server/confirmed-bars.ts",
+        "server/etf-pdf-sync.ts",
+        "server/macro-history.ts",
+        "server/zip-extract.ts",
+        "shared/market-data.ts",
+        "shared/data-inventory.ts",
+        "shared/etf-pdf.ts",
+        "shared/macro-history.ts",
+        "shared/krx-calendar.ts",
+        "scripts/sync-adjusted-daily.ts",
+        "scripts/sync-adjusted-daily/**",
+        "scripts/sync-etf-pdf.ts",
+        "scripts/import-corporate-actions.ts"
+      ],
+      "status": "active",
+      "riskClass": "medium",
+      "hardGate": false,
+      "introducedIn": "m2-morning-ops-hardening",
+      "updatedIn": [
+        "m4-guide-quant-autopilot-ledger",
+        "m5-systemd-williams-alpha"
+      ],
+      "deprecatedIn": null,
+      "easy": {
+        "oneLine": "코어 28종목 -135일 KRX 일봉, 공개 ETF 구성종목(PDF), 거시 지표, 2022~2027 KRX 거래일 달력을 수집·검증합니다.",
+        "why": "정확한 확정 일봉과 ETF 중복 노출·휴장일 정보가 없으면 전략 신호와 위험 한도가 어긋나기 때문입니다.",
+        "impact": "수정주가·원주가 교차검증과 KRX 달력 Fail-Closed로 누락·오염 데이터를 사전에 걸러냅니다."
+      },
+      "detail": {
+        "summary": "코어 28종목 다중 페이지 일봉 수집(market-sync.ts), 공개 ETF PDF 스냅샷(etf-pdf-sync.ts), KRX 2022~2027 달력(2028 Fail-Closed), 기업행위·원주가 교차검증 CLI를 포함합니다.",
+        "evidence": [
+          {
+            "type": "pr",
+            "ref": "#421",
+            "note": "공개 ETF PDF 일별 수집 및 SQLite 영속 스냅샷"
+          },
+          {
+            "type": "pr",
+            "ref": "#438",
+            "note": "코어 28종목 확대 및 -135일 다중 페이지 일봉 수집"
+          }
+        ]
+      },
+      "basis": {
+        "rev": "0a6f082",
+        "checkedAt": "2026-12-14"
+      },
+      "verification": "observed",
+      "edges": [
+        {
+          "to": "db-workspace-ledger",
+          "type": "writes",
+          "label": "확정 일봉·ETF PDF·마스터 저장"
+        },
+        {
+          "to": "ext-kis-vts-adapter",
+          "type": "calls",
+          "label": "장후 일봉 배치 시세 조회"
+        }
+      ]
+    }
+  ]
+}

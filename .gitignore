@@ -17,3 +17,4 @@ test-results/
 *.sqlite-shm
 *.sqlite-wal
 /graphify-out/
+.project-atlas/dist/

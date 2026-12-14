@@ -1,0 +1,27 @@
+{
+  "id": "evt-pending-project-atlas-adoption",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-14",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "architecture",
+  "status": "in_progress",
+  "affectedNodes": [
+    "docs-architecture-state",
+    "gate-live-trading-permanent-lock",
+    "gate-kis-account-lease-lock",
+    "gate-sqlite-live-isolation",
+    "gate-secret-redact-infisical"
+  ],
+  "decisionRefs": [
+    "dec-project-atlas-v2-adoption",
+    "dec-graphify-single-map"
+  ],
+  "easy": {
+    "oneLine": "gon-stock03에 project-atlas v2 분할 원본을 구축해 30초 스토리 가이드, 2단계 맵, AI 2KB Hard Gate 기억을 도입합니다.",
+    "why": "18개 화면과 280개 모듈 전체를 소유자가 쉽게 이해하고 AI가 코드 수정 전 안전 경계를 2KB로 즉시 조회하게 하기 위해서입니다.",
+    "impact": "validate·audit(고아 0개)·CH010 위생 감사를 통과하며 생성 HTML은 .project-atlas/dist/ 비커밋으로 관리됩니다."
+  },
+  "before": "기존 .project-map 단일 JSON과 정적 HTML은 비개발자 스토리 가이드, 고아 파일 자동 감사, AI 2KB Hard Gate 쿼리가 없었습니다.",
+  "after": "7개 역할 덩어리·26개 노드·8개 결정·3종 TV 해설 투어와 2KB Hard Gate 쿼리를 갖춘 살아 있는 project-atlas가 가동됩니다."
+}

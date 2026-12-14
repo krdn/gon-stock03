@@ -17,6 +17,7 @@ import {
   AUTOPILOT_PROTECTIVE_EXIT_DAILY_CAP,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   krxTickSize,
+  paperAutopilotDailyCloseSchema,
   paperAutopilotPolicyPatchSchema,
   paperAutopilotSnapshotSchema,
 } from '../shared/paper-autopilot.ts';
@@ -308,6 +309,7 @@ function createMockAutopilotHarness(opts: MockKisEnvironmentOptions) {
   const mockState = {
     cash: 10_000_000,
     totalEquity: 10_000_000,
+    settlementCash: undefined as number | undefined,
     positions: [] as Array<{
       pdno: string;
       prdt_name: string;
@@ -412,6 +414,9 @@ function createMockAutopilotHarness(opts: MockKisEnvironmentOptions) {
           {
             dnca_tot_amt: String(mockState.cash),
             tot_evlu_amt: String(mockState.totalEquity),
+            ...(mockState.settlementCash !== undefined
+              ? { prvs_rcdl_excc_amt: String(mockState.settlementCash) }
+              : {}),
           },
         ],
       });
@@ -7205,5 +7210,318 @@ test('R4: 미공지 2027-01-04 10:30 KST에 잔고 관측 시 openCutoffMs가 09
     h.cleanup();
     if (prevEnvNotice === undefined) delete process.env.KRX_EXCHANGE_NOTICE;
     else process.env.KRX_EXCHANGE_NOTICE = prevEnvNotice;
+  }
+});
+
+test('#459-A: dailyClose.closingSettlementCash 음수 / 0 / 양수 / 누락(null, closingCash 폴백 금지) 원형 보존 및 구 행 읽기·구 schema.shape 롤백 투영 호환', async (t) => {
+  const { z } = await import('zod');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-issue459-d2-close-'));
+  const dbPath = join(tmpDir, 'workspace.sqlite');
+
+  const cases: Array<{
+    day: string;
+    cash: number;
+    totalEquity: number;
+    settlementCash: number | undefined;
+    expectedSettlementCash: number | null;
+  }> = [
+    {
+      day: '2026-12-08',
+      cash: 250_000,
+      totalEquity: 9_800_000,
+      settlementCash: -15_420,
+      expectedSettlementCash: -15_420,
+    },
+    {
+      day: '2026-12-09',
+      cash: 120_000,
+      totalEquity: 9_850_000,
+      settlementCash: 0,
+      expectedSettlementCash: 0,
+    },
+    {
+      day: '2026-12-10',
+      cash: 9_932_278,
+      totalEquity: 9_946_930,
+      settlementCash: 9_946_930,
+      expectedSettlementCash: 9_946_930,
+    },
+    {
+      day: '2026-12-11',
+      cash: 9_932_278,
+      totalEquity: 9_946_930,
+      settlementCash: undefined,
+      expectedSettlementCash: null,
+    },
+  ];
+
+  const h = createMockAutopilotHarness({
+    t,
+    dbPath,
+    initialNow: Date.parse('2026-12-08T15:45:00+09:00'),
+    sessionDate: '2026-12-08',
+  });
+  seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261207');
+  const paper = new PaperBroker(h.store, h.kis);
+  const realtime = new Realtime(
+    h.store,
+    paper,
+    {
+      approvalKey: SECRET_CANARIES.approvalKey,
+      htsId: SECRET_CANARIES.htsId,
+      session: { date: '2026-12-08', open: '09:00', close: '15:30', verified: true },
+    },
+    h.connect,
+    h.now,
+  );
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    const account = h.kis.accountFingerprint();
+    for (const c of cases) {
+      h.setNow(Date.parse(`${c.day}T15:45:00+09:00`));
+      h.mockState.cash = c.cash;
+      h.mockState.totalEquity = c.totalEquity;
+      h.mockState.settlementCash = c.settlementCash;
+
+      const closed = await autopilot.runPostCloseIfDue(c.day);
+      assert.ok(closed, `${c.day} 장후 마감 레코드가 생성되어야 한다`);
+      assert.equal(closed.closingCash, c.cash, 'D+0 closingCash는 기존 계약을 그대로 유지해야 한다');
+      assert.equal(
+        closed.closingSettlementCash,
+        c.expectedSettlementCash,
+        `${c.day} closingSettlementCash가 원형 보존(누락 시 closingCash 폴백 없이 null)되어야 한다`,
+      );
+    }
+
+    // 1) 구 행(closingSettlementCash·baselineUnverified 미포함) 저장소 읽기 및 snapshot 호환 검증
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      const legacyBody = {
+        day: '2026-12-07',
+        completedAt: '2026-12-07T06:45:00.000Z',
+        completeness: 'complete',
+        completenessNote: null,
+        baselineEquity: 10_000_000,
+        closingEquity: 10_050_000,
+        closingCash: 10_050_000,
+        pnlAmount: 50_000,
+        pnlPct: 0.5,
+        ordersCount: 0,
+        filledBuyCount: 0,
+        filledSellCount: 0,
+        carriedPositions: [],
+        syncTriggered: false,
+        syncStatus: 'skipped',
+        journalId: null,
+      };
+      rawDb
+        .prepare('INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
+        .run(account, '2026-12-07', JSON.stringify(legacyBody), '2026-12-07T06:45:00.000Z');
+    } finally {
+      rawDb.close();
+    }
+
+    const loadedLegacy = h.store.autopilotDailyClose(account, '2026-12-07');
+    assert.ok(loadedLegacy);
+    assert.equal(loadedLegacy.closingCash, 10_050_000);
+    assert.equal(loadedLegacy.closingSettlementCash, undefined);
+    assert.equal(loadedLegacy.baselineUnverified, undefined);
+    h.setNow(Date.parse('2026-12-07T16:00:00+09:00'));
+    assert.equal(autopilot.snapshot().dailyClose?.day, '2026-12-07');
+
+    // 2) 신규 필드(음수 closingSettlementCash · baselineUnverified)가 기록된 행을 구 바이너리 strictObject shape로 동적 투영했을 때 롤백 호환 검증
+    const legacyStrictDailyCloseSchema = z.strictObject(
+      Object.fromEntries(
+        Object.entries(paperAutopilotDailyCloseSchema.shape).filter(
+          ([k]) => k !== 'closingSettlementCash' && k !== 'baselineUnverified',
+        ),
+      ) as Omit<
+        typeof paperAutopilotDailyCloseSchema.shape,
+        'closingSettlementCash' | 'baselineUnverified'
+      >,
+    );
+    const verifyRawDb = new DatabaseSync(dbPath);
+    try {
+      const row = verifyRawDb
+        .prepare('SELECT body FROM autopilot_daily_close WHERE account = ? AND day = ?')
+        .get(account, '2026-12-08') as { body: string } | undefined;
+      assert.ok(row);
+      const parsedRaw = JSON.parse(row.body) as Record<string, unknown>;
+      assert.equal(parsedRaw.closingSettlementCash, -15_420);
+      assert.equal(typeof parsedRaw.baselineUnverified, 'boolean');
+
+      // 구 바이너리의 DAILY_CLOSE_ALLOWED_TOP_KEYS(Object.keys(legacySchema.shape)) 투영 시뮬레이션
+      const legacyAllowedKeys = new Set(Object.keys(legacyStrictDailyCloseSchema.shape));
+      const projectedForRollback = Object.fromEntries(
+        Object.entries(parsedRaw).filter(([k]) => legacyAllowedKeys.has(k)),
+      );
+      const rollbackParsed = legacyStrictDailyCloseSchema.safeParse(projectedForRollback);
+      assert.equal(rollbackParsed.success, true, '구 바이너리 롤백 투영 시 strictObject 파싱이 성공해야 한다');
+    } finally {
+      verifyRawDb.close();
+    }
+  } finally {
+    autopilot.close();
+    realtime.stop(true);
+    h.cleanup();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('#459-B: baselineUnverified 3분기(장전 검증 false / 전일 완전 마감 출처 C false / 미검증 sticky true)에서 snapshot·dailyClose 일치 및 paperRisk.baselineEquity 정합화', async (t) => {
+  // 분기 1(2026-12-10 장전 08:40 정상 무장 -> complete · baselineUnverified=false) -> 분기 2(2026-12-11 09:35 중도 무장 + 출처 C 존재 -> partial · baselineUnverified=false + paperRisk 일치)
+  {
+    const h = createMockAutopilotHarness({
+      t,
+      initialNow: Date.parse('2026-12-10T08:40:00+09:00'),
+      sessionDate: '2026-12-10',
+    });
+    seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261209');
+    const paper = new PaperBroker(h.store, h.kis);
+    const realtime = new Realtime(
+      h.store,
+      paper,
+      {
+        approvalKey: SECRET_CANARIES.approvalKey,
+        htsId: SECRET_CANARIES.htsId,
+        session: { date: '2026-12-10', open: '09:00', close: '15:30', verified: true },
+      },
+      h.connect,
+      h.now,
+    );
+    const market = new MarketData(h.store, h.kis, fetch, () => false);
+    const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store: h.store,
+      kis: h.kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: h.now,
+    });
+
+    try {
+      // [분기 1] 2026-12-10 08:40 KST 장전 정상 무장
+      h.mockState.cash = 9_900_000;
+      h.mockState.totalEquity = 9_900_000;
+      const preOpenArmSnap = await autopilot.arm({});
+      assert.equal(preOpenArmSnap.baselineUnverified, false);
+      assert.equal(paper.riskSnapshot().baselineEquity, 9_900_000);
+      assert.equal(paper.riskSnapshot().baselineSource, 'autopilot_latch');
+
+      // 장중(10:00 KST) 및 장후 마감(15:45 KST, 9,923,078원) 모두 baselineUnverified === false
+      h.setNow(Date.parse('2026-12-10T10:00:00+09:00'));
+      assert.equal(autopilot.snapshot().baselineUnverified, false);
+
+      h.setNow(Date.parse('2026-12-10T15:45:00+09:00'));
+      h.mockState.cash = 9_923_078;
+      h.mockState.totalEquity = 9_923_078;
+      h.mockState.settlementCash = 9_923_078;
+      const day1Close = await autopilot.runPostCloseIfDue('2026-12-10');
+      assert.ok(day1Close);
+      assert.equal(day1Close.completeness, 'complete');
+      assert.equal(day1Close.baselineUnverified, false);
+      assert.equal(autopilot.snapshot().baselineUnverified, false);
+      await autopilot.disarm();
+
+      // [분기 2] 익일(2026-12-11) 09:35 KST 개장 후 중도 무장(전일 2026-12-10 complete 마감 출처 C = 9,923,078원 존재)
+      h.setNow(Date.parse('2026-12-11T09:35:00+09:00'));
+      h.mockState.cash = 9_949_578;
+      h.mockState.totalEquity = 9_949_578;
+
+      // 무장 전에도 paperRisk는 전일 완전 마감 출처 C(verified_opening)를 우선 반영
+      assert.equal(paper.riskSnapshot().baselineEquity, 9_923_078);
+      assert.equal(paper.riskSnapshot().baselineSource, 'verified_opening');
+
+      const intradayVerifiedArmSnap = await autopilot.arm({});
+      assert.equal(intradayVerifiedArmSnap.baselineUnverified, false);
+      assert.equal(intradayVerifiedArmSnap.effectiveLimits.ledgerBuyAllowed, true);
+
+      // 09:35:27 첫 주문 시점에 paper_baseline(9,949,578원)이 기록되더라도 paperRisk는 autopilot_latch(9,923,078원)와 일치!
+      h.store.paperBaseline('20261211', 9_949_578);
+      assert.equal(paper.riskSnapshot().baselineEquity, 9_923_078);
+      assert.equal(paper.riskSnapshot().baselineSource, 'autopilot_latch');
+      assert.equal(autopilot.snapshot().lossLatch.baselineEquity, 9_923_078);
+
+      // 15:45 KST 마감: 중도 무장이므로 completeness='partial'이지만 출처 C가 검증되었으므로 dailyClose.baselineUnverified === false!
+      h.setNow(Date.parse('2026-12-11T15:45:00+09:00'));
+      h.mockState.cash = 9_932_278;
+      h.mockState.totalEquity = 9_946_930;
+      h.mockState.settlementCash = 9_946_930;
+      const day2Close = await autopilot.runPostCloseIfDue('2026-12-11');
+      assert.ok(day2Close);
+      assert.equal(day2Close.completeness, 'partial');
+      assert.equal(day2Close.baselineUnverified, false);
+      assert.equal(autopilot.snapshot().baselineUnverified, false);
+      assert.equal(day2Close.baselineEquity, 9_923_078);
+      assert.equal(day2Close.closingCash, 9_932_278);
+      assert.equal(day2Close.closingSettlementCash, 9_946_930);
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+      h.cleanup();
+    }
+  }
+
+  // [분기 3] 검증 출처가 전혀 없는 계좌에서 10:30 KST 장중 무장 -> 미검증 sticky true -> snapshot·dailyClose 모두 baselineUnverified === true
+  {
+    const h = createMockAutopilotHarness({
+      t,
+      initialNow: Date.parse('2026-12-14T10:30:00+09:00'),
+      sessionDate: '2026-12-14',
+    });
+    seedMasterAndBars(h.store, [{ code: '005930', name: '삼성전자', sector: '반도체' }], '20261211');
+    const paper = new PaperBroker(h.store, h.kis);
+    const realtime = new Realtime(
+      h.store,
+      paper,
+      {
+        approvalKey: SECRET_CANARIES.approvalKey,
+        htsId: SECRET_CANARIES.htsId,
+        session: { date: '2026-12-14', open: '09:00', close: '15:30', verified: true },
+      },
+      h.connect,
+      h.now,
+    );
+    const market = new MarketData(h.store, h.kis, fetch, () => false);
+    const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+    const autopilot = new PaperAutopilot({
+      store: h.store,
+      kis: h.kis,
+      paper,
+      realtime,
+      sync,
+      dedicatedRun: false,
+      now: h.now,
+    });
+
+    try {
+      const unverifiedArmSnap = await autopilot.arm({});
+      assert.equal(unverifiedArmSnap.baselineUnverified, true);
+      assert.equal(unverifiedArmSnap.effectiveLimits.ledgerBuyAllowed, false);
+
+      h.setNow(Date.parse('2026-12-14T15:45:00+09:00'));
+      const unverifiedClose = await autopilot.runPostCloseIfDue('2026-12-14');
+      assert.ok(unverifiedClose);
+      assert.equal(unverifiedClose.completeness, 'partial');
+      assert.equal(unverifiedClose.baselineUnverified, true);
+      assert.equal(autopilot.snapshot().baselineUnverified, true);
+    } finally {
+      autopilot.close();
+      realtime.stop(true);
+      h.cleanup();
+    }
   }
 });

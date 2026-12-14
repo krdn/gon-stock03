@@ -17,5 +17,5 @@
 
 ## 단일 기준 문서 · 경계
 
-- **아키텍처**(`graphify-out` 폐기): [구조도](../gon-stock03-structure.html) · [프로젝트 지도](../.project-map/index.html) · [사용 가이드](v1-guide.archify.md) · [화면 기준표](architecture/screen-inventory.md) · [시스템 설계](architecture/workbench.md)
+- **아키텍처**(`graphify-out` 폐기): [아틀라스](../.project-atlas/) · [구조도](../gon-stock03-structure.html) · [프로젝트 지도](../.project-map/index.html) · [사용 가이드](v1-guide.archify.md) · [화면 기준표](architecture/screen-inventory.md) · [시스템 설계](architecture/workbench.md)
 - **운영**: [KIS 자동 주입](operations/kis-auto-injection.md) · [로컬·격리 테스트](operations/orca-dev-testing.md) · [Infisical](INFISICAL.md). 실거래(Plane L) 영구 잠금·수익성 보장 금지, 주문·취소·전략 기동·운영 배포는 별도 승인 필수.

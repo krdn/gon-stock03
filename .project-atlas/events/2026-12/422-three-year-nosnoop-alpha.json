@@ -1,0 +1,25 @@
+{
+  "id": "evt-422-three-year-nosnoop-alpha",
+  "pr": 422,
+  "commitSha": "63f8cb1ebe37af06726af8f9b32a98d188248e62",
+  "date": "2026-12-10",
+  "milestoneId": "m5-systemd-williams-alpha",
+  "type": "research",
+  "status": "done",
+  "affectedNodes": [
+    "engine-quant-rsi-research",
+    "screen-williams-forward-lab",
+    "db-research-store"
+  ],
+  "decisionRefs": [
+    "dec-single-year-2026-validation",
+    "dec-three-year-nosnoop-alpha"
+  ],
+  "easy": {
+    "oneLine": "2024~2026 3개년 다중자산·양방향 무스누핑 알파 검증 엔진과 세제별 현실 수익 상한선 기준을 확립했습니다.",
+    "why": "2026년 단일 연도 검증의 상승장 편향과 과최적화 위험을 없애고 실제 세금·비용을 반영한 진실 기준선이 필요했습니다.",
+    "impact": "후속 무주문 그림자 전진검증(Slice 1~3)과 18:15 이중 시세 자동 배치의 표준 검증 코어로 자리 잡았습니다."
+  },
+  "before": "초기 윌리엄스 실험은 2026년 단일 구간 표본을 중심으로 타당성만 우선 점검하는 단계였습니다.",
+  "after": "3개년 무스누핑 검증과 세제별 마찰 모델, 무주문 그림자 전진검증이 표준 전략 평가 파이프라인으로 고정됐습니다."
+}
