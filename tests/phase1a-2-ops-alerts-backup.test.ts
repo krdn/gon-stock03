@@ -5431,6 +5431,7 @@ test('41. [R5-3 / R4-3 reconcile-timeout] POST /api/kis/orders 브로커 잔고 
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        'X-Workbench': 'local',
         Origin: baseUrl,
       },
       body: '{}',
