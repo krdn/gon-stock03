@@ -32,8 +32,10 @@ export const ETF_PDF_MAX_SYNC_CODES = 50;
 export const ETF_PDF_MAX_STREAM_BYTES = 1024 * 1024;
 /** 외부 HTTP 요청 타임아웃 (`10,000ms`). */
 export const ETF_PDF_REQUEST_TIMEOUT_MS = 10_000;
-/** 외부 호스트당 최소 요청 간격 (`300ms`). */
-export const ETF_PDF_HOST_PACING_MS = 300;
+/** 외부 호스트당 응답 완료 후 최소 대기 간격 (`1,500ms`). */
+export const ETF_PDF_HOST_PACING_MS = 1_500;
+/** 외부 호스트 페이싱 지터 최대폭 (`500ms`, 응답 완료 후 `1,500ms + [0, 500]ms`). */
+export const ETF_PDF_HOST_PACING_JITTER_MS = 500;
 
 /** 외부 ETF PDF 수집에 허용된 고정 HTTPS 호스트 목록 (포트 443 전용). */
 export const ETF_PDF_ALLOWED_HOSTS = [
@@ -727,6 +729,10 @@ export function validateAndNormalizeEtfPdfRows(
     return reject('MIXED_WEIGHT_BASIS', '일부 행에만 평가금액(evalA)이 존재하여 기준 혼용을 거부합니다.');
   }
 
+  if (!hasAllEval && hasAnyRatio && !hasAllRatio) {
+    return reject('PARTIAL_REPORTED_RATIO', '일부 행에만 공시비중(reported_ratio)이 존재합니다.');
+  }
+
   if (!hasAllEval && !hasAllRatio) {
     const hasUnvaluedPositiveShares = input.rows.some(
       (r) => r.evalAmount === null && r.shares !== null && r.shares > 0,
@@ -737,25 +743,32 @@ export function validateAndNormalizeEtfPdfRows(
     return reject('MISSING_WEIGHT_BASIS', '평가금액(evalA)과 공시비중(reported_ratio)이 모두 누락되었습니다.');
   }
 
-  if (hasAnyRatio && !hasAllRatio) {
-    return reject('PARTIAL_REPORTED_RATIO', '일부 행에만 공시비중(reported_ratio)이 존재합니다.');
-  }
-
   const basis: 'eval_amount' | 'reported_ratio' = hasAllEval ? 'eval_amount' : 'reported_ratio';
   const totalEvalAmount = hasAllEval
     ? input.rows.reduce((sum, r) => sum + (r.evalAmount ?? 0), 0)
     : null;
-  const reportedRatioSum = hasAllRatio
-    ? input.rows.reduce((sum, r) => sum + (r.reportedRatio ?? 0), 0)
-    : null;
 
   if (basis === 'eval_amount' && (totalEvalAmount === null || !Number.isFinite(totalEvalAmount) || totalEvalAmount <= 0)) {
+    const rawReportedRatioSum = hasAllRatio
+      ? input.rows.reduce((sum, r) => sum + (r.reportedRatio ?? 0), 0)
+      : null;
     return reject(
       'NON_POSITIVE_TOTAL_EVAL_AMOUNT',
       '평가금액 총합(sum(evalA))이 0 이하이거나 유한하지 않습니다.',
-      { totalEvalAmount, reportedRatioSum },
+      { totalEvalAmount, reportedRatioSum: rawReportedRatioSum },
     );
   }
+
+  // `basis === 'eval_amount'`이고 모든 행에 `evalA`가 존재하는 경우에 한해,
+  // 일부 행의 `reportedRatio` 누락을 `evalA` 비중(`evalA / totalEvalAmount * 100`)으로 보완해 합계 검증에 반영한다.
+  const reportedRatioSum = hasAllRatio
+    ? input.rows.reduce((sum, r) => sum + (r.reportedRatio ?? 0), 0)
+    : basis === 'eval_amount' && hasAllEval && hasAnyRatio
+      ? input.rows.reduce(
+          (sum, r) => sum + (r.reportedRatio ?? ((r.evalAmount ?? 0) / totalEvalAmount!) * 100),
+          0,
+        )
+      : null;
 
   if (
     reportedRatioSum !== null &&
@@ -790,7 +803,7 @@ export function validateAndNormalizeEtfPdfRows(
       });
     }
 
-    if (basis === 'eval_amount' && hasAllRatio && raw.reportedRatio !== null) {
+    if (basis === 'eval_amount' && raw.reportedRatio !== null) {
       const ratioWeight = raw.reportedRatio / 100;
       if (Math.abs(weight - ratioWeight) > ETF_RATIO_EVAL_MAX_DIVERGENCE) {
         return reject(
