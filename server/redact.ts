@@ -968,6 +968,157 @@ function scanDoubleQuotedBodyAtDepth(text: string, bodyStart: number, qDepth: nu
 }
 
 /**
+ * `pos`가 직렬화 깊이 `r`보다 얕은 외곽 계층(`r' < r`)의 닫는 큰따옴표(`"` 또는 `exactQuoteBackslashes(r')` + `"`)인지 O(1)로 확인한다(#424 R3).
+ * - 동일 이상 깊이(`r' >= r`, 예: `d2` 리터럴 `""`인 `\\\"\\\"`)와 리터럴 백슬래시가 결합된 비정규 따옴표(`bs !== exactQuoteBackslashes(r')`)는 거부한다.
+ */
+function isOuterClosingQuoteLessThanDepth(text: string, pos: number, r: number): boolean {
+  const len = text.length;
+  if (pos >= len) return false;
+  const ch = text.charCodeAt(pos);
+  if (ch === 34 /* '"' */) {
+    return r > 0 && isJsonClosingBoundaryAfterQuote(text, pos + 1);
+  }
+  if (ch !== 92 /* '\\' */) {
+    return false;
+  }
+  let bsEnd = pos;
+  while (bsEnd < len && text.charCodeAt(bsEnd) === 92 /* '\\' */) bsEnd += 1;
+  if (bsEnd >= len || text.charCodeAt(bsEnd) !== 34 /* '"' */) {
+    return false;
+  }
+  const bs = bsEnd - pos;
+  const outerDepth = quoteDepthFromBackslashes(bs);
+  return (
+    outerDepth < r &&
+    bs === exactQuoteBackslashes(outerDepth) &&
+    isJsonClosingBoundaryAfterQuote(text, bsEnd + 1)
+  );
+}
+
+/**
+ * 직렬화 깊이 `r`의 JSON 객체 키 뒤 `:` 다음 위치(`valPos`)가 유효한 RFC 8259 JSON 값 시작 토큰인지 O(1)로 확인한다(#424 R3).
+ */
+function isValidJsonValueStartAtDepth(
+  text: string,
+  valPos: number,
+  quoteBs: number,
+): boolean {
+  const len = text.length;
+  if (valPos >= len) return true;
+  const ch = text.charCodeAt(valPos);
+  if (ch === 123 /* '{' */ || ch === 91 /* '[' */) {
+    return true;
+  }
+  if (ch >= 48 && ch <= 57 /* '0'-'9' */) {
+    return true;
+  }
+  if (ch === 45 /* '-' */) {
+    return (
+      valPos + 1 >= len ||
+      (text.charCodeAt(valPos + 1) >= 48 && text.charCodeAt(valPos + 1) <= 57)
+    );
+  }
+  if (ch === 92 /* '\\' */) {
+    return hasExactBackslashesBeforeQuote(text, valPos, quoteBs);
+  }
+  for (const kw of ['true', 'false', 'null'] as const) {
+    if (ch === kw.charCodeAt(0)) {
+      for (let k = 1; k < kw.length; k += 1) {
+        if (valPos + k >= len) return true;
+        if (text.charCodeAt(valPos + k) !== kw.charCodeAt(k)) return false;
+      }
+      const afterKw = valPos + kw.length;
+      return afterKw >= len || !isAsciiWordCode(text.charCodeAt(afterKw));
+    }
+  }
+  return false;
+}
+
+/**
+ * 쉼표(`,`) 직후 위치(`afterCommaPos`)에 직렬화 깊이 `r`의 후속 JSON 키(`exactQuoteBackslashes(r)` + `"` ... 닫는 따옴표 + `:` + 값 시작)가 이어지는지 단방향으로 검증한다(#424 R3).
+ */
+function hasFollowingJsonKeyAtDepth(text: string, afterCommaPos: number, r: number): boolean {
+  const quoteBs = exactQuoteBackslashes(r);
+  const keyStart = skipJsonStructWsAtDepth(text, afterCommaPos, r);
+  if (!hasExactBackslashesBeforeQuote(text, keyStart, quoteBs)) {
+    return false;
+  }
+  const keyBodyStart = keyStart + quoteBs + 1;
+  const keyScan = scanDoubleQuotedBodyGeneral(text, keyBodyStart, r);
+  if (!keyScan.closed) {
+    return false;
+  }
+  const colonPos = skipJsonStructWsAtDepth(text, keyScan.end, r);
+  if (colonPos >= text.length || text.charCodeAt(colonPos) !== 58 /* ':' */) {
+    return false;
+  }
+  const valPos = skipJsonStructWsAtDepth(text, colonPos + 1, r);
+  return isValidJsonValueStartAtDepth(text, valPos, quoteBs);
+}
+
+/**
+ * `jsonDepth === 2` 포화 구간(`r >= 2`, 예: `\\\"`, `\\\\\\\"`)에서 따옴표 직후 위치(`posAfterQuote`)가
+ * `d2` 문자열 내부 리터럴 `"`가 아닌 실제 `d3+` 외곽 JSON 구조 종결 경계인지 엄격히 판정한다(#424 R3).
+ *
+ * - `:` 단독, `,SYNTH`, `}SYNTH`, `]SYNTH`, 동일 깊이 `\\\"\\\"`(`d2` 리터럴 `""`), `\\t`, `\\n`은 모두 `false`를 반환해
+ *   `d2` 작은따옴표 시크릿의 조기 종료 및 시작 오판(Fail-Open)을 차단한다.
+ * - 다음 3가지 확실한 `d3+` 외곽 JSON 구조 종결만 `true`로 인정한다:
+ *   (a) 선택적 공백 후 `}`/`]`(연쇄 포함) 뒤에 상위 깊이 `r' < r` 닫는 따옴표(`\"` 또는 `"`) 또는 `,` + 깊이 `r` JSON 키+`:`가 이어지는 경우
+ *   (b) 선택적 공백 후 `,` 뒤에 깊이 `r` JSON 키(`exactQuoteBackslashes(r)` + `"`)와 닫는 따옴표 + `:`가 이어지는 경우
+ *   (c) 선택적 수평 공백(`' '`, `'\t'`) 직후 바로 상위 깊이 `r' < r` 닫는 따옴표(`\"` 또는 `"`)가 이어지는 경우
+ */
+function isStrictSaturatedJsonClosingBoundary(
+  text: string,
+  posAfterQuote: number,
+  r: number,
+): boolean {
+  const len = text.length;
+  let hwsEnd = posAfterQuote;
+  while (hwsEnd < len) {
+    const c = text.charCodeAt(hwsEnd);
+    if (c === 32 /* ' ' */ || c === 9 /* '\t' */) {
+      hwsEnd += 1;
+      continue;
+    }
+    break;
+  }
+  if (isOuterClosingQuoteLessThanDepth(text, hwsEnd, r)) {
+    return true;
+  }
+
+  const j = skipJsonStructWsAtDepth(text, hwsEnd, r);
+  if (j >= len) return false;
+  const next = text.charCodeAt(j);
+
+  if (next === 44 /* ',' */) {
+    return hasFollowingJsonKeyAtDepth(text, j + 1, r);
+  }
+
+  if (next === 125 /* '}' */ || next === 93 /* ']' */) {
+    let k = j + 1;
+    while (k < len) {
+      k = skipJsonStructWsAtDepth(text, k, r);
+      if (
+        k < len &&
+        (text.charCodeAt(k) === 125 /* '}' */ || text.charCodeAt(k) === 93 /* ']' */)
+      ) {
+        k += 1;
+        continue;
+      }
+      break;
+    }
+    if (isOuterClosingQuoteLessThanDepth(text, k, r)) {
+      return true;
+    }
+    if (k < len && text.charCodeAt(k) === 44 /* ',' */) {
+      return hasFollowingJsonKeyAtDepth(text, k + 1, r);
+    }
+  }
+
+  return false;
+}
+
+/**
  * 위치 `pos`(`text[pos] === "'"`)가 작은따옴표 인용 값의 시작이 아닌 닫는 경계(구분자·개행·EOF 및 d1/d2/d3 외곽 JSON 닫는 따옴표/개행)인지 O(1)로 판정한다(#424).
  */
 function isSingleQuoteClosingBoundary(text: string, pos: number, jsonDepth: JsonDepth): boolean {
@@ -1016,11 +1167,11 @@ function isSingleQuoteClosingBoundary(text: string, pos: number, jsonDepth: Json
     const after = text.charCodeAt(bsEnd);
     if (after === 34 /* '"' */) {
       const r = quoteDepthFromBackslashes(bs);
-      return (
-        bs === exactQuoteBackslashes(r) &&
-        (r < jsonDepth || jsonDepth === 2) &&
-        isJsonClosingBoundaryAfterQuote(text, bsEnd + 1)
-      );
+      if (bs !== exactQuoteBackslashes(r)) return false;
+      if (r < jsonDepth) {
+        return isJsonClosingBoundaryAfterQuote(text, bsEnd + 1);
+      }
+      return jsonDepth === 2 && isStrictSaturatedJsonClosingBoundary(text, bsEnd + 1, r);
     }
     if (after === 110 /* 'n' */ || after === 114 /* 'r' */) {
       const tz = countFactorsOfTwo(bs);
@@ -1076,9 +1227,13 @@ function scanSingleQuotedBodyInJson(text: string, bodyStart: number, jsonDepth: 
         if (bs % 2 === 0) return bsEnd;
         const r = quoteDepthFromBackslashes(bs);
         const outerQuoteBs = exactQuoteBackslashes(r);
+        if (r < jsonDepth) {
+          return bsEnd - outerQuoteBs;
+        }
         if (
+          jsonDepth === 2 &&
           bs === outerQuoteBs &&
-          (r < jsonDepth || (jsonDepth === 2 && isJsonClosingBoundaryAfterQuote(text, bsEnd + 1)))
+          isStrictSaturatedJsonClosingBoundary(text, bsEnd + 1, r)
         ) {
           return bsEnd - outerQuoteBs;
         }
