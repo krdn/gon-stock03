@@ -276,6 +276,15 @@ export function PortfolioHelpPanel({
               시세 기반 지정가 연습 주문은 DEMO 트레이딩(<code>/trade?mode=demo</code>)으로 이동 경로를 엄격히 분리했습니다.
             </p>
           </article>
+          <article className="portfolio-help-card">
+            <h3>Q. /portfolio 매매 손익·승률 건수가 /orders 상단 실현손익 요약과 다를 수 있는 이유는 무엇인가요?</h3>
+            <p>
+              <code>/orders</code> 요약 스트립은 현재 보고 있는 탭의 로컬 주문 원장만 대상으로 즉시 계산하는 반면,{' '}
+              <code>/portfolio?tab=trades</code>는 정규화 체결 원장(<code>broker_executions</code>)과 아카이브를 포함한{' '}
+              <strong>전체 계좌 통합 체결 원장</strong> 기준으로 FIFO 매칭을 수행합니다. 따라서 과거 실행·아카이브 체결이
+              포함된 계좌에서는 두 화면의 집계 범위와 건수가 다를 수 있습니다.
+            </p>
+          </article>
         </div>
       </div>
     </section>

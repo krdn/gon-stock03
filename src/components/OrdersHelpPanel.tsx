@@ -289,6 +289,15 @@ export function OrdersHelpPanel({
               점검한 뒤 <strong>원장 다시 읽기</strong>를 실행하세요.
             </p>
           </article>
+          <article className="orders-help-card">
+            <h3>Q. /orders 상단 실현손익 요약이 /portfolio 매매 손익 탭과 건수가 다를 수 있는 이유는 무엇인가요?</h3>
+            <p>
+              <code>/orders</code>의 실현손익 요약은 추가 API 호출 없이 <strong>현재 탭에 로드된 로컬 원장</strong>만
+              기준으로 FIFO 매칭을 계산합니다. 반면 <code>/portfolio?tab=trades</code>는 아카이브와 정규화 체결 원장을
+              포함한 <strong>전체 계좌 통합 체결 원장</strong>을 기준으로 집계하므로, 과거 체결이 누적된 경우 두 화면의
+              집계 범위가 다를 수 있습니다.
+            </p>
+          </article>
         </div>
       </div>
     </section>

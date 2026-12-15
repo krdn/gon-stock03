@@ -18,6 +18,7 @@ import {
   filterAndSortKisOrders,
   formatKisAverageFillPrice,
   formatKisOrderOrigin,
+  formatKisOrderOriginDetail,
   formatKstDateTime,
   formatTradeDate,
   getOrdersTopBadgeLabel,
@@ -805,4 +806,38 @@ test('N-2 기간 필터 상태 해석기는 loading 일시 재관측 동안 직�
       `phase=${failedPhase}는 반드시 unavailable로 차단되어야 함`,
     );
   }
+});
+
+test('#470 Nit #2: strategy와 autopilot 출처 동시 존재 시 단일 우선순위(strategy > autopilot > morning > manual)를 일관 적용한다', () => {
+  const strategyMeta = { id: 'strat-alpha', revision: 3, event: 'cross', signal: 'buy' as const, signalBarDate: '20261215' };
+
+  // strategy 메타와 signalSource/origin='autopilot'이 공존해도 strategy가 우선한다.
+  assert.equal(
+    resolveKisOrderOrigin({ strategy: strategyMeta, signalSource: 'autopilot' }),
+    'strategy',
+  );
+  assert.equal(
+    resolveKisOrderOrigin({ strategy: strategyMeta, origin: 'autopilot', signalSource: 'autopilot' }),
+    'strategy',
+  );
+  assert.match(
+    formatKisOrderOriginDetail({ strategy: strategyMeta, signalSource: 'autopilot' }),
+    /^전략 strat-alpha \(rev\.3 · 매수 신호 · 기준일 20261215\)$/,
+  );
+
+  // strategy 메타가 없더라도 signalSource='strategy'가 origin='autopilot'과 충돌할 때 strategy 우선
+  assert.equal(
+    resolveKisOrderOrigin({ origin: 'autopilot', signalSource: 'strategy' }),
+    'strategy',
+  );
+  assert.equal(
+    formatKisOrderOriginDetail({ origin: 'autopilot', signalSource: 'strategy' }),
+    '전략 주문',
+  );
+
+  // strategy 근거가 없을 때는 autopilot > morning > manual 순서를 유지한다.
+  assert.equal(resolveKisOrderOrigin({ signalSource: 'autopilot', origin: 'morning' }), 'autopilot');
+  assert.equal(resolveKisOrderOrigin({ signalSource: 'morning', origin: 'manual' }), 'morning');
+  assert.equal(resolveKisOrderOrigin({ signalSource: 'manual' }), 'manual');
+  assert.equal(resolveKisOrderOrigin({}), 'unknown');
 });

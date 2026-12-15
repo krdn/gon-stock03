@@ -3627,3 +3627,61 @@ test('R3-m2 (5): archive sidecar lstatSync non-ENOENT error (ENAMETOOLONG on -jo
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('#470 Nit #2: store and order-history enforce unified strategy > autopilot origin priority when both coexist', () => {
+  const store = new Store(':memory:');
+  try {
+    const reqId = '11111111-1111-4111-8111-111111111111';
+    store.savePaper({
+      requestId: reqId,
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      price: 70_000,
+      createdAt: '2026-12-15T00:10:00.000Z',
+      tradeDate: '20261215',
+      status: 'filled',
+      brokerId: '00003001',
+      organization: '06010',
+      filled: 1,
+      remaining: 0,
+      fillAmount: 70_000,
+      signalSource: 'autopilot',
+      strategy: { id: 'strat-dual', revision: 2, event: 'signal', signal: 'buy' },
+      message: '체결',
+    });
+
+    // store.ts 귀속 판정: strategy 메타와 signalSource='autopilot'이 공존해도 'strategy'로 통일
+    store.reconcileBrokerExecutionInTx({
+      accountFingerprint: 'acc-test-1',
+      local: store.paperOrders()[0],
+      row: {
+        brokerId: '00003001',
+        organization: '06010',
+        date: '20261215',
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 1,
+        price: 70_000,
+        filled: 1,
+        remaining: 0,
+        cancelled: false,
+        fillAmount: 70_000,
+      },
+      observedAt: '2026-12-15T00:11:00.000Z',
+    });
+
+    const execs = store.listBrokerExecutions('acc-test-1');
+    assert.equal(execs.length, 1);
+    assert.equal(execs[0].signalSource, 'strategy');
+
+    // order-history.ts displayOrders 판정: strategy 우선
+    const displayed = store.displayPaperOrders();
+    const target = displayed.find(o => o.requestId === reqId);
+    assert.ok(target);
+    assert.equal(target.origin, 'strategy');
+  } finally {
+    store.close();
+  }
+});

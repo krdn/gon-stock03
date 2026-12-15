@@ -16,7 +16,11 @@ import { Badge, Change, Chart, DataStatusLine, PageLink, Stat, confirmedAt, phas
 import { useServerNow, useWorkbench } from '../context';
 import { usePageVisibility } from '../lib/usePageVisibility';
 import { won, type Instrument } from '../../shared/model';
-import { portfolioValue } from '../../shared/portfolio';
+import {
+  applyKisLiveWsPrices,
+  portfolioValue,
+  resolveKisCashBreakdown,
+} from '../../shared/portfolio';
 import {
   buildActionRadar,
   buildDashboardDiagnosticMarkdown,
@@ -167,7 +171,7 @@ export function InstrumentTable({ instruments }: { instruments: Instrument[] }) 
  * - 진입·새로고침·폴링·환경 전환·도움말·진단 백업 전 과정이 `POST` 0건(100% 읽기 전용)으로 동작한다.
  */
 export function Dashboard() {
-  const { state, status, connection, paperRisk, performanceSummary, available, realtime, server } = useWorkbench();
+  const { state, status, connection, paperRisk, performanceSummary, available, realtime, autopilot, server } = useWorkbench();
   const serverNow = useServerNow();
   const isVisible = usePageVisibility();
 
@@ -274,9 +278,26 @@ export function Dashboard() {
     ),
     [state.cash, state.positions, state.instruments],
   );
-  const kis = useMemo(
-    () => (connection.balance ? portfolioValue(connection.balance.cash, connection.balance.positions) : null),
+  const kisCash = useMemo(
+    () => (connection.balance ? resolveKisCashBreakdown(connection.balance) : null),
     [connection.balance],
+  );
+  const kisWsOverlay = useMemo(
+    () => (connection.balance
+      ? applyKisLiveWsPrices(
+          connection.balance.positions,
+          autopilot,
+          validServerNow ?? NaN,
+          connection.status.lastSuccessAt,
+        )
+      : null),
+    [connection.balance, autopilot, validServerNow, connection.status.lastSuccessAt],
+  );
+  const kis = useMemo(
+    () => (connection.balance && kisCash && kisWsOverlay
+      ? portfolioValue(kisCash.effectiveCash, kisWsOverlay.positions)
+      : null),
+    [connection.balance, kisCash, kisWsOverlay],
   );
 
   // 중요 알림 중복 압축 (error 우선 + 최신순)
@@ -505,10 +526,28 @@ export function Dashboard() {
       </header>
 
       <div className="dash-hero-balance">
-        <span className="dash-hero-label">총 평가자산 <small>화면 합계</small></span>
+        <span className="dash-hero-label">
+          총 평가자산 <small>{kisCash?.hasSettlementCash ? 'D+2 정산 기준' : '화면 합계'}</small>
+          {kisWsOverlay && (
+            <Badge tone={kisWsOverlay.feedMode === 'rest' ? 'neutral' : 'teal'}>
+              {kisWsOverlay.feedMode === 'ws_all'
+                ? 'WS 실시간'
+                : kisWsOverlay.feedMode === 'ws_partial'
+                  ? `WS 실시간 (${kisWsOverlay.wsAppliedCount}/${kisWsOverlay.activePositionCount}) · REST 병행`
+                  : 'REST 스냅샷'}
+            </Badge>
+          )}
+        </span>
         <strong className={`dash-hero-figure${kisTotalDisplay.kind !== 'confirmed' ? ' is-muted' : ''}`}>
           {kisTotalDisplay.text}
         </strong>
+        {kisCash?.hasSettlementCash && connection.balance && (
+          <span className="dash-cash-breakdown">
+            예수금(D+0) {won(kisCash.depositCash)}원
+            {kisCash.nextDayCash !== undefined ? ` · D+1 ${won(kisCash.nextDayCash)}원` : ''}
+            {' · '}D+2 정산 {won(kisCash.settlementCash!)}원 · API 총평가 {won(connection.balance.totalEquity)}원
+          </span>
+        )}
       </div>
 
       <dl className="dash-hero-metrics">
@@ -517,8 +556,17 @@ export function Dashboard() {
           <dd className={`number ${kisProfitDisplay.tone}`}>{kisProfitDisplay.text}</dd>
         </div>
         <div>
-          <dt title="KIS 예수금 기준">주문가능현금 <small>예수금</small></dt>
-          <dd className="number">{kisCashDisplay.text}</dd>
+          {kisCash?.hasSettlementCash ? (
+            <>
+              <dt title="D+2 가수도정산금 기준">D+2 정산예정금 <small>주문가용 {won(kisCash.tradableCash)}원</small></dt>
+              <dd className={`number${kisCash.isSettlementDeficit ? ' down' : ''}`}>{kisCashDisplay.text}</dd>
+            </>
+          ) : (
+            <>
+              <dt title="KIS 예수금 기준">주문가능현금 <small>예수금</small></dt>
+              <dd className="number">{kisCashDisplay.text}</dd>
+            </>
+          )}
         </div>
         <div>
           <dt>당일 주문</dt>
@@ -532,8 +580,13 @@ export function Dashboard() {
         </div>
       </dl>
 
-      {(kis && !currentBalance) || connection.status.error || (kis && kis.unpriced > 0) || !currentBalance ? (
+      {(kis && !currentBalance) || connection.status.error || (kis && kis.unpriced > 0) || Boolean(kisCash?.isSettlementDeficit) || !currentBalance ? (
         <div className="dash-hero-notices" role="status">
+          {kisCash?.isSettlementDeficit && (
+            <p className="dash-inline-warn">
+              D+2 정산예정금 음수({won(kisCash.settlementCash!)}원 · 미수·정산 부족) · 주문 가용 현금 0원
+            </p>
+          )}
           {kis && !currentBalance && <p className="dash-inline-warn">이전 전체 성공값 · 최신 아님</p>}
           {connection.status.error && <p className="dash-inline-warn">{connection.status.error}</p>}
           {kis && kis.unpriced > 0 && (
@@ -564,7 +617,12 @@ export function Dashboard() {
               <li key={row.code} className="dash-holding-row">
                 <Link className="dash-holding-name" to={`/paper?code=${encodeURIComponent(row.code)}`}>
                   <strong>{row.name}</strong>
-                  <small>{row.code} · {row.qty.toLocaleString('ko-KR')}주</small>
+                  <small>
+                    {row.code} · {row.qty.toLocaleString('ko-KR')}주
+                    {kisWsOverlay?.feedMode === 'ws_partial'
+                      ? ` · ${kisWsOverlay.sourceByCode.get(row.code) === 'ws' ? 'WS 실시간' : 'REST 스냅샷'}`
+                      : ''}
+                  </small>
                 </Link>
                 <div className="dash-holding-nums">
                   <span className="number">{formatMoney(row.value)}</span>
@@ -635,7 +693,16 @@ export function Dashboard() {
         {kis ? (
           <div className="dash-detail-stats">
             <Stat label="보유 평가손익" value={kisProfitDisplay.text} tone={kisProfitDisplay.tone || undefined} sub="원본 평균가 기준 · 비용 전" />
-            <Stat label="KIS 모의 예수금" value={kisCashDisplay.text} sub="주문 가능 금액이 아닙니다" />
+            {kisCash?.hasSettlementCash ? (
+              <Stat
+                label="D+2 정산예정금"
+                value={kisCashDisplay.text}
+                tone={kisCash.isSettlementDeficit ? 'down' : undefined}
+                sub={`예수금(D+0) ${won(kisCash.depositCash)}원 · 주문가용 ${won(kisCash.tradableCash)}원`}
+              />
+            ) : (
+              <Stat label="KIS 모의 예수금" value={kisCashDisplay.text} sub="주문 가능 금액이 아닙니다" />
+            )}
             <Stat label="주식·ETF 평가액" value={formatMoney(kis.invested)} sub="양수 보유수량 × 현재가" />
           </div>
         ) : (
@@ -734,7 +801,12 @@ export function Dashboard() {
               <li key={row.code} className="dash-holding-row">
                 <Link className="dash-holding-name" to={`/trade?mode=demo&code=${encodeURIComponent(row.code)}`}>
                   <strong>{row.name}</strong>
-                  <small>{row.code} · {row.qty.toLocaleString('ko-KR')}주</small>
+                  <small>
+                    {row.code} · {row.qty.toLocaleString('ko-KR')}주
+                    {kisWsOverlay?.feedMode === 'ws_partial'
+                      ? ` · ${kisWsOverlay.sourceByCode.get(row.code) === 'ws' ? 'WS 실시간' : 'REST 스냅샷'}`
+                      : ''}
+                  </small>
                 </Link>
                 <div className="dash-holding-nums">
                   <span className="number">{formatMoney(row.value)}</span>
@@ -1112,6 +1184,9 @@ export function Dashboard() {
                       {available && connection.balance ? (
                         <>
                           화면 합계 {formatMoney(kis?.total)} · API 총평가 {won(connection.balance.totalEquity)}원
+                          {kisCash?.hasSettlementCash
+                            ? ` (D+0 예수금 ${won(kisCash.depositCash)}원 · D+2 정산 ${won(kisCash.settlementCash!)}원)`
+                            : ''}
                           {kisEquityDiff !== null ? ` (차이 ${kisEquityDiff >= 0 ? '+' : ''}${won(kisEquityDiff)}원)` : ''}
                           {kisBalanceStale && (
                             <span className="dash-stale-note">

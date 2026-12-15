@@ -1,0 +1,20 @@
+{
+  "id": "evt-pending-portfolio-d2-ws-470-item657",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-15",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "screen-portfolio-ops"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "포트폴리오·대시보드 D+2 정산금 분해·WS 실시간가 일원화, dev:isolated 격리 배너 및 #470 후속 5건 마감",
+    "why": "KIS D+2 가수도정산금 음수·0 경계 가드와 자율 WS 실시간가 오버라이드로 /paper·/portfolio·/dashboard 숫자 괴리를 제거하고, dev:isolated 격리 배너와 PR #469 비차단 후속 5건(#470)을 통합 해소",
+    "impact": "관련 구성 요소의 동작 및 아틀라스 진화 이력에 반영됩니다."
+  },
+  "before": "",
+  "after": ""
+}

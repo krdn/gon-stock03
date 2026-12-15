@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { DEFAULT_PAPER_AUTOPILOT_POLICY } from '../../shared/paper-autopilot';
 import { snapshot } from '../snapshot';
 
 function portfolioState() {
@@ -911,5 +912,147 @@ test('portfolio 3-tab performance view renders cumulative chart, TWR disclosure,
   }
 
   expect(mutations).toBe(0);
+  expect(pageErrors).toEqual([]);
+});
+
+test('portfolio displays D+2 settlementCash breakdown, negative deficit guard, WS live price override and isolated dev banner cleanly at 390x844', async ({ page }) => {
+  const pageErrors: string[] = [];
+  let posts = 0;
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('request', req => { if (req.method() === 'POST') posts++; });
+
+  const state = portfolioState();
+  const now = state.status.lastSuccessAt!;
+  state.isolated = true;
+  state.connection.balance = {
+    cash: 1_500_000,
+    settlementCash: 500_000,
+    nextDayCash: 900_000,
+    totalEquity: 1_560_000,
+    positions: [
+      { code: '005930', name: '삼성전자', qty: 2, average: 100_000, price: 150_000 },
+      { code: '000660', name: 'SK하이닉스', qty: 4, average: 200_000, price: 175_000 },
+    ],
+  };
+  state.autopilot = {
+    revision: 1,
+    armed: true,
+    armedAt: now,
+    phase: 'live_ws',
+    wsMode: 'live_ws',
+    haltReason: null,
+    day: '2026-12-15',
+    calendarFresh: true,
+    calendarWarning: null,
+    policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY },
+    effectiveLimits: {
+      maxOrderAmount: 1_000_000,
+      maxPositionAmount: 3_000_000,
+      dailyLossLimit: 300_000,
+      minCashReservePct: 20,
+      maxPositions: 5,
+      ledgerOrderCount: 0,
+      ledgerBuyAllowed: true,
+      ledgerProtectiveExitSlotsRemaining: 50,
+    },
+    lossLatch: {
+      day: '2026-12-15',
+      baselineEquity: 1_500_000,
+      currentEquity: 1_560_000,
+      drawdown: 0,
+      dailyLossLimit: 300_000,
+      locked: false,
+    },
+    session: {
+      hasKisCredentials: true,
+      hasHtsId: true,
+      wsOwned: true,
+      socketOwner: 'autopilot',
+      subscribedCodes: ['005930'],
+      reconciledAt: now,
+      lastDefensePollAt: null,
+    },
+    signalBook: null,
+    positions: [
+      {
+        code: '005930',
+        name: '삼성전자',
+        kind: 'stock',
+        qty: 2,
+        sellableQty: 2,
+        averagePrice: 100_000,
+        currentPrice: 180_000,
+        highestPrice: 180_000,
+        atrValue: null,
+        stopLossPrice: 97_000,
+        chandelierStopPrice: null,
+        effectiveStopPrice: 97_000,
+        takeProfitPrice: 108_000,
+        distanceToStopPct: 46.1,
+        entryDay: '2026-12-15',
+        carriedOver: false,
+        managedByAutopilot: true,
+        lastPriceObservedAt: now,
+        updatedAt: now,
+      },
+    ],
+    dailyClose: null,
+    events: [],
+    message: '실시간 운용 중',
+  };
+
+  let currentState = state;
+  await page.route('**/api/state', route => route.fulfill({ json: currentState }));
+  await page.goto('/portfolio');
+
+  // 1) 격리 개발 환경 배너 및 topbar badge 무충돌 확인
+  const isolatedBanner = page.getByRole('status', { name: '격리 개발 환경 안내' });
+  await expect(isolatedBanner).toBeVisible();
+  await expect(isolatedBanner).toContainText('DEMO 전용');
+  await expect(page.locator('.topbar .top-actions > .badge')).toHaveText('DEMO / KIS 모의 · 환경 선택');
+
+  // 2) WS 실시간가 부분 적용(삼성전자 180,000원 WS · SK하이닉스 175,000원 REST) + D+2 정산 합계(500,000 + 360,000 + 700,000 = 1,560,000원)
+  const sourceStrip = page.getByRole('group', { name: '포트폴리오 조회 상태' });
+  await expect(sourceStrip).toContainText('WS 실시간 (1/2)');
+  const summary = page.getByRole('region', { name: '포트폴리오 요약' });
+  await expect(summary).toContainText('1,560,000원');
+  await expect(summary).toContainText('D+2 정산예정금');
+  await expect(summary).toContainText('500,000원');
+  await expect(summary).toContainText('예수금(D+0) 1,500,000원');
+
+  const samsungRow = page.getByRole('row').filter({ hasText: '삼성전자' });
+  await expect(samsungRow).toContainText('180,000원');
+  await expect(samsungRow).toContainText('WS 실시간');
+  const hynixRow = page.getByRole('row').filter({ hasText: 'SK하이닉스' });
+  await expect(hynixRow).toContainText('175,000원');
+  await expect(hynixRow).toContainText('REST 스냅샷');
+
+  // 3) 모바일 390x844 가로 오버플로 0px 검증
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+  // 4) 음수 D+2 정산금(미수) 경계: 음수 부호 유지, 주문가용 0원, 경고 노출, 비중 산출 보류 및 도넛 왜곡 차단
+  currentState = {
+    ...state,
+    revision: state.revision + 1,
+    connection: {
+      ...state.connection,
+      balance: {
+        ...state.connection.balance!,
+        cash: 200_000,
+        settlementCash: -350_000,
+        totalEquity: 710_000,
+      },
+    },
+  };
+  await page.reload();
+  await expect(summary).toContainText('-350,000원');
+  await expect(summary).toContainText('주문가용 0원');
+  await expect(page.getByText(/D\+2 정산예정금 음수\(-350,000원 · 미수·정산 부족\)/)).toBeVisible();
+  await expect(page.getByRole('region', { name: '자산 구성 비율 바' })).toHaveCount(0);
+  await expect(page.locator('svg circle[stroke-dasharray]')).toHaveCount(0);
+  await expect(page.getByText('총자산 0원 · 비중을 산출하지 않습니다.')).toHaveCount(0);
+
+  expect(posts).toBe(0);
   expect(pageErrors).toEqual([]);
 });

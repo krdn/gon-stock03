@@ -877,15 +877,17 @@ export function makeServer(
         };
         let performanceSummary: StateSnapshot['performanceSummary'];
         try {
-          performanceSummary = buildKisPerformanceSummary(perfDeps);
+          performanceSummary = buildKisPerformanceSummary(perfDeps) ?? undefined;
         } catch {
           performanceSummary = undefined;
         }
+        const isolatedDev = process.env.STOCK_DEV_DEMO_ONLY?.trim() === '1';
         const snapshot: StateSnapshot = {
           ...sanitizeDemoStateForResponse(store.read()),
           events: safeEvents,
           instanceId,
           startedAt,
+          ...(isolatedDev ? { isolated: true } : {}),
           status: { ...emptyStatus('demo'), phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now },
           connection: redactSensitiveValue(kis.connection(), [], process.env, redactFn),
           paperRisk: redactSensitiveValue(paper.riskSnapshot(), [], process.env, redactFn),

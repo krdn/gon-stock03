@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { DEFAULT_PAPER_AUTOPILOT_POLICY } from '../../shared/paper-autopilot';
 import { snapshot } from '../snapshot';
 
 function dashboardState() {
@@ -881,4 +882,111 @@ test('대시보드 KIS 카드 보조 영역은 관측 누적 수익률·당일 �
   await expect(perfBar.getByRole('link', { name: /수익·추이/ })).toHaveAttribute('href', '/portfolio?tab=performance');
   expect(posts).toBe(0);
   expect(apiPaths.every(entry => entry === 'GET /api/state' || entry === 'GET /api/morning')).toBe(true);
+});
+
+test('대시보드는 D+2 정산금 분해·음수 경계·WS 실시간가 오버라이드·격리 배너를 모바일 390x844 오버플로 0px로 표시한다', async ({ page }) => {
+  const pageErrors: string[] = [];
+  let posts = 0;
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('request', req => { if (req.method() === 'POST') posts++; });
+
+  const state = dashboardState();
+  const now = state.status.lastSuccessAt!;
+  state.isolated = true;
+  state.connection.balance = {
+    cash: 1_200_000,
+    settlementCash: -150_000,
+    nextDayCash: 400_000,
+    totalEquity: 1_050_000,
+    positions: [
+      { code: '005930', name: '삼성전자', qty: 10, average: 100_000, price: 110_000 },
+    ],
+  };
+  state.autopilot = {
+    revision: 1,
+    armed: true,
+    armedAt: now,
+    phase: 'live_ws',
+    wsMode: 'live_ws',
+    haltReason: null,
+    day: '2026-12-15',
+    calendarFresh: true,
+    calendarWarning: null,
+    policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY },
+    effectiveLimits: {
+      maxOrderAmount: 1_000_000,
+      maxPositionAmount: 3_000_000,
+      dailyLossLimit: 300_000,
+      minCashReservePct: 20,
+      maxPositions: 5,
+      ledgerOrderCount: 0,
+      ledgerBuyAllowed: true,
+      ledgerProtectiveExitSlotsRemaining: 50,
+    },
+    lossLatch: {
+      day: '2026-12-15',
+      baselineEquity: 1_000_000,
+      currentEquity: 1_050_000,
+      drawdown: 0,
+      dailyLossLimit: 300_000,
+      locked: false,
+    },
+    session: {
+      hasKisCredentials: true,
+      hasHtsId: true,
+      wsOwned: true,
+      socketOwner: 'autopilot',
+      subscribedCodes: ['005930'],
+      reconciledAt: now,
+      lastDefensePollAt: null,
+    },
+    signalBook: null,
+    positions: [
+      {
+        code: '005930',
+        name: '삼성전자',
+        kind: 'stock',
+        qty: 10,
+        sellableQty: 10,
+        averagePrice: 100_000,
+        currentPrice: 120_000,
+        highestPrice: 120_000,
+        atrValue: null,
+        stopLossPrice: 97_000,
+        chandelierStopPrice: null,
+        effectiveStopPrice: 97_000,
+        takeProfitPrice: 108_000,
+        distanceToStopPct: 19.1,
+        entryDay: '2026-12-15',
+        carriedOver: false,
+        managedByAutopilot: true,
+        lastPriceObservedAt: now,
+        updatedAt: now,
+      },
+    ],
+    dailyClose: null,
+    events: [],
+    message: '실시간 운용 중',
+  };
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/dashboard');
+
+  // 격리 개발 배너 + topbar badge 무충돌
+  await expect(page.getByRole('status', { name: '격리 개발 환경 안내' })).toBeVisible();
+  await expect(page.locator('.topbar .top-actions > .badge')).toHaveText('DEMO / KIS 모의 · 계좌 요약');
+
+  // WS 실시간가 적용(10 × 120,000 = 1,200,000원) + 음수 D+2 정산(-150,000원) = 1,050,000원
+  const kis = page.getByRole('region', { name: 'KIS 계좌 요약' });
+  await expect(kis).toContainText('WS 실시간');
+  await expect(kis).toContainText('1,050,000원');
+  await expect(kis).toContainText('-150,000원');
+  await expect(kis).toContainText('예수금(D+0) 1,200,000원');
+  await expect(kis).toContainText('미수·정산 부족');
+  await expect(kis).toContainText('주문가용 0원');
+
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(posts).toBe(0);
+  expect(pageErrors).toEqual([]);
 });

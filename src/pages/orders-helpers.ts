@@ -475,12 +475,15 @@ export type KisOriginInput = Pick<LedgerOrder, 'origin' | 'strategy'> & {
 
 /**
  * KIS 주문 출처를 판정한다.
- * 구형 DB에서 `origin`, `signalSource`, `strategy`가 모두 없으면 `'manual'`로 단정하지 않고 `'unknown'`을 반환한다.
+ * 서버(`store.ts` · `order-history.ts`)와 동일한 단일 우선순위(`strategy` > `autopilot` > `morning` > `manual`)를 적용하며,
+ * 구형 DB에서 출처 근거가 모두 없으면 `'manual'`로 단정하지 않고 `'unknown'`을 반환한다.
  */
 export function resolveKisOrderOrigin(order: KisOriginInput): ResolvedKisOrigin {
+  if (Boolean(order.strategy) || order.origin === 'strategy' || order.signalSource === 'strategy') {
+    return 'strategy';
+  }
   if (order.origin === 'autopilot' || order.signalSource === 'autopilot') return 'autopilot';
   if (order.origin === 'morning' || order.signalSource === 'morning') return 'morning';
-  if (order.origin === 'strategy' || order.signalSource === 'strategy' || Boolean(order.strategy)) return 'strategy';
   if (order.origin === 'manual' || order.signalSource === 'manual') return 'manual';
   return 'unknown';
 }
@@ -493,12 +496,13 @@ export function formatKisOrderOrigin(order: KisOriginInput): string {
 
 /** KIS 주문 상세용 출처 설명 문자열을 생성한다. */
 export function formatKisOrderOriginDetail(order: KisOriginInput): string {
-  if (order.strategy) {
+  const origin = resolveKisOrderOrigin(order);
+  if (origin === 'strategy' && order.strategy) {
     const signalLabel = order.strategy.signal === 'buy' ? '매수' : '매도';
     const barSuffix = order.strategy.signalBarDate ? ` · 기준일 ${order.strategy.signalBarDate}` : '';
     return `전략 ${order.strategy.id} (rev.${order.strategy.revision} · ${signalLabel} 신호${barSuffix})`;
   }
-  return formatKisOrderOrigin(order);
+  return ORDER_ORIGIN_LABELS[origin];
 }
 
 /**

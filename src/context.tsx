@@ -41,8 +41,9 @@ export interface ActJsonResult {
 }
 
 export interface Workbench {
-  server?: { instanceId: string; startedAt: string };
+  server?: { instanceId: string; startedAt: string; isolated?: boolean };
   realtime?: import('../shared/realtime').RealtimeStatus;
+  autopilot?: import('../shared/paper-autopilot').PaperAutopilotSnapshot;
   state: State;
   status: DataStatus;
   connection: ConnectionState;

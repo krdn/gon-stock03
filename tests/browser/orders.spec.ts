@@ -2344,11 +2344,12 @@ test('orders maps autopilot origin cleanly and renders FIFO realized PnL strip a
 
   await page.goto('/orders?view=kis');
 
-  // 상단 미니 실현손익 요약 스트립 + /portfolio?tab=trades 링크
+  // 상단 미니 실현손익 요약 스트립 + /portfolio?tab=trades 링크 + 집계 범위 안내(#470)
   const perfStrip = page.getByRole('region', { name: 'KIS 매칭 실현손익 요약' });
   await expect(perfStrip).toBeVisible();
   await expect(perfStrip).toContainText('승률 100.0% (1승 0패)');
   await expect(perfStrip).toContainText('이월·원가 미확인 1건 제외');
+  await expect(perfStrip).toContainText('현재 탭 로컬 원장 기준');
   await expect(perfStrip.getByRole('link', { name: '매매 손익·승률 상세' })).toHaveAttribute('href', '/portfolio?tab=trades');
 
   // signalSource='autopilot' 행이 '출처 미확인' 대신 '전략 자동(자율)'으로 표시

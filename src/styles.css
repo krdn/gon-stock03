@@ -295,3 +295,54 @@
   .page-title { flex-wrap: wrap; }
   .title-actions { flex-wrap: wrap; }
 }
+.isolated-dev-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  border: 1px solid #d9a441;
+  background: #fff6e0;
+  color: #6b450c;
+  font-size: 12px;
+  line-height: 1.5;
+  max-width: 100%;
+  box-sizing: border-box;
+  word-break: keep-all;
+}
+.isolated-dev-banner strong {
+  font-weight: 700;
+  color: #533205;
+}
+.price-source-tag {
+  display: block;
+  font-size: 10px;
+  margin-top: 2px;
+}
+.price-source-tag.is-ws {
+  color: #087160;
+  font-weight: 600;
+}
+.price-source-tag.is-rest {
+  color: #6b7c86;
+}
+.dash-hero-label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.dash-cash-breakdown {
+  font-size: 11px;
+  color: #586c77;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  word-break: keep-all;
+}
+.orders-perf-scope {
+  font-size: 11px;
+  color: #5e727e;
+  line-height: 1.45;
+}

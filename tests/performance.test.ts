@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { calcDemoFee, calcKrStockTax, stateSnapshotSchema } from '../shared/contracts.ts';
 import {
+  buildSafeTradeRoundTripsExportPayload,
   computeDailyPerformanceSeries,
   computeTradeRoundTrips,
   performanceSnapshotSchema,
@@ -12,6 +13,7 @@ import {
 import { Store } from '../server/store.ts';
 import { KisClient } from '../server/kis.ts';
 import {
+  buildKisPerformanceSummary,
   buildPerformanceSnapshot,
   makeNormalizedBrokerKey,
   normalizeBrokerOrderId,
@@ -1077,4 +1079,217 @@ test('m1 & Nit regression: non-trading weekend and stale prior-day balance skip 
   } finally {
     store.close();
   }
+});
+
+test('#470 m4 regression: split buy (09:10 partial -> 09:30 sell -> 10:00 final buy fill) preserves firstObservedAt FIFO ordering', () => {
+  const store = new Store(':memory:');
+  const kis = new KisClient({ key: 'k', secret: 's', account: '50123456', product: '01' }, fetch, 0);
+  const fp = kis.accountFingerprint();
+  try {
+    // 09:10 KST (00:10Z) 분할 매수 1차 체결 (5주 @ 50,000)
+    store.reconcileBrokerExecutionInTx({
+      accountFingerprint: fp,
+      row: {
+        brokerId: '00002001',
+        organization: '06010',
+        date: '20261215',
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 10,
+        price: 50_000,
+        filled: 5,
+        remaining: 5,
+        cancelled: false,
+        fillAmount: 250_000,
+      },
+      observedAt: '2026-12-15T00:10:00.000Z',
+    });
+
+    // 09:30 KST (00:30Z) 교차 매도 체결 (5주 @ 55,000)
+    store.reconcileBrokerExecutionInTx({
+      accountFingerprint: fp,
+      row: {
+        brokerId: '00002002',
+        organization: '06010',
+        date: '20261215',
+        code: '005930',
+        name: '삼성전자',
+        side: 'sell',
+        qty: 5,
+        price: 55_000,
+        filled: 5,
+        remaining: 0,
+        cancelled: false,
+        fillAmount: 275_000,
+      },
+      observedAt: '2026-12-15T00:30:00.000Z',
+    });
+
+    // 10:00 KST (01:00Z) 동일 매수 주문 잔량 추가 체결 (누적 10주 @ 50,000)
+    store.reconcileBrokerExecutionInTx({
+      accountFingerprint: fp,
+      row: {
+        brokerId: '00002001',
+        organization: '06010',
+        date: '20261215',
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 10,
+        price: 50_000,
+        filled: 10,
+        remaining: 0,
+        cancelled: false,
+        fillAmount: 500_000,
+      },
+      observedAt: '2026-12-15T01:00:00.000Z',
+    });
+
+    const executions = store.listBrokerExecutions(fp);
+    assert.equal(executions.length, 2);
+    // 최초 체결 시각(00:10Z) 기준으로 매수가 매도(00:30Z)보다 앞서 정렬되어야 한다.
+    assert.equal(executions[0].side, 'buy');
+    assert.equal(executions[0].cumFilledQty, 10);
+    assert.equal(executions[0].observedAt, '2026-12-15T01:00:00.000Z');
+    assert.equal(executions[0].firstObservedAt, '2026-12-15T00:10:00.000Z');
+    assert.equal(executions[1].side, 'sell');
+    assert.equal(executions[1].firstObservedAt, '2026-12-15T00:30:00.000Z');
+
+    const snap = buildPerformanceSnapshot(
+      {
+        store,
+        getAccountFingerprint: () => fp,
+        getConnection: () => kis.connection(),
+        getAutopilotSnapshot: () => makeStubAutopilot('2026-12-15', null),
+        now: () => new Date('2026-12-15T02:00:00.000Z'),
+      },
+      { mode: 'kis', range: 'all' },
+    );
+    assert.equal(snap.summary.closedTradesCount, 1);
+    assert.equal(snap.summary.unmatchedSellCount, 0);
+    assert.equal(snap.roundTrips[0].matchStatus, 'matched');
+    assert.equal(snap.roundTrips[0].grossPnlWon, 25_000);
+    assert.equal(snap.roundTrips[0].buyAt, '2026-12-15T00:10:00.000Z');
+  } finally {
+    store.close();
+  }
+});
+
+test('#470 unconfigured guard: buildPerformanceSnapshot and buildKisPerformanceSummary return immediately before DB close lookup or intraday synthesis', () => {
+  const store = new Store(':memory:');
+  const kis = new KisClient({ key: 'k', secret: 's', account: '50123456', product: '01' }, fetch, 0);
+  try {
+    // DB에 'unconfigured' 잔존 일별 마감 행이 존재하더라도 절대 조회·노출되어서는 안 된다.
+    store.saveAutopilotDailyClose('unconfigured', '2026-12-14', {
+      day: '2026-12-14',
+      completedAt: '2026-12-14T06:35:00.000Z',
+      completeness: 'complete',
+      completenessNote: null,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_500_000,
+      closingCash: 5_000_000,
+      pnlAmount: 500_000,
+      pnlPct: 5,
+      ordersCount: 2,
+      filledBuyCount: 1,
+      filledSellCount: 1,
+      carriedPositions: [],
+      syncTriggered: false,
+      syncStatus: null,
+      journalId: null,
+    }, '2026-12-14T06:35:00.000Z');
+
+    let dailyCloseLookups = 0;
+    const guardedStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listAutopilotDailyCloses(accountFingerprint: string) {
+        dailyCloseLookups += 1;
+        return store.listAutopilotDailyCloses(accountFingerprint);
+      },
+    }) as Store;
+
+    const liveConn = {
+      ...kis.connection(),
+      configured: true,
+      connected: true,
+      status: { ...kis.connection().status, lastSuccessAt: '2026-12-15T01:00:00.000Z' },
+      balance: { cash: 5_000_000, totalEquity: 11_000_000, positions: [] },
+    };
+
+    for (const acc of ['unconfigured', ' UNCONFIGURED ', '', '   ']) {
+      const deps = {
+        store: guardedStore,
+        getAccountFingerprint: () => acc,
+        getConnection: () => liveConn,
+        getAutopilotSnapshot: () => makeStubAutopilot('2026-12-15', 11_000_000),
+        now: () => new Date('2026-12-15T02:00:00.000Z'),
+      };
+      const snap = buildPerformanceSnapshot(deps, { mode: 'kis', range: 'all' });
+      assert.equal(snap.series.length, 0);
+      assert.equal(snap.roundTrips.length, 0);
+      assert.equal(snap.summary.observedDays, 0);
+      assert.equal(snap.summary.currentEquity, null);
+
+      const summary = buildKisPerformanceSummary(deps);
+      assert.equal(summary, null);
+    }
+    assert.equal(dailyCloseLookups, 0);
+  } finally {
+    store.close();
+  }
+});
+
+test('#470 exportJson whitelist: serialized payload leaks 0 bytes of id, brokerId, organization, requestId, exec:, or paper:', () => {
+  const { roundTrips } = computeTradeRoundTrips([
+    {
+      id: 'exec:20261215:06010:999888',
+      requestId: 'req-buy-secret-111',
+      code: '005930',
+      name: '삼성전자',
+      side: 'buy',
+      qty: 5,
+      amountWon: 350_000,
+      executedAt: '2026-12-15T00:10:00.000Z',
+      tradeDay: '2026-12-15',
+      assetKind: 'stock',
+      costSource: 'estimated',
+    },
+    {
+      id: 'paper:req-sell-secret-222',
+      requestId: 'req-sell-secret-222',
+      code: '005930',
+      name: '삼성전자',
+      side: 'sell',
+      qty: 5,
+      amountWon: 375_000,
+      executedAt: '2026-12-15T01:10:00.000Z',
+      tradeDay: '2026-12-15',
+      assetKind: 'stock',
+      costSource: 'estimated',
+    },
+  ]);
+  const summary = summarizePerformance({
+    mode: 'kis',
+    series: computeDailyPerformanceSeries([], null, 'all'),
+    roundTrips,
+    unrealizedPnlWon: null,
+    unrealizedReturnPct: null,
+  });
+
+  // 임의의 내부 식별자 키가 붙어 있어도 화이트리스트 직렬화가 원천 제거해야 한다.
+  const tainted = roundTrips.map((rt) => ({
+    ...rt,
+    brokerId: '999888',
+    organization: '06010',
+    requestId: 'req-extra-secret',
+  }));
+  const payload = buildSafeTradeRoundTripsExportPayload('kis', summary, tainted);
+  const serialized = JSON.stringify(payload, null, 2);
+
+  for (const forbidden of ['"id"', 'brokerId', 'organization', 'requestId', 'exec:', 'paper:', '999888', '06010', 'req-buy-secret-111', 'req-sell-secret-222']) {
+    assert.equal(serialized.includes(forbidden), false, `금지 문자열(${forbidden})이 내보내기 JSON에 포함됨`);
+  }
+  assert.equal(payload.roundTrips.length, 1);
+  assert.equal(payload.roundTrips[0].code, '005930');
+  assert.equal(payload.roundTrips[0].grossPnlWon, 25_000);
 });
