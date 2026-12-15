@@ -135,6 +135,7 @@ export function applyKisLiveWsPrices(
   if (
     typeof serverNowMs !== 'number' ||
     !Number.isFinite(serverNowMs) ||
+    serverNowMs <= 0 ||
     !Number.isFinite(staleMs) ||
     staleMs <= 0
   ) {
@@ -152,14 +153,13 @@ export function applyKisLiveWsPrices(
     return fallbackAll();
   }
 
-  // `balanceLastSuccessAt`이 제공되었으나 파싱 불가능한 문자열이면 역행 비교를 신뢰할 수 없으므로 Fail-Closed 처리한다.
-  let restSuccessMs: number | null = null;
-  if (typeof balanceLastSuccessAt === 'string' && balanceLastSuccessAt.trim().length > 0) {
-    const parsed = Date.parse(balanceLastSuccessAt);
-    if (!Number.isFinite(parsed)) {
-      return fallbackAll();
-    }
-    restSuccessMs = parsed;
+  // `balanceLastSuccessAt`이 누락·빈 문자열·파싱 불가이면 REST 기준 시각 대비 역행 여부를 검증할 수 없으므로 Fail-Closed 처리한다.
+  if (typeof balanceLastSuccessAt !== 'string' || balanceLastSuccessAt.trim().length === 0) {
+    return fallbackAll();
+  }
+  const restSuccessMs = Date.parse(balanceLastSuccessAt);
+  if (!Number.isFinite(restSuccessMs)) {
+    return fallbackAll();
   }
 
   const subscribedSet = new Set(autopilot.session.subscribedCodes);
@@ -183,7 +183,7 @@ export function applyKisLiveWsPrices(
       Number.isFinite(ageMs) &&
       ageMs >= 0 &&
       ageMs <= staleMs &&
-      (restSuccessMs === null || obsMs >= restSuccessMs);
+      obsMs >= restSuccessMs;
 
     if (validWs) {
       wsAppliedCount += 1;

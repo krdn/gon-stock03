@@ -26,6 +26,7 @@ import {
 } from '../../shared/portfolio';
 import { BALANCE_STALE_MS } from '../../shared/status';
 import './portfolio.css';
+import { getValidServerNow } from './dashboard-helpers';
 import { MarketExplorer } from './MarketExplorer';
 
 export { Dashboard, InstrumentTable } from './Dashboard';
@@ -249,12 +250,13 @@ export function Portfolio() {
     setParams(next);
   }
   const hasDemoSnapshot = available || Boolean(status.lastSuccessAt);
+  const validServerNow = getValidServerNow(serverNow);
   const kisCash = kis && connection.balance ? resolveKisCashBreakdown(connection.balance) : null;
   const kisWsOverlay = kis && connection.balance
     ? applyKisLiveWsPrices(
         connection.balance.positions,
         autopilot,
-        serverNow,
+        validServerNow ?? NaN,
         connection.status.lastSuccessAt,
       )
     : null;

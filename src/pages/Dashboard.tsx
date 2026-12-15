@@ -801,12 +801,7 @@ export function Dashboard() {
               <li key={row.code} className="dash-holding-row">
                 <Link className="dash-holding-name" to={`/trade?mode=demo&code=${encodeURIComponent(row.code)}`}>
                   <strong>{row.name}</strong>
-                  <small>
-                    {row.code} · {row.qty.toLocaleString('ko-KR')}주
-                    {kisWsOverlay?.feedMode === 'ws_partial'
-                      ? ` · ${kisWsOverlay.sourceByCode.get(row.code) === 'ws' ? 'WS 실시간' : 'REST 스냅샷'}`
-                      : ''}
-                  </small>
+                  <small>{row.code} · {row.qty.toLocaleString('ko-KR')}주</small>
                 </Link>
                 <div className="dash-holding-nums">
                   <span className="number">{formatMoney(row.value)}</span>

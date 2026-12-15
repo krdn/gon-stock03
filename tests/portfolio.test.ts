@@ -223,3 +223,44 @@ test('applyKisLiveWsPrices enforces all 5 strict conditions and monotonic server
     assert.equal(blocked.positions[0].price, 150);
   }
 });
+
+test('applyKisLiveWsPrices fails closed when balanceLastSuccessAt is missing/invalid or serverNow/price boundaries fail', () => {
+  const restHoldings = [holding('005930', 2, 100, 150)];
+  const obsMs = Date.parse('2026-12-15T01:00:20.000Z');
+  const serverNow = obsMs + 10_000;
+
+  // Major #2: balanceLastSuccessAt 누락·빈 문자열·파싱 불가 문자열은 예외 없이 Fail-Closed REST 폴백
+  for (const invalidLastSuccess of [null, undefined, '', '   ', 'invalid-date']) {
+    const res = applyKisLiveWsPrices(restHoldings, makeAutopilot(), serverNow, invalidLastSuccess);
+    assert.equal(res.feedMode, 'rest');
+    assert.equal(res.wsAppliedCount, 0);
+    assert.equal(res.positions[0].price, 150);
+    assert.equal(res.positions[0].priceSource, 'rest');
+  }
+
+  // serverNow 경계: 0·음수·Infinity·미래 WS 관측시각 차단
+  for (const invalidNow of [0, -1, Number.POSITIVE_INFINITY, obsMs - 1]) {
+    const res = applyKisLiveWsPrices(restHoldings, makeAutopilot(), invalidNow, '2026-12-15T01:00:10.000Z');
+    assert.equal(res.feedMode, 'rest');
+    assert.equal(res.positions[0].price, 150);
+  }
+
+  // 정확 경계 허용: obsMs === restSuccessMs 및 ageMs === AUTOPILOT_LIVE_WS_STALE_HOLDING_MS
+  const exactBoundary = applyKisLiveWsPrices(
+    restHoldings,
+    makeAutopilot(),
+    obsMs + AUTOPILOT_LIVE_WS_STALE_HOLDING_MS,
+    '2026-12-15T01:00:20.000Z',
+  );
+  assert.equal(exactBoundary.feedMode, 'ws_all');
+  assert.equal(exactBoundary.positions[0].price, 180);
+
+  // 비정상 WS currentPrice(null/0/-1/NaN)는 REST 폴백
+  for (const badPrice of [null, 0, -100, Number.NaN]) {
+    const ap = makeAutopilot();
+    ap.positions[0] = { ...ap.positions[0], currentPrice: badPrice as number | null };
+    const res = applyKisLiveWsPrices(restHoldings, ap, serverNow, '2026-12-15T01:00:10.000Z');
+    assert.equal(res.feedMode, 'rest');
+    assert.equal(res.positions[0].price, 150);
+  }
+});
