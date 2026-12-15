@@ -802,26 +802,25 @@ test('실시간 Pre-flight(once·strategy)·달력 스냅샷 미확인 비차단
   await page.getByLabel('실행일 (KST)').fill('2027-03-01');
   await expect(preflight).toContainText('2027년 KRX 휴장일(공휴일)');
 
-  // 과거일 + 확정 특별 개장일(2026-11-19 10:00~16:30) 및 2027 미발행 공지 특수일(2027-01-04 · 2027-11-18) 공지 확인 유도
+  // 과거일 + 확정 특별 개장일(2026-11-19 10:00~16:30 · 2027-01-04 10:00~15:30 · 2027-11-18 10:00~16:30) 내장 세션 적용 확인
   await page.getByLabel('실행일 (KST)').fill('2026-11-19');
   await expect(preflight).toContainText('특별 개장일(2026-11-19)');
   await expect(preflight).toContainText('10:00~16:30 KST');
   await expect(preflight).toContainText('과거 실행일 경고');
 
   await page.getByLabel('실행일 (KST)').fill('2027-01-04');
-  await expect(preflight).toContainText('특별 개장일(2027-01-04) — 공식 정규장 공지를 확인해 입력하세요.');
-  await expect(preflight).toContainText('특별 개장일(2027-01-04) 공식 정규장 공지 미입력');
+  await expect(preflight).toContainText('특별 개장일(2027-01-04) — 공지 정규장 10:00~15:30 KST 적용');
+  await expect(preflight).toContainText('10:00~15:30 KST');
 
   await page.getByLabel('실행일 (KST)').fill('2027-11-18');
-  await expect(preflight).toContainText('특별 개장일(2027-11-18) — 공식 정규장 공지를 확인해 입력하세요.');
-  await expect(preflight).toContainText('특별 개장일(2027-11-18) 공식 정규장 공지 미입력(Fail-Closed)');
-  // [R3 Astra Minor 1] 공지 없는 2027-11-18에서 15:45~16:15 입력 시에도 09:00~15:30 공식 정규장 단정 없이 공지 미입력(Fail-Closed) 선행 유지
+  await expect(preflight).toContainText('특별 개장일(2027-11-18) — 공지 정규장 10:00~16:30 KST 적용');
   await page.getByRole('button', { name: '한도·조건으로' }).click();
   await expect(page).toHaveURL(/\/settings\/trading\/once\/2$/);
   await page.getByText('지정가·시간·응답 정책', { exact: true }).click();
   await page.getByLabel('실행 개시 시각 (KST)').fill('15:45');
   await page.getByLabel('실행 마감 시각 (KST)').fill('16:15');
-  await expect(preflight).toContainText('특별 개장일(2027-11-18) 공식 정규장 공지 미입력(Fail-Closed)');
+  await expect(preflight).toContainText('실효 15:45~16:15 KST');
+  await expect(preflight).toContainText('공식 10:00~16:30 KST');
   await expect(preflight).not.toContainText('09:00~15:30 KST');
   await page.getByRole('button', { name: '정책 기본값 복원' }).click();
   await page.goto('/settings/trading/once/1');
@@ -1429,12 +1428,15 @@ test('불가능 날짜(2026-02-30) RangeError 방어·serverNow 상한 가드·�
   await expect(preflight).toContainText('모두 2026~2027년 KRX 공휴일입니다');
   await expect(preflight).toContainText('고정이 차단됩니다(Fail-Closed)');
 
-  await page.getByLabel('종료 (KST)').fill('2027-01-04T15:00');
-  await expect(preflight).toContainText('특별 개장일(2027-01-04) 공식 정규장 공지 미입력');
+  await page.getByLabel('종료 (KST)').fill('2027-01-04T09:50');
+  await expect(preflight).toContainText('모두 2026~2027년 KRX 공휴일입니다');
   await expect(preflight).toContainText('고정이 차단됩니다(Fail-Closed)');
 
+  await page.getByLabel('종료 (KST)').fill('2027-01-04T15:00');
+  await expect(preflight).toContainText('향후 평일 KRX 교집합 확인 (2027-01-04 10:00~15:00 KST · 연휴·공휴일 이후 거래일 포함)');
+
   await page.getByLabel('종료 (KST)').fill('2027-01-05T15:00');
-  await expect(preflight).toContainText('향후 평일 KRX 교집합 확인 (2027-01-05 09:00~15:00 KST · 연휴·공휴일 이후 거래일 포함)');
+  await expect(preflight).toContainText('향후 평일 KRX 교집합 확인 (2027-01-04 10:00~15:30 KST · 연휴·공휴일 이후 거래일 포함)');
 
   expect(pageErrors).toEqual([]);
 });

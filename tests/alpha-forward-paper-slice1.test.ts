@@ -229,15 +229,21 @@ test('픽스처 ① [B1·M1]: 추석·개천절·한글날 휴장일 및 수능�
     assert.equal(preChuseok.stepIndex, 2);
     assert.equal(postChuseok.stepIndex, 3, '추석 연휴가 끼어도 stepIndex는 정확히 +1 연속 증가해야 합니다.');
 
-    // 공지 미등록 특수일(2027-11-18 수능 예정일)은 Fail-Closed 거부
+    // 내장 확정 특수일(2027-01-04 연초 개장일 · 2027-11-18 수능일)은 정상 계산되고, 미검증 연도(2028-01-03)는 Fail-Closed 거부
+    const csat2027Clock = computeForwardKrxStepClock({
+      t0Date: '2027-11-15',
+      signalDate: '2027-11-18',
+    });
+    assert.equal(csat2027Clock.stepIndex, 3);
+    assert.equal(csat2027Clock.targetExecDate, '2027-11-19');
     assert.throws(
       () =>
         computeForwardKrxStepClock({
-          t0Date: '2027-11-15',
-          signalDate: '2027-11-18',
+          t0Date: '2027-12-29',
+          signalDate: '2028-01-03',
         }),
       (err: unknown) =>
-        err instanceof ForwardPaperError && err.code === 'UNCONFIRMED_KRX_SESSION_NOTICE',
+        err instanceof ForwardPaperError && err.code === 'INVALID_CALENDAR_DAY',
     );
 
     // T_0 부트스트랩 후 매 거래일마다 독립 호출(프로세스 재기동 시뮬레이션)로 11거래일 연속 실행

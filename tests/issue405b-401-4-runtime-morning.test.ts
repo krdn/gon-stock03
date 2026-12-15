@@ -605,8 +605,9 @@ test('[#401-4 단위] resolveMorningCloseTime은 수동 세션 우선·검증된
   assert.equal(resolveMorningCloseTime('2026-12-25', null), null); // 성탄절(금요일 휴장일)
   assert.equal(resolveMorningCloseTime('2026-12-31', null), null); // 연말 휴장일(목요일)
   assert.equal(resolveMorningCloseTime('2026-10-09', null), null); // 한글날(금요일)
-  assert.equal(resolveMorningCloseTime('2027-01-04', null), null); // 공지 필수 특수일 미주입
-  assert.equal(resolveMorningCloseTime('2027-11-18', null), null); // 2028학년도 수능일 공지 미주입
+  assert.equal(resolveMorningCloseTime('2027-01-04', null), '15:30'); // 2027 연초 개장일 내장 세션
+  assert.equal(resolveMorningCloseTime('2027-11-18', null), '16:30'); // 2028학년도 수능일 내장 세션
+  assert.equal(resolveMorningCloseTime('2027-05-03', null), null); // 2027 노동절 대체공휴일
   assert.equal(resolveMorningCloseTime('2025-12-08', null), null); // 미검증 연도
   assert.equal(resolveMorningCloseTime('2028-01-05', null), null); // 미검증 연도
 });
@@ -853,9 +854,9 @@ test('[#401-4 통합] 상시 서비스 모드(realtime 세션 null, autopilot �
     assert.equal(csatOk.status, 200);
     assert.ok(store.morningClose(csatId));
 
-    // 7) 평일 KRX 휴장일(2026-12-25 성탄절 금요일) 및 공지 미확정 특별일(2027-01-04 월요일):
+    // 7) 평일 KRX 휴장일(2026-12-25 성탄절 금요일 · 2027-05-03 노동절 대체공휴일 월요일) 및 미검증 연도(2028-01-03 월요일):
     //    보고서가 존재하고 16:00 KST가 되어도 POST /api/morning/close는 Fail-Closed 400 거부
-    for (const blockedDay of ['2026-12-25', '2027-01-04']) {
+    for (const blockedDay of ['2026-12-25', '2027-05-03', '2028-01-03']) {
       setClock(at(blockedDay, '08:50:00'));
       const holidayGen = await postApi('/api/morning/generate');
       assert.equal(holidayGen.status, 200);
