@@ -227,7 +227,7 @@ npm run prod:ctl -- status
     journalctl --user -u gon-stock03-auto-arm.service -n 20 --no-pager
 
     # 2) 상시 서버 최신 상태 확인(또는 브라우저 http://127.0.0.1:4303/paper 관제판 확인)
-    curl -fsS http://127.0.0.1:4304/api/autopilot | jq '{armed, phase, wsMode, ledgerBuyAllowed, baselineUnverified, protectiveOnlyLatch}'
+    curl -fsS http://127.0.0.1:4304/api/autopilot | jq '{armed, phase, wsMode, ledgerBuyAllowed: .effectiveLimits.ledgerBuyAllowed, baselineUnverified, protectiveOnlyLatch}'
     ```
     - 서버에서 뒤늦게 정상 무장이 완료되어 `armed=true`, `phase="pre_open_ready"`, `ledgerBuyAllowed=true`, `baselineUnverified=false`, `protectiveOnlyLatch=false`로 확인되면 추가 재무장 없이 그대로 개장을 대기합니다.
     - 여전히 `phase="arming"`에 멈춰 있거나 `armed=false`, `baselineUnverified=true`, `ledgerBuyAllowed=false`, 혹은 미해결 주문 경고가 동반된 경우에는 `/paper` 관제판에서 즉시 수동 `해제(Disarm)`(또는 KIS 계좌·원장 대조 후 `08:55 KST` 이전 재무장)하여 불확정 상태로 정규장에 진입하지 않도록 조치합니다.

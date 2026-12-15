@@ -1093,6 +1093,8 @@ export interface AutopilotSubmitContext {
   readonly exchangeNotice?: ExchangeNotice;
   /** `service.ts`에서 선행 조회한 매수 시세(`MAX_BUY_QUOTE_AGE_MS` 유효 수명 이내일 때 불필요한 중복 시세 재조회 방지용). */
   readonly prefetchedQuote?: KisQuote;
+  /** 8초 `prefetchedQuote` 재사용 창 내 실시간 WS(`H0STCNT0` `TRHT_YN='Y'`) 거래정지·VI 감지 콜백(`#453 MN-2`). */
+  readonly isRealtimeHalted?: () => boolean;
   readonly bestAsk1?: number;
   readonly bestBid1?: number;
   readonly bestMidPrice?: number;
@@ -4095,23 +4097,26 @@ export class PaperBroker {
           runSignalCheck(undefined, 'after_quote', quote);
         }
         freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
+        if (input.side === 'buy' && autopilot.isRealtimeHalted?.() === true) {
+          throw new KisNotSent('실시간 거래정지·변동성완화장치(VI)가 감지되어 자율 신규 매수를 보류합니다.');
+        }
         if (usedPrefetchedBuyQuote && input.side === 'buy') {
           const postBookQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
           const quoteExpired =
             !Number.isFinite(postBookQuoteAgeMs) ||
             postBookQuoteAgeMs < -500 ||
             postBookQuoteAgeMs > MAX_BUY_QUOTE_AGE_MS;
-          // #453 MN-2: 8초 prefetchedQuote 재사용 창 내 급작스러운 거래정지(quote.stopped) 또는 VI·단일가 냉각 진입으로
-          // 최신 호가창에 예상체결가(antc_cnpr > 0)·호가 공백·잔량 0·호가 교차가 관측되면 즉시 최신 현재가를 재조회해 정지·정리매매 여부를 확정한다.
-          const haltOrViSuspected =
-            (freshAutopilotBook.expectedPrice !== undefined && freshAutopilotBook.expectedPrice > 0) ||
+          // #453 MN-2: KIS FHKST01010200의 output2.antc_cnpr은 정규장 연속매매 중에도 시초 예상체결가가 상시 잔류하므로 차단 신호로 쓰지 않고,
+          // 8초 prefetchedQuote 창 내 실제 거래정지·VI 단일가 진입으로 호가 공백·잔량 0·단일가 호가 교차(bid1 >= ask1)가 관측될 때만
+          // 즉시 현재가를 재조회해 거래정지(quote.stopped)·정리매매 여부를 확정한다.
+          const structuralHaltOrViSuspected =
             freshAutopilotBook.asks.length === 0 ||
             freshAutopilotBook.bids.length === 0 ||
             (freshAutopilotBook.asks[0]?.qty ?? 0) <= 0 ||
             (freshAutopilotBook.bids[0]?.qty ?? 0) <= 0 ||
             (freshAutopilotBook.bids[0]?.price ?? 0) >=
               (freshAutopilotBook.asks[0]?.price ?? Number.POSITIVE_INFINITY);
-          if (quoteExpired || haltOrViSuspected) {
+          if (quoteExpired || structuralHaltOrViSuspected) {
             quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
             usedPrefetchedBuyQuote = false;
             runSignalCheck(undefined, 'after_quote', quote);
@@ -4125,13 +4130,6 @@ export class PaperBroker {
               freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
             }
           }
-        }
-        if (
-          input.side === 'buy' &&
-          freshAutopilotBook.expectedPrice !== undefined &&
-          freshAutopilotBook.expectedPrice > 0
-        ) {
-          throw new KisNotSent('단일가·변동성완화장치(VI) 발동 구간이어서 자율 신규 매수를 보류합니다.');
         }
         const freshBookCheck = validateOrderbookForExecution({
           orderbook: freshAutopilotBook,

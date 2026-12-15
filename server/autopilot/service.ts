@@ -125,7 +125,7 @@ export class AutopilotHttpError extends Error {
 }
 
 const SUBMIT_NOT_ACCEPTED_RULES: ReadonlyArray<readonly [RegExp, string]> = [
-  [/거래정지|정리매매|변동성완화|단일가|VI/i, 'TRADING_HALT_OR_VI'],
+  [/거래정지|정리매매|변동성완화|단일가|\bVI\b/i, 'TRADING_HALT_OR_VI'],
   [/예수금|현금|증거금|매수가능|가능수량|예산/, 'INSUFFICIENT_CASH'],
   [/상한가|하한가|가격 제한|호가단위|슬리피지/, 'PRICE_OR_TICK_LIMIT'],
   [/초당|속도|대기열|rate-limit|EGW002/i, 'RATE_LIMIT'],
@@ -1213,6 +1213,7 @@ export class PaperAutopilot {
     this.protectiveOnlyLatch = false;
     this.phase = 'halted';
     this.wsMode = 'idle';
+    this.pendingWsResubscribe = null;
     this.haltReason = reason;
     this.stopSupervisorTimer();
     if (reason === 'risk_halted') {
@@ -1339,6 +1340,7 @@ export class PaperAutopilot {
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
     this.liveWsEstablishedAtMs = -Infinity;
+    this.pendingWsResubscribe = null;
     this.activePostCloseSyncWatchers.clear();
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
@@ -1537,6 +1539,7 @@ export class PaperAutopilot {
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
     this.liveWsEstablishedAtMs = -Infinity;
+    this.pendingWsResubscribe = null;
     this.activePostCloseSyncWatchers.clear();
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
@@ -3065,6 +3068,11 @@ export class PaperAutopilot {
           try {
             this.realtime.reserveAutopilot(nextReq.expectedGen);
           } catch (reserveErr) {
+            const reserveDetail =
+              reserveErr instanceof Error
+                ? reserveErr.message
+                : '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패';
+            this.enterDefenseOnly(reserveDetail);
             this.handleSupervisorError(reserveErr, '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패');
             return;
           }
@@ -4845,6 +4853,7 @@ export class PaperAutopilot {
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
     this.liveWsEstablishedAtMs = -Infinity;
+    this.pendingWsResubscribe = null;
     this.activePostCloseSyncWatchers.clear();
     if (!this.dedicatedRun) {
       this.phase = 'disarmed';
@@ -6053,7 +6062,7 @@ export class PaperAutopilot {
     if (this.store.hasAutopilotClaim(signalKey)) return;
 
     const liveTick = this.realtime.autopilotTick(code);
-    if (!liveTick || !this.isWithinRegularSession(day, this.now()) || seoulDay(this.now()) !== day) return;
+    if (!liveTick || liveTick.stopped || !this.isWithinRegularSession(day, this.now()) || seoulDay(this.now()) !== day) return;
 
     const cfg = this.store.autopilotConfig();
     const plannedRevision = cfg.revision;
@@ -6227,19 +6236,6 @@ export class PaperAutopilot {
 
     if (!this.armed || expectedGen !== this.armGeneration) return;
 
-    if (orderbook.expectedPrice !== undefined && orderbook.expectedPrice > 0) {
-      this.recordThrottledOrderBlocked({
-        level: 'warning',
-        day,
-        code,
-        intent: 'entry',
-        reasonKey: 'VI_OR_SINGLE_PRICE_AUCTION',
-        title: `단일가·VI 발동 매수 보류 (${code})`,
-        detail: '단일가·변동성완화장치(VI) 발동 구간(예상체결가 존재)이어서 buyingPower 조회 전 신규 매수를 보류했습니다.',
-      });
-      return;
-    }
-
     // #453 N-3: 권리락·재상장·레버리지/인버스 ETF 등 KIS 확정 상한가(`quote.upper`)·매도1호가가 사전 ±30% 추정치를 초과해
     // 1주 최소 필요 예산에 미달하는 경우 buyingPower REST 호출 전에 즉시 Fail-Closed 보류한다.
     const confirmedOneShareBudget = computeMinOneShareRequiredBudget({
@@ -6390,6 +6386,7 @@ export class PaperAutopilot {
       expectedPolicyRevision: plannedRevision,
       exchangeNotice: this.effectiveNoticeFor(day),
       prefetchedQuote: quote,
+      isRealtimeHalted: () => this.realtime.autopilotTick(code)?.stopped === true,
       bestAsk1: plan.bestAsk1,
       bestMidPrice: plan.bestMidPrice,
       exposureRoom: cand.exposureRoom,
@@ -6428,6 +6425,9 @@ export class PaperAutopilot {
           const latestTick = this.realtime.autopilotTick(code);
           if (!latestTick || checkNow - latestTick.time + waitMs > 5_000) {
             throw new KisNotSent('실시간 WS 시세가 만료되어 신규 매수를 보류합니다.');
+          }
+          if (latestTick.stopped) {
+            throw new KisNotSent('실시간 WS 시세에서 거래정지·변동성완화장치(VI)가 감지되어 신규 매수를 보류합니다.');
           }
           const tickStillTriggered = cand.breakoutOnly
             ? latestTick.price > cand.entryTriggerPrice ||
@@ -7588,7 +7588,8 @@ export class PaperAutopilot {
 
       const claimedIds = new Set(this.store.autopilotDayClaimedRequestIds(account, day));
       const completeness: 'complete' | 'partial' = preOpenVerified ? 'complete' : 'partial';
-      const unarmedDayClose = !this.armed && this.armedAt === null && claimedIds.size === 0;
+      const unarmedDayClose =
+        !this.armed && this.armedAt === null && claimedIds.size === 0 && latch === null;
       const completenessNote =
         completeness === 'partial'
           ? unverifiedSticky

@@ -148,7 +148,8 @@ function createPr4bHarness(t: TestContext, initialNow = TEST_NOW_MS, opts?: { se
   const connect = ((url: string) => { assertPaperKisWsEndpoint(url); const sock = new FakeWsSocket(); sockets.push(sock); return sock; }) as unknown as SocketFactory;
   const rtConfig = { approvalKey: 'INIT_APPROVAL_PR4B', htsId: TEST_HTS_ID, session: { date: TEST_DAY_ISO, open: '09:00', close: '15:30', verified: true as const } };
   const realtime = new Realtime(store, paper, rtConfig, connect, () => nowMs);
-  const sync = new MarketDataSync(store, kis, new MarketData(store, kis, fetch, () => false), () => false);
+  const noExternalFetch: typeof fetch = async () => { throw new Error('offline test fetch'); };
+  const sync = new MarketDataSync(store, kis, new MarketData(store, kis, noExternalFetch, () => false), () => false);
   const autopilot = new PaperAutopilot({ store, kis, paper, realtime, sync, dedicatedRun: false, now: () => nowMs, notice: KRX_NOTICE });
   const account = kis.accountFingerprint();
 
@@ -159,8 +160,15 @@ function createPr4bHarness(t: TestContext, initialNow = TEST_NOW_MS, opts?: { se
   }
 
   return {
-    dbPath, store, kis, paper, realtime, autopilot, sockets, state, account, now: () => nowMs, advanceMs,
-    cleanup: () => { autopilot.close(); realtime.stop(); kis.close(); store.close(); rmSync(tempDir, { recursive: true, force: true }); },
+    dbPath, store, kis, paper, realtime, sync, autopilot, sockets, state, account, now: () => nowMs, advanceMs,
+    cleanup: async () => {
+      await sync.waitForIdle().catch(() => {});
+      autopilot.close();
+      realtime.stop();
+      kis.close();
+      store.close();
+      rmSync(tempDir, { recursive: true, force: true });
+    },
   };
 }
 
@@ -237,11 +245,11 @@ test('#455: Minor-3 아카이브 지연·당일 조건 조회, Nit-2 보류 경�
     const committed = internal.runSettlementReallocation(h.account, TEST_DAY_ISO, freshConn, [postBalanceSellRow]);
     assert.equal(committed.status, 'committed', committed.reason);
   } finally {
-    h.cleanup();
+    await h.cleanup();
   }
 });
 
-test('#441: WS 재구독 single-flight 병합·phase=arming·빈 집합 owner 재예약 및 사후 INVALID_STATE_PAYLOAD 검증', async (t) => {
+test('#441: WS 재구독 single-flight 병합·phase=arming·빈 집합 owner 재예약(예외 시 defense_only_rest 전환)·해제 대칭 초기화 및 사후 INVALID_STATE_PAYLOAD 검증', async (t) => {
   const h = createPr4bHarness(t);
   try {
     assert.equal(MAX_AUTOPILOT_WS_SUBSCRIPTIONS, 18);
@@ -275,6 +283,39 @@ test('#441: WS 재구독 single-flight 병합·phase=arming·빈 집합 owner �
     assert.equal(h.realtime.socketOwner(), 'autopilot');
     assert.equal(internal.wsMode, 'defense_only_rest');
 
+    // [1R Major-1] 구독 집합(['005930'] -> []) 전환 중 stopAutopilot 직후 reserveAutopilot() 예외 발생 시 live_ws에 고착되지 않고 즉시 defense_only_rest 전환
+    internal.wsMode = 'connecting';
+    internal.resubscribeWsIfSubscribedSetChanged(TEST_DAY_ISO, ['005930']);
+    await new Promise((r) => setImmediate(r));
+    const resumedSock = h.sockets.at(-1)!;
+    resumedSock.emit('open');
+    resumedSock.acknowledgeAll(['005930'], TEST_HTS_ID);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(internal.wsMode, 'live_ws');
+    assert.equal(internal.phase, 'live_ws');
+
+    const origReserve = h.realtime.reserveAutopilot.bind(h.realtime);
+    h.realtime.reserveAutopilot = () => {
+      throw new Error('활성 KIS 전략이 있어 자율 운용 세션을 예약할 수 없습니다.');
+    };
+    internal.resubscribeWsIfSubscribedSetChanged(TEST_DAY_ISO, []);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(internal.wsMode, 'defense_only_rest', 'reserveAutopilot 실패 시 wsMode가 live_ws에 고착되면 안 된다');
+    assert.equal(internal.phase, 'defense_only_rest', 'reserveAutopilot 실패 시 phase가 defense_only_rest로 전환되어야 한다');
+    h.realtime.reserveAutopilot = origReserve;
+
+    // [1R Nit-2] disarm/haltInternal/handleAccountLeaseLost/close 시 pendingWsResubscribe = null 대칭 초기화
+    const withPending = internal as unknown as { pendingWsResubscribe: unknown; armGeneration: number };
+    for (const resetFn of [
+      () => h.autopilot.disarm(),
+      () => { internal.armed = true; h.autopilot.handleAccountLeaseLost('lease lost'); },
+      () => h.autopilot.onRiskHalt(),
+    ]) {
+      withPending.pendingWsResubscribe = { day: TEST_DAY_ISO, codes: ['005930'], expectedGen: withPending.armGeneration };
+      resetFn();
+      assert.equal(withPending.pendingWsResubscribe, null);
+    }
+
     let stateCall = 0;
     const validPreState = {
       connection: { configured: true, mode: 'paper' }, risk: { halted: false },
@@ -306,7 +347,7 @@ test('#441: WS 재구독 single-flight 병합·phase=arming·빈 집합 owner �
     assert.equal(autoArmRes.reasonCode, 'INVALID_STATE_PAYLOAD');
     assert.equal(autoArmRes.armAttempts, 1);
   } finally {
-    h.cleanup();
+    await h.cleanup();
   }
 });
 
@@ -324,6 +365,15 @@ test('#453: MN-1 유한 정규화 쓰로틀·N-1 만료 정리·MN-2 8초 창 �
     assert.notEqual(
       classifyEntrySubmitBlockedReasonKey('SUBMIT_NOT_ACCEPTED', '주문가능현금이 부족합니다(12,300원)', 'rejected'),
       classifyEntrySubmitBlockedReasonKey('SUBMIT_NOT_ACCEPTED', '모의 브로커 일반 거부', 'rejected'),
+    );
+    // [1R Minor-2] \bVI\b 단어 경계: 'service'/'revision' 내 부분문자열 오매칭 차단 및 단독 'VI' 정상 매칭
+    assert.equal(
+      classifyEntrySubmitBlockedReasonKey('SUBMIT_NOT_ACCEPTED', 'service revision invalid', 'rejected'),
+      'SUBMIT_NOT_ACCEPTED:BROKER_REJECTED',
+    );
+    assert.equal(
+      classifyEntrySubmitBlockedReasonKey('SUBMIT_NOT_ACCEPTED', 'VI 발동 구간 거부', 'rejected'),
+      'SUBMIT_NOT_ACCEPTED:TRADING_HALT_OR_VI',
     );
 
     const internal = h.autopilot as unknown as {
@@ -362,7 +412,13 @@ test('#453: MN-1 유한 정규화 쓰로틀·N-1 만료 정리·MN-2 8초 창 �
     assert.equal(h.state.quoteCalls, 1);
     await settleBrokerOrder(overOrder.brokerId!);
 
-    h.state.bookExpectedPrice = 70_200;
+    // (c) 8초 창 내부(1,500ms)에서 VI·거래정지로 호가 교차(bid1 >= ask1) 및 quote.stopped=true 발생 시 즉시 quote 재조회로 거래정지 확정(상시 잔류하는 expectedPrice는 정상 매수를 막지 않음)
+    h.state.bookExpectedPrice = 70_100;
+    const normalWithAntc = await h.paper.submit({ requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_100 }, () => {}, undefined, undefined, makeCtx('antc-normal', { ...basePrefetched, receivedAt: new Date(h.now() - 1_000).toISOString() }));
+    assert.equal(normalWithAntc.status, 'accepted', '정규장 중 상시 잔류하는 output2.antc_cnpr은 정상 매수를 오차단하면 안 된다');
+    await settleBrokerOrder(normalWithAntc.brokerId!);
+
+    h.state.bookBids = [{ price: 70_200, qty: 20 }]; // VI 단일가 호가 교차(bid1 70,200 >= ask1 70,100)
     h.state.quoteStopped = true;
     h.state.quoteCalls = 0;
     await assert.rejects(
@@ -371,21 +427,31 @@ test('#453: MN-1 유한 정규화 쓰로틀·N-1 만료 정리·MN-2 8초 창 �
     );
     assert.equal(h.state.quoteCalls, 1);
 
+    // (d) 8초 창 내부에서 실시간 WS H0STCNT0 TRHT_YN='Y'(isRealtimeHalted=true) 감지 시 즉시 VI·거래정지 사유로 차단
     h.advanceMs(15_000);
+    h.state.bookBids = [{ price: 70_000, qty: 20 }];
     h.state.quoteStopped = false;
     await assert.rejects(
-      () => h.paper.submit({ requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_100 }, () => {}, undefined, undefined, makeCtx('mn2-vi', { ...basePrefetched, receivedAt: new Date(h.now() - 1_000).toISOString() })),
+      () => h.paper.submit(
+        { requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_100 },
+        () => {},
+        undefined,
+        undefined,
+        { ...makeCtx('mn2-ws-vi', { ...basePrefetched, receivedAt: new Date(h.now() - 1_000).toISOString() }), isRealtimeHalted: () => true },
+      ),
       (err: unknown) => err instanceof KisNotSent && /변동성완화장치\(VI\)/.test(err.message),
     );
     h.state.bookExpectedPrice = undefined;
 
     const dedicatedDir = mkdtempSync(join(tmpdir(), 'gon-pr4b-dedicated-'));
     const dedicatedStore = new Store(join(dedicatedDir, 'dedicated.sqlite'));
+    const noExtFetch: typeof fetch = async () => { throw new Error('offline'); };
+    let dedicatedAutopilot: PaperAutopilot | undefined;
     try {
       const approvalBroker = new PaperBroker(dedicatedStore, h.kis, { date: TEST_DAY_ISO, requestId: randomUUID(), maxQty: 1, code: '005930' });
-      const dedicatedAutopilot = new PaperAutopilot({
+      dedicatedAutopilot = new PaperAutopilot({
         store: dedicatedStore, kis: h.kis, paper: approvalBroker, realtime: h.realtime,
-        sync: new MarketDataSync(dedicatedStore, h.kis, new MarketData(dedicatedStore, h.kis, fetch, () => false), () => false),
+        sync: new MarketDataSync(dedicatedStore, h.kis, new MarketData(dedicatedStore, h.kis, noExtFetch, () => false), () => false),
         dedicatedRun: true, now: h.now,
       });
       assert.equal(dedicatedAutopilot.snapshot().phase, 'restricted_disabled');
@@ -393,8 +459,8 @@ test('#453: MN-1 유한 정규화 쓰로틀·N-1 만료 정리·MN-2 8초 창 �
         () => approvalBroker.submit({ requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_100 }, () => {}, undefined, undefined, makeCtx('dedicated-reject', { ...basePrefetched, receivedAt: new Date(h.now() - 500).toISOString() })),
         (err: unknown) => err instanceof KisNotSent && /전용 실행 모드/.test(err.message),
       );
-      dedicatedAutopilot.close();
     } finally {
+      dedicatedAutopilot?.close();
       dedicatedStore.close();
       rmSync(dedicatedDir, { recursive: true, force: true });
     }
@@ -409,7 +475,7 @@ test('#453: MN-1 유한 정규화 쓰로틀·N-1 만료 정리·MN-2 8초 창 �
       executeEntrySignal(day: string, account: string, code: string, signalKey: string, gen: number): Promise<void>;
     };
     apExec.armed = true; apExec.activeDay = TEST_DAY_ISO; apExec.wsMode = 'live_ws';
-    (h.realtime as unknown as { autopilotTick: (c: string) => { code: string; price: number; time: number } }).autopilotTick = () => ({ code: '005930', price: 70_000, time: h.now() });
+    (h.realtime as unknown as { autopilotTick: (c: string) => { code: string; price: number; time: number; stopped: boolean } }).autopilotTick = () => ({ code: '005930', price: 70_000, time: h.now(), stopped: false });
     h.state.quoteUpper = 110_000;
     h.state.buyingPowerCalls = 0;
     await apExec.executeEntrySignal(TEST_DAY_ISO, h.account, '005930', 'sig-n3-upper', apExec.armGeneration);
@@ -424,17 +490,30 @@ test('#453: MN-1 유한 정규화 쓰로틀·N-1 만료 정리·MN-2 8초 창 �
     }
     assert.equal((rawDb.prepare('SELECT COUNT(*) AS cnt FROM autopilot_events WHERE account = ?').get(quotaAcct) as { cnt: number }).cnt, MAX_AUTOPILOT_EVENTS);
   } finally {
-    h.cleanup();
+    await h.cleanup();
   }
 });
 
-test('#467 · #472 · #424: 60초 approvalCooldown 말미 1초 방어 폴링·비무장 마감 문구·손상 행 출처 우선순위·saveSync 잠금 로그', async (t) => {
+test('#467 · #472 · #424: 60초 approvalCooldown 말미 1초 방어 폴링·비무장/중도해제 마감 문구 구분·손상 행 출처 우선순위·saveSync 잠금 로그', async (t) => {
   const h = createPr4bHarness(t, Date.parse('2026-12-10T15:45:00+09:00'), { seedBaseline: false });
   try {
     const closeRec = await h.autopilot.runPostCloseIfDue(TEST_DAY_ISO);
+    await h.sync.waitForIdle().catch(() => {});
     assert.ok(closeRec);
     assert.equal(closeRec.completeness, 'partial');
     assert.match(closeRec.completenessNote ?? '', /무장\(가동\)되지 않은 상태에서 장후 마감/);
+
+    // [1R Nit-1] 당일 중도 무장 후 해제되어 latch !== null이 남아 있는 날(claimedIds=0, armed=false, armedAt=null)은 순수 비무장 문구가 아닌 중도 가동 문구로 구분
+    const rawDbClose = (h.store as unknown as { db: DatabaseSync }).db;
+    rawDbClose.prepare('DELETE FROM autopilot_daily_close WHERE account = ? AND day = ?').run(h.account, TEST_DAY_ISO);
+    h.store.seedOrRaiseAutopilotBaseline({
+      account: h.account, day: TEST_DAY_ISO, currentEquity: 10_000_000, candidateBaselineEquity: 10_000_000, dailyLossLimit: 300_000, nowIso: '2026-12-10T01:30:00.000Z',
+    });
+    const midDisarmedClose = await h.autopilot.runPostCloseIfDue(TEST_DAY_ISO);
+    await h.sync.waitForIdle().catch(() => {});
+    assert.ok(midDisarmedClose);
+    assert.equal(midDisarmedClose.completeness, 'partial');
+    assert.match(midDisarmedClose.completenessNote ?? '', /중도 가동되었거나 개장 전 기준잔고가 없어/);
 
     h.advanceMs(Date.parse('2026-12-10T11:00:00+09:00') - h.now());
     h.store.savePaper({ requestId: 'open-local-order-1', code: '005930', side: 'buy', qty: 1, price: 70_000, createdAt: new Date(h.now()).toISOString(), tradeDate: TEST_DAY_COMPACT, status: 'accepted', brokerId: '7777', organization: '01234', filled: 0, remaining: 1, message: '미체결 대기' });
@@ -502,6 +581,6 @@ test('#467 · #472 · #424: 60초 approvalCooldown 말미 1초 방어 폴링·�
     assert.ok(busyLogRaw);
     assert.equal(JSON.parse(busyLogRaw).outcome, 'fast_fail');
   } finally {
-    h.cleanup();
+    await h.cleanup();
   }
 });
