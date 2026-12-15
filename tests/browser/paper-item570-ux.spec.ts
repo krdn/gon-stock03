@@ -372,7 +372,7 @@ test('item:570 /paper 자율 모의매매 포지션·당일 체결·REST stale·
   const summaryStrip = cockpit.getByTestId('autopilot-holdings-summary-strip');
   await expect(summaryStrip).toBeVisible();
   await expect(summaryStrip).toContainText('보유 1종목');
-  await expect(summaryStrip).toContainText('당일 서버 대조 주문 2건 (잔량 0 · 2건)');
+  await expect(summaryStrip).toContainText('당일 서버 대조 주문 2건 (취소 제외 잔량 0 · 2건)');
   await expect(summaryStrip).toContainText('계좌·주문 조회');
   await expect(summaryStrip).not.toContainText('당일 체결');
   await expect(summaryStrip).not.toContainText('체결 완료');
@@ -395,7 +395,7 @@ test('item:570 /paper 자율 모의매매 포지션·당일 체결·REST stale·
 
   const brokerPanel = page.locator('#paper-broker');
   await expect(brokerPanel).toContainText('자율 WS 실시간 감시 중 · REST 잔고 스냅샷 (발주 시 자동 갱신)');
-  await expect(brokerPanel).toContainText('당일 서버 대조 주문 2건 (잔량 0 · 2건)');
+  await expect(brokerPanel).toContainText('당일 서버 대조 주문 2건 (취소 제외 잔량 0 · 2건)');
 
   // ⑤ 수동 '계좌·주문 조회' 클릭 전에도 paperRisk.orders.rows가 중립 '종결 (잔량 0)'과 조회 안내로 표시됨
   await expect(brokerPanel).not.toContainText('계좌·주문을 아직 조회하지 않았습니다.');
@@ -429,16 +429,18 @@ test('item:570 /paper 자율 모의매매 포지션·당일 체결·REST stale·
   await page.screenshot({ path: testInfo.outputPath('item570-paper-desktop.png'), fullPage: true });
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
 
-  // ①-b 보유 종목 칩 클릭 → '자율 방어 포지션' 탭 전환 확인
+  // ①-b 보유 종목 칩 클릭 → '자율 방어 포지션' 탭 전환 및 해당 종목 포지션 행으로 포커스 이동 (#451)
   await bioChip.click();
   await expect(cockpit.getByRole('tab', { name: /자율 방어 포지션/ })).toHaveAttribute('aria-selected', 'true');
-  await expect(cockpit.getByRole('tabpanel', { name: /자율 방어 포지션/ })).toContainText('삼성바이오로직스');
+  const positionsPanel = cockpit.getByRole('tabpanel', { name: /자율 방어 포지션/ });
+  await expect(positionsPanel).toContainText('삼성바이오로직스');
+  await expect(positionsPanel.locator('tbody tr[data-symbol-code="207940"]')).toBeFocused();
 
   // ③ '최근 판단 로그 · 마감' 탭: 당일 대조 주문 중립 요약 + '주문 차단 제외' 필터로 숨겨진 체결 이벤트 노출
   await cockpit.getByRole('tab', { name: /최근 판단 로그/ }).click();
   const logsPanel = cockpit.getByRole('tabpanel', { name: /최근 판단 로그/ });
   const logsOrdersBox = logsPanel.getByTestId('autopilot-logs-today-orders');
-  await expect(logsOrdersBox).toContainText('당일 서버 대조 주문 2건 (잔량 0 · 2건)');
+  await expect(logsOrdersBox).toContainText('당일 서버 대조 주문 2건 (취소 제외 잔량 0 · 2건)');
   await expect(logsOrdersBox).toContainText('삼성바이오로직스 (207940)');
   await expect(logsOrdersBox).toContainText('삼성전자 (005930)');
   await expect(logsOrdersBox).toContainText('종결 (잔량 0)');

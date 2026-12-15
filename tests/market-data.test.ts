@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Store } from '../server/store.ts';
 import { KisClient } from '../server/kis.ts';
-import { MarketData, parseMaster, VALID_KRX_SECTOR_FLAGS } from '../server/market-data.ts';
+import {
+  DAILY_CALENDAR_MISSING_DATES_POLICY,
+  evaluateDailyRunQuality,
+  MarketData,
+  parseMaster,
+  VALID_KRX_SECTOR_FLAGS,
+} from '../server/market-data.ts';
+import { calendarSource, krxTradingDates } from '../shared/krx-calendar.ts';
 import { instrumentSeeds } from '../shared/fixtures.ts';
 import {
   addDays,
@@ -375,5 +382,55 @@ test('KRX theme fallback flags and seed fixtures share canonical standard sector
       marketLabels.has(seed.sector),
       `시드 종목 ${seed.code}(${seed.name}, ${seed.market}) 비표준 업종 라벨 감지: ${seed.sector}`,
     );
+  }
+});
+
+test('-135일 다중 페이지 수집 구간에서 상장 60~135일 경과 신규 종목은 상장 전 missingDates로 인해 Fail-Closed(failed, complete=false)로 고정된다 (#440)', async (t) => {
+  assert.equal(DAILY_CALENDAR_MISSING_DATES_POLICY, 'fail-closed-strict-full-window');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-05-04T18:00:00+09:00') });
+  const to = '20270504';
+  const from = addDays(to, -135);
+  const expectedDates = krxTradingDates(from, to);
+  assert.ok(expectedDates.length >= 88 && expectedDates.includes('20270104'));
+
+  const listingDate = addDays(to, -95);
+  const listedDates = expectedDates.filter((d) => d >= listingDate);
+  const preListingDates = expectedDates.filter((d) => d < listingDate);
+  assert.ok(listedDates.length >= 60 && listedDates.length < 80 && preListingDates.length > 0);
+
+  const store = new Store(':memory:');
+  const makePagedKis = (available: ReadonlySet<string>) =>
+    new KisClient(credentials, async (url) => {
+      if (String(url).endsWith('/tokenP')) return Response.json({ access_token: 'fixture-token', expires_in: 86400 });
+      const q = new URL(String(url)).searchParams;
+      const rows = expectedDates.filter((d) => d >= q.get('FID_INPUT_DATE_1')! && d <= q.get('FID_INPUT_DATE_2')! && available.has(d)).map(row);
+      return Response.json({ rt_cd: '0', output2: rows });
+    }, 0);
+
+  try {
+    const calendar = { source: calendarSource, dates: [...expectedDates] };
+    const newListingMarket = new MarketData(store, makePagedKis(new Set(listedDates)));
+    const newId = randomUUID();
+    newListingMarket.start({ id: newId, code: '450000', from, to, adjustment: 'raw', calendar });
+    const page1 = await newListingMarket.step(newId);
+    assert.equal(page1.coverageComplete, false);
+    assert.equal(evaluateDailyRunQuality(page1, listedDates).state, 'pending');
+
+    const page2 = await newListingMarket.step(newId);
+    assert.equal(page2.coverageComplete, true);
+    assert.equal(page2.quality.state, 'failed');
+    assert.deepEqual(page2.quality.missingDates, preListingDates);
+    assert.equal(page2.status.complete, false);
+    assert.equal(page2.status.phase, 'partial');
+
+    const fullMarket = new MarketData(store, makePagedKis(new Set(expectedDates)));
+    const fullId = randomUUID();
+    fullMarket.start({ id: fullId, code: '005930', from, to, adjustment: 'raw', calendar });
+    await fullMarket.step(fullId);
+    const fullDone = await fullMarket.step(fullId);
+    assert.equal(fullDone.quality.state, 'passed');
+    assert.equal(fullDone.status.complete, true);
+  } finally {
+    store.close();
   }
 });

@@ -120,14 +120,43 @@ async function downloadMaster(
   } catch { throw new Error('공식 종목 마스터 다운로드·압축 해제·형식 검증에 실패했습니다. TLS와 원본 ZIP 형식을 확인하세요.'); }
 }
 
-function quality(run: DailyRun, dates: string[]): DailyRun['quality'] {
+/**
+ * `-135일` 다중 페이지 일봉 수집 구간에서 상장 후 60-135일 경과 신규 상장 종목 등을 포함한
+ * KRX 거래일 달력 대조 결측 판정 정책 식별자(`#440`).
+ * - 종목 마스터(`MasterInstrument`)에 공식 상장일(`stck_lstn_date`) 원천 필드가 없으므로,
+ *   선행 거래일 결측을 상장 전 구간으로 임의 보정하면 기존 상장 종목의 1페이지 누락 장애가
+ *   정상 완료(`passed`)로 위장 통과하거나 80봉 전략 워밍업 미달 종목이 신호 생성에 진입할 수 있다.
+ * - 따라서 검증된 달력(`run.calendar.dates`) 대비 1거래일이라도 누락(`missingDates`) 또는
+ *   초과(`unexpectedDates`)가 존재하면 예외 없이 `quality.state = 'failed'`(`status.complete = false`)로
+ *   Fail-Closed 판정한다.
+ */
+export const DAILY_CALENDAR_MISSING_DATES_POLICY = 'fail-closed-strict-full-window' as const;
+
+/**
+ * 수집 완료된 일봉 날짜 목록(`dates`)을 요청 구간 및 검증된 KRX 달력(`run.calendar`)과 대조해
+ * 품질 상태(`passed` | `failed` | `unverified` | `pending`)를 계산한다.
+ * - `run.coverageComplete === false`인 진행 중 구간은 기존 `run.quality`를 그대로 보존한다.
+ * - `run.calendar`가 주어진 경우 상장 60-135일 신규 종목의 상장 전 선행 결측을 포함해
+ *   `missingDates` 또는 `unexpectedDates`가 1건이라도 있으면 `state: 'failed'`를 반환한다.
+ * @param run 평가 대상 일봉 수집 실행 메타데이터
+ * @param dates 누적 수집된 거래일(`YYYYMMDD`) 목록
+ */
+export function evaluateDailyRunQuality(
+  run: DailyRun,
+  dates: readonly string[],
+): DailyRun['quality'] {
   if (!run.coverageComplete) return run.quality;
   const actual = new Set(dates);
   if (run.calendar) {
     const expected = new Set(run.calendar.dates);
     const missingDates = [...expected].filter(date => !actual.has(date)).sort();
     const unexpectedDates = dates.filter(date => !expected.has(date));
-    return { ...run.quality, state: missingDates.length || unexpectedDates.length ? 'failed' : 'passed', missingDates, unexpectedDates };
+    return {
+      ...run.quality,
+      state: missingDates.length || unexpectedDates.length ? 'failed' : 'passed',
+      missingDates,
+      unexpectedDates,
+    };
   }
   const candidateMissingDates: string[] = [];
   for (let day = run.from; day <= run.to; day = addDays(day, 1)) {
@@ -325,7 +354,7 @@ export class MarketData {
       const next: DailyRun = { ...run, nextDate: to === run.to ? null : addDays(to, 1), coverageComplete: to === run.to,
         quality: { ...run.quality, duplicates: run.quality.duplicates + duplicates, emptyWindows: unique.size ? run.quality.emptyWindows : [...run.quality.emptyWindows, { from, to }] } };
       if (sync) next.calendar = sync.calendar(allBars, next.coverageComplete);
-      next.quality = quality(next, allBars.map(bar => bar.date));
+      next.quality = evaluateDailyRunQuality(next, allBars.map(bar => bar.date));
       const complete = next.coverageComplete && next.quality.state === 'passed';
       next.status = { ...run.status, phase: complete ? 'ready' : 'partial', complete, observedAt: now, lastSuccessAt: complete ? now : null, error: null, pages: run.status.pages + 1 };
       this.assertWritable('서버가 종료 중이라 일봉 저장을 중단했습니다.');

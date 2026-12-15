@@ -1794,8 +1794,8 @@ test('R4: 실시간 대조 미설정 상태에서 미공지 특수일(2027-01-04
       try {
         assert.equal(f.store.realtimeRequired(), false);
 
-        // 1) 미공지 특수일 09:05 직접 submit 및 HTTP /api/kis/order 모두 KIS POST 0건 · paper_orders 0건 차단
-        await assert.rejects(f.broker.submit(input()), /특별 개장일 공식 정규장 공지 확인/);
+        // 1) 내장 10:00 개장 특수일 09:05 직접 submit 및 HTTP /api/kis/order 모두 KIS POST 0건 · paper_orders 0건 차단
+        await assert.rejects(f.broker.submit(input()), /시간창 밖/);
         const unconfHttpRes = await fetch(`${srv.url}/api/kis/order`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local' },
@@ -2116,7 +2116,13 @@ test('R6: (1) 공지 미고정 전략 계약의 런타임 KRX_EXCHANGE_NOTICE �
     assert.equal(stratContract.policy?.exchangeNotice, undefined);
     assert.equal(stratContract.exchangeNoticeOrigin, undefined);
 
-    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(csatNotice1630);
+    const csatNotice1700 = {
+      date: csatDate,
+      open: '10:00',
+      close: '17:00',
+      source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat-1700.htm',
+    };
+    process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(csatNotice1700);
     const stratRunStore = new Store(preparedStrat.path, { contract: stratContract });
     try {
       stratRunStore.requireRealtime();
@@ -2129,18 +2135,18 @@ test('R6: (1) 공지 미고정 전략 계약의 런타임 KRX_EXCHANGE_NOTICE �
         undefined,
         stratContract,
         preparedStrat.checkInstrument,
-        csatNotice1630,
+        csatNotice1700,
       );
       stratBroker.setRealtimeGuard(() => () => {});
 
-      t.mock.timers.setTime(new Date('2027-11-18T15:45:00+09:00').getTime());
+      t.mock.timers.setTime(new Date('2027-11-18T16:45:00+09:00').getTime());
       await assert.rejects(
         stratBroker.submit(
           { requestId: randomUUID(), code: '005930', side: 'buy', qty: 1, price: 70_000 },
           () => {},
           { id: 'r6-strat', revision: 1, event: '20271118:1', signal: 'buy' },
         ),
-        /정규장 세션 공지/,
+        /KRX 실행 시간창 밖/,
       );
       assert.equal(fStrat.count(), 0);
       assert.equal(fStrat.requests.length, 0);

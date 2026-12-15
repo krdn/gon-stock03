@@ -960,6 +960,21 @@ const PENDING_RESEARCH_STORE_TEST_HOOKS = new WeakMap<
   ResearchStoreTestHooks
 >();
 
+/**
+ * `createResearchStoreForTesting`이 등록한 일회성 테스트 훅을 즉시 소비·제거해 반환한다.
+ * - 공개 `new ResearchStore(options)` 경로로 임의 주입된 비공식 `configureDatabase` 속성은 무시되며,
+ *   소비 직후 `WeakMap` 엔트리를 삭제해 동기 재진입이나 옵션 참조 재사용으로 훅이 유출되지 않도록 격리한다.
+ */
+function consumePendingResearchStoreTestHooks(
+  options: ResearchStoreOptions,
+): ResearchStoreTestHooks | undefined {
+  const hooks = PENDING_RESEARCH_STORE_TEST_HOOKS.get(options);
+  if (hooks !== undefined) {
+    PENDING_RESEARCH_STORE_TEST_HOOKS.delete(options);
+  }
+  return hooks;
+}
+
 export interface CreateRunRequest {
   idempotencyKey: string | null;
   requestHash: string;
@@ -3651,7 +3666,7 @@ export class ResearchStore {
         lstatSync(this.researchDbPath, { throwIfNoEntry: false }) === undefined;
     }
 
-    const testHooks = PENDING_RESEARCH_STORE_TEST_HOOKS.get(options);
+    const testHooks = consumePendingResearchStoreTestHooks(options);
     this.db = new DatabaseSync(this.researchDbPath);
     try {
       if (shouldTightenFreshFileMode) {
@@ -7461,8 +7476,33 @@ export function createResearchStoreForTesting(
   options: ResearchStoreOptions,
   hooks: ResearchStoreTestHooks = {},
 ): ResearchStore {
-  const scopedOptions: ResearchStoreOptions = { ...options };
-  PENDING_RESEARCH_STORE_TEST_HOOKS.set(scopedOptions, hooks);
+  if (hooks.configureDatabase !== undefined && typeof hooks.configureDatabase !== 'function') {
+    throw new TypeError('ResearchStoreTestHooks.configureDatabase는 함수여야 합니다.');
+  }
+  const {
+    researchDbPath,
+    workspaceDbPath,
+    seedsDir,
+    maxConcurrentRuns,
+    allowDistinctInMemory,
+    leaseOwner,
+    queuedOrphanGraceMs,
+    now,
+  } = options;
+  const scopedOptions: ResearchStoreOptions = {
+    researchDbPath,
+    workspaceDbPath,
+    ...(seedsDir !== undefined && { seedsDir }),
+    ...(maxConcurrentRuns !== undefined && { maxConcurrentRuns }),
+    ...(allowDistinctInMemory !== undefined && { allowDistinctInMemory }),
+    ...(leaseOwner !== undefined && { leaseOwner }),
+    ...(queuedOrphanGraceMs !== undefined && { queuedOrphanGraceMs }),
+    ...(now !== undefined && { now }),
+  };
+  PENDING_RESEARCH_STORE_TEST_HOOKS.set(
+    scopedOptions,
+    Object.freeze({ configureDatabase: hooks.configureDatabase }),
+  );
   try {
     return new ResearchStore(scopedOptions);
   } finally {

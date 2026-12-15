@@ -20,7 +20,7 @@ import { Badge, Panel } from '../components/ui';
 import { useServerNow, useWorkbench } from '../context';
 import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
 import { won, type ConnectionFailure, type ConnectionState, type Event as WorkspaceEvent } from '../../shared/model';
-import { portfolioValue } from '../../shared/portfolio';
+import { portfolioValue, resolveKisCashBreakdown } from '../../shared/portfolio';
 import { authenticationStatus, BALANCE_STALE_MS } from '../../shared/status';
 
 type HoldingFilter = 'all' | 'gain' | 'loss' | 'restricted';
@@ -408,7 +408,8 @@ export function Settings() {
   const failure = available && !loading ? injectionFailure ?? connection.failure ?? authentication.failure : null;
 
   const balance = connection.balance;
-  const portfolio = balance ? portfolioValue(balance.cash, balance.positions) : null;
+  const kisCash = balance ? resolveKisCashBreakdown(balance) : null;
+  const portfolio = balance && kisCash ? portfolioValue(kisCash.effectiveCash, balance.positions) : null;
   const formatProfit = (value: number | null) => {
     if (value === null) return { text: '평가 불가', tone: undefined as 'up' | 'down' | undefined };
     const rounded = Math.round(value);
@@ -945,7 +946,7 @@ export function Settings() {
         kis: live ? kisStrategies.length : null,
         demo: live ? demoStrategies.length : null,
       },
-      balanceSummary: balance
+      balanceSummary: balance && kisCash
         ? {
           observedStatus: live
             ? (currentBalance ? '조회 완료' : '이전 조회 잔고')
@@ -953,6 +954,9 @@ export function Settings() {
           current: live ? currentBalance : false,
           staleOffline,
           cash: balance.cash,
+          cashSource: kisCash.source,
+          settlementCash: kisCash.settlementCash ?? null,
+          tradableCash: kisCash.tradableCash,
           kisReferenceTotalEquity: balance.totalEquity,
           computedTotalEquity: portfolio?.total ?? null,
           computedInvested: portfolio?.invested ?? null,
@@ -1057,7 +1061,11 @@ export function Settings() {
         ? '주문 대조 미대조'
         : '주문 대조 미확인';
     const balanceLine = d.balanceSummary
-      ? `- 모의 잔고 (${d.balanceSummary.observedStatus}): 예수금 ${won(d.balanceSummary.cash)}원 · 화면 총평가자산 ${d.balanceSummary.computedTotalEquity !== null ? `${won(d.balanceSummary.computedTotalEquity)}원` : '평가 불가'} · KIS 참고 총평가액 ${won(d.balanceSummary.kisReferenceTotalEquity)}원 · 보유 ${d.balanceSummary.holdingCount}종목`
+      ? `- 모의 잔고 (${d.balanceSummary.observedStatus}): ${
+        d.balanceSummary.cashSource === 'settlement' && d.balanceSummary.settlementCash !== null
+          ? `D+2 정산예정금 ${won(d.balanceSummary.settlementCash)}원 (예수금 D+0 ${won(d.balanceSummary.cash)}원 · 주문가용 ${won(d.balanceSummary.tradableCash)}원)`
+          : `예수금(D+0) ${won(d.balanceSummary.cash)}원`
+      } · 화면 총평가자산 ${d.balanceSummary.computedTotalEquity !== null ? `${won(d.balanceSummary.computedTotalEquity)}원` : '평가 불가'} · KIS 참고 총평가액 ${won(d.balanceSummary.kisReferenceTotalEquity)}원 · 보유 ${d.balanceSummary.holdingCount}종목`
       : d.available
         ? '- 모의 잔고: 미조회'
         : '- 모의 잔고: 미확인';
@@ -1282,16 +1290,35 @@ export function Settings() {
                 {formatKstTime(connection.status.lastSuccessAt)}
               </time>
             </p>
-            <dl className="settings-cash">
-              <dt>예수금</dt>
-              <dd>{won(balance.cash)}원</dd>
-            </dl>
+            {kisCash?.isSettlementDeficit && (
+              <div className="notice warning" role="status">
+                D+2 정산예정금 음수({won(kisCash.settlementCash!)}원 · 미수·정산 부족) · 주문 가용 현금은 0원으로 제한되며 비중 산출을 보류합니다.
+              </div>
+            )}
+            {kisCash?.hasSettlementCash ? (
+              <dl className="settings-cash">
+                <dt>D+2 정산예정금</dt>
+                <dd className={kisCash.isSettlementDeficit ? 'down' : undefined}>
+                  {won(kisCash.settlementCash!)}원
+                  <small className="settings-summary-note">
+                    예수금(D+0) {won(kisCash.depositCash)}원
+                    {kisCash.nextDayCash !== undefined ? ` · D+1 ${won(kisCash.nextDayCash)}원` : ''}
+                    {' · '}주문가용 {won(kisCash.tradableCash)}원
+                  </small>
+                </dd>
+              </dl>
+            ) : (
+              <dl className="settings-cash">
+                <dt>예수금</dt>
+                <dd>{won(balance.cash)}원</dd>
+              </dl>
+            )}
             <dl className="settings-balance-summary" aria-label="모의 계좌 평가 요약">
               <div>
                 <dt>총 평가자산</dt>
                 <dd>
                   {portfolio && portfolio.total !== null
-                    ? <>{`${won(portfolio.total)}원`}<small className="settings-summary-note">예수금+평가</small></>
+                    ? <>{`${won(portfolio.total)}원`}<small className="settings-summary-note">{kisCash?.hasSettlementCash ? 'D+2 정산+평가' : '예수금+평가'}</small></>
                     : '평가 불가'}
                 </dd>
               </div>
@@ -1315,14 +1342,14 @@ export function Settings() {
                   <div className="settings-allocation-head">
                     <strong>현금 · 주식·ETF 배분</strong>
                     <span className="settings-allocation-legend">
-                      <span><i className="settings-dot-cash" aria-hidden="true" />예수금 {cashWeightPct.toFixed(1)}%</span>
+                      <span><i className="settings-dot-cash" aria-hidden="true" />{kisCash?.hasSettlementCash ? 'D+2 정산금' : '예수금'} {cashWeightPct.toFixed(1)}%</span>
                       <span><i className="settings-dot-invested" aria-hidden="true" />주식·ETF {investedWeightPct.toFixed(1)}%</span>
                     </span>
                   </div>
                   <div
                     className="settings-allocation-bar"
                     role="img"
-                    aria-label={`예수금 ${cashWeightPct.toFixed(1)}%, 주식·ETF ${investedWeightPct.toFixed(1)}%`}
+                    aria-label={`${kisCash?.hasSettlementCash ? 'D+2 정산금' : '예수금'} ${cashWeightPct.toFixed(1)}%, 주식·ETF ${investedWeightPct.toFixed(1)}%`}
                   >
                     <div className="settings-allocation-cash" style={{ width: `${cashWeightPct}%` }} />
                     <div className="settings-allocation-invested" style={{ width: `${investedWeightPct}%` }} />
@@ -1332,7 +1359,9 @@ export function Settings() {
                 <p className="settings-allocation-unavailable">
                   {portfolio && portfolio.unpriced > 0
                     ? '일부 종목 현재가 미확인으로 비중 산출 불가'
-                    : '총 평가자산이 0원 이하로 비중 산출 불가'}
+                    : kisCash?.isSettlementDeficit
+                      ? 'D+2 정산 부족(음수 현금)으로 비중 산출 불가'
+                      : '총 평가자산이 0원 이하로 비중 산출 불가'}
                 </p>
               )}
               <p className="settings-equity-diff">
