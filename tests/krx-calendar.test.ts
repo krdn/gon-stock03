@@ -1,5 +1,5 @@
 /**
- * 2022~2027 공식 KRX 연도별 휴장일 스냅샷, 2027 미발행 공지 특수일(2027-01-04 · 2027-11-18) Fail-Closed 및 2028 전환 단위 테스트.
+ * 2022~2027 공식 KRX 연도별 휴장일 스냅샷, 2027 특별 개장일(2027-01-04 · 2027-11-18) 내장 세션 및 2028 전환 단위 테스트.
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -13,6 +13,7 @@ import {
   KRX_HISTORICAL_HOLIDAYS_BY_YEAR,
   KRX_HISTORICAL_MAX_YEAR,
   KRX_HISTORICAL_MIN_YEAR,
+  KRX_NEXT_YEAR_SNAPSHOT_RENEWAL_DEADLINE_YM,
   KRX_OPERATIONAL_YEARS,
   calendarSource,
   checkCalendarFreshness,
@@ -155,7 +156,9 @@ test('2027년 공식 평일 휴장일 16일 전수 차단, 2026 휴장일 비오
   }
 });
 
-test('2027-01-04(연초 개장일) 및 2027-11-18(교육부 확정 수능일)은 공지 미주입 시 Fail-Closed 차단되고 KRX 공지 주입 시 해당 시각으로 통과한다', () => {
+test('2027-01-04(연초 개장일 10:00~15:30) 및 2027-11-18(2028학년도 수능일 10:00~16:30)은 내장 세션으로 동작하며 미공지 해석기에서는 Fail-Closed 차단된다 (#440, #337, #435)', () => {
+  assert.equal(KRX_NEXT_YEAR_SNAPSHOT_RENEWAL_DEADLINE_YM, '2027-11');
+
   // 1) 기존 확정된 2026 특별장은 내장 sessions에 보존
   assert.equal(needsSessionNotice('2026-01-02'), true);
   assert.equal(needsSessionNotice('2026-11-19'), true);
@@ -164,102 +167,65 @@ test('2027-01-04(연초 개장일) 및 2027-11-18(교육부 확정 수능일)은
   assert.deepEqual(krxHours('20260102'), { open: '10:00', close: '15:30' });
   assert.deepEqual(krxHours('20261119'), { open: '10:00', close: '16:30' });
 
-  // 2) 2027-01-04 및 2027-11-18은 requiredNotices에 등록되지만 미발행 KRX 시간 공지는 기본 sessions에 넣지 않음
-  assert.equal(needsSessionNotice('2027-01-04'), true);
-  assert.equal(needsSessionNotice('20270104'), true);
-  assert.equal(needsSessionNotice('2027-11-18'), true);
-  assert.equal(needsSessionNotice('20271118'), true);
-  assert.equal(krxSessionNotice('2027-01-04'), undefined);
-  assert.equal(krxSessionNotice('20270104'), undefined);
-  assert.equal(krxSessionNotice('2027-11-18'), undefined);
-  assert.equal(krxSessionNotice('20271118'), undefined);
-  assert.equal(hasConfirmedKrxSession('2027-01-04'), false);
-  assert.equal(hasConfirmedKrxSession('2027-11-18'), false);
-  assert.equal(resolveConfirmedKrxHours('2027-01-04'), null);
-  assert.equal(resolveConfirmedKrxHours('2027-11-18'), null);
-  assert.equal(sessionBounds('2027-01-04', { open: '09:00', close: '15:30' }), null);
-  assert.equal(sessionBounds('2027-11-18', { open: '09:00', close: '15:30' }), null);
-  assert.equal(sessionBounds('2027-11-18', { open: '15:45', close: '16:15' }), null);
+  // 2) 2027-01-04(10:00~15:30) 및 2027-11-18(10:00~16:30) 내장 확정 세션 등록 검증
+  for (const d of ['2027-01-04', '20270104', '2027-11-18', '20271118']) {
+    assert.equal(needsSessionNotice(d), true);
+    assert.equal(hasConfirmedKrxSession(d), true);
+  }
+  assert.deepEqual(krxSessionNotice('2027-01-04'), { date: '2027-01-04', open: '10:00', close: '15:30', source: calendarSource });
+  assert.deepEqual(krxSessionNotice('20270104'), krxSessionNotice('2027-01-04'));
+  assert.deepEqual(krxSessionNotice('2027-11-18'), { date: '2027-11-18', open: '10:00', close: '16:30', source: calendarSource });
+  assert.deepEqual(krxSessionNotice('20271118'), krxSessionNotice('2027-11-18'));
+  assert.deepEqual(resolveConfirmedKrxHours('2027-01-04'), { open: '10:00', close: '15:30' });
+  assert.deepEqual(resolveConfirmedKrxHours('2027-11-18'), { open: '10:00', close: '16:30' });
+  assert.deepEqual(krxHours('2027-01-04'), { open: '10:00', close: '15:30' });
+  assert.deepEqual(krxHours('2027-11-18'), { open: '10:00', close: '16:30' });
+  assert.equal(sessionBounds('2027-01-04', { open: '09:00', close: '09:55' }), null);
+  assert.deepEqual(sessionBounds('2027-01-04', { open: '09:00', close: '15:30' }), {
+    start: Date.parse('2027-01-04T10:00:00+09:00'),
+    end: Date.parse('2027-01-04T15:30:00+09:00'),
+  });
+  assert.equal(sessionBounds('2027-11-18', { open: '09:00', close: '09:55' }), null);
+  assert.deepEqual(sessionBounds('2027-11-18', { open: '15:45', close: '16:15' }), {
+    start: Date.parse('2027-11-18T15:45:00+09:00'),
+    end: Date.parse('2027-11-18T16:15:00+09:00'),
+  });
 
-  // 3) 연도 경계(20261228 ~ 20270105): 공지 미주입 시 5거래일 목록은 산출되나 verified === false (Fail-Closed)
+  // 3) 연도 경계(20261228 ~ 20270105): 내장 세션으로 기본 verified === true, 공지 해석기 미반환 시 Fail-Closed(verified === false)
   const expectedBoundaryDates = ['20261228', '20261229', '20261230', '20270104', '20270105'];
   assert.deepEqual(krxTradingDates('20261228', '20270105'), expectedBoundaryDates);
-
   const boundaryBars = expectedBoundaryDates.map((date) => ({ date, volume: 1_000 }));
-  const unconfirmedBoundary = verifyCalendar('20261228', '20270105', boundaryBars);
-  assert.equal(unconfirmedBoundary.verified, false);
-  assert.deepEqual(unconfirmedBoundary.dates, expectedBoundaryDates);
-  assert.deepEqual(unconfirmedBoundary.mismatch, []);
+  assert.deepEqual(verifyCalendar('20261228', '20270105', boundaryBars), {
+    dates: expectedBoundaryDates,
+    mismatch: [],
+    verified: true,
+  });
+  assert.equal(
+    verifyCalendar('20261228', '20270105', boundaryBars, (day) => (day === '2027-01-04' ? undefined : krxSessionNotice(day))).verified,
+    false,
+  );
+  assert.equal(afterCloseBuffer('20270104', Date.parse('2027-01-04T15:39:59+09:00')), false);
+  assert.equal(afterCloseBuffer('20270104', Date.parse('2027-01-04T15:40:00+09:00')), true);
 
-  // 2027-01-04 공지 미주입 시 15:40 및 18:00 장후 마감 완료 판정(afterCloseBuffer)도 Fail-Closed 차단
-  assert.equal(afterCloseBuffer('20270104', Date.parse('2027-01-04T15:40:00+09:00')), false);
-  assert.equal(afterCloseBuffer('2027-01-04', Date.parse('2027-01-04T18:00:00+09:00')), false);
-
-  // 2027-01-04 KRX 공식 공지(10:00~15:30) 주입 시 verifyCalendar === true 및 15:40 장후 버퍼 통과
-  const jan4Notice: ExchangeNotice = {
+  const jan4Override: ExchangeNotice = {
     date: '2027-01-04',
     open: '10:00',
-    close: '15:30',
+    close: '15:00',
     source: 'https://kind.krx.co.kr/external/2026/12/20/2027-open.htm',
   };
-  const verifiedBoundary = verifyCalendar('20261228', '20270105', boundaryBars, (day) =>
-    day === '2027-01-04' ? jan4Notice : krxSessionNotice(day),
-  );
-  assert.equal(verifiedBoundary.verified, true);
-  assert.deepEqual(verifiedBoundary.dates, expectedBoundaryDates);
-  assert.deepEqual(verifiedBoundary.mismatch, []);
-  assert.deepEqual(krxHours('2027-01-04', jan4Notice), { open: '10:00', close: '15:30' });
-  assert.equal(
-    afterCloseBuffer('20270104', Date.parse('2027-01-04T15:39:59+09:00'), jan4Notice),
-    false,
-  );
-  assert.equal(
-    afterCloseBuffer('20270104', Date.parse('2027-01-04T15:40:00+09:00'), jan4Notice),
-    true,
-  );
+  assert.deepEqual(krxHours('2027-01-04', jan4Override), { open: '10:00', close: '15:00' });
+  assert.equal(afterCloseBuffer('20270104', Date.parse('2027-01-04T15:10:00+09:00'), jan4Override), true);
 
-  // 4) 2027-11-18(2028학년도 수능일): 공지 미주입 시 verifyCalendar === false 및 15:40 장후 완료 거짓 통과 차단
+  // 4) 2027-11-18(2028학년도 수능일): 내장 10:00~16:30 적용으로 15:40 장후 완료 거짓 통과 차단 및 16:40 통과
   const csatBars = [{ date: '20271118', volume: 1_000 }];
-  assert.equal(verifyCalendar('20271118', '20271118', csatBars).verified, false);
+  assert.equal(verifyCalendar('20271118', '20271118', csatBars).verified, true);
+  assert.equal(verifyCalendar('20271118', '20271118', csatBars, () => undefined).verified, false);
   assert.equal(afterCloseBuffer('20271118', Date.parse('2027-11-18T15:40:00+09:00')), false);
-  assert.equal(afterCloseBuffer('2027-11-18', Date.parse('2027-11-18T18:00:00+09:00')), false);
+  assert.equal(afterCloseBuffer('20271118', Date.parse('2027-11-18T16:39:59+09:00')), false);
+  assert.equal(afterCloseBuffer('20271118', Date.parse('2027-11-18T16:40:00+09:00')), true);
 
-  // 2027-11-18 KRX 공식 공지(10:00~16:30) 주입 시 verifyCalendar === true 및 16:40(16:30+10분) 기준 판정
-  const csatNotice: ExchangeNotice = {
-    date: '2027-11-18',
-    open: '10:00',
-    close: '16:30',
-    source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
-  };
-  const verifiedCsat = verifyCalendar('20271118', '20271118', csatBars, (day) =>
-    day === '2027-11-18' ? csatNotice : krxSessionNotice(day),
-  );
-  assert.equal(verifiedCsat.verified, true);
-  assert.equal(hasConfirmedKrxSession('2027-11-18', csatNotice), true);
-  assert.deepEqual(resolveConfirmedKrxHours('2027-11-18', csatNotice), {
-    open: '10:00',
-    close: '16:30',
-  });
-  assert.ok(sessionBounds('2027-11-18', { open: '15:45', close: '16:15' }, csatNotice));
-  assert.deepEqual(krxHours('2027-11-18', csatNotice), { open: '10:00', close: '16:30' });
-  assert.equal(
-    afterCloseBuffer('20271118', Date.parse('2027-11-18T15:40:00+09:00'), csatNotice),
-    false,
-    '수능일 10:00~16:30 공지 주입 시 15:40 장후 완료는 반드시 거부되어야 합니다.',
-  );
-  assert.equal(
-    afterCloseBuffer('20271118', Date.parse('2027-11-18T16:39:59+09:00'), csatNotice),
-    false,
-  );
-  assert.equal(
-    afterCloseBuffer('20271118', Date.parse('2027-11-18T16:40:00+09:00'), csatNotice),
-    true,
-  );
-
-  // 5) [R3 Astra Minor 1] 매매설정 Pre-flight에서 미공지 2027-11-18 + 15:45~16:15 입력 시
-  //    평시 09:00~15:30 공식 정규장 단정 없이 공지 미확인(Fail-Closed) 판정이 선행됨을 검증
-  const basePolicy = defaultOncePolicy('2027-11-18');
-  const unconfirmedPreflight = evaluateOncePreflight(
+  // 5) 매매설정 Pre-flight 내장 2027-11-18(10:00~16:30) + 15:45~16:15 입력 시 정상 교집합 통과 검증
+  const builtinPreflight = evaluateOncePreflight(
     {
       kind: 'once',
       date: '2027-11-18',
@@ -269,45 +235,17 @@ test('2027-01-04(연초 개장일) 및 2027-11-18(교육부 확정 수능일)은
       maxAmount: 100_000,
       allowExistingHolding: false,
       cancelProbe: false,
-      policy: {
-        ...basePolicy,
-        session: { open: '15:45', close: '16:15' },
-        exchangeNotice: undefined,
-      },
+      policy: { ...defaultOncePolicy('2027-11-18'), session: { open: '15:45', close: '16:15' }, exchangeNotice: undefined },
     },
     initialState(),
     true,
     Date.parse('2027-11-10T10:00:00+09:00'),
   );
-  const unconfirmedSessionItem = unconfirmedPreflight.items.find((i) => i.id === 'once-session')!;
-  assert.equal(unconfirmedSessionItem.severity, 'block');
-  assert.match(unconfirmedSessionItem.detail, /공식 정규장 공지 미입력\(Fail-Closed\)/);
-  assert.doesNotMatch(unconfirmedSessionItem.detail, /09:00~15:30/);
-
-  const confirmedPreflight = evaluateOncePreflight(
-    {
-      kind: 'once',
-      date: '2027-11-18',
-      code: '005930',
-      orderType: 'limit',
-      maxQty: 1,
-      maxAmount: 100_000,
-      allowExistingHolding: false,
-      cancelProbe: false,
-      policy: {
-        ...basePolicy,
-        session: { open: '15:45', close: '16:15' },
-        exchangeNotice: csatNotice,
-      },
-    },
-    initialState(),
-    true,
-    Date.parse('2027-11-10T10:00:00+09:00'),
-  );
-  const confirmedSessionItem = confirmedPreflight.items.find((i) => i.id === 'once-session')!;
-  assert.equal(confirmedSessionItem.severity, 'ok');
-  assert.match(confirmedSessionItem.detail, /실효 15:45~16:15 KST/);
-  assert.match(confirmedSessionItem.detail, /공식 10:00~16:30 KST/);
+  assert.equal(builtinPreflight.items.find((i) => i.id === 'once-calendar')?.severity, 'info');
+  const builtinSessionItem = builtinPreflight.items.find((i) => i.id === 'once-session')!;
+  assert.equal(builtinSessionItem.severity, 'ok');
+  assert.match(builtinSessionItem.detail, /실효 15:45~16:15 KST.*공식 10:00~16:30 KST/);
+  assert.doesNotMatch(builtinSessionItem.detail, /09:00~15:30/);
 });
 
 test('2022~2025 주요 임시공휴일·선거일 휴장 및 인접 거래일 판정이 정확하다', () => {
