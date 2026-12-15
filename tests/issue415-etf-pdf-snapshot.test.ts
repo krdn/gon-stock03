@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -3852,4 +3852,11 @@ test('463-424. [#463 M-1~M-4·N-1~N-3 + #424-4] JSD 무오탐·음성 대조·th
   const dryRes = await runSyncEtfPdfCli(parseSyncEtfPdfArgs(['--db', walDbPath, '--dry-run', '--allow-live-db', '--date', '20261214']), { now: () => clockMs });
   assert.ok(dryRes.ok && dryRes.plannedCodes?.includes('069500'));
   assert.equal(existsSync(`${walDbPath}-wal`) || existsSync(`${walDbPath}-shm`), false);
+
+  const corruptDbPath = join(dir, 'corrupt.sqlite');
+  writeFileSync(corruptDbPath, 'NOT_A_VALID_SQLITE_FILE_HEADER_BYTES');
+  const beforeTmp = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith('gon-etf-pdf-dryrun-')));
+  await assert.rejects(() => runSyncEtfPdfCli(parseSyncEtfPdfArgs(['--db', corruptDbPath, '--dry-run', '--allow-live-db', '--date', '20261214']), { now: () => clockMs }));
+  const leakedTmp = readdirSync(tmpdir()).filter((n) => n.startsWith('gon-etf-pdf-dryrun-') && !beforeTmp.has(n));
+  assert.deepEqual(leakedTmp, []);
 }));

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assertLoopbackMorningBaseUrl, runPreOpenMorningGenerate, serializeSafeMorningGuardResult } from '../scripts/pre-open-morning-generate.ts';
+import { assertLoopbackMorningBaseUrl, runPreOpenMorningGenerate, runPreOpenMorningGenerateCli, serializeSafeMorningGuardResult } from '../scripts/pre-open-morning-generate.ts';
 import { KisClient } from '../server/kis.ts';
 import { Store } from '../server/store.ts';
 import { disconnectedConnection } from '../shared/status.ts';
@@ -22,7 +22,7 @@ test('#423-1. 6중 가드 사전 차단: 비루프백·주말·공휴일·달력
   for (const t of ['08:29:59', '08:55:00', '09:01:00']) assert.equal((await runPreOpenMorningGenerate({ nowMs: Date.parse(`2026-12-15T${t}+09:00`), fetchImpl: neverFetch })).status, 'OUTSIDE_PRE_OPEN_WINDOW');
   assert.equal((await runPreOpenMorningGenerate({ nowMs: Date.parse('2026-12-15T08:35:00+09:00'), env: { STOCK_MORNING_ANALYST_MODEL: 'claude-opus-5-5' }, disallowAnalystLlm: true, fetchImpl: neverFetch })).status, 'ANALYST_LLM_BLOCKED');
 
-  for (const mode of ['existing_report', 'pending_carry', 'window_expired', 'live_mode'] as const) {
+  for (const mode of ['existing_report', 'pending_carry', 'window_expired', 'live_mode', 'missing_balance', 'unconfigured_undef'] as const) {
     const trace: string[] = [];
     let clockMs = Date.parse('2026-12-15T08:35:00+09:00');
     const r = await runPreOpenMorningGenerate({
@@ -32,7 +32,14 @@ test('#423-1. 6중 가드 사전 차단: 비루프백·주말·공휴일·달력
         trace.push(p);
         if (p === '/api/kis/check') {
           if (mode === 'window_expired') clockMs = Date.parse('2026-12-15T08:55:01+09:00');
-          return Response.json({ connection: { configured: true, connected: true, mode: mode === 'live_mode' ? 'live' : 'paper' } });
+          return Response.json({
+            connection: {
+              configured: mode === 'unconfigured_undef' ? undefined : true,
+              connected: true,
+              mode: mode === 'live_mode' ? 'live' : 'paper',
+              balance: mode === 'missing_balance' ? null : { cash: 1, totalEquity: 1, positions: [] },
+            },
+          });
         }
         return Response.json({ report: mode === 'existing_report' ? { id: 'r1', approvedAt: null } : null, pendingCarry: mode === 'pending_carry' });
       },
@@ -42,8 +49,15 @@ test('#423-1. 6중 가드 사전 차단: 비루프백·주말·공휴일·달력
     if (mode === 'existing_report') assert.equal(r.status, 'SKIPPED_EXISTING_REPORT');
     if (mode === 'pending_carry') assert.equal(r.status, 'SKIPPED_PENDING_CARRY');
     if (mode === 'window_expired') assert.equal(r.status, 'OUTSIDE_PRE_OPEN_WINDOW');
-    if (mode === 'live_mode') assert.equal(r.status, 'KIS_CHECK_FAILED');
+    if (mode === 'live_mode' || mode === 'missing_balance' || mode === 'unconfigured_undef') assert.equal(r.status, 'KIS_CHECK_FAILED');
   }
+
+  const prevExitCode = process.exitCode;
+  const cliLogs: string[] = [];
+  const cliExit = await runPreOpenMorningGenerateCli(['--invalid-flag'], { logFn: (l) => cliLogs.push(l) });
+  assert.equal(cliExit, 1);
+  assert.equal(process.exitCode, prevExitCode, 'logFn 주입 시 전역 process.exitCode를 오염시키지 않는다');
+  assert.equal((JSON.parse(cliLogs[0]!) as { status: string }).status, 'INVALID_CLI_ARGS');
 
   const line = serializeSafeMorningGuardResult({
     event: 'pre_open_morning_generate', ok: false, exitCode: 1, status: 'KIS_CHECK_FAILED', day: '2026-12-15', kstTime: '08:35:00',

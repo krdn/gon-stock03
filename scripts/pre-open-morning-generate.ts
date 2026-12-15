@@ -126,7 +126,10 @@ export async function runPreOpenMorningGenerate(options: PreOpenMorningGenerateO
   try {
     const kisRes = await callAllowed('POST', '/api/kis/check', '', {}, options.kisCheckTimeoutMs ?? 20_000);
     const conn = kisRes.payload.connection as Record<string, unknown> | undefined;
-    if (kisRes.status !== 200 || !conn || conn.configured === false || conn.connected !== true || conn.mode !== 'paper') {
+    if (
+      kisRes.status !== 200 || !conn || conn.configured !== true || conn.connected !== true ||
+      conn.mode !== 'paper' || !conn.balance || typeof conn.balance !== 'object' || Array.isArray(conn.balance)
+    ) {
       return emit('KIS_CHECK_FAILED', false, String(kisRes.payload.error ?? 'KIS 모의 기준잔고 확인 실패'), { reasonCode: String(kisRes.payload.reasonCode ?? 'KIS_CHECK_FAILED') });
     }
     const initialDay = currentClock.day;
@@ -178,17 +181,23 @@ export async function runPreOpenMorningGenerateCli(argv: readonly string[] = pro
   let parsed: { baseUrl?: string; disallowAnalystLlm?: boolean };
   try { parsed = parsePreOpenMorningGenerateArgs(argv); }
   catch (err) {
-    const clock = formatMorningGuardKstClock(Date.now()) ?? { day: '0000-00-00', kstTime: '00:00:00' };
-    console.error(serializeSafeMorningGuardResult({
+    const nowVal = overrides.now ? overrides.now() : (overrides.nowMs ?? Date.now());
+    const clock = formatMorningGuardKstClock(nowVal) ?? { day: '0000-00-00', kstTime: '00:00:00' };
+    const errLine = serializeSafeMorningGuardResult({
       event: 'pre_open_morning_generate', ok: false, exitCode: 1, status: 'INVALID_CLI_ARGS', day: clock.day, kstTime: clock.kstTime,
       httpRequests: 0, generateCalls: 0, analystModelActive: false, reportCreated: false, candidateCount: null, reasonCode: 'INVALID_CLI_ARGS', detail: err instanceof Error ? err.message : 'CLI 인자 오류',
-    }));
-    return (process.exitCode = 1);
+    }, overrides.env);
+    if (overrides.logFn) overrides.logFn(errLine);
+    else { console.error(errLine); process.exitCode = 1; }
+    return 1;
   }
   let captured = '';
   const res = await runPreOpenMorningGenerate({ ...overrides, ...parsed, logFn: (line) => { captured = line; overrides.logFn?.(line); } });
-  if (!overrides.logFn) (res.exitCode === 0 ? console.log : console.error)(captured);
-  return (process.exitCode = res.exitCode);
+  if (!overrides.logFn) {
+    (res.exitCode === 0 ? console.log : console.error)(captured);
+    process.exitCode = res.exitCode;
+  }
+  return res.exitCode;
 }
 
 if (typeof process.argv[1] === 'string' && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) void runPreOpenMorningGenerateCli();

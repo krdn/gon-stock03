@@ -975,12 +975,39 @@ function isSingleQuoteClosingBoundary(text: string, pos: number, jsonDepth: Json
   if (SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.exec(text)) return true;
   if (jsonDepth === 0) return false;
   let j = pos + 1;
-  while (j < text.length && (text.charCodeAt(j) === 32 /* ' ' */ || text.charCodeAt(j) === 9 /* '\t' */)) {
-    j += 1;
+  while (j < text.length) {
+    const c = text.charCodeAt(j);
+    if (c === 32 /* ' ' */ || c === 9 /* '\t' */) {
+      j += 1;
+      continue;
+    }
+    if (c === 92 /* '\\' */) {
+      let tabBsEnd = j;
+      while (tabBsEnd < text.length && text.charCodeAt(tabBsEnd) === 92) tabBsEnd += 1;
+      const tabBs = tabBsEnd - j;
+      if (tabBsEnd < text.length && text.charCodeAt(tabBsEnd) === 116 /* 't' */) {
+        const tz = countFactorsOfTwo(tabBs);
+        if (tz < jsonDepth && tabBs === 2 ** tz) {
+          j = tabBsEnd + 1;
+          continue;
+        }
+      }
+    }
+    break;
   }
   if (j >= text.length) return true;
   const ch = text.charCodeAt(j);
-  if (ch === 34 /* '"' */) return true;
+  if (
+    ch === 34 /* '"' */ ||
+    ch === 44 /* ',' */ ||
+    ch === 59 /* ';' */ ||
+    ch === 125 /* '}' */ ||
+    ch === 93 /* ']' */ ||
+    ch === 13 /* '\r' */ ||
+    ch === 10 /* '\n' */
+  ) {
+    return true;
+  }
   if (ch === 92 /* '\\' */) {
     let bsEnd = j;
     while (bsEnd < text.length && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
@@ -989,9 +1016,13 @@ function isSingleQuoteClosingBoundary(text: string, pos: number, jsonDepth: Json
     const after = text.charCodeAt(bsEnd);
     if (after === 34 /* '"' */) {
       const r = quoteDepthFromBackslashes(bs);
-      return bs === exactQuoteBackslashes(r);
+      return (
+        bs === exactQuoteBackslashes(r) &&
+        (r < jsonDepth || jsonDepth === 2) &&
+        isJsonClosingBoundaryAfterQuote(text, bsEnd + 1)
+      );
     }
-    if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
+    if (after === 110 /* 'n' */ || after === 114 /* 'r' */) {
       const tz = countFactorsOfTwo(bs);
       return tz < jsonDepth && bs === 2 ** tz;
     }
@@ -1045,7 +1076,10 @@ function scanSingleQuotedBodyInJson(text: string, bodyStart: number, jsonDepth: 
         if (bs % 2 === 0) return bsEnd;
         const r = quoteDepthFromBackslashes(bs);
         const outerQuoteBs = exactQuoteBackslashes(r);
-        if (bs === outerQuoteBs && (r < jsonDepth || isJsonClosingBoundaryAfterQuote(text, bsEnd + 1))) {
+        if (
+          bs === outerQuoteBs &&
+          (r < jsonDepth || (jsonDepth === 2 && isJsonClosingBoundaryAfterQuote(text, bsEnd + 1)))
+        ) {
           return bsEnd - outerQuoteBs;
         }
         i = bsEnd + 1;

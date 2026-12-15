@@ -4882,6 +4882,25 @@ test('#417-1: 평문(d0) 리터럴 \\n 뒤 값, 비인용 쉼표 구분(password
   assert.equal(attSqD3Out.includes('SYNTH_D3_ATT_SQ'), false);
   assert.deepEqual(JSON.parse((JSON.parse((JSON.parse(attSqD3Out) as { l1: string }).l1) as { outer: string }).outer), { msg: 'password=[REDACTED]', ok: 1 });
 
+  // #424-1 R2 회귀(Major 1 · Major 2): d1/d2 작은따옴표 내부 \"·\t·\":·\", 시크릿 마스킹 및 JSON.parse 무결성 검증
+  for (const [label, rawJson, secretProbe, expectedParsed] of [
+    ['d1_sq_inner_dq', JSON.stringify({ msg: "password='\"SYNTH_SECRET_99\"'" }), 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d1_sq_kv_inner_dq', JSON.stringify({ msg: "'password': '\"SYNTH_SECRET_99\"'" }), 'SYNTH_SECRET_99', { msg: "'password':'[REDACTED]'" }],
+    ['d1_bearer_sq_inner_dq', JSON.stringify({ auth: "Bearer '\"SYNTH_SECRET_99\"'" }), 'SYNTH_SECRET_99', { auth: 'Bearer [REDACTED]' }],
+    ['d1_sq_tab_prefix', JSON.stringify({ msg: "password='\tSYNTH_SECRET_99'" }), 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d1_sq_dq_colon_tail', JSON.stringify({ msg: "password='pre\":SYNTH_TAIL'" }), 'SYNTH_TAIL', { msg: 'password=[REDACTED]' }],
+    ['d1_sq_dq_comma_tail', JSON.stringify({ msg: "password='pre\",SYNTH_TAIL'" }), 'SYNTH_TAIL', { msg: 'password=[REDACTED]' }],
+    ['d1_eq_sq_closing_tab', JSON.stringify({ msg: "'password=YWJjZGU='\t", next: 1 }), 'YWJjZGU', { msg: "'password=[REDACTED]'\t", next: 1 }],
+  ] as const) {
+    const out = redactSensitive(rawJson, [], {});
+    assert.equal(out.includes(secretProbe), false, `${label} 시크릿 노출 감지: ${out}`);
+    assert.deepEqual(JSON.parse(out), expectedParsed, `${label} JSON 결과 불일치`);
+  }
+  const d2SqInnerDq = JSON.stringify({ outer: JSON.stringify({ msg: "password='\"SYNTH_SECRET_99\"'" }) });
+  const d2SqInnerDqOut = redactSensitive(d2SqInnerDq, [], {});
+  assert.equal(d2SqInnerDqOut.includes('SYNTH_SECRET_99'), false);
+  assert.deepEqual(JSON.parse((JSON.parse(d2SqInnerDqOut) as { outer: string }).outer), { msg: 'password=[REDACTED]' });
+
   // 4) 적대적 접미 식별자·내장 쉼표·공백 분절 등호 16→64→128KiB O(N) 선형 시간 검증 (정규식 백트래킹 0건)
   const measureMedian5 = (fn: () => void): number => {
     for (let i = 0; i < 3; i += 1) fn();

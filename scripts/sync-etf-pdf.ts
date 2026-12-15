@@ -260,21 +260,22 @@ export async function runSyncEtfPdfCli(
       // #424: 기존 WAL DB 직접 readOnly 열람 시 원본 디렉터리에 빈 `-wal`/`-shm` 사이드카가 생성되는 것을 원천 차단하기 위해
       // 격리 임시 디렉터리 사본(기존 `-wal` 동반 복사)에서만 메모리 미러링한 뒤 즉시 정리한다.
       let tempDir: string | null = null;
-      let snapshotSource = ':memory:';
-      if (options.dbPath !== ':memory:' && existsSync(options.dbPath)) {
-        tempDir = mkdtempSync(path.join(os.tmpdir(), 'gon-etf-pdf-dryrun-'));
-        snapshotSource = path.join(tempDir, 'snapshot.sqlite');
-        copyFileSync(options.dbPath, snapshotSource);
-        if (existsSync(`${options.dbPath}-wal`)) {
-          copyFileSync(`${options.dbPath}-wal`, `${snapshotSource}-wal`);
-        }
-      }
-      const store = Store.openInMemoryDryRunSnapshot(snapshotSource);
+      let store: Store | null = null;
       try {
+        let snapshotSource = ':memory:';
+        if (options.dbPath !== ':memory:' && existsSync(options.dbPath)) {
+          tempDir = mkdtempSync(path.join(os.tmpdir(), 'gon-etf-pdf-dryrun-'));
+          snapshotSource = path.join(tempDir, 'snapshot.sqlite');
+          copyFileSync(options.dbPath, snapshotSource);
+          if (existsSync(`${options.dbPath}-wal`)) {
+            copyFileSync(`${options.dbPath}-wal`, `${snapshotSource}-wal`);
+          }
+        }
+        store = Store.openInMemoryDryRunSnapshot(snapshotSource);
         const svc = new EtfPdfSyncService({ store, now: nowFn });
         plannedCodes = svc.selectAutoSyncEtfCodes(effectiveDate);
       } finally {
-        store.close();
+        store?.close();
         if (tempDir) rmSync(tempDir, { recursive: true, force: true });
       }
     }
