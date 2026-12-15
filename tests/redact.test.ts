@@ -4869,6 +4869,19 @@ test('#417-1: 평문(d0) 리터럴 \\n 뒤 값, 비인용 쉼표 구분(password
     assert.equal(redactSensitive(safePlain, [], {}), safePlain, `비민감 평문 오탐 금지: ${safePlain}`);
   }
 
+  // #424-1: d0~d3 '=' 말미 닫는 작은따옴표("'password=YWJjZGU='") 보존 vs '=' 부착 작은따옴표("password=abc='SECRET'") 마스킹
+  const eqSqD0 = "'password=YWJjZGU='";
+  assert.equal(redactSensitive(eqSqD0, [], {}), "'password=[REDACTED]'");
+  const eqSqD1 = JSON.stringify({ msg: eqSqD0, next: 1 });
+  assert.deepEqual(JSON.parse(redactSensitive(eqSqD1, [], {})), { msg: "'password=[REDACTED]'", next: 1 });
+  const eqSqD2 = JSON.stringify({ outer: eqSqD1 });
+  assert.deepEqual(JSON.parse((JSON.parse(redactSensitive(eqSqD2, [], {})) as { outer: string }).outer), { msg: "'password=[REDACTED]'", next: 1 });
+  const eqSqD3 = JSON.stringify({ l1: eqSqD2 });
+  assert.deepEqual(JSON.parse((JSON.parse((JSON.parse(redactSensitive(eqSqD3, [], {})) as { l1: string }).l1) as { outer: string }).outer), { msg: "'password=[REDACTED]'", next: 1 });
+  const attSqD3Out = redactSensitive(JSON.stringify({ l1: JSON.stringify({ outer: JSON.stringify({ msg: "password=abc='SYNTH_D3_ATT_SQ'", ok: 1 }) }) }), [], {});
+  assert.equal(attSqD3Out.includes('SYNTH_D3_ATT_SQ'), false);
+  assert.deepEqual(JSON.parse((JSON.parse((JSON.parse(attSqD3Out) as { l1: string }).l1) as { outer: string }).outer), { msg: 'password=[REDACTED]', ok: 1 });
+
   // 4) 적대적 접미 식별자·내장 쉼표·공백 분절 등호 16→64→128KiB O(N) 선형 시간 검증 (정규식 백트래킹 0건)
   const measureMedian5 = (fn: () => void): number => {
     for (let i = 0; i < 3; i += 1) fn();

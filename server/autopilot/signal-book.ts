@@ -101,6 +101,7 @@ function signalToVote(signal: 'buy' | 'sell' | 'hold'): VoteValue {
  * - 평균회귀 목표가·이격도 복원: `bollinger_percent_b`, `disparity_reversion`
  * - 추세·변동성·눌림목 상태성 청산: `adx_dmi_trend`, `bollinger_squeeze`, `ttm_squeeze`, `low_volume_pullback`
  * 반대로 이벤트·돌파성 하락 규칙(`ma_crossover`, `macd_momentum`, `donchian_breakout`)은 미보유 시에도 `-1` 표를 유지한다.
+ * (코어 4계열·스튜디오 단일 규칙 브리지의 단일 계약 공유 및 단위 테스트 직접 검증을 위해 공개 export를 유지한다 · #463 N-3)
  */
 export const FLAT_NEUTRALIZE_STATEFUL_SELL_RULES: ReadonlySet<StrategyRule['kind']> = new Set([
   'bollinger_percent_b',
@@ -113,7 +114,8 @@ export const FLAT_NEUTRALIZE_STATEFUL_SELL_RULES: ReadonlySet<StrategyRule['kind
 
 /**
  * 단일 전략 규칙의 `evaluateClose` 판정을 SignalBook 투표값(`VoteValue`)과 사유로 변환하는 공용 헬퍼.
- * `evaluateSafeRule`과 `evaluateStudioBridgeForSymbol`(`projection.kind === 'single'`)이 동일 경로로 공유한다.
+ * `evaluateSafeRule`과 `evaluateStudioBridgeForSymbol`(`projection.kind === 'single'`)이 동일 경로로 공유하며,
+ * 규칙별 중립화 경계 단위 검증을 위해 모듈 외부로 공개 export한다(#458 · #463 N-3).
  * - 미보유(`!holding`) 상태에서 6종 상태성 청산 규칙이 `sell`을 반환하면 `vote: 0`으로 중립화해 타 계열 매수 표 상쇄를 방지한다.
  * - 보유 중(`holding !== undefined`) 청산 `sell(-1)`, 모든 규칙의 `buy(+1)`, 비대상 규칙의 `sell(-1)`은 그대로 보존한다.
  */
@@ -190,10 +192,13 @@ export function loadConfirmedPriorBars(store: Store, dayCompact: string): Map<st
 /**
  * 4대 직교 전략 계열별 다수결(`±1`) 및 Morning 20일 돌파 투표를 계산한다.
  * `volatility_breakout` 및 `volatilityParity`는 `assertRealtimeRule` 기준에 따라 원천 제외한다.
+ * - `morning_20d` 직전 5일 저가 하향 이탈(`last.close <= low5`, `-1`)은 상태성 차익실현이 아닌 가격 지지선 붕괴(역추세 칼날 진입 차단) 필터이므로,
+ *   `donchian_breakout`과 동일하게 기본값(`neutralizeFlatMorning20dBreakdown = false`)에서 `holding` 유무와 무관하게 `-1`을 유지한다(#463 M-1).
  */
 export function evaluateDecorrelatedFamilies(
   bars: readonly StoredBar[],
   holding?: Holding,
+  options?: { neutralizeFlatMorning20dBreakdown?: boolean },
 ): {
   trend: VoteValue;
   squeeze: VoteValue;
@@ -280,8 +285,10 @@ export function evaluateDecorrelatedFamilies(
       breakoutSum += 1;
       reasons.push('[돌파:morning_20d] 20일 신고가 및 평균 거래량 상회');
     } else if (Number.isFinite(low5) && last.close <= low5) {
-      breakoutSum -= 1;
-      reasons.push('[돌파:morning_20d] 직전 5일 저가 하향 이탈');
+      if (holding || !options?.neutralizeFlatMorning20dBreakdown) {
+        breakoutSum -= 1;
+        reasons.push('[돌파:morning_20d] 직전 5일 저가 하향 이탈');
+      }
     }
   }
   const breakout = normalizeVote(breakoutSum);
@@ -356,6 +363,8 @@ export function alignPortfolioLegsByDate(
 /**
  * 전략 스튜디오 승격 후보(`candidate` / `paper_probation`, `toLegacyProjection(genome).compatible === true`)의
  * 고정 규칙 투표를 종목별로 최대 `±1`표로 정규화한다.
+ * - 중립화된 후보(`vote === 0`)도 선행 비-0 후보가 없으면 기존 `hold`와 동일하게 `chosenEvidence`(및 `usedStudioIds`)에 기록되나,
+ *   `chosenReason`은 기록하지 않아 거짓 매도 사유 노출을 차단한다(#458 · #463 N-3).
  */
 export function evaluateStudioBridgeForSymbol(
   code: string,
@@ -734,7 +743,12 @@ function shouldRedactDotSegmentedToken(token: string): boolean {
   if (segments.length === 4 && IPV4_DOT_TOKEN_PATTERN.test(token)) {
     return true;
   }
-  if (/^v?\d+(?:\.\d+)+$/i.test(token)) return false;
+  if (/^v\d{1,4}(?:\.\d{1,4}){1,3}$/i.test(token)) return false;
+  if (/^\d+(?:\.\d+)+$/.test(token)) {
+    if (segments.length === 2 && /^\d{1,4}\.\d{1,6}$/.test(token)) return false;
+    const digitCount = segments.reduce((acc, s) => acc + s.length, 0);
+    return digitCount >= 8;
+  }
   const lastSegLower = segments.at(-1)!.toLowerCase();
   if (
     INTERNAL_DOMAIN_TLD_SET.has(lastSegLower) &&
@@ -743,14 +757,18 @@ function shouldRedactDotSegmentedToken(token: string): boolean {
   ) {
     return true;
   }
-  if (/^eyJ[A-Za-z0-9+/=_-]{3,}/.test(segments[0]!) || /[+/=]/.test(token)) {
+  if (segments.some((s) => /^ey[IJ][A-Za-z0-9+/=_-]{2,}/.test(s)) || /[+/=]/.test(token)) {
     return true;
   }
   if (token.length >= 24) {
     return true;
   }
+  if (/(?:^|[._-])(?:sk|pk|rk|ak|tok|key|sec)[_-]/i.test(token)) {
+    return true;
+  }
+  const isPureLowerDiagnosticWords = segments.every((s) => /^[a-z]{2,15}$/.test(s));
   if (
-    /(?:^|[._-])(?:sk|pk|rk|ak|tok|key|sec)[_-]/i.test(token) ||
+    !isPureLowerDiagnosticWords &&
     /(?:^|[._-])(?:j?session(?:id)?|phpsessid|aspsessionid|connect[_-]?sid|sid|csrf|xsrf|auth|token|secret|passwd|pwd)(?:$|[._-])/i.test(
       token,
     )

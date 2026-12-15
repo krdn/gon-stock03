@@ -968,9 +968,41 @@ function scanDoubleQuotedBodyAtDepth(text: string, bodyStart: number, qDepth: nu
 }
 
 /**
- * 직렬화 깊이 `depth ∈ {1, 2}` (`unit = 1 << depth`)에서 작은따옴표(`'...'`) 값을 단방향 O(k)으로 스캔한다(R8-M3).
+ * 위치 `pos`(`text[pos] === "'"`)가 작은따옴표 인용 값의 시작이 아닌 닫는 경계(구분자·개행·EOF 및 d1/d2/d3 외곽 JSON 닫는 따옴표/개행)인지 O(1)로 판정한다(#424).
+ */
+function isSingleQuoteClosingBoundary(text: string, pos: number, jsonDepth: JsonDepth): boolean {
+  SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.lastIndex = pos;
+  if (SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.exec(text)) return true;
+  if (jsonDepth === 0) return false;
+  let j = pos + 1;
+  while (j < text.length && (text.charCodeAt(j) === 32 /* ' ' */ || text.charCodeAt(j) === 9 /* '\t' */)) {
+    j += 1;
+  }
+  if (j >= text.length) return true;
+  const ch = text.charCodeAt(j);
+  if (ch === 34 /* '"' */) return true;
+  if (ch === 92 /* '\\' */) {
+    let bsEnd = j;
+    while (bsEnd < text.length && text.charCodeAt(bsEnd) === 92) bsEnd += 1;
+    const bs = bsEnd - j;
+    if (bsEnd >= text.length) return true;
+    const after = text.charCodeAt(bsEnd);
+    if (after === 34 /* '"' */) {
+      const r = quoteDepthFromBackslashes(bs);
+      return bs === exactQuoteBackslashes(r);
+    }
+    if (after === 110 /* 'n' */ || after === 114 /* 'r' */ || after === 116 /* 't' */) {
+      const tz = countFactorsOfTwo(bs);
+      return tz < jsonDepth && bs === 2 ** tz;
+    }
+  }
+  return false;
+}
+
+/**
+ * 직렬화 깊이 `depth ∈ {1, 2}` (`unit = 1 << depth`) 및 다중 직렬화(d3+)에서 작은따옴표(`'...'`) 값을 단방향 O(k)으로 스캔한다(R8-M3 · #424).
  * - 내부 이스케이프 작은따옴표(`d=1`의 `\\'`, `d=2`의 `\\\\'`)와 리터럴 백슬래시 뒤 닫는 `'`(`d=1`의 `\\\\'`)를 정확히 구분한다.
- * - 미닫힘 값도 바깥 JSON 닫는 `"` / `\"` 직전에서 안전하게 정지해 연쇄 `JSON.parse` 무결성을 보장한다.
+ * - 미닫힘 값도 바깥 JSON 닫는 `"` / `\"` / `\\\"` 직전에서 안전하게 정지해 d1/d2/d3 연쇄 `JSON.parse` 무결성을 보장한다.
  */
 function scanSingleQuotedBodyInJson(text: string, bodyStart: number, jsonDepth: 1 | 2): number {
   const len = text.length;
@@ -1010,15 +1042,13 @@ function scanSingleQuotedBodyInJson(text: string, bodyStart: number, jsonDepth: 
         return bsEnd + 1;
       }
       if (after === 34 /* '"' */) {
-        if (jsonDepth === 1) {
-          if (bs % 2 === 0) return bsEnd; // L1 바깥 JSON 닫는 '"' 직전 정지
-          i = bsEnd + 1; // 내부 리터럴 '\"'
-          continue;
+        if (bs % 2 === 0) return bsEnd;
+        const r = quoteDepthFromBackslashes(bs);
+        const outerQuoteBs = exactQuoteBackslashes(r);
+        if (bs === outerQuoteBs && (r < jsonDepth || isJsonClosingBoundaryAfterQuote(text, bsEnd + 1))) {
+          return bsEnd - outerQuoteBs;
         }
-        // jsonDepth === 2
-        if (bs % 2 === 0) return bsEnd; // L2 바깥 JSON 닫는 '"' 직전 정지
-        if (bs % 4 === 1) return bsEnd - 1; // L1 바깥 JSON 닫는 '\"' 직전 정지
-        i = bsEnd + 1; // 내부 리터럴 '\\\"' (bs % 4 === 3)
+        i = bsEnd + 1;
         continue;
       }
       i = bsEnd;
@@ -1159,10 +1189,8 @@ function scanQuotedValueAtDepth(
   }
 
   if (ch === 39 /* '\'' */) {
-    SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.lastIndex = pos;
-    if (SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.exec(text)) {
-      return { kind: 'empty', end: pos };
-    }
+    const preQuoted = isSingleQuoteClosingBoundary(text, pos, jsonDepth);
+    if (preQuoted) return { kind: 'empty', end: pos };
     if (jsonDepth === 0) {
       SINGLE_QUOTE_VALUE_STEP_REGEX.lastIndex = pos;
       if (SINGLE_QUOTE_VALUE_STEP_REGEX.exec(text)) {
@@ -2284,11 +2312,7 @@ function replaceJsonSensitiveKvLinear(text: string): string {
       continue;
     }
 
-    SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.lastIndex = valStart;
-    if (SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.exec(text)) {
-      cursor = valStart;
-      continue;
-    }
+    if (isSingleQuoteClosingBoundary(text, valStart, jsonDepth)) { cursor = valStart; continue; }
 
     let valEnd = -1;
     if (jsonDepth === 0) {
@@ -2330,10 +2354,7 @@ function scanPlainKvQuotedValue(
   const ch = text.charCodeAt(pos);
 
   if (ch === 39 /* '\'' */) {
-    SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.lastIndex = pos;
-    if (SINGLE_QUOTE_CLOSING_BOUNDARY_STEP_REGEX.exec(text)) {
-      return null;
-    }
+    if (isSingleQuoteClosingBoundary(text, pos, jsonDepth)) return null;
     if (jsonDepth === 0) {
       SINGLE_QUOTE_VALUE_STEP_REGEX.lastIndex = pos;
       return SINGLE_QUOTE_VALUE_STEP_REGEX.exec(text)
@@ -2475,8 +2496,11 @@ function isPlainUnquotedBoundaryAfterComma(
  * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`)와 검증된 외곽 직렬화 계층의 JSON 이스케이프 개행·탭(`tz < jsonDepth`: d1의 `\n`·`\t`, d2의 `\n`·`\\n`·`\\t`) 직전에서 정지한다.
  * - 평문(`d0`, `jsonDepth === 0`)의 리터럴 `\n`·`\r`·`\t` 및 다중 직렬화(d1/d2/d3) 내부의 리터럴 백슬래시+`n`/`r`/`t`(`tz >= jsonDepth`)에서는
  *   조기 정지하지 않고 끝까지 소비해 리터럴 `\n`/`\t` 뒤 시크릿 꼬리 잔류를 Fail-Closed로 원천 차단한다.
- * - 비인용 값 내부의 쉼표(`password: Abc=12,3xyz`)는 계속 소비하되, 쉼표 직후 새 `key=val`/`key:val`(`password=abc,user=bob`) 또는
- *   이스케이프 JSON 키(`{"msg":"password=abc,\"next\":1"}`)가 시작되면 소비를 중단해 후속 구조를 보존한다(재스캔 없는 엄격한 O(N)).
+ * - 비인용 값 내부의 쉼표(`password: Abc=12,3xyz`)는 계속 소비하되, 쉼표 직후 새 `key=val`/`key:val`(`password=abc,user=bob`),
+ *   인용 경계(`"`/`'`), 또는 이스케이프 JSON 키(`{"msg":"password=abc,\"next\":1"}`)가 시작되면 소비를 중단해 후속 구조를 보존한다(재스캔 없는 엄격한 O(N)).
+ *   ※ 설계 한계 명시(#424): 구분자 없이 평문으로 기록된 비인용 시크릿 내부에 `,key=`/`,key:`/`,'`/`,"` 패턴이 그대로 포함된 경우
+ *   (예: `password=P@ss,w0rd=LEAK`)는 후속 `k=v` 로그 필드와의 구문적 구별이 본질적으로 불가능(기존 `main` 동일)하므로 첫 쉼표 직전에서 중단된다.
+ *   해당 문자를 포함할 수 있는 민감 값은 호출부에서 JSON/따옴표 인용 직렬화를 사용해야 한다.
  * - 값 내부의 리터럴 이스케이프 따옴표(`foo\"bar_secret`) 및 말미 리터럴 백슬래시(`SECRET\\"` -> `\\`)는 빠짐없이 소비한다.
  */
 function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: JsonDepth): number {

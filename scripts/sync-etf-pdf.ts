@@ -4,6 +4,8 @@
  * - KIS 주문·토큰·큐·IPC 락을 일절 점유하지 않으며, 상시 운영 보호 경로(`FIXED_PROTECTED_LIVE_DIRS`) 직접 접근을 기본 차단한다.
  * - `node --import tsx` 및 `npx tsx` 실행을 모두 지원한다.
  */
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -28,6 +30,8 @@ import { Store } from '../server/store.ts';
 export const SYNC_ETF_PDF_EXIT_OK = 0;
 export const SYNC_ETF_PDF_EXIT_PARTIAL_OR_REJECTED = 1;
 export const SYNC_ETF_PDF_EXIT_INVALID_ARGS = 2;
+/** 호스트당 최대 50종목 응답 후 페이싱(1.5~2.0s) + TIGER 3단계 확인(약 3~4분)을 수용하는 루프백 HTTP 타임아웃(5분 · #463 M-4). */
+export const SYNC_ETF_PDF_HTTP_TIMEOUT_MS = 300_000;
 
 export const SYNC_ETF_PDF_HELP_TEXT = [
   '사용법: npx tsx scripts/sync-etf-pdf.ts [옵션]',
@@ -253,12 +257,25 @@ export async function runSyncEtfPdfCli(
   if (options.dryRun) {
     let plannedCodes: string[] = options.codes ? [...options.codes] : [];
     if (!options.codes && options.dbPath) {
-      const store = Store.openInMemoryDryRunSnapshot(options.dbPath);
+      // #424: 기존 WAL DB 직접 readOnly 열람 시 원본 디렉터리에 빈 `-wal`/`-shm` 사이드카가 생성되는 것을 원천 차단하기 위해
+      // 격리 임시 디렉터리 사본(기존 `-wal` 동반 복사)에서만 메모리 미러링한 뒤 즉시 정리한다.
+      let tempDir: string | null = null;
+      let snapshotSource = ':memory:';
+      if (options.dbPath !== ':memory:' && existsSync(options.dbPath)) {
+        tempDir = mkdtempSync(path.join(os.tmpdir(), 'gon-etf-pdf-dryrun-'));
+        snapshotSource = path.join(tempDir, 'snapshot.sqlite');
+        copyFileSync(options.dbPath, snapshotSource);
+        if (existsSync(`${options.dbPath}-wal`)) {
+          copyFileSync(`${options.dbPath}-wal`, `${snapshotSource}-wal`);
+        }
+      }
+      const store = Store.openInMemoryDryRunSnapshot(snapshotSource);
       try {
         const svc = new EtfPdfSyncService({ store, now: nowFn });
         plannedCodes = svc.selectAutoSyncEtfCodes(effectiveDate);
       } finally {
         store.close();
+        if (tempDir) rmSync(tempDir, { recursive: true, force: true });
       }
     }
     return {
@@ -278,7 +295,7 @@ export async function runSyncEtfPdfCli(
     const res = await httpFetch(endpoint, {
       method: 'POST',
       redirect: 'error',
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(SYNC_ETF_PDF_HTTP_TIMEOUT_MS),
       headers: {
         Origin: options.baseUrl,
         'Content-Type': 'application/json',

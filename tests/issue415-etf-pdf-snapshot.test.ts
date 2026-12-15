@@ -53,6 +53,7 @@ import { applyExposure } from '../server/morning-exposure.ts';
 import { buildMorning } from '../server/morning.ts';
 import { previousKrxTradingDay, Store } from '../server/store.ts';
 import {
+  SYNC_ETF_PDF_HTTP_TIMEOUT_MS,
   assertSafeEtfPdfDbPath,
   parseSyncEtfPdfArgs,
   runSyncEtfPdfCli,
@@ -3778,3 +3779,77 @@ test(
     }
   },
 );
+
+test('463-424. [#463 M-1~M-4·N-1~N-3 + #424-4] JSD 무오탐·음성 대조·throw 큐해제·run 초기화·Retry-After 쿨다운·레버리지 제외·dry-run WAL 무사이드카', withTempStore(async (store, dir) => {
+  assert.equal(SYNC_ETF_PDF_HTTP_TIMEOUT_MS, 300_000);
+  assert.equal(isContentEtfRejectReason('PARTIAL_REPORTED_RATIO'), true);
+  const partialRows = validateAndNormalizeEtfPdfRows({
+    asOfDate: '20261214', refDay: '20261214', knownStockCodes: new Set(['005930', '000660']), knownEtfCodes: new Set(),
+    rows: [
+      { rawCode: '005930', name: '삼성전자', shares: 100, evalAmount: null, reportedRatio: 60.0 },
+      { rawCode: '000660', name: 'SK하이닉스', shares: 50, evalAmount: null, reportedRatio: null },
+    ],
+  });
+  assert.equal(partialRows.status, 'rejected');
+  if (partialRows.status === 'rejected') assert.equal(partialRows.rejectReasonCode, 'PARTIAL_REPORTED_RATIO');
+  for (const nm of ['KODEX 레버리지', 'KODEX 인버스', 'KODEX 200선물인버스2X']) assert.equal(isExcludedFromTier3AutoSync(nm), true);
+
+  seedMasters(store, [
+    { code: '005930', name: '삼성전자', isin: 'KR7005930003', kind: 'stock', sector: '전기·전자' },
+    { code: '069500', name: 'KODEX 200', isin: 'KR7069500007', kind: 'etf' },
+    { code: '091160', name: 'KODEX 반도체', isin: 'KR7091160002', kind: 'etf' },
+    { code: '102110', name: 'TIGER 200', isin: 'KR7102110004', kind: 'etf' },
+  ]);
+  store.saveEtfSourceMapping({ etfCode: '069500', sourceKind: 'kodex_api', externalId: '2E9500', isin: 'KR7069500007', etfName: 'KODEX 200', nowIso: '2026-12-14T00:00:00Z' });
+  store.saveEtfSourceMapping({ etfCode: '091160', sourceKind: 'kodex_api', externalId: '2E1160', isin: 'KR7091160002', etfName: 'KODEX 반도체', nowIso: '2026-12-14T00:00:00Z' });
+
+  const warnings: string[] = [];
+  const jsdHtml = `${buildTigerHtmlRows([{ code: '005930', name: '삼성전자', shares: '100', evalA: '990,000', ratio: '99.00' }, { code: 'KRD010010001', name: '원화예금', shares: '10,000', evalA: '10,000', ratio: '1.00' }], 2)}<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>`;
+  const svcJsd = new EtfPdfSyncService({
+    store, now: () => Date.parse('2026-12-14T18:00:00+09:00'), hostPacingMs: 0, onWarn: (w) => warnings.push(w.code),
+    transport: async (_in, init) => (new Headers(init?.headers).get('accept') ?? '').includes('application/json')
+      ? Response.json({ rtnData: { ksdFund: 'KR7102110004', pdfBaseDate: 'BAD', fixDate: '20261214', totCnt: 2, paginationInfo: { totalRecordCount: 2, totalPageCount: 1 } } })
+      : new Response(jsdHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=UTF-8' } }),
+  });
+  assert.equal((await svcJsd.sync({ codes: ['102110'], targetDate: '20261214' })).verifiedCount, 1);
+  assert.equal(warnings.includes('TIGER_MALFORMED_PDF_BASE_DATE_FALLBACK'), true);
+
+  let kodexCalls = 0, activeInFlight = 0, maxInFlight = 0, clockMs = Date.parse('2026-12-14T18:00:00+09:00');
+  let mode: 'plain500' | 'throw_once' | 'cf200' | 'retry429' | 'ok' = 'plain500';
+  const okKodex = () => Response.json({ gijunYMD: '20261214', pdf: { list: [{ itmNo: '005930', secNm: '삼성전자', applyQ: 100, evalA: 99_500_000, ratio: 99.5 }, { itmNo: 'KRD010010001', secNm: '원화예금', applyQ: 0, evalA: 500_000, ratio: 0.5 }] } });
+  const svc = new EtfPdfSyncService({
+    store, now: () => clockMs, hostPacingMs: 0,
+    transport: async () => {
+      kodexCalls += 1; activeInFlight += 1; maxInFlight = Math.max(maxInFlight, activeInFlight);
+      await new Promise((r) => setTimeout(r, 4)); activeInFlight -= 1;
+      if (mode === 'plain500') return new Response('Server Error', { status: 500, headers: { 'Content-Type': 'text/plain' } });
+      if (mode === 'throw_once' && kodexCalls === 1) throw new Error('socket hang up');
+      if (mode === 'cf200') return new Response('<html><body><script>window._cf_chl_opt={};</script></body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      if (mode === 'retry429') return new Response('Rate limit', { status: 429, headers: { 'Retry-After': '60' } });
+      return okKodex();
+    },
+  });
+  await svc.sync({ codes: ['069500', '091160'], targetDate: '20261214' });
+  assert.ok(kodexCalls >= 2);
+  kodexCalls = 0; mode = 'cf200';
+  await svc.sync({ codes: ['069500', '091160'], targetDate: '20261214' });
+  assert.equal(kodexCalls, 1);
+  kodexCalls = 0; mode = 'throw_once';
+  const afterThrow = await svc.sync({ codes: ['069500', '091160'], targetDate: '20261214' });
+  assert.ok(kodexCalls >= 2 && afterThrow.results[1]?.outcome === 'verified' && maxInFlight === 1);
+  kodexCalls = 0; mode = 'retry429';
+  await svc.sync({ codes: ['069500'], targetDate: '20261214' });
+  kodexCalls = 0; clockMs += 30_000;
+  await svc.sync({ codes: ['091160'], targetDate: '20261214' });
+  assert.equal(kodexCalls, 0);
+  clockMs += 31_000; mode = 'ok';
+  assert.equal((await svc.sync({ codes: ['091160'], targetDate: '20261214' })).verifiedCount, 1);
+
+  const walDbPath = join(dir, 'closed-wal.sqlite');
+  const tmpStore = new Store(walDbPath);
+  seedMasters(tmpStore, [{ code: '069500', name: 'KODEX 200', isin: 'KR7069500007', kind: 'etf' }]);
+  tmpStore.close();
+  const dryRes = await runSyncEtfPdfCli(parseSyncEtfPdfArgs(['--db', walDbPath, '--dry-run', '--allow-live-db', '--date', '20261214']), { now: () => clockMs });
+  assert.ok(dryRes.ok && dryRes.plannedCodes?.includes('069500'));
+  assert.equal(existsSync(`${walDbPath}-wal`) || existsSync(`${walDbPath}-shm`), false);
+}));
