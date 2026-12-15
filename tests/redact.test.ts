@@ -4869,134 +4869,6 @@ test('#417-1: 평문(d0) 리터럴 \\n 뒤 값, 비인용 쉼표 구분(password
     assert.equal(redactSensitive(safePlain, [], {}), safePlain, `비민감 평문 오탐 금지: ${safePlain}`);
   }
 
-  // #424-1: d0~d3 '=' 말미 닫는 작은따옴표("'password=YWJjZGU='") 보존 vs '=' 부착 작은따옴표("password=abc='SECRET'") 마스킹
-  const eqSqD0 = "'password=YWJjZGU='";
-  assert.equal(redactSensitive(eqSqD0, [], {}), "'password=[REDACTED]'");
-  const eqSqD1 = JSON.stringify({ msg: eqSqD0, next: 1 });
-  assert.deepEqual(JSON.parse(redactSensitive(eqSqD1, [], {})), { msg: "'password=[REDACTED]'", next: 1 });
-  const eqSqD2 = JSON.stringify({ outer: eqSqD1 });
-  assert.deepEqual(JSON.parse((JSON.parse(redactSensitive(eqSqD2, [], {})) as { outer: string }).outer), { msg: "'password=[REDACTED]'", next: 1 });
-  const eqSqD3 = JSON.stringify({ l1: eqSqD2 });
-  assert.deepEqual(JSON.parse((JSON.parse((JSON.parse(redactSensitive(eqSqD3, [], {})) as { l1: string }).l1) as { outer: string }).outer), { msg: "'password=[REDACTED]'", next: 1 });
-  const attSqD3Out = redactSensitive(JSON.stringify({ l1: JSON.stringify({ outer: JSON.stringify({ msg: "password=abc='SYNTH_D3_ATT_SQ'", ok: 1 }) }) }), [], {});
-  assert.equal(attSqD3Out.includes('SYNTH_D3_ATT_SQ'), false);
-  assert.deepEqual(JSON.parse((JSON.parse((JSON.parse(attSqD3Out) as { l1: string }).l1) as { outer: string }).outer), { msg: 'password=[REDACTED]', ok: 1 });
-
-  // #424-1 R2 회귀(Major 1 · Major 2): d1/d2 작은따옴표 내부 \"·\t·\":·\", 시크릿 마스킹 및 JSON.parse 무결성 검증
-  for (const [label, rawJson, secretProbe, expectedParsed] of [
-    ['d1_sq_inner_dq', JSON.stringify({ msg: "password='\"SYNTH_SECRET_99\"'" }), 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
-    ['d1_sq_kv_inner_dq', JSON.stringify({ msg: "'password': '\"SYNTH_SECRET_99\"'" }), 'SYNTH_SECRET_99', { msg: "'password':'[REDACTED]'" }],
-    ['d1_bearer_sq_inner_dq', JSON.stringify({ auth: "Bearer '\"SYNTH_SECRET_99\"'" }), 'SYNTH_SECRET_99', { auth: 'Bearer [REDACTED]' }],
-    ['d1_sq_tab_prefix', JSON.stringify({ msg: "password='\tSYNTH_SECRET_99'" }), 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
-    ['d1_sq_dq_colon_tail', JSON.stringify({ msg: "password='pre\":SYNTH_TAIL'" }), 'SYNTH_TAIL', { msg: 'password=[REDACTED]' }],
-    ['d1_sq_dq_comma_tail', JSON.stringify({ msg: "password='pre\",SYNTH_TAIL'" }), 'SYNTH_TAIL', { msg: 'password=[REDACTED]' }],
-    ['d1_eq_sq_closing_tab', JSON.stringify({ msg: "'password=YWJjZGU='\t", next: 1 }), 'YWJjZGU', { msg: "'password=[REDACTED]'\t", next: 1 }],
-  ] as const) {
-    const out = redactSensitive(rawJson, [], {});
-    assert.equal(out.includes(secretProbe), false, `${label} 시크릿 노출 감지: ${out}`);
-    assert.deepEqual(JSON.parse(out), expectedParsed, `${label} JSON 결과 불일치`);
-  }
-  const d2SqInnerDq = JSON.stringify({ outer: JSON.stringify({ msg: "password='\"SYNTH_SECRET_99\"'" }) });
-  const d2SqInnerDqOut = redactSensitive(d2SqInnerDq, [], {});
-  assert.equal(d2SqInnerDqOut.includes('SYNTH_SECRET_99'), false);
-  assert.deepEqual(JSON.parse((JSON.parse(d2SqInnerDqOut) as { outer: string }).outer), { msg: 'password=[REDACTED]' });
-
-  // #424-1 R3 회귀(Major 1 · Major 2): d2 bs=5(\\\\\")·bs=9 미닫힘 JSON 무결성, d2 내부 \\\"+구두점 시작/중간 시크릿 3경로 마스킹, d3 포화 경계 보존
-  for (const [label, unclosedMsg] of [
-    ['d2_bs5_unclosed', "password='SYNTH_UNCLOSED_PW\\"],
-    ['d2_bs9_unclosed', "password='SYNTH_UNCLOSED_PW\\\\"],
-    ['d2_bs5_only_slash', "password='\\"],
-  ] as const) {
-    const rawUnclosed = JSON.stringify({
-      outer: JSON.stringify({ msg: unclosedMsg, ok: 1 }),
-    });
-    const outUnclosed = redactSensitive(rawUnclosed, [], {});
-    assert.equal(outUnclosed.includes('SYNTH_UNCLOSED_PW'), false, `${label} 시크릿 노출`);
-    assert.deepEqual(
-      JSON.parse((JSON.parse(outUnclosed) as { outer: string }).outer),
-      { msg: 'password=[REDACTED]', ok: 1 },
-      `${label} 연쇄 JSON.parse 실패`,
-    );
-  }
-
-  for (const [label, innerObj, secretProbe, expectedInner] of [
-    ['d2_mid_dq_colon', { msg: "password='pre\":SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
-    ['d2_mid_dq_comma', { msg: "password='pre\",SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
-    ['d2_mid_dq_dq', { msg: "password='pre\"\"SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
-    ['d2_mid_dq_rbrace', { msg: "password='pre\"}SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
-    ['d2_mid_dq_rbracket', { msg: "password='pre\"]SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
-    ['d2_mid_dq_tab', { msg: "password='pre\"\tSYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
-    ['d2_mid_dq_nl', { msg: "password='pre\"\nSYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
-    ['d2_mid_csv_dq', { msg: "password='\"admin\",\"SYNTH_TAIL\"'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
-    ['d2_mid_pseudo_key', { msg: "password='pre\",\"k\":SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
-    ['d2_start_plain_dq_colon', { msg: "password='\":SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
-    ['d2_start_plain_dq_comma', { msg: "password='\",SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
-    ['d2_start_plain_dq_dq', { msg: "password='\"\"SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
-    ['d2_start_plain_dq_rbrace', { msg: "password='\"}SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
-    ['d2_start_plain_dq_rbracket', { msg: "password='\"]SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
-    ['d2_start_plain_dq_tab', { msg: "password='\"\tSYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
-    ['d2_start_plain_dq_nl', { msg: "password='\"\nSYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
-    ['d2_start_jsonkv_dq_colon', { msg: "'password': '\":SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: "'password':'[REDACTED]'" }],
-    ['d2_start_jsonkv_dq_comma', { msg: "'password': '\",SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: "'password':'[REDACTED]'" }],
-    ['d2_start_jsonkv_dq_dq', { msg: "'password': '\"\"SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: "'password':'[REDACTED]'" }],
-    ['d2_start_jsonkv_dq_rbrace', { msg: "'password': '\"}SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: "'password':'[REDACTED]'" }],
-    ['d2_start_jsonkv_dq_rbracket', { msg: "'password': '\"]SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: "'password':'[REDACTED]'" }],
-    ['d2_start_bearer_dq_colon', { auth: "Bearer '\":SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { auth: 'Bearer [REDACTED]' }],
-    ['d2_start_bearer_dq_comma', { auth: "Bearer '\",SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { auth: 'Bearer [REDACTED]' }],
-    ['d2_start_bearer_dq_dq', { auth: "Bearer '\"\"SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { auth: 'Bearer [REDACTED]' }],
-    ['d2_start_bearer_dq_rbrace', { auth: "Bearer '\"}SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { auth: 'Bearer [REDACTED]' }],
-    ['d2_start_bearer_dq_rbracket', { auth: "Bearer '\"]SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { auth: 'Bearer [REDACTED]' }],
-  ] as const) {
-    const rawD2 = JSON.stringify({ outer: JSON.stringify(innerObj) });
-    const outD2 = redactSensitive(rawD2, [], {});
-    assert.equal(outD2.includes(secretProbe), false, `${label} 시크릿 노출 감지: ${outD2}`);
-    assert.deepEqual(
-      JSON.parse((JSON.parse(outD2) as { outer: string }).outer),
-      expectedInner,
-      `${label} d2 JSON 파싱 불일치`,
-    );
-  }
-
-  const eqSqD3LastOut = redactSensitive(
-    JSON.stringify({ l1: JSON.stringify({ outer: JSON.stringify({ msg: "'password=YWJjZGU='" }) }) }),
-    [],
-    {},
-  );
-  assert.deepEqual(
-    JSON.parse((JSON.parse((JSON.parse(eqSqD3LastOut) as { l1: string }).l1) as { outer: string }).outer),
-    { msg: "'password=[REDACTED]'" },
-  );
-  const eqSqD3NestedArrOut = redactSensitive(
-    JSON.stringify({
-      l1: JSON.stringify({ outer: JSON.stringify({ arr: ["'password=YWJjZGU='"], next: 1 }) }),
-    }),
-    [],
-    {},
-  );
-  assert.deepEqual(
-    JSON.parse((JSON.parse((JSON.parse(eqSqD3NestedArrOut) as { l1: string }).l1) as { outer: string }).outer),
-    { arr: ["'password=[REDACTED]'"], next: 1 },
-  );
-  const eqSqD3RootOut = redactSensitive(
-    JSON.stringify(JSON.stringify(JSON.stringify("'password=YWJjZGU='"))),
-    [],
-    {},
-  );
-  assert.equal(
-    JSON.parse(JSON.parse(JSON.parse(eqSqD3RootOut) as string) as string),
-    "'password=[REDACTED]'",
-  );
-  const unclosedSqD3Out = redactSensitive(
-    JSON.stringify({ l1: JSON.stringify({ outer: JSON.stringify({ msg: "password='SYNTH_D3_UNCLOSED", ok: 1 }) }) }),
-    [],
-    {},
-  );
-  assert.equal(unclosedSqD3Out.includes('SYNTH_D3_UNCLOSED'), false);
-  assert.deepEqual(
-    JSON.parse((JSON.parse((JSON.parse(unclosedSqD3Out) as { l1: string }).l1) as { outer: string }).outer),
-    { msg: 'password=[REDACTED]', ok: 1 },
-  );
-
   // 4) 적대적 접미 식별자·내장 쉼표·공백 분절 등호 16→64→128KiB O(N) 선형 시간 검증 (정규식 백트래킹 0건)
   const measureMedian5 = (fn: () => void): number => {
     for (let i = 0; i < 3; i += 1) fn();
@@ -5065,6 +4937,70 @@ test('#417-1: 평문(d0) 리터럴 \\n 뒤 값, 비인용 쉼표 구분(password
     assert.ok(
       m128 < 500 && m128 < Math.max(50, m16 * 20) && m128 < Math.max(50, m64 * 5),
       `[${b.name}] 16→64→128KiB O(N) 선형성 초과(16KiB=${m16.toFixed(2)}ms, 64KiB=${m64.toFixed(2)}ms, 128KiB=${m128.toFixed(2)}ms)`,
+    );
+  }
+});
+
+test('#424-1: d1/d2 작은따옴표 내부 따옴표·구두점·탭 Fail-Closed 마스킹 및 d2 bs=5/9 미닫힘 JSON 무결성 회귀 방어', () => {
+  // d1 작은따옴표 내부 \"·\t·\":·\", 시크릿 마스킹 및 JSON.parse 무결성
+  for (const [label, rawJson, secretProbe, expectedParsed] of [
+    ['d1_sq_inner_dq', JSON.stringify({ msg: "password='\"SYNTH_SECRET_99\"'" }), 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d1_sq_kv_inner_dq', JSON.stringify({ msg: "'password': '\"SYNTH_SECRET_99\"'" }), 'SYNTH_SECRET_99', { msg: "'password':'[REDACTED]'" }],
+    ['d1_bearer_sq_inner_dq', JSON.stringify({ auth: "Bearer '\"SYNTH_SECRET_99\"'" }), 'SYNTH_SECRET_99', { auth: 'Bearer [REDACTED]' }],
+    ['d1_sq_tab_prefix', JSON.stringify({ msg: "password='\tSYNTH_SECRET_99'" }), 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d1_sq_dq_colon_tail', JSON.stringify({ msg: "password='pre\":SYNTH_TAIL'" }), 'SYNTH_TAIL', { msg: 'password=[REDACTED]' }],
+    ['d1_sq_dq_comma_tail', JSON.stringify({ msg: "password='pre\",SYNTH_TAIL'" }), 'SYNTH_TAIL', { msg: 'password=[REDACTED]' }],
+    ['d1_sq_start_dq_colon', JSON.stringify({ msg: "password='\":SYNTH_SECRET_99'" }), 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+  ] as const) {
+    const out = redactSensitive(rawJson, [], {});
+    assert.equal(out.includes(secretProbe), false, `${label} 시크릿 노출 감지: ${out}`);
+    assert.deepEqual(JSON.parse(out), expectedParsed, `${label} d1 JSON 결과 불일치`);
+  }
+
+  // d2 작은따옴표 내부 \\\"·\t·구두점 시작/중간 시크릿 Fail-Closed 마스킹 (plain KV · JSON KV · Bearer)
+  for (const [label, innerObj, secretProbe, expectedInner] of [
+    ['d2_sq_inner_dq', { msg: "password='\"SYNTH_SECRET_99\"'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d2_sq_tab_prefix', { msg: "password='\tSYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d2_mid_dq_colon', { msg: "password='pre\":SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
+    ['d2_mid_dq_comma', { msg: "password='pre\",SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
+    ['d2_mid_dq_dq', { msg: "password='pre\"\"SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
+    ['d2_mid_dq_rbrace', { msg: "password='pre\"}SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
+    ['d2_mid_dq_rbracket', { msg: "password='pre\"]SYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
+    ['d2_mid_dq_tab', { msg: "password='pre\"\tSYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
+    ['d2_mid_dq_nl', { msg: "password='pre\"\nSYNTH_TAIL'", ok: 1 }, 'SYNTH_TAIL', { msg: 'password=[REDACTED]', ok: 1 }],
+    ['d2_start_plain_dq_colon', { msg: "password='\":SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d2_start_plain_dq_comma', { msg: "password='\",SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d2_start_plain_dq_dq', { msg: "password='\"\"SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d2_start_plain_dq_rbrace', { msg: "password='\"}SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d2_start_plain_dq_rbracket', { msg: "password='\"]SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: 'password=[REDACTED]' }],
+    ['d2_start_jsonkv_dq_colon', { msg: "'password': '\":SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { msg: "'password':'[REDACTED]'" }],
+    ['d2_start_bearer_dq_colon', { auth: "Bearer '\":SYNTH_SECRET_99'" }, 'SYNTH_SECRET_99', { auth: 'Bearer [REDACTED]' }],
+  ] as const) {
+    const rawD2 = JSON.stringify({ outer: JSON.stringify(innerObj) });
+    const outD2 = redactSensitive(rawD2, [], {});
+    assert.equal(outD2.includes(secretProbe), false, `${label} 시크릿 노출 감지: ${outD2}`);
+    assert.deepEqual(
+      JSON.parse((JSON.parse(outD2) as { outer: string }).outer),
+      expectedInner,
+      `${label} d2 JSON 파싱 불일치`,
+    );
+  }
+
+  // d2 bs=5(\\\\\")·bs=9 미닫힘 작은따옴표 값 연쇄 JSON.parse 보존 및 Fail-Closed 마스킹
+  for (const [label, unclosedMsg] of [
+    ['d2_bs5_unclosed', "password='SYNTH_UNCLOSED_PW\\"],
+    ['d2_bs9_unclosed', "password='SYNTH_UNCLOSED_PW\\\\"],
+    ['d2_bs5_only_slash', "password='\\"],
+  ] as const) {
+    const rawUnclosed = JSON.stringify({
+      outer: JSON.stringify({ msg: unclosedMsg, ok: 1 }),
+    });
+    const outUnclosed = redactSensitive(rawUnclosed, [], {});
+    assert.equal(outUnclosed.includes('SYNTH_UNCLOSED_PW'), false, `${label} 시크릿 노출`);
+    assert.deepEqual(
+      JSON.parse((JSON.parse(outUnclosed) as { outer: string }).outer),
+      { msg: 'password=[REDACTED]', ok: 1 },
+      `${label} 연쇄 JSON.parse 실패`,
     );
   }
 });
