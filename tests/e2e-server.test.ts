@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sanitizeE2eEnv } from '../scripts/e2e-server.ts';
 import { buildWebServerEnv } from './browser/e2e-port.ts';
 
@@ -634,32 +634,79 @@ test('GitHub Actions 워크플로는 main push + PR 트리거, PR 전용 취소,
   }
 });
 
-test('GitHub Actions 워크플로의 모든 잡은 부동 ubuntu-latest 대신 ubuntu-24.04 러너로 고정한다', () => {
-  const workflows = [
-    ['application.yml', readFileSync(new URL('../.github/workflows/application.yml', import.meta.url), 'utf8'), 3],
-    ['workflow-config.yml', readFileSync(new URL('../.github/workflows/workflow-config.yml', import.meta.url), 'utf8'), 1],
-  ] as const;
+/** `.github/workflows/` 및 선택적 `.github/actions/`를 동적 순회해 `ubuntu-24.04` 러너 고정을 검증한다(`#427`). */
+function assertGitHubRunnerPinningInDir(githubRootDir: string): {
+  workflowFiles: string[];
+  compositeActionFiles: string[];
+} {
+  const workflowsDir = join(githubRootDir, 'workflows');
+  const workflowFiles = readdirSync(workflowsDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /\.ya?ml$/i.test(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  assert.ok(workflowFiles.length >= 1, '.github/workflows/에 워크플로 YAML이 최소 1개 이상 필요합니다');
 
-  for (const [label, content, expectedRunsOnCount] of workflows) {
-    assert.doesNotMatch(
-      content,
-      /\bubuntu-latest\b/,
-      `${label}은 부동 ubuntu-latest 러너를 사용하면 안 됩니다`,
+  const stripComments = (raw: string) =>
+    raw.split(/\r?\n/).map((line) => line.replace(/(^|\s)#.*$/, '')).join('\n');
+
+  for (const label of workflowFiles) {
+    const uncommented = stripComments(readFileSync(join(workflowsDir, label), 'utf8'));
+    assert.doesNotMatch(uncommented, /\bubuntu-latest\b/, `${label}: ubuntu-latest 금지`);
+    const runsOnValues = [...uncommented.matchAll(/^\s*runs-on:(.*)$/gm)].map((m) =>
+      m[1]!.trim().replace(/^['"]|['"]$/g, ''),
     );
-    const runsOnValues = [...content.matchAll(/^\s*runs-on:(.*)$/gm)].map((m) =>
-      m[1].replace(/\s+#.*$/, '').trim(),
-    );
-    assert.equal(
-      runsOnValues.length,
-      expectedRunsOnCount,
-      `${label}의 runs-on 선언 개수가 예상(${expectedRunsOnCount})과 다릅니다`,
-    );
+    assert.ok(runsOnValues.length >= 1, `${label}: 최소 1개 이상의 runs-on 선언 필요`);
     for (const runner of runsOnValues) {
-      assert.equal(
-        runner,
-        'ubuntu-24.04',
-        `${label}의 모든 잡 러너는 ubuntu-24.04로 고정되어야 합니다 (실제: ${runner})`,
-      );
+      assert.equal(runner, 'ubuntu-24.04', `${label}: ubuntu-24.04 고정 필요 (실제: ${runner})`);
     }
+  }
+
+  const compositeActionFiles: string[] = [];
+  const actionsDir = join(githubRootDir, 'actions');
+  if (existsSync(actionsDir)) {
+    for (const entry of readdirSync(actionsDir, { withFileTypes: true, recursive: true })) {
+      if (!entry.isFile() || !/\.ya?ml$/i.test(entry.name)) continue;
+      const fullPath = join(entry.parentPath, entry.name);
+      compositeActionFiles.push(fullPath);
+      const uncommented = stripComments(readFileSync(fullPath, 'utf8'));
+      assert.doesNotMatch(uncommented, /\bubuntu-latest\b/, `복합 액션(${entry.name}): ubuntu-latest 금지`);
+      for (const m of uncommented.matchAll(/^\s*runs-on:(.*)$/gm)) {
+        assert.equal(m[1]!.trim().replace(/^['"]|['"]$/g, ''), 'ubuntu-24.04');
+      }
+    }
+  }
+  return { workflowFiles, compositeActionFiles };
+}
+
+test('GitHub Actions 워크플로의 모든 잡은 동적 순회 기준으로 부동 ubuntu-latest 대신 ubuntu-24.04 러너로 고정한다 (#427)', () => {
+  const checked = assertGitHubRunnerPinningInDir(fileURLToPath(new URL('../.github', import.meta.url)));
+  assert.ok(checked.workflowFiles.includes('application.yml') && checked.workflowFiles.includes('workflow-config.yml'));
+
+  const tempRoot = mkdtempSync(join(tmpdir(), 'gon-ci-runner-guard-'));
+  try {
+    const tempGithub = join(tempRoot, '.github');
+    const tempWorkflows = join(tempGithub, 'workflows');
+    const tempActionDir = join(tempGithub, 'actions', 'sample');
+    mkdirSync(tempWorkflows, { recursive: true });
+    mkdirSync(tempActionDir, { recursive: true });
+    writeFileSync(join(tempWorkflows, 'a.yml'), 'jobs:\n  one:\n    runs-on: ubuntu-24.04 # ok\n  two:\n    runs-on: "ubuntu-24.04"\n');
+    writeFileSync(join(tempWorkflows, 'b.yaml'), "jobs:\n  lint:\n    runs-on: 'ubuntu-24.04'\n");
+    writeFileSync(join(tempActionDir, 'action.yml'), 'runs:\n  using: composite\n  steps: []\n');
+    assert.deepEqual(assertGitHubRunnerPinningInDir(tempGithub).workflowFiles, ['a.yml', 'b.yaml']);
+
+    writeFileSync(join(tempWorkflows, 'empty.yml'), 'jobs: {}\n');
+    assert.throws(() => assertGitHubRunnerPinningInDir(tempGithub), /runs-on 선언 필요/);
+    rmSync(join(tempWorkflows, 'empty.yml'));
+
+    for (const badRunner of ['ubuntu-latest', 'ubuntu-22.04', '${{ matrix.os }}']) {
+      writeFileSync(join(tempWorkflows, 'bad.yml'), `jobs:\n  c:\n    runs-on: ${badRunner}\n`);
+      assert.throws(() => assertGitHubRunnerPinningInDir(tempGithub), /ubuntu-latest|ubuntu-24\.04/);
+    }
+    rmSync(join(tempWorkflows, 'bad.yml'));
+
+    writeFileSync(join(tempActionDir, 'action.yml'), '# ubuntu-latest comment ok\nruns:\n  steps:\n    - run: ubuntu-latest\n');
+    assert.throws(() => assertGitHubRunnerPinningInDir(tempGithub), /복합 액션.*ubuntu-latest/);
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
   }
 });

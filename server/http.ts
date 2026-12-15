@@ -14,6 +14,7 @@ import {
 } from '../shared/morning.ts';
 import { researchDecision } from './morning-replay.ts';
 import { isKstWeekend } from '../shared/trading-policy.ts';
+import { checkCalendarFreshness, isKrxTradingDay } from '../shared/krx-calendar.ts';
 import { closeMorning, morningCloseWarning, resolveMorningCloseTime } from './morning-close.ts';
 import { applyExposure } from './morning-exposure.ts';
 import { MorningScan } from './morning-scan.ts';
@@ -615,13 +616,29 @@ export function makeServer(
     const previousDay = await resolveCarryPrevious(day);
     if (previousDay) store.bindNextSession(account(), previousDay, day);
   }
-  async function generateMorning() {
+  function checkIfAbsentMorningConflict(day: string, key: string, opening: number) {
+    if (!checkCalendarFreshness(day).fresh || !isKrxTradingDay(day)) {
+      return { reasonCode: 'NON_TRADING_DAY', error: 'KRX 비거래일 또는 달력 만료 상태에서는 조건부 장전 보고서를 생성하지 않습니다.' };
+    }
+    if (morningNow() >= opening) {
+      return { reasonCode: 'OUTSIDE_PRE_OPEN_WINDOW', error: '개장 시각 이후에는 조건부 장전 보고서를 생성하지 않습니다.' };
+    }
+    if (store.morning(key, day)) {
+      return { reasonCode: 'REPORT_ALREADY_EXISTS', error: '당일 장전 보고서가 이미 존재하여 덮어쓰지 않습니다.' };
+    }
+    if (store.pendingCarry(key)) {
+      return { reasonCode: 'PENDING_CARRY_PRESENT', error: '미결 이월 포지션이 존재하여 조건부 자동 생성을 건너뜁니다.' };
+    }
+    return null;
+  }
+  const IF_ABSENT_ABORT = Symbol('IF_ABSENT_ABORT');
+  async function generateMorning(opts?: { ifAbsentOnly?: boolean }): Promise<MorningReport> {
     const day = seoulDay(morningNow());
+    const key = account();
+    const opening = Date.parse(day + 'T' + realtime.morningOpenTime(day) + ':00+09:00');
     if (isKstWeekend(day)) throw new Error('주말에는 장전 보고서를 생성하지 않습니다. 평일 공휴일은 현재 차단 대상이 아닙니다.');
     if (generating) throw new Error('보고서를 작성 중입니다.');
-    const key = account();
     const prior = store.morning(key, day);
-    const opening = Date.parse(day + 'T' + realtime.morningOpenTime(day) + ':00+09:00');
     if (prior && morningNow() >= opening) return prior;
     if (prior?.approvedAt) throw new Error('이미 승인한 오늘 계획입니다.');
     generating = true;
@@ -654,7 +671,9 @@ export function makeServer(
         report.cash !== null &&
         morningNow() < opening
       ) {
-        try{await bindCarry(day);}catch{report.gaps.push('직전 거래일 미확인 · 이월 매도 감시 보류');}
+        if (!opts?.ifAbsentOnly || !store.pendingCarry(key)) {
+          try{await bindCarry(day);}catch{report.gaps.push('직전 거래일 미확인 · 이월 매도 감시 보류');}
+        }
         const monitored = new Set(store.carry(key, day).map((p) => p.code));
         report.candidates = report.candidates.filter((p) => {
           if (!/^\d{6}$/.test(p.code) || (!monitored.has(p.code) && monitored.size >= 18)) {
@@ -698,6 +717,10 @@ export function makeServer(
         } catch {
           report.gaps.push('과거 검증 자료 부족 또는 형식 오류 · 손실 기준 미측정');
         }
+      }
+      if (opts?.ifAbsentOnly) {
+        const postConflict = checkIfAbsentMorningConflict(day, key, opening);
+        if (postConflict) throw { [IF_ABSENT_ABORT]: postConflict };
       }
       if (morningNow() >= opening && prior) return prior;
       if (morningNow() >= opening) {
@@ -1385,8 +1408,24 @@ export function makeServer(
           return;
         }
         if (path === '/api/morning/generate') {
-          const report = await generateMorning();
-          json(res, 200, { report: { ...report, watch: [] }, message: '분석 시점과 근거를 저장했습니다.' });
+          const { ifAbsentOnly = false } = z.object({ ifAbsentOnly: z.boolean().optional() }).strict().parse(input ?? {});
+          if (ifAbsentOnly) {
+            const day = seoulDay(morningNow());
+            const opening = Date.parse(day + 'T' + realtime.morningOpenTime(day) + ':00+09:00');
+            const pre = checkIfAbsentMorningConflict(day, account(), opening);
+            if (pre) { json(res, 409, pre); return; }
+            if (generating) { json(res, 409, { reasonCode: 'GENERATION_IN_PROGRESS', error: '보고서를 작성 중입니다.' }); return; }
+          }
+          try {
+            const report = await generateMorning({ ifAbsentOnly });
+            json(res, 200, { report: { ...report, watch: [] }, message: '분석 시점과 근거를 저장했습니다.' });
+          } catch (genErr) {
+            if (genErr && typeof genErr === 'object' && IF_ABSENT_ABORT in genErr) {
+              json(res, 409, (genErr as Record<symbol, { reasonCode: string; error: string }>)[IF_ABSENT_ABORT]);
+              return;
+            }
+            throw genErr;
+          }
           return;
         }
         if (path === '/api/morning/add') {

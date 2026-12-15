@@ -1579,6 +1579,80 @@ test('이슈 #460: kis_ws_close 구조화 로깅 — generation 중복 차단·�
     shouldThrowInLogger = false;
     assert.equal(f.realtime.status().phase, 'disconnected');
     assert.equal(f.realtime.status().ordersAllowed, false);
+
+    // 5) 이슈 #467 R1 Minor-2: 전송 계층 'error' 선행 발화 시에도 후속 'close' 세대 증가로 누락되지 않고
+    //    단일 kis_ws_close(trigger='error', code=null)로 마스킹·200자 절단·예외 격리 기록 및 중복 차단 보장
+    warnLines.length = 0;
+    const wsErr = f.start();
+    wsErr.frame(priceFrame());
+    await f.realtime.reconcile();
+    assert.equal(f.realtime.status().phase, 'ready');
+    assert.equal(f.realtime.status().ordersAllowed, true);
+
+    wsErr.emit(
+      'error',
+      new Error(
+        `read ECONNRESET approval=fixture-approval-secret user=fixture-hts aesKey=${key} aesIv=${iv} ${'X'.repeat(220)}`,
+      ),
+    );
+    // 실제 ws 라이브러리처럼 'error' 직후 비동기/후속 'close' 및 중복 'error'가 뒤따라도 중복 로깅되지 않아야 한다
+    wsErr.emit('close', 1006, Buffer.from('post-error close must not duplicate', 'utf8'));
+    wsErr.emit('error', new Error('stale generation duplicate error'));
+
+    assert.equal(
+      warnLines.length,
+      1,
+      "전송 계층 'error' 후 'close' 연속 발화 시 kis_ws_close는 정확히 1회만 기록되어야 한다",
+    );
+    const errLog = JSON.parse(warnLines[0]!) as Record<string, unknown>;
+    assert.equal(errLog.event, 'kis_ws_close');
+    assert.equal(errLog.trigger, 'error');
+    assert.equal(errLog.code, null);
+    assert.equal(errLog.owner, 'manual');
+    assert.equal(errLog.phase, 'ready');
+    assert.equal(typeof errLog.reason, 'string');
+    assert.equal(String(errLog.reason).includes('read ECONNRESET'), true);
+    assert.equal(String(errLog.reason).includes('[REDACTED]'), true);
+    assert.equal(String(errLog.reason).length <= 200, true);
+    assert.equal(loneSurrogatePattern.test(String(errLog.reason)), false);
+    for (const secret of secrets) {
+      assert.equal(warnLines[0]!.includes(secret), false);
+    }
+    assert.equal(f.realtime.status().phase, 'disconnected');
+    assert.equal(f.realtime.status().ordersAllowed, false);
+
+    // 무인자 error 및 console.warn 예외 발생 시에도 Fail-Closed 전이 보장
+    const wsErrThrow = f.start();
+    wsErrThrow.frame(priceFrame());
+    await f.realtime.reconcile();
+    assert.equal(f.realtime.status().ordersAllowed, true);
+    shouldThrowInLogger = true;
+    assert.doesNotThrow(() => {
+      wsErrThrow.emit('error');
+    });
+    shouldThrowInLogger = false;
+    assert.equal(f.realtime.status().phase, 'disconnected');
+    assert.equal(f.realtime.status().ordersAllowed, false);
+
+    // 6) 이슈 #467 R1 Nit-2: Uint8Array 부분 뷰(byteOffset/byteLength) 무복사 정규화 시 인접 버퍼 바이트 비노출 검증
+    warnLines.length = 0;
+    const backing = Buffer.from(
+      `LEAK_PREFIX_fixture-approval-secret|subarray close ok|LEAK_SUFFIX_${key}`,
+      'utf8',
+    );
+    const sliceStart = backing.indexOf('subarray close ok');
+    const sliceLen = Buffer.byteLength('subarray close ok', 'utf8');
+    const subarrayView = new Uint8Array(backing.buffer, backing.byteOffset + sliceStart, sliceLen);
+
+    const wsSub = f.start();
+    wsSub.emit('close', 1001, subarrayView);
+    assert.equal(warnLines.length, 1);
+    const subLog = JSON.parse(warnLines[0]!) as Record<string, unknown>;
+    assert.equal(subLog.trigger, 'close');
+    assert.equal(subLog.code, 1001);
+    assert.equal(subLog.reason, 'subarray close ok');
+    assert.equal(warnLines[0]!.includes('LEAK_PREFIX'), false);
+    assert.equal(warnLines[0]!.includes('LEAK_SUFFIX'), false);
   } finally {
     shouldThrowInLogger = false;
     f.close();

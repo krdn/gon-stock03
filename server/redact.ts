@@ -2475,8 +2475,11 @@ function isPlainUnquotedBoundaryAfterComma(
  * - 외곽 JSON 닫는 따옴표(`"`, `\"`, `\\\"`)와 검증된 외곽 직렬화 계층의 JSON 이스케이프 개행·탭(`tz < jsonDepth`: d1의 `\n`·`\t`, d2의 `\n`·`\\n`·`\\t`) 직전에서 정지한다.
  * - 평문(`d0`, `jsonDepth === 0`)의 리터럴 `\n`·`\r`·`\t` 및 다중 직렬화(d1/d2/d3) 내부의 리터럴 백슬래시+`n`/`r`/`t`(`tz >= jsonDepth`)에서는
  *   조기 정지하지 않고 끝까지 소비해 리터럴 `\n`/`\t` 뒤 시크릿 꼬리 잔류를 Fail-Closed로 원천 차단한다.
- * - 비인용 값 내부의 쉼표(`password: Abc=12,3xyz`)는 계속 소비하되, 쉼표 직후 새 `key=val`/`key:val`(`password=abc,user=bob`) 또는
- *   이스케이프 JSON 키(`{"msg":"password=abc,\"next\":1"}`)가 시작되면 소비를 중단해 후속 구조를 보존한다(재스캔 없는 엄격한 O(N)).
+ * - 비인용 값 내부의 쉼표(`password: Abc=12,3xyz`)는 계속 소비하되, 쉼표 직후 새 `key=val`/`key:val`(`password=abc,user=bob`),
+ *   인용 경계(`"`/`'`), 또는 이스케이프 JSON 키(`{"msg":"password=abc,\"next\":1"}`)가 시작되면 소비를 중단해 후속 구조를 보존한다(재스캔 없는 엄격한 O(N)).
+ *   ※ 설계 한계 명시(#424): 구분자 없이 평문으로 기록된 비인용 시크릿 내부에 `,key=`/`,key:`/`,'`/`,"` 패턴이 그대로 포함된 경우
+ *   (예: `password=P@ss,w0rd=LEAK`)는 후속 `k=v` 로그 필드와의 구문적 구별이 본질적으로 불가능(기존 `main` 동일)하므로 첫 쉼표 직전에서 중단된다.
+ *   해당 문자를 포함할 수 있는 민감 값은 호출부에서 JSON/따옴표 인용 직렬화를 사용해야 한다.
  * - 값 내부의 리터럴 이스케이프 따옴표(`foo\"bar_secret`) 및 말미 리터럴 백슬래시(`SECRET\\"` -> `\\`)는 빠짐없이 소비한다.
  */
 function scanPlainKvUnquotedValue(text: string, valStart: number, jsonDepth: JsonDepth): number {

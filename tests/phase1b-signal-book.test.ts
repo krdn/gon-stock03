@@ -4141,7 +4141,7 @@ test('#458-1. 6종 상태성 규칙 각각 미보유(!holding) 중립화(vote=0,
   }
 });
 
-test('#458-2. 비대상 4종(donchian_breakout, morning_20d, ma_crossover, macd_momentum) 미보유(!holding) -1 유지 검증', () => {
+test('#458-2. 비대상 전략 규칙 3종(donchian_breakout, ma_crossover, macd_momentum) 및 morning_20d 하향 돌파 필터 미보유(!holding) -1 유지·정책 옵션 검증', () => {
   const nonTargetRuleKinds = ['donchian_breakout', 'ma_crossover', 'macd_momentum'] as const;
 
   for (const kind of nonTargetRuleKinds) {
@@ -4183,6 +4183,15 @@ test('#458-2. 비대상 4종(donchian_breakout, morning_20d, ma_crossover, macd_
   assert.ok(
     fam.reasons.some((r) => r.includes('[돌파:morning_20d] 직전 5일 저가 하향 이탈')),
     'morning_20d 이탈 사유 기록 확인',
+  );
+  const famNeutralOpt = evaluateDecorrelatedFamilies(morning20dBars, undefined, {
+    neutralizeFlatMorning20dBreakdown: true,
+  });
+  assert.equal(famNeutralOpt.breakout, 0, '명시 정책 옵션 활성 시 미보유 morning_20d 하향 이탈 중립화');
+  assert.equal(
+    evaluateDecorrelatedFamilies(morning20dBars, { barsHeld: 3, entryPrice: 10_000 }, { neutralizeFlatMorning20dBreakdown: true }).breakout,
+    -1,
+    '보유 중에는 정책 옵션과 무관하게 morning_20d -1 유지',
   );
 });
 
@@ -4473,15 +4482,13 @@ test(
     assert.equal(neutralThenNonTarget.vote, -1);
     assert.ok(neutralThenNonTarget.reason?.startsWith('[스튜디오:donchian_breakout]'));
 
-    const { buyBars: dispBuyBars } = makeRuleSignalFixture(code, dispRule);
-    // dispBuyBars(20봉=평탄100 후 80)는 길이가 20이므로 ttm(22봉)도 평가되도록 25봉으로 확장
+    // ttm(22봉)과 disp(20봉)가 동시에 평가되도록 25봉으로 구성 (#463 N-2: 미사용 dispBuyBars 제거)
     const comboBuyBars = attachKrxDates(code, '20261202', [
       ...Array.from({ length: 24 }, () => ({ open: 99, high: 101, low: 99, close: 100, volume: 100_000 })),
       { open: 79, high: 81, low: 79, close: 80, volume: 100_000 },
     ]);
     assert.equal(evaluateClose(comboBuyBars, dispRule, undefined).signal, 'buy');
     assert.equal(evaluateClose(comboBuyBars, ttmRule, undefined).signal, 'sell');
-    assert.ok(dispBuyBars.length >= 20);
 
     const buyThenNeutral = evaluateStudioBridgeForSymbol(
       code,

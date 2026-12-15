@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useServerNow, useWorkbench } from '../context';
-import { describeRealtimeAutopilotDisplay } from '../pages/paper-helpers';
+import { describeRealtimeAutopilotDisplay } from '../lib/realtime-autopilot-display';
 import { readAutopilotSnapshot } from './paper-autopilot-helpers';
 
 export function RealtimeStatus({ code }: { code?: string }) {

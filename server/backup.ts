@@ -86,7 +86,9 @@ export const FIXED_PROTECTED_LIVE_DATA_DIRS = [
   '/home/gon/llm-projects/gon-stock03/data',
   '/home/gon/llm-projects/gon-stock03/.local',
   '/home/gon/.local/share/gon-stock03/data',
+  '/home/gon/.local/share/gon-stock03/paper-forward',
   '/home/gon/srv/gon-stock03/data',
+  '/home/gon/srv/gon-stock03/paper-forward',
 ] as const;
 
 /** 고정 운영 서버 백업 보관 보호 경로(절대 개발 DB·복원 리허설 임시 경로로 사용 불가). */
@@ -126,10 +128,18 @@ export function resolveFixedProtectedLiveDirs(options: {
   }
   for (const h of homes) {
     rawCandidates.add(join(h, '.local', 'share', 'gon-stock03', 'data'));
+    rawCandidates.add(join(h, '.local', 'share', 'gon-stock03', 'paper-forward'));
     rawCandidates.add(join(h, 'srv', 'gon-stock03', 'data'));
+    rawCandidates.add(join(h, 'srv', 'gon-stock03', 'paper-forward'));
     if (includeBackups) {
       rawCandidates.add(join(h, '.local', 'state', 'gon-stock03', 'backups'));
     }
+  }
+  const xdgDataHome = options.env?.XDG_DATA_HOME?.trim();
+  if (xdgDataHome && isAbsolute(xdgDataHome)) {
+    const resolvedXdg = resolve(xdgDataHome);
+    rawCandidates.add(join(resolvedXdg, 'gon-stock03', 'data'));
+    rawCandidates.add(join(resolvedXdg, 'gon-stock03', 'paper-forward'));
   }
 
   const canonicals = new Set<string>();

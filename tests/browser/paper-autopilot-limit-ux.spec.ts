@@ -154,11 +154,14 @@ test('/settings/trading 및 /settings/trading/general에 자율매매 정책 한
   expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
   await page.screenshot({ path: testInfo.outputPath('settings-trading-general-mobile.png'), fullPage: true });
 
-  // /settings/trading/general에서 바로가기 클릭 시에도 /paper#paper-autopilot-policy 자동 펼침
-  await generalCard.getByRole('link', { name: '자율매매 정책 설정 열기 ↗' }).click();
-  await expect(page).toHaveURL(/\/paper#paper-autopilot-policy$/);
+  // /settings/trading/general?from=paper&code=069500에서 바로가기 클릭 시 ?code=069500 유지 + /paper#paper-autopilot-policy 자동 펼침 (#437)
+  const generalPolicyLink = generalCard.getByRole('link', { name: '자율매매 정책 설정 열기 ↗' });
+  await expect(generalPolicyLink).toHaveAttribute('href', '/paper?code=069500#paper-autopilot-policy');
+  await generalPolicyLink.click();
+  await expect(page).toHaveURL(/\/paper\?code=069500#paper-autopilot-policy$/);
   await expect(policyDetails).toHaveAttribute('open', '');
   await expect(policyDetails.locator('summary')).toBeFocused();
+  await expect(page.getByLabel('종목코드')).toHaveValue('069500');
 });
 
 test('state.autopilot이 없으면 설정 화면과 /paper HUD에 자율매매 한도 요약이 렌더링되지 않는다', async ({ page }) => {
@@ -262,8 +265,13 @@ test('/paper 상단 HUD 한도 병기·정책 설정 ↗·파이프라인 ③ �
   expect(stageBtnRect!.height).toBeGreaterThanOrEqual(44);
   expect(stageBtnRect!.width).toBeGreaterThanOrEqual(44);
 
-  // 모바일에서 수동 접힘 후에도 닫힘 유지
+  // 모바일에서 수동 접힘 후 3초 `/api/state` 폴링 경과 시에도 닫힘 상태 유지 (#437 회귀 검증)
   await policyDetails.locator('summary').click();
+  await expect(policyDetails).not.toHaveAttribute('open', '');
+  await page.waitForResponse(
+    res => new URL(res.url()).pathname === '/api/state' && res.status() === 200,
+    { timeout: 6_000 },
+  );
   await expect(policyDetails).not.toHaveAttribute('open', '');
   await page.screenshot({ path: testInfo.outputPath('paper-limit-ux-mobile.png'), fullPage: true });
 });

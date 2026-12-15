@@ -34,9 +34,11 @@ import {
 import { defaultOncePolicy, defaultStrategyPolicy, krxHours, validOncePolicy } from '../../shared/trading-policy';
 import { Panel } from '../components/ui';
 import {
+  buildAutopilotPolicyLink,
   readAutopilotSnapshot,
   summarizeAutopilotLimits,
   type AutopilotLimitsSummary,
+  type AutopilotPolicyLinkTarget,
 } from '../components/paper-autopilot-helpers';
 import { PaperQuantitySetting } from '../components/PaperQuantitySetting';
 import { RiskLimitSettings } from '../components/RiskLimitSettings';
@@ -507,9 +509,11 @@ function TradingToolsBar({
 function AutopilotLimitsSummaryCard({
   id,
   summary,
+  policyLink,
 }: {
   id: string;
   summary: AutopilotLimitsSummary;
+  policyLink?: AutopilotPolicyLinkTarget;
 }) {
   return (
     <section
@@ -527,7 +531,11 @@ function AutopilotLimitsSummaryCard({
             {summary.executionModeLabel}
           </span>
         </div>
-        <Link className="text-link ts-autopilot-link" to={summary.policyHref}>
+        <Link
+          className="text-link ts-autopilot-link"
+          to={policyLink?.to ?? summary.policyHref}
+          state={policyLink?.state}
+        >
           자율매매 정책 설정 열기 ↗
         </Link>
       </div>
@@ -1728,7 +1736,7 @@ export function TradingSettings() {
       connection.status.lastSuccessAt !== null ||
       connection.status.observedAt !== null,
   );
-  const autopilotSummary = summarizeAutopilotLimits(readAutopilotSnapshot(state));
+  const autopilotSummary = available ? summarizeAutopilotLimits(readAutopilotSnapshot(state)) : null;
 
   function currentViewKind(): 'menu' | 'general' | 'once' | 'strategy' | 'active' {
     if (data?.active) return 'active';
@@ -2127,7 +2135,17 @@ export function TradingSettings() {
           </article>
         </section>
 
-        {autopilotSummary && <AutopilotLimitsSummaryCard id="ts-hub-autopilot" summary={autopilotSummary} />}
+        {autopilotSummary && (
+          <AutopilotLimitsSummaryCard
+            id="ts-hub-autopilot"
+            summary={autopilotSummary}
+            policyLink={buildAutopilotPolicyLink(autopilotSummary.policyHref, {
+              from: params.get('from'),
+              code: params.get('code'),
+              paperKey: loc.state?.paperKey,
+            })}
+          />
+        )}
 
         <div id="ts-workflows" className="plan-menu ts-anchor" tabIndex={-1}>
           {(['general', 'once', 'strategy'] as const).map((k, i) => {
@@ -2283,7 +2301,17 @@ export function TradingSettings() {
                 위험관리로 돌아가기
               </Link>
             )}
-            {autopilotSummary && <AutopilotLimitsSummaryCard id="ts-general-autopilot" summary={autopilotSummary} />}
+            {autopilotSummary && (
+              <AutopilotLimitsSummaryCard
+                id="ts-general-autopilot"
+                summary={autopilotSummary}
+                policyLink={buildAutopilotPolicyLink(autopilotSummary.policyHref, {
+                  from,
+                  code,
+                  paperKey: loc.state?.paperKey,
+                })}
+              />
+            )}
             {cascade?.hasUnfixedDraft && (
               <section
                 id="ts-general-cascade"

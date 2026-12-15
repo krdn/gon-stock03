@@ -14,8 +14,13 @@ import {
   describeAccountBalanceFreshness,
   describeRealtimeAutopilotDisplay,
   isAutopilotLiveWsNormalRestStale,
+  isKrxRegularSessionOpen,
   summarizePaperRiskTodayOrders,
 } from '../src/pages/paper-helpers.ts';
+import {
+  describeRealtimeAutopilotDisplay as describeRealtimeAutopilotDisplayFromLib,
+  KRX_REGULAR_SESSION_CLOSE_MARGIN_MS,
+} from '../src/lib/realtime-autopilot-display.ts';
 import {
   filterAutopilotEvents,
   resolveCandidateLiveHolding,
@@ -224,7 +229,7 @@ test('③ summarizePaperRiskTodayOrders는 paperRisk.orders.rows의 잔량 0 행
   assert.equal('filledCount' in summary, false);
   assert.equal(summary.openCount, 1);
   assert.equal(summary.cancelledCount, 1);
-  assert.equal(summary.summaryLabel, '당일 서버 대조 주문 3건 (잔량 0 · 1건)');
+  assert.equal(summary.summaryLabel, '당일 서버 대조 주문 3건 (취소 제외 잔량 0 · 1건)');
   assert.equal(summary.summaryLabel.includes('당일 체결'), false);
   assert.ok(summary.reconcileGuidance.includes('계좌·주문 조회'));
 
@@ -393,6 +398,34 @@ test('④ describeRealtimeAutopilotDisplay는 live_ws 장중 단건 시세 지�
   });
   assert.equal(unownedWsView.isAutopilotSingleSymbolIdle, false);
   assert.equal(unownedWsView.hudSummary, null);
+
+  // #451 Nit 1·2·4 회귀 검증: 공용 계층 모듈(src/lib) 동일 참조, ready 상태 오류 문구 차단, 폐장 직전 10초 안전 여유 보수 차단
+  assert.equal(describeRealtimeAutopilotDisplayFromLib, describeRealtimeAutopilotDisplay);
+  assert.equal(KRX_REGULAR_SESSION_CLOSE_MARGIN_MS, 10_000);
+
+  const readyErrorMessageView = describeRealtimeAutopilotDisplay({
+    available: true,
+    serverNow: nowMs,
+    realtime: { ...readyButNoTickRealtime, phase: 'ready', message: '실시간 시세 처리 오류' },
+    autopilot: liveAp,
+    riskHalted: false,
+  });
+  assert.equal(readyErrorMessageView.isAutopilotSingleSymbolIdle, false);
+
+  // 15:29:45 KST -> 정규장 내부(허용), 15:29:55 KST -> 폐장 10초 이내 안전 여유(Fail-Closed), 15:30:00 KST -> 장외
+  assert.equal(isKrxRegularSessionOpen(Date.parse('2026-12-11T15:29:45+09:00')), true);
+  assert.equal(isKrxRegularSessionOpen(Date.parse('2026-12-11T15:29:55+09:00')), false);
+  assert.equal(isKrxRegularSessionOpen(Date.parse('2026-12-11T15:30:00+09:00')), false);
+
+  const nearCloseView = describeRealtimeAutopilotDisplay({
+    available: true,
+    serverNow: Date.parse('2026-12-11T15:29:55+09:00'),
+    realtime: readyButNoTickRealtime,
+    autopilot: liveAp,
+    riskHalted: false,
+  });
+  assert.equal(nearCloseView.isAutopilotSingleSymbolIdle, false);
+  assert.equal(nearCloseView.hudSummary, null);
 });
 
 test('⑤ summarizeCockpitHoldingsAndOrders 및 filterAutopilotEvents가 보유 스트립과 차단 제외 로그 필터를 생성한다', () => {
