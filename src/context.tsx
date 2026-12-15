@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { State, DataStatus, ConnectionState, PaperRiskSnapshot } from '../shared/model';
+import type { State, DataStatus, ConnectionState, PaperRiskSnapshot, KisPerformanceSummary } from '../shared/model';
 export {
   ClockContext,
   ClockProvider,
@@ -47,6 +47,7 @@ export interface Workbench {
   status: DataStatus;
   connection: ConnectionState;
   paperRisk?: PaperRiskSnapshot;
+  performanceSummary?: KisPerformanceSummary;
   busy: boolean;
   available: boolean;
   act: <T = unknown>(path: string, body?: unknown) => Promise<T>;

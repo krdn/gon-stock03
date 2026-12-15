@@ -44,6 +44,7 @@ import {
   type MorningSummaryResponse,
 } from './dashboard-helpers';
 import './dashboard-v2.css';
+import '../components/portfolio/portfolio-performance.css';
 
 /** 브라우저 내부에서만 로컬 진단 백업 파일을 내려받는다(서버 쓰기 호출 0건). */
 function downloadLocalFile(filename: string, content: string, mimeType: string) {
@@ -166,7 +167,7 @@ export function InstrumentTable({ instruments }: { instruments: Instrument[] }) 
  * - 진입·새로고침·폴링·환경 전환·도움말·진단 백업 전 과정이 `POST` 0건(100% 읽기 전용)으로 동작한다.
  */
 export function Dashboard() {
-  const { state, status, connection, paperRisk, available, realtime, server } = useWorkbench();
+  const { state, status, connection, paperRisk, performanceSummary, available, realtime, server } = useWorkbench();
   const serverNow = useServerNow();
   const isVisible = usePageVisibility();
 
@@ -577,6 +578,55 @@ export function Dashboard() {
             {kis ? '보유 종목이 없습니다.' : '전체 잔고 확인 후 보유 상위 종목을 표시합니다.'}
           </p>
         )}
+      </div>
+
+      <div className="dash-perf-bar" aria-label="KIS 관측 누적 성과 요약">
+        <div className="dash-perf-metrics">
+          <span>
+            관측 누적{' '}
+            {performanceSummary && performanceSummary.totalReturnPct !== null ? (
+              <strong
+                className={
+                  performanceSummary.totalReturnPct > 0
+                    ? 'up'
+                    : performanceSummary.totalReturnPct < 0
+                      ? 'down'
+                      : ''
+                }
+              >
+                {performanceSummary.totalReturnPct > 0 ? '+' : ''}
+                {performanceSummary.totalReturnPct.toFixed(2)}%
+              </strong>
+            ) : (
+              <strong>관측 전</strong>
+            )}
+          </span>
+          <span>
+            당일 손익{' '}
+            {(() => {
+              const dailyWon =
+                performanceSummary?.dailyPnlWon ??
+                (paperRisk?.baselineEquity != null && connection.balance?.totalEquity != null
+                  ? Math.round(connection.balance.totalEquity - paperRisk.baselineEquity)
+                  : null);
+              if (dailyWon === null) return <strong>미확인</strong>;
+              const tone = dailyWon > 0 ? 'up' : dailyWon < 0 ? 'down' : '';
+              return (
+                <strong className={tone}>
+                  {dailyWon > 0 ? '+' : ''}
+                  {won(dailyWon)}원
+                </strong>
+              );
+            })()}
+          </span>
+          {performanceSummary && performanceSummary.observedDays > 0 && (
+            <span className="muted">({performanceSummary.observedDays}거래일 · 입출금 미조정)</span>
+          )}
+        </div>
+        <Link className="dash-perf-link" to="/portfolio?tab=performance">
+          수익·추이
+          <ArrowRight size={13} aria-hidden="true" />
+        </Link>
       </div>
 
       <details className="dash-hero-details">

@@ -107,6 +107,20 @@ export interface AlertingStatusSummary {
   lastSentAt: string | null;
   lastErrorAt: string | null;
 }
+/** `/api/state`에 포함되는 경량 KIS 계좌 성과 요약(대시보드 추가 HTTP 호출 방지용). */
+export interface KisPerformanceSummary {
+  baselineEquity: number | null;
+  baselineDay: string | null;
+  currentEquity: number | null;
+  totalPnlWon: number | null;
+  totalReturnPct: number | null;
+  twrReturnPct: number | null;
+  dailyPnlWon: number | null;
+  dailyReturnPct: number | null;
+  observedDays: number;
+  isCashFlowAdjusted: false;
+}
+
 export interface StateSnapshot extends State {
   realtime?: import('./realtime.ts').RealtimeStatus;
   instanceId: string;
@@ -123,6 +137,7 @@ export interface StateSnapshot extends State {
   protectiveOnlyLatch?: boolean;
   lastProtectiveResumeEvaluation?: import('./paper-autopilot.ts').ProtectiveResumeEvaluation | null;
   autopilot?: import('./paper-autopilot.ts').PaperAutopilotSnapshot;
+  performanceSummary?: KisPerformanceSummary;
 }
 export interface KisQuote { code: string; price: number; change: number; upper: number; lower: number; tickSize: number; stopped: boolean; receivedAt: string; volume?: number; sector?: string; liquidation?: boolean }
 export interface KisBar { date: string; close: number }

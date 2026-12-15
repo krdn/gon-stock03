@@ -2270,3 +2270,99 @@ test('N-2 visibilitychange tab return during active period filter preserves tabl
     for (const resolve of holdResolvers.splice(0)) resolve();
   }
 });
+
+test('orders maps autopilot origin cleanly and renders FIFO realized PnL strip and sell chips without extra HTTP calls', async ({ page }) => {
+  const state = snapshot();
+  const requests: string[] = [];
+  const errors: string[] = [];
+  let posts = 0;
+
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('request', req => {
+    const url = new URL(req.url());
+    if (url.pathname.startsWith('/api/')) requests.push(`${req.method()} ${url.pathname}`);
+    if (req.method() === 'POST') posts++;
+  });
+
+  const kisOrders = [
+    {
+      requestId: 'req-auto-buy-1',
+      code: '005930',
+      instrumentName: '삼성전자',
+      side: 'buy',
+      qty: 5,
+      price: 70_000,
+      createdAt: '2026-12-10T01:00:00.000Z',
+      tradeDate: '20261210',
+      status: 'filled',
+      brokerId: '00001111',
+      filled: 5,
+      remaining: 0,
+      fillAmount: 350_000,
+      origin: 'autopilot',
+      signalSource: 'autopilot',
+      lastMatchedAt: '2026-12-10T01:05:00.000Z',
+    },
+    {
+      requestId: 'req-auto-sell-1',
+      code: '005930',
+      instrumentName: '삼성전자',
+      side: 'sell',
+      qty: 5,
+      price: 74_000,
+      createdAt: '2026-12-11T01:00:00.000Z',
+      tradeDate: '20261211',
+      status: 'filled',
+      brokerId: '00002222',
+      filled: 5,
+      remaining: 0,
+      fillAmount: 370_000,
+      signalSource: 'autopilot',
+      lastMatchedAt: '2026-12-11T01:05:00.000Z',
+    },
+    {
+      requestId: 'req-carry-sell-1',
+      code: '000660',
+      instrumentName: 'SK하이닉스',
+      side: 'sell',
+      qty: 2,
+      price: 200_000,
+      createdAt: '2026-12-11T02:00:00.000Z',
+      tradeDate: '20261211',
+      status: 'filled',
+      brokerId: '00003333',
+      filled: 2,
+      remaining: 0,
+      fillAmount: 400_000,
+      origin: 'manual',
+      lastMatchedAt: '2026-12-11T02:05:00.000Z',
+    },
+  ];
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: kisOrders } }));
+
+  await page.goto('/orders?view=kis');
+
+  // 상단 미니 실현손익 요약 스트립 + /portfolio?tab=trades 링크
+  const perfStrip = page.getByRole('region', { name: 'KIS 매칭 실현손익 요약' });
+  await expect(perfStrip).toBeVisible();
+  await expect(perfStrip).toContainText('승률 100.0% (1승 0패)');
+  await expect(perfStrip).toContainText('이월·원가 미확인 1건 제외');
+  await expect(perfStrip.getByRole('link', { name: '매매 손익·승률 상세' })).toHaveAttribute('href', '/portfolio?tab=trades');
+
+  // signalSource='autopilot' 행이 '출처 미확인' 대신 '전략 자동(자율)'으로 표시
+  const sellRow = page.getByRole('row').filter({ hasText: '삼성전자' }).filter({ hasText: '매도' });
+  await expect(sellRow).toContainText('전략 자동(자율)');
+  await expect(sellRow).not.toContainText('출처 미확인');
+  await expect(sellRow.getByTestId('order-realized-pnl-chip')).toContainText('+');
+  await expect(sellRow.getByTestId('order-realized-pnl-chip')).toContainText('%');
+
+  // 이월 매도 행은 '이월·원가 미확인' 칩 표시
+  const carryRow = page.getByRole('row').filter({ hasText: 'SK하이닉스' });
+  await expect(carryRow.getByTestId('order-realized-pnl-chip')).toHaveText('이월·원가 미확인');
+
+  expect(posts).toBe(0);
+  expect(errors).toEqual([]);
+  expect(requests.every(r => r === 'GET /api/state' || r === 'GET /api/kis/ledger')).toBe(true);
+});

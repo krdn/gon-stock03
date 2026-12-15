@@ -2,10 +2,21 @@ import {
   auditTimelineResponseSchema,
   averageFillPrice,
   calcDemoFee,
+  calcKrStockTax,
   type AuditTimelineEntry,
   type PaperLedger,
 } from '../../shared/contracts.ts';
+import { initialState } from '../../shared/fixtures.ts';
 import { orderStatus, won, type DataStatus, type Instrument, type Order, type State } from '../../shared/model.ts';
+import {
+  computeTradeRoundTrips,
+  inferPerformanceAssetKind,
+  normalizeIsoDay,
+  toKstIsoDay,
+  type PerformanceSeedLot,
+  type PerformanceTradeEvent,
+  type TradeRoundTrip,
+} from '../../shared/performance.ts';
 import {
   KST_OFFSET_MS,
   escapeCsvCell,
@@ -20,13 +31,13 @@ export { escapeCsvCell, formatServerFileStamp, getValidServerNow, isEditableShor
 /** `/orders` 원장 보기 축 식별자. */
 export type OrderView = 'kis' | 'history' | 'demo';
 export type OrderSideFilter = 'all' | 'buy' | 'sell';
-export type OrderSourceFilter = 'all' | 'manual' | 'strategy' | 'morning';
+export type OrderSourceFilter = 'all' | 'manual' | 'strategy' | 'autopilot' | 'morning';
 export type OrderTypeFilter = 'all' | 'limit' | 'market';
 export type OrderPeriodFilter = 'all' | 'today' | '7d' | '30d';
 export type OrderSortKey = 'default' | 'newest' | 'oldest' | 'amount-desc' | 'qty-desc' | 'code-asc';
 export type PageSizeOption = '20' | '50' | 'all';
 export type OrderSnapshotState = 'live' | 'stale' | 'partial' | 'unobserved';
-export type ResolvedKisOrigin = 'morning' | 'strategy' | 'manual' | 'unknown';
+export type ResolvedKisOrigin = 'morning' | 'strategy' | 'autopilot' | 'manual' | 'unknown';
 export type LedgerOrder = PaperLedger['orders'][number];
 
 export const DEMO_STATUS_FILTERS: readonly [string, string][] = [
@@ -91,6 +102,7 @@ export const AUDIT_ACTION_LABELS: Record<AuditTimelineEntry['action'], string> =
 export const ORDER_ORIGIN_LABELS: Record<ResolvedKisOrigin, string> = {
   morning: '장전 포트폴리오',
   strategy: '전략 주문',
+  autopilot: '전략 자동(자율)',
   manual: '수동·일반 모의 주문',
   unknown: '출처 미확인',
 };
@@ -457,25 +469,30 @@ export function resolveKisOrderName(
   return order.instrumentName ?? nameIndex.get(order.code) ?? order.code;
 }
 
+export type KisOriginInput = Pick<LedgerOrder, 'origin' | 'strategy'> & {
+  signalSource?: string;
+};
+
 /**
  * KIS 주문 출처를 판정한다.
- * 구형 DB에서 `origin`과 `strategy`가 모두 없으면 `'manual'`로 단정하지 않고 `'unknown'`을 반환한다.
+ * 구형 DB에서 `origin`, `signalSource`, `strategy`가 모두 없으면 `'manual'`로 단정하지 않고 `'unknown'`을 반환한다.
  */
-export function resolveKisOrderOrigin(order: Pick<LedgerOrder, 'origin' | 'strategy'>): ResolvedKisOrigin {
-  if (order.origin === 'morning') return 'morning';
-  if (order.origin === 'strategy' || Boolean(order.strategy)) return 'strategy';
-  if (order.origin === 'manual') return 'manual';
+export function resolveKisOrderOrigin(order: KisOriginInput): ResolvedKisOrigin {
+  if (order.origin === 'autopilot' || order.signalSource === 'autopilot') return 'autopilot';
+  if (order.origin === 'morning' || order.signalSource === 'morning') return 'morning';
+  if (order.origin === 'strategy' || order.signalSource === 'strategy' || Boolean(order.strategy)) return 'strategy';
+  if (order.origin === 'manual' || order.signalSource === 'manual') return 'manual';
   return 'unknown';
 }
 
 /** KIS 주문 출처 표시 문자열을 생성한다. */
-export function formatKisOrderOrigin(order: Pick<LedgerOrder, 'origin' | 'strategy'>): string {
+export function formatKisOrderOrigin(order: KisOriginInput): string {
   const origin = resolveKisOrderOrigin(order);
   return ORDER_ORIGIN_LABELS[origin];
 }
 
 /** KIS 주문 상세용 출처 설명 문자열을 생성한다. */
-export function formatKisOrderOriginDetail(order: Pick<LedgerOrder, 'origin' | 'strategy'>): string {
+export function formatKisOrderOriginDetail(order: KisOriginInput): string {
   if (order.strategy) {
     const signalLabel = order.strategy.signal === 'buy' ? '매수' : '매도';
     const barSuffix = order.strategy.signalBarDate ? ` · 기준일 ${order.strategy.signalBarDate}` : '';
@@ -626,6 +643,7 @@ export interface KisOrdersSummary {
   latestMatchedAt: string | null;
   manual: number;
   strategy: number;
+  autopilot: number;
   morning: number;
   originUnknown: number;
   market: number;
@@ -655,6 +673,7 @@ export function computeKisOrdersSummary(orders: readonly LedgerOrder[]): KisOrde
   let latestMatchedMs = -Infinity;
   let manual = 0;
   let strategy = 0;
+  let autopilot = 0;
   let morning = 0;
   let originUnknown = 0;
   let market = 0;
@@ -693,6 +712,7 @@ export function computeKisOrdersSummary(orders: readonly LedgerOrder[]): KisOrde
     const origin = resolveKisOrderOrigin(o);
     if (origin === 'morning') morning += 1;
     else if (origin === 'strategy') strategy += 1;
+    else if (origin === 'autopilot') autopilot += 1;
     else if (origin === 'manual') manual += 1;
     else originUnknown += 1;
 
@@ -738,6 +758,7 @@ export function computeKisOrdersSummary(orders: readonly LedgerOrder[]): KisOrde
     latestMatchedAt,
     manual,
     strategy,
+    autopilot,
     morning,
     originUnknown,
     market,
@@ -847,7 +868,7 @@ export function filterAndSortDemoOrders(
     if (criteria.side !== 'all' && o.side !== criteria.side) continue;
     if (criteria.source === 'manual' && o.source !== 'manual') continue;
     if (criteria.source === 'strategy' && o.source === 'manual') continue;
-    if (criteria.source === 'morning') continue;
+    if (criteria.source === 'morning' || criteria.source === 'autopilot') continue;
     const isMarket = o.orderType === 'MARKET';
     if (criteria.orderType === 'market' && !isMarket) continue;
     if (criteria.orderType === 'limit' && isMarket) continue;
@@ -1516,4 +1537,223 @@ export function shallowPropsEqual<T extends object>(prev: T, next: T): boolean {
     if (!Object.is(prev[key], next[key])) return false;
   }
   return true;
+}
+
+/** `/orders` 매도 체결 행에 표시할 FIFO 실현손익 칩 모델. */
+export interface OrderRealizedPnlBadge {
+  kind: 'matched' | 'partial' | 'carryover';
+  netPnlWon: number | null;
+  netReturnPct: number | null;
+  label: string;
+  tone: 'up' | 'down' | 'carryover' | '';
+}
+
+/** `/orders` 상단 미니 요약 스트립용 FIFO 실현손익·승률 요약. */
+export interface OrdersRealizedPnlSummary {
+  bySellKey: Map<string, OrderRealizedPnlBadge>;
+  matchedNetPnlWon: number;
+  closedCount: number;
+  winCount: number;
+  lossCount: number;
+  winRatePct: number | null;
+  unmatchedSellCount: number;
+}
+
+function buildRealizedBadgeSummary(
+  roundTrips: readonly TradeRoundTrip[],
+  keyForTrip: (rt: TradeRoundTrip) => string,
+): OrdersRealizedPnlSummary {
+  const grouped = new Map<string, TradeRoundTrip[]>();
+  let matchedNetPnlWon = 0;
+  let closedCount = 0;
+  let winCount = 0;
+  let lossCount = 0;
+  let unmatchedSellCount = 0;
+
+  for (const rt of roundTrips) {
+    const key = keyForTrip(rt);
+    const list = grouped.get(key) ?? [];
+    list.push(rt);
+    grouped.set(key, list);
+
+    if (rt.matchStatus === 'unmatched_carryover') {
+      unmatchedSellCount += 1;
+    } else {
+      closedCount += 1;
+      const net = rt.netPnlWon ?? 0;
+      matchedNetPnlWon += net;
+      if (net > 0) winCount += 1;
+      else if (net < 0) lossCount += 1;
+    }
+  }
+
+  const bySellKey = new Map<string, OrderRealizedPnlBadge>();
+  for (const [key, list] of grouped) {
+    const matchedPart = list.find((item) => item.matchStatus !== 'unmatched_carryover');
+    const carryPart = list.find((item) => item.matchStatus === 'unmatched_carryover');
+
+    if (!matchedPart) {
+      bySellKey.set(key, {
+        kind: 'carryover',
+        netPnlWon: null,
+        netReturnPct: null,
+        label: '이월·원가 미확인',
+        tone: 'carryover',
+      });
+      continue;
+    }
+
+    const net = Math.round(matchedPart.netPnlWon ?? 0);
+    const pct = matchedPart.netReturnPct;
+    const signWon = net === 0 ? '0원' : `${net > 0 ? '+' : ''}${won(net)}원`;
+    const signPct =
+      pct !== null && Number.isFinite(pct)
+        ? ` (${Math.round(pct * 100) / 100 === 0 ? '0.00' : `${pct > 0 ? '+' : ''}${pct.toFixed(2)}`}%)`
+        : '';
+    const tone: OrderRealizedPnlBadge['tone'] = net > 0 ? 'up' : net < 0 ? 'down' : '';
+    const suffix = carryPart ? ' · 일부 이월' : '';
+    bySellKey.set(key, {
+      kind: carryPart ? 'partial' : 'matched',
+      netPnlWon: net,
+      netReturnPct: pct,
+      label: `${signWon}${signPct}${suffix}`,
+      tone,
+    });
+  }
+
+  return {
+    bySellKey,
+    matchedNetPnlWon: Math.round(matchedNetPnlWon),
+    closedCount,
+    winCount,
+    lossCount,
+    winRatePct: closedCount > 0 ? Math.round(((winCount / closedCount) * 100) * 10) / 10 : null,
+    unmatchedSellCount,
+  };
+}
+
+export type KisRealizedPnlOrderInput = Pick<
+  LedgerOrder,
+  'requestId' | 'code' | 'side' | 'filled' | 'fillAmount' | 'createdAt' | 'tradeDate'
+> & {
+  instrumentName?: string;
+  executionObservedAt?: string;
+  lastMatchedAt?: string;
+};
+
+/**
+ * KIS 로컬 원장 주문 목록에서 추가 네트워크 요청 없이 FIFO 매매 실현손익·승률 및 매도 행 칩을 계산한다.
+ */
+export function computeOrdersRealizedPnlForKis(
+  orders: readonly KisRealizedPnlOrderInput[],
+  instruments: readonly Pick<Instrument, 'code' | 'name' | 'market'>[],
+): OrdersRealizedPnlSummary {
+  const instMap = new Map(instruments.map((inst) => [inst.code, inst]));
+  const events: PerformanceTradeEvent[] = [];
+
+  for (const order of orders) {
+    if (order.filled <= 0 || typeof order.fillAmount !== 'number' || order.fillAmount <= 0) continue;
+    const inst = instMap.get(order.code);
+    const name = order.instrumentName ?? inst?.name ?? order.code;
+    events.push({
+      id: order.requestId,
+      requestId: order.requestId,
+      code: order.code,
+      name,
+      side: order.side,
+      qty: order.filled,
+      amountWon: order.fillAmount,
+      executedAt: order.executionObservedAt ?? order.lastMatchedAt ?? order.createdAt,
+      tradeDay: normalizeIsoDay(order.tradeDate),
+      assetKind: inferPerformanceAssetKind(name, inst?.market),
+      costSource: 'estimated',
+    });
+  }
+
+  const { roundTrips } = computeTradeRoundTrips(events);
+  return buildRealizedBadgeSummary(roundTrips, (rt) => rt.sellRequestId ?? rt.sellOrderId);
+}
+
+/**
+ * DEMO 로컬 상태(`orders`, `positions`, `instruments`)에서 FIFO 매매 실현손익·승률 및 매도 행 칩을 계산한다.
+ */
+export function computeOrdersRealizedPnlForDemo(
+  state: {
+    readonly orders: readonly Order[];
+    readonly positions: readonly State['positions'][number][];
+    readonly instruments: readonly Instrument[];
+  },
+): OrdersRealizedPnlSummary {
+  const instMap = new Map(state.instruments.map((inst) => [inst.code, inst]));
+  const fixtureInitial = new Map(initialState().positions.map((pos) => [pos.code, pos]));
+
+  const buyQty = new Map<string, number>();
+  const sellQty = new Map<string, number>();
+  const events: PerformanceTradeEvent[] = [];
+
+  for (const order of state.orders) {
+    if (order.status !== 'filled' || order.qty <= 0) continue;
+    const unitPrice = order.filledPrice ?? order.price;
+    const amountWon = Math.round(order.qty * unitPrice);
+    if (amountWon <= 0) continue;
+    const inst = instMap.get(order.code);
+    const name = inst?.name ?? order.code;
+    const executedAt = order.filledAt ?? order.createdAt;
+
+    if (order.side === 'buy') buyQty.set(order.code, (buyQty.get(order.code) ?? 0) + order.qty);
+    else sellQty.set(order.code, (sellQty.get(order.code) ?? 0) + order.qty);
+
+    events.push({
+      id: order.id,
+      requestId: order.requestId,
+      code: order.code,
+      name,
+      side: order.side,
+      qty: order.qty,
+      amountWon,
+      executedAt,
+      tradeDay: toKstIsoDay(executedAt),
+      assetKind: inferPerformanceAssetKind(name, inst?.market),
+      feeWon: order.fee,
+      taxWon: order.side === 'sell' ? (order.tax ?? calcKrStockTax(amountWon, inst?.market)) : 0,
+      costSource: 'actual',
+    });
+  }
+
+  const allCodes = new Set<string>([
+    ...state.positions.map((p) => p.code),
+    ...buyQty.keys(),
+    ...sellQty.keys(),
+  ]);
+  const earliestMs = events.reduce((min, ev) => {
+    const ms = Date.parse(ev.executedAt);
+    return Number.isFinite(ms) && ms < min ? ms : min;
+  }, Date.now());
+  const seedAt = new Date(earliestMs - 1000).toISOString();
+  const seedDay = toKstIsoDay(seedAt);
+
+  const seedLots: PerformanceSeedLot[] = [];
+  for (const code of allCodes) {
+    const cur = state.positions.find((p) => p.code === code);
+    const initQty = (cur?.qty ?? 0) + (sellQty.get(code) ?? 0) - (buyQty.get(code) ?? 0);
+    if (initQty <= 0) continue;
+    const fix = fixtureInitial.get(code);
+    const avgPrice =
+      fix && fix.qty === initQty ? fix.average : cur && cur.average > 0 ? cur.average : fix?.average ?? 0;
+    if (avgPrice <= 0) continue;
+    const inst = instMap.get(code);
+    seedLots.push({
+      code,
+      name: inst?.name ?? code,
+      qty: initQty,
+      avgPrice,
+      assetKind: inferPerformanceAssetKind(inst?.name, inst?.market),
+      seededAt: seedAt,
+      seededDay: seedDay,
+      costSource: 'actual',
+    });
+  }
+
+  const { roundTrips } = computeTradeRoundTrips(events, { seedLots });
+  return buildRealizedBadgeSummary(roundTrips, (rt) => rt.sellOrderId);
 }
