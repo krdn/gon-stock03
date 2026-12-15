@@ -126,6 +126,8 @@ export function Portfolio() {
   const [perfRange, setPerfRange] = useState<PerformanceRange>('all');
   const [perfSnapshot, setPerfSnapshot] = useState<PerformanceSnapshot | null>(null);
   const [perfLoading, setPerfLoading] = useState(false);
+  const [perfError, setPerfError] = useState<string | null>(null);
+  const [perfReloadNonce, setPerfReloadNonce] = useState(0);
   const tabIdPrefix = useId();
   const tabRefs = useRef<Record<PortfolioTab, HTMLButtonElement | null>>({
     holdings: null,
@@ -144,26 +146,40 @@ export function Portfolio() {
     if (!pageVisible) return;
     if (!available && !status.lastSuccessAt) {
       setPerfSnapshot(null);
+      setPerfError(null);
       return;
     }
     const controller = new AbortController();
     setPerfLoading(true);
+    setPerfError(null);
+    setPerfSnapshot((prev) =>
+      prev && prev.mode === perfMode && prev.range === perfRange ? prev : null,
+    );
     fetch(`/api/performance?mode=${encodeURIComponent(perfMode)}&range=${encodeURIComponent(perfRange)}`, {
       signal: controller.signal,
     })
       .then(async (res) => {
-        if (!res.ok) return null;
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
         const json: unknown = await res.json();
         const parsed = performanceSnapshotSchema.safeParse(json);
-        return parsed.success ? parsed.data : null;
+        if (!parsed.success) {
+          throw new Error('INVALID_PERFORMANCE_PAYLOAD');
+        }
+        return parsed.data;
       })
       .then((data) => {
-        if (!controller.signal.aborted && data) {
+        if (!controller.signal.aborted) {
           setPerfSnapshot(data);
+          setPerfError(null);
         }
       })
       .catch(() => {
-        // 네트워크 단절·미모킹 환경에서는 콘솔 오류 없이 조용히 폴백
+        if (!controller.signal.aborted) {
+          setPerfSnapshot(null);
+          setPerfError('계좌 성과 데이터를 불러오지 못했습니다. 로컬 서버 연결을 확인한 뒤 다시 시도해 주세요.');
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setPerfLoading(false);
@@ -172,7 +188,16 @@ export function Portfolio() {
     return () => {
       controller.abort();
     };
-  }, [perfMode, perfRange, pageVisible, available, status.lastSuccessAt, state.revision, connection.status.lastSuccessAt]);
+  }, [
+    perfMode,
+    perfRange,
+    perfReloadNonce,
+    pageVisible,
+    available,
+    status.lastSuccessAt,
+    state.revision,
+    connection.status.lastSuccessAt,
+  ]);
 
   function selectTab(nextTab: PortfolioTab) {
     if (nextTab === activeTab) return;
@@ -405,7 +430,10 @@ export function Portfolio() {
     ]
     : null;
 
-  const activePerf = perfSnapshot && perfSnapshot.mode === perfMode ? perfSnapshot : null;
+  const activePerf =
+    perfSnapshot && perfSnapshot.mode === perfMode && perfSnapshot.range === perfRange
+      ? perfSnapshot
+      : null;
   const activePerfSummary = activePerf?.summary ?? emptyPerformanceSummary();
   const showSummaryStrip =
     activePerf !== null &&
@@ -464,9 +492,22 @@ export function Portfolio() {
         );
       })}
     </div>
+    {perfError && activeTab !== 'holdings' && (
+      <div className="notice warning" role="alert" data-testid="perf-fetch-error">
+        <span>{perfError}</span>
+        <button
+          type="button"
+          className="text-link"
+          onClick={() => setPerfReloadNonce((n) => n + 1)}
+        >
+          다시 불러오기
+        </button>
+      </div>
+    )}
     {showSummaryStrip && (
       <PerformanceSummaryStrip
         mode={perfMode}
+        range={perfRange}
         summary={activePerfSummary}
         loading={perfLoading}
       />

@@ -1,5 +1,6 @@
 import { calcKrStockTax } from '../shared/contracts.ts';
 import { initialState } from '../shared/fixtures.ts';
+import { isKrxTradingDay } from '../shared/krx-calendar.ts';
 import {
   equity,
   type ConnectionState,
@@ -97,21 +98,51 @@ function buildSymbolMetaMap(store: Store, connection: ConnectionState): Map<stri
   return map;
 }
 
+/** KIS 증권사 기관·주문번호의 선행 `0`을 제거해 `broker_executions` 정규화 규칙(`normId`)과 일치시킨다. */
+export function normalizeBrokerOrderId(value?: string | null): string {
+  if (!value) return '';
+  return value.trim().replace(/^0+(?=\d)/, '');
+}
+
+/** 거래일(`YYYY-MM-DD`)·정규화 기관코드·정규화 주문번호로 브로커 주문 중복 제거 키를 생성한다. */
+export function makeNormalizedBrokerKey(
+  tradeDate: string,
+  organization?: string | null,
+  brokerId?: string | null,
+): string {
+  return `${normalizeIsoDay(tradeDate)}|${normalizeBrokerOrderId(organization)}|${normalizeBrokerOrderId(brokerId)}`;
+}
+
 /** KIS 로컬 원장(`broker_executions` 1차 + 레거시 `paper_orders`/`paper_orders_archive` 중복 제거 보강)에서 체결 이벤트를 수집한다. */
 function collectKisTradeEvents(
   store: Store,
   account: string,
   symbolMeta: ReadonlyMap<string, SymbolMeta>,
 ): PerformanceTradeEvent[] {
+  const normalizedAccount = account.trim();
+  if (!normalizedAccount || normalizedAccount === 'unconfigured') {
+    return [];
+  }
+
   const events: PerformanceTradeEvent[] = [];
   const seenRequestIds = new Set<string>();
   const seenBrokerKeys = new Set<string>();
+  const foreignRequestIds = new Set<string>();
+  const foreignBrokerKeys = new Set<string>();
 
-  const executions = store.listBrokerExecutions(account);
-  for (const exec of executions) {
+  // 전체 계좌의 최신 누적 체결을 읽어 대상 계좌 체결은 수집하고, 타 계좌 귀속 키는 레거시 보강 제외 목록으로 격리한다.
+  const allExecutions = store.listBrokerExecutions();
+  for (const exec of allExecutions) {
     if (exec.cumFilledQty <= 0 || exec.cumFilledAmtWon <= 0) continue;
+    const brokerKey = makeNormalizedBrokerKey(exec.tradeDate, exec.organization, exec.brokerId);
+
+    if (exec.accountFingerprint !== normalizedAccount) {
+      if (exec.requestId) foreignRequestIds.add(exec.requestId);
+      foreignBrokerKeys.add(brokerKey);
+      continue;
+    }
+
     if (exec.requestId) seenRequestIds.add(exec.requestId);
-    const brokerKey = `${exec.tradeDate}|${exec.organization}|${exec.brokerId}`;
     seenBrokerKeys.add(brokerKey);
 
     const meta = symbolMeta.get(exec.code);
@@ -122,7 +153,7 @@ function collectKisTradeEvents(
         : meta?.assetKind ?? inferPerformanceAssetKind(name);
 
     events.push({
-      id: `exec:${exec.tradeDate}:${exec.organization}:${exec.brokerId}`,
+      id: `exec:${brokerKey}`,
       requestId: exec.requestId,
       code: exec.code,
       name,
@@ -138,18 +169,20 @@ function collectKisTradeEvents(
     });
   }
 
-  // 레거시 `paper_orders` + `paper_orders_archive`에서 `broker_executions`에 없는 체결 건만 `requestId` 중복 제거 후 보강
+  // 레거시 `paper_orders` + `paper_orders_archive`에서 `broker_executions`에 없는 체결 건만 중복·타계좌 제외 후 보강
   // 1) 감사/체결 근거가 결합된 `displayPaperOrders` 우선, 2) 원문 `fillAmount`만 남은 레거시 행 보강
   const legacySources = [store.displayPaperOrders(), store.paperOrdersAll()];
   for (const legacyOrders of legacySources) {
     for (const order of legacyOrders) {
       if (order.filled <= 0 || typeof order.fillAmount !== 'number' || order.fillAmount <= 0) continue;
-      if (seenRequestIds.has(order.requestId)) continue;
+      if (seenRequestIds.has(order.requestId) || foreignRequestIds.has(order.requestId)) continue;
+      let brokerKey: string | null = null;
       if (order.brokerId) {
-        const brokerKey = `${order.tradeDate}|${order.organization ?? ''}|${order.brokerId}`;
-        if (seenBrokerKeys.has(brokerKey)) continue;
+        brokerKey = makeNormalizedBrokerKey(order.tradeDate, order.organization, order.brokerId);
+        if (seenBrokerKeys.has(brokerKey) || foreignBrokerKeys.has(brokerKey)) continue;
       }
       seenRequestIds.add(order.requestId);
+      if (brokerKey) seenBrokerKeys.add(brokerKey);
 
       const meta = symbolMeta.get(order.code);
       const rawInstName = 'instrumentName' in order && typeof order.instrumentName === 'string' ? order.instrumentName : undefined;
@@ -215,7 +248,7 @@ function computeKisUnrealized(connection: ConnectionState): {
   return { unrealizedPnlWon: pnl, unrealizedReturnPct: pct, notice: null };
 }
 
-/** KIS 당일 장중 미마감 포인트를 구성한다(마지막 마감일 이후 관측된 유효 자산이 있을 때만 반환). */
+/** KIS 당일 장중 미마감 포인트를 구성한다(KRX 영업일·마지막 마감일 이후·당일 관측 유효 자산이 있을 때만 반환). */
 function buildKisIntradayPoint(
   deps: PerformanceDeps,
   dailyCloses: readonly DailyCloseInput[],
@@ -227,22 +260,36 @@ function buildKisIntradayPoint(
   const paperRisk = deps.getPaperRiskSnapshot?.();
 
   const todayDay = normalizeIsoDay(autopilotSnap.lossLatch.day || autopilotSnap.day, toKstIsoDay(nowDate));
+  if (!isKrxTradingDay(todayDay)) {
+    return null;
+  }
   const lastClose = dailyCloses.length > 0 ? dailyCloses[dailyCloses.length - 1] : null;
   if (lastClose && todayDay <= lastClose.day) {
     return null;
   }
 
-  const currentEquity =
+  // 전일 이전 캐시 잔고가 당일 장중 포인트로 오합성되지 않도록 `lastSuccessAt` 날짜를 확인한다.
+  const balanceObservedDay = connection.status.lastSuccessAt
+    ? toKstIsoDay(connection.status.lastSuccessAt)
+    : null;
+  const balanceIsFromPriorDay = balanceObservedDay !== null && balanceObservedDay < todayDay;
+  const balanceEquity =
+    !balanceIsFromPriorDay &&
     connection.balance?.totalEquity !== undefined &&
     Number.isFinite(connection.balance.totalEquity) &&
     connection.balance.totalEquity > 0
       ? connection.balance.totalEquity
-      : autopilotSnap.lossLatch.currentEquity !== null &&
-          Number.isFinite(autopilotSnap.lossLatch.currentEquity) &&
-          autopilotSnap.lossLatch.currentEquity > 0
-        ? autopilotSnap.lossLatch.currentEquity
-        : null;
+      : null;
 
+  const latchEquity =
+    normalizeIsoDay(autopilotSnap.lossLatch.day, '') === todayDay &&
+    autopilotSnap.lossLatch.currentEquity !== null &&
+    Number.isFinite(autopilotSnap.lossLatch.currentEquity) &&
+    autopilotSnap.lossLatch.currentEquity > 0
+      ? autopilotSnap.lossLatch.currentEquity
+      : null;
+
+  const currentEquity = balanceEquity ?? latchEquity;
   if (currentEquity === null) {
     return null;
   }
@@ -432,11 +479,11 @@ function buildDemoPerformanceSnapshot(
   const series = computeDailyPerformanceSeries(dailyCloses, intradayPoint, range);
 
   // DEMO 보유 평가손익
+  const activePositions = state.positions.filter((p) => p.qty > 0);
   let totalCost = 0;
   let totalValue = 0;
   let unpriced = 0;
-  for (const p of state.positions) {
-    if (p.qty <= 0) continue;
+  for (const p of activePositions) {
     const price = instrumentMap.get(p.code)?.price;
     if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) {
       unpriced += 1;
@@ -449,7 +496,7 @@ function buildDemoPerformanceSnapshot(
   const unrealizedReturnPct =
     unrealizedPnlWon !== null && totalCost > 0
       ? Math.round(((unrealizedPnlWon / totalCost) * 100) * 10_000) / 10_000
-      : state.positions.length === 0
+      : unrealizedPnlWon !== null && activePositions.length === 0
         ? 0
         : null;
 

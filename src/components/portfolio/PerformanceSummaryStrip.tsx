@@ -1,12 +1,31 @@
 import { Info } from 'lucide-react';
 import { won } from '../../../shared/model';
-import type { PerformanceMode, PerformanceSummary } from '../../../shared/performance';
+import type {
+  PerformanceMode,
+  PerformanceRange,
+  PerformanceSummary,
+} from '../../../shared/performance';
 
 export interface PerformanceSummaryStripProps {
   mode: PerformanceMode;
+  range?: PerformanceRange;
   summary: PerformanceSummary;
   loading?: boolean;
 }
+
+const RANGE_RETURN_LABEL: Record<PerformanceRange, string> = {
+  all: '전체 누적 수익률 (기준 대비 · TWR)',
+  '5d': '최근 5거래일 수익률 (기준 대비 · TWR)',
+  '20d': '최근 20거래일 수익률 (기준 대비 · TWR)',
+  mtd: '이번 달 누적 수익률 (기준 대비 · TWR)',
+};
+
+const RANGE_DISCLOSURE_PREFIX: Record<PerformanceRange, string> = {
+  all: '관측 시작일',
+  '5d': '최근 5거래일 시작',
+  '20d': '최근 20거래일 시작',
+  mtd: '이번 달 시작',
+};
 
 function formatSignedWon(value: number | null): { text: string; tone: 'up' | 'down' | '' } {
   if (value === null || !Number.isFinite(value)) return { text: '관측 전', tone: '' };
@@ -34,6 +53,7 @@ function formatSignedPct(value: number | null): { text: string; tone: 'up' | 'do
  */
 export function PerformanceSummaryStrip({
   mode,
+  range = 'all',
   summary,
   loading = false,
 }: PerformanceSummaryStripProps) {
@@ -47,9 +67,10 @@ export function PerformanceSummaryStrip({
   const dailyPct = formatSignedPct(summary.dailyReturnPct);
   const mddPct = formatSignedPct(summary.maxDrawdownPct);
 
+  const disclosurePrefix = RANGE_DISCLOSURE_PREFIX[range];
   const disclosureText = summary.baselineDay
-    ? `관측 시작일(${summary.baselineDay}) 기준 · 입출금 미조정`
-    : '관측 시작일 기준 · 입출금 미조정';
+    ? `${disclosurePrefix}(${summary.baselineDay}) 기준 · 입출금 미조정`
+    : `${disclosurePrefix} 기준 · 입출금 미조정`;
 
   return (
     <section
@@ -72,7 +93,7 @@ export function PerformanceSummaryStrip({
 
       <div className="perf-kpi-grid">
         <article className="perf-kpi-card">
-          <span className="perf-kpi-label">전체 누적 수익률 (기준 대비 · TWR)</span>
+          <span className="perf-kpi-label">{RANGE_RETURN_LABEL[range]}</span>
           <strong className={`perf-kpi-value ${totalPct.tone}`}>
             {totalPct.text}
           </strong>
@@ -83,7 +104,9 @@ export function PerformanceSummaryStrip({
 
         <article className="perf-kpi-card">
           <span className="perf-kpi-label">실현 + 평가 손익 분해</span>
-          <strong className={`perf-kpi-value ${combined.tone}`}>
+          <strong
+            className={`perf-kpi-value ${summary.combinedPnlWon !== null ? combined.tone : realizedNet.tone}`}
+          >
             {summary.combinedPnlWon !== null ? combined.text : realizedNet.text}
           </strong>
           <span className="perf-kpi-sub">

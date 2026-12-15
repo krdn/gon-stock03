@@ -11,7 +11,11 @@ import {
 } from '../shared/performance.ts';
 import { Store } from '../server/store.ts';
 import { KisClient } from '../server/kis.ts';
-import { buildPerformanceSnapshot } from '../server/performance.ts';
+import {
+  buildPerformanceSnapshot,
+  makeNormalizedBrokerKey,
+  normalizeBrokerOrderId,
+} from '../server/performance.ts';
 import {
   computeOrdersRealizedPnlForDemo,
   computeOrdersRealizedPnlForKis,
@@ -679,6 +683,397 @@ test('buildPerformanceSnapshot attaches intraday point when balance is newer tha
     assert.equal(snap.summary.totalReturnPct, 3);
     assert.equal(snap.summary.unrealizedPnlWon, 100_000);
     assert.equal(snap.summary.unrealizedReturnPct, 2);
+  } finally {
+    store.close();
+  }
+});
+
+function makeStubAutopilot(day: string, currentEquity: number | null = null) {
+  return {
+    revision: 1,
+    armed: false,
+    armedAt: null,
+    phase: 'disarmed' as const,
+    wsMode: 'idle' as const,
+    haltReason: null,
+    day,
+    calendarFresh: true,
+    calendarWarning: null,
+    policy: {
+      executionMode: 'shadow' as const,
+      buyOrderMode: 'marketable_limit' as const,
+      maxOrderAmount: 1_000_000,
+      maxPositionAmount: 2_500_000,
+      maxPositions: 5,
+      dailyLossLimit: 300_000,
+      minCashReservePct: 15,
+      maxSpreadBps: 50,
+      maxSlippageTicks: 2,
+      stopLossPct: 3.5,
+      takeProfitPct: 8,
+      useChandelierTrail: true,
+      atrPeriod: 14,
+      atrMultiplier: 2.5,
+      useStudioCandidates: true,
+      autoPostClose: true,
+      protectiveResumeOnRestart: false,
+    },
+    effectiveLimits: {
+      maxOrderAmount: 1_000_000,
+      maxPositionAmount: 2_500_000,
+      dailyLossLimit: 300_000,
+      minCashReservePct: 15,
+      maxPositions: 5,
+      ledgerOrderCount: 0,
+      ledgerBuyAllowed: true,
+      ledgerProtectiveExitSlotsRemaining: 50,
+    },
+    lossLatch: {
+      day,
+      baselineEquity: currentEquity,
+      currentEquity,
+      drawdown: 0,
+      dailyLossLimit: 300_000,
+      locked: false,
+    },
+    session: {
+      hasKisCredentials: true,
+      hasHtsId: false,
+      wsOwned: false,
+      socketOwner: null,
+      subscribedCodes: [],
+      reconciledAt: null,
+      lastDefensePollAt: null,
+    },
+    signalBook: null,
+    positions: [],
+    dailyClose: null,
+    events: [],
+    message: '',
+  };
+}
+
+test('M1 regression: unconfigured account returns empty trades and multi-account DB never leaks account A legacy orders into account B', () => {
+  const store = new Store(':memory:');
+  const kisA = new KisClient({ key: 'k', secret: 's', account: '50111111', product: '01' }, fetch, 0);
+  const kisB = new KisClient({ key: 'k', secret: 's', account: '50222222', product: '01' }, fetch, 0);
+  const fpA = kisA.accountFingerprint();
+  const fpB = kisB.accountFingerprint();
+
+  const orderABuy = {
+    requestId: 'req-a-buy-1',
+    code: '005930',
+    side: 'buy' as const,
+    qty: 5,
+    price: 70_000,
+    createdAt: '2026-12-10T01:00:00.000Z',
+    tradeDate: '20261210',
+    status: 'filled' as const,
+    brokerId: '00001001',
+    organization: '06010',
+    filled: 5,
+    remaining: 0,
+    fillAmount: 350_000,
+    message: '체결',
+  };
+  const orderASell = {
+    requestId: 'req-a-sell-1',
+    code: '005930',
+    side: 'sell' as const,
+    qty: 5,
+    price: 75_000,
+    createdAt: '2026-12-10T03:00:00.000Z',
+    tradeDate: '20261210',
+    status: 'filled' as const,
+    brokerId: '00001002',
+    organization: '06010',
+    filled: 5,
+    remaining: 0,
+    fillAmount: 375_000,
+    message: '체결',
+  };
+
+  store.reconcileBrokerExecutionInTx({
+    accountFingerprint: fpA,
+    local: orderABuy,
+    row: {
+      brokerId: '00001001',
+      organization: '06010',
+      date: '20261210',
+      code: '005930',
+      name: '삼성전자',
+      side: 'buy',
+      qty: 5,
+      price: 70_000,
+      filled: 5,
+      remaining: 0,
+      cancelled: false,
+      fillAmount: 350_000,
+    },
+    observedAt: '2026-12-10T01:05:00.000Z',
+  });
+  store.reconcileBrokerExecutionInTx({
+    accountFingerprint: fpA,
+    local: orderASell,
+    row: {
+      brokerId: '00001002',
+      organization: '06010',
+      date: '20261210',
+      code: '005930',
+      name: '삼성전자',
+      side: 'sell',
+      qty: 5,
+      price: 75_000,
+      filled: 5,
+      remaining: 0,
+      cancelled: false,
+      fillAmount: 375_000,
+    },
+    observedAt: '2026-12-10T03:05:00.000Z',
+  });
+  store.savePaper(orderABuy);
+  store.savePaper(orderASell);
+
+  try {
+    // 1) unconfigured 계좌 조회 시 레거시 paper_orders 포함 0건 반환
+    const snapUnconfigured = buildPerformanceSnapshot(
+      {
+        store,
+        getAccountFingerprint: () => 'unconfigured',
+        getConnection: () => kisB.connection(),
+        getAutopilotSnapshot: () => makeStubAutopilot('2026-12-11'),
+        now: () => new Date('2026-12-11T03:00:00.000Z'),
+      },
+      { mode: 'kis', range: 'all' },
+    );
+    assert.equal(snapUnconfigured.roundTrips.length, 0);
+    assert.equal(snapUnconfigured.summary.closedTradesCount, 0);
+
+    // 2) 계좌 B 조회 시 계좌 A의 레거시 paper_orders가 혼입되지 않음
+    const snapB = buildPerformanceSnapshot(
+      {
+        store,
+        getAccountFingerprint: () => fpB,
+        getConnection: () => kisB.connection(),
+        getAutopilotSnapshot: () => makeStubAutopilot('2026-12-11'),
+        now: () => new Date('2026-12-11T03:00:00.000Z'),
+      },
+      { mode: 'kis', range: 'all' },
+    );
+    assert.equal(snapB.roundTrips.length, 0);
+    assert.equal(snapB.summary.closedTradesCount, 0);
+    assert.equal(snapB.summary.unmatchedSellCount, 0);
+
+    // 3) 계좌 A 조회 시 정상 1건 매칭
+    const snapA = buildPerformanceSnapshot(
+      {
+        store,
+        getAccountFingerprint: () => fpA,
+        getConnection: () => kisA.connection(),
+        getAutopilotSnapshot: () => makeStubAutopilot('2026-12-11'),
+        now: () => new Date('2026-12-11T03:00:00.000Z'),
+      },
+      { mode: 'kis', range: 'all' },
+    );
+    assert.equal(snapA.roundTrips.length, 1);
+    assert.equal(snapA.summary.closedTradesCount, 1);
+  } finally {
+    store.close();
+  }
+});
+
+test('M2 regression: broker_executions with null request_id deduplicates against zero-padded paper_orders via normalized brokerKey', () => {
+  assert.equal(normalizeBrokerOrderId('06010'), '6010');
+  assert.equal(normalizeBrokerOrderId('00001001'), '1001');
+  assert.equal(
+    makeNormalizedBrokerKey('20261210', '06010', '00001001'),
+    makeNormalizedBrokerKey('2026-12-10', '6010', '1001'),
+  );
+
+  const store = new Store(':memory:');
+  const kis = new KisClient({ key: 'k', secret: 's', account: '50123456', product: '01' }, fetch, 0);
+  const fp = kis.accountFingerprint();
+
+  // broker_executions에 request_id = NULL (local 미전달) + 선행 0 제거 저장 ('6010', '1001' / '1002')
+  store.reconcileBrokerExecutionInTx({
+    accountFingerprint: fp,
+    row: {
+      brokerId: '00001001',
+      organization: '06010',
+      date: '20261210',
+      code: '005930',
+      name: '삼성전자',
+      side: 'buy',
+      qty: 5,
+      price: 70_000,
+      filled: 5,
+      remaining: 0,
+      cancelled: false,
+      fillAmount: 350_000,
+    },
+    observedAt: '2026-12-10T01:05:00.000Z',
+  });
+  store.reconcileBrokerExecutionInTx({
+    accountFingerprint: fp,
+    row: {
+      brokerId: '00001002',
+      organization: '06010',
+      date: '20261210',
+      code: '005930',
+      name: '삼성전자',
+      side: 'sell',
+      qty: 5,
+      price: 76_000,
+      filled: 5,
+      remaining: 0,
+      cancelled: false,
+      fillAmount: 380_000,
+    },
+    observedAt: '2026-12-10T02:05:00.000Z',
+  });
+
+  // paper_orders에는 zero-padded 원문('06010', '00001001', '00001002')이 저장되어 있음
+  store.savePaper({
+    requestId: 'req-padded-buy',
+    code: '005930',
+    side: 'buy',
+    qty: 5,
+    price: 70_000,
+    createdAt: '2026-12-10T01:00:00.000Z',
+    tradeDate: '20261210',
+    status: 'filled',
+    brokerId: '00001001',
+    organization: '06010',
+    filled: 5,
+    remaining: 0,
+    fillAmount: 350_000,
+    message: '체결',
+  });
+  store.savePaper({
+    requestId: 'req-padded-sell',
+    code: '005930',
+    side: 'sell',
+    qty: 5,
+    price: 76_000,
+    createdAt: '2026-12-10T02:00:00.000Z',
+    tradeDate: '20261210',
+    status: 'filled',
+    brokerId: '00001002',
+    organization: '06010',
+    filled: 5,
+    remaining: 0,
+    fillAmount: 380_000,
+    message: '체결',
+  });
+
+  try {
+    const snap = buildPerformanceSnapshot(
+      {
+        store,
+        getAccountFingerprint: () => fp,
+        getConnection: () => kis.connection(),
+        getAutopilotSnapshot: () => makeStubAutopilot('2026-12-11'),
+        now: () => new Date('2026-12-11T03:00:00.000Z'),
+      },
+      { mode: 'kis', range: 'all' },
+    );
+    // 이중 카운팅 없이 정확히 1건의 라운드트립만 산출되어야 함
+    assert.equal(snap.roundTrips.length, 1);
+    assert.equal(snap.summary.closedTradesCount, 1);
+    assert.equal(snap.roundTrips[0].qty, 5);
+    assert.equal(snap.roundTrips[0].grossPnlWon, 30_000);
+  } finally {
+    store.close();
+  }
+});
+
+test('m1 & Nit regression: non-trading weekend and stale prior-day balance skip synthetic intraday point, and demo qty=0 residual stays 0%', () => {
+  const store = new Store(':memory:');
+  const kis = new KisClient({ key: 'k', secret: 's', account: '50123456', product: '01' }, fetch, 0);
+  const fp = kis.accountFingerprint();
+
+  store.saveAutopilotDailyClose(
+    fp,
+    '2026-12-11',
+    {
+      day: '2026-12-11',
+      completedAt: '2026-12-11T06:40:00.000Z',
+      completeness: 'complete',
+      completenessNote: null,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_100_000,
+      closingCash: 5_000_000,
+      pnlAmount: 100_000,
+      pnlPct: 1,
+      ordersCount: 0,
+      filledBuyCount: 0,
+      filledSellCount: 0,
+      carriedPositions: [],
+      syncTriggered: false,
+      syncStatus: null,
+      journalId: null,
+    },
+    '2026-12-11T06:40:00.000Z',
+  );
+
+  try {
+    // 1) 토요일(2026-12-12, 비영업일) 캐시 잔고로 합성 intraday 포인트 생성 금지
+    const weekendSnap = buildPerformanceSnapshot(
+      {
+        store,
+        getAccountFingerprint: () => fp,
+        getConnection: () => ({
+          ...kis.connection(),
+          configured: true,
+          connected: true,
+          balance: { cash: 5_000_000, totalEquity: 10_100_000, positions: [] },
+        }),
+        getAutopilotSnapshot: () => makeStubAutopilot('2026-12-12', 10_100_000),
+        now: () => new Date('2026-12-12T03:00:00.000Z'),
+      },
+      { mode: 'kis', range: 'all' },
+    );
+    assert.equal(weekendSnap.series.length, 1);
+    assert.equal(weekendSnap.series[0].day, '2026-12-11');
+
+    // 2) 영업일(2026-12-14 월요일)이라도 전영업일(2026-12-11) 오래된 잔고 스냅샷만 있으면 합성 intraday 포인트 생성 금지
+    const staleSnap = buildPerformanceSnapshot(
+      {
+        store,
+        getAccountFingerprint: () => fp,
+        getConnection: () => ({
+          ...kis.connection(),
+          configured: true,
+          connected: true,
+          status: {
+            ...kis.connection().status,
+            lastSuccessAt: '2026-12-11T06:30:00.000Z',
+          },
+          balance: { cash: 5_000_000, totalEquity: 10_100_000, positions: [] },
+        }),
+        getAutopilotSnapshot: () => makeStubAutopilot('2026-12-14', null),
+        now: () => new Date('2026-12-14T03:00:00.000Z'),
+      },
+      { mode: 'kis', range: 'all' },
+    );
+    assert.equal(staleSnap.series.length, 1);
+
+    // 3) DEMO qty=0 잔존 포지션만 남았을 때 unrealizedReturnPct가 null이 아닌 0으로 일관성 유지
+    store.update((state) => {
+      state.positions = [{ code: '005930', qty: 0, average: 70_200 }];
+    });
+    const demoSnap = buildPerformanceSnapshot(
+      {
+        store,
+        getAccountFingerprint: () => fp,
+        getConnection: () => kis.connection(),
+        getAutopilotSnapshot: () => makeStubAutopilot('2026-12-14', null),
+        now: () => new Date('2026-12-14T03:00:00.000Z'),
+      },
+      { mode: 'demo', range: 'all' },
+    );
+    assert.equal(demoSnap.summary.unrealizedPnlWon, 0);
+    assert.equal(demoSnap.summary.unrealizedReturnPct, 0);
   } finally {
     store.close();
   }

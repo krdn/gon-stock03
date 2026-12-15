@@ -654,11 +654,12 @@ test('portfolio guards unresolved KIS exposure, dailyLoss exact boundary, unheld
 test('portfolio 3-tab performance view renders cumulative chart, TWR disclosure, FIFO round-trips and carryover isolation with zero overflow', async ({ page }) => {
   const state = portfolioState();
   const perfCalls: string[] = [];
-  const errors: string[] = [];
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
   let mutations = 0;
 
-  page.on('pageerror', e => errors.push(e.message));
-  page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
+  page.on('pageerror', e => pageErrors.push(e.message));
+  page.on('console', msg => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
   page.on('request', req => { if (req.method() === 'POST') mutations++; });
 
   const perfFixture = {
@@ -835,11 +836,15 @@ test('portfolio 3-tab performance view renders cumulative chart, TWR disclosure,
   };
 
   await page.route('**/api/state', route => route.fulfill({ json: state }));
+  let failRange20d = false;
   await page.route('**/api/performance*', route => {
     const url = new URL(route.request().url());
     const range = url.searchParams.get('range') ?? 'all';
     const mode = url.searchParams.get('mode') ?? 'kis';
     perfCalls.push(`${mode}:${range}`);
+    if (failRange20d && range === '20d') {
+      return route.fulfill({ status: 500, json: { error: '조회 실패' } });
+    }
     return route.fulfill({ json: { ...perfFixture, mode, range } });
   });
 
@@ -860,12 +865,25 @@ test('portfolio 3-tab performance view renders cumulative chart, TWR disclosure,
   await expect(page.getByTestId('portfolio-performance-panel')).toBeVisible();
   await expect(page.getByTestId('equity-curve-canvas')).toBeVisible();
 
-  // 차트 지표 전환 및 기간 필터
+  // 차트 지표 전환 및 기간 필터 (m2: 선택 기간 라벨 반영)
   await page.getByRole('button', { name: '계좌 총평가자산 (원)', exact: true }).click();
   await expect(page.getByRole('button', { name: '계좌 총평가자산 (원)', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await page.getByRole('button', { name: '5거래일', exact: true }).click();
   await expect.poll(() => perfCalls.includes('kis:5d')).toBe(true);
+  await expect(perfStrip).toContainText('최근 5거래일 수익률');
+  await expect(perfStrip.getByTestId('perf-cashflow-disclosure')).toContainText('최근 5거래일 시작(2026-12-10) 기준 · 입출금 미조정');
   await expect(page.getByRole('table', { name: '일별 마감 성과 표' })).toContainText('2026-12-12');
+  expect(consoleErrors).toEqual([]);
+
+  // m3: /api/performance 조회 실패 시 오류 배너 표시 및 이전 기간 stale 스냅샷 미잔류 확인
+  failRange20d = true;
+  await page.getByRole('button', { name: '20거래일', exact: true }).click();
+  await expect(page.getByTestId('perf-fetch-error')).toBeVisible();
+  await expect(page.getByRole('region', { name: '계좌 누적 성과 요약' })).toHaveCount(0);
+  failRange20d = false;
+  await page.getByTestId('perf-fetch-error').getByRole('button', { name: '다시 불러오기' }).click();
+  await expect(page.getByTestId('perf-fetch-error')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: '계좌 누적 성과 요약' })).toContainText('최근 20거래일 수익률');
 
   // 키보드(ArrowRight)로 매매 손익·승률 탭 이동 (URL ?tab=trades)
   await tabPerf.focus();
@@ -893,5 +911,5 @@ test('portfolio 3-tab performance view renders cumulative chart, TWR disclosure,
   }
 
   expect(mutations).toBe(0);
-  expect(errors).toEqual([]);
+  expect(pageErrors).toEqual([]);
 });
