@@ -106,9 +106,11 @@ export function computeMinOneShareRequiredBudget(params: MinOneShareBudgetParams
 
 /**
  * 체결 현재가(`quote.price`)가 해당 가격대의 KRX 정규 호가단위(`expectedTick`) 또는
- * KRX/NXT 중간가호가 체결 단위(짝수 호가단위의 `1/2` 틱 및 `5원` 구간의 원 미만 절사 `+2원`)와 일치하는지 판정한다.
+ * 동일 가격대 내 KRX/NXT 중간가호가 체결 단위(짝수 호가단위의 `1/2` 틱 및 `5원` 구간의 원 미만 절사 `+2원`)와 일치하는지 판정한다.
  * - `1원` 구간(`expectedTick === 1`)은 `halfTick = 0`이므로 정규 `1원` 정수만 허용한다.
- * - 비정규 오염값(소수점, 0 이하, `5원` 구간의 `+1/+3/+4원`, 가격대 경계 횡단 비정합 중간가 `500,250원`·`5,002원` 등)은 `false`로 차단한다.
+ * - 비정규 오염값(소수점, 0 이하, `5원` 구간의 `+1/+3/+4원` 등)은 `false`로 차단하며,
+ *   가격대 경계를 걸친 실제 절사 중간가(예: `4,995원`/`5,010원` → `5,002원`, `499,500원`/`501,000원` → `500,250원`)도
+ *   보수적 Fail-Closed 정책으로 거부(`false`)한다.
  * - 본 함수는 오직 체결 관측가(`quote.price`) 검증에만 사용하며, 호가창 레벨(`asks`/`bids`)·`quote.tickSize`·주문 지정가(`limitPrice`)에는 절대 사용하지 않는다.
  */
 export function isValidKrxExecutedQuotePrice(price: number, expectedTick: number): boolean {
@@ -174,7 +176,7 @@ export type OrderbookValidationResult =
     };
 
 /**
- * 호가창(`KisOrderbook`)과 현재가(`KisQuote`)의 신선도(기본 2초 이내, 명시 지정 시 매수 최대 `MAX_BUY_QUOTE_AGE_MS`·매도 `maxQuoteAgeMs` 이내),
+ * 호가창(`KisOrderbook`)과 현재가(`KisQuote`)의 신선도(기본 2초 이내, 명시 지정 시 매수 최대 `MAX_BUY_QUOTE_AGE_MS`·매도 최대 `MAX_SELL_QUOTE_AGE_MS` 이내),
  * 양방향 1호가 존재·양수 잔량, 단조성, KRX 호가단위 정합성(현재가 중간가 허용 포함), 스프레드(`<= maxSpreadBps`),
  * 매수 시 현재가 대비 매도1호가 과도 괴리 여부 및 상한가 근접 여부를 검증한다.
  */
@@ -185,7 +187,7 @@ export function validateOrderbookForExecution(params: {
   policy: PaperAutopilotPolicy;
   nowMs: number;
   side: 'buy' | 'sell';
-  /** 명시 지정된 경우 현재가(`quote.receivedAt`) 유효기간(ms)을 분리 적용한다(미지정·비정상 값은 기본 2초 Fail-Closed, 매수는 최대 `MAX_BUY_QUOTE_AGE_MS`로 상한 고정). */
+  /** 명시 지정된 경우 현재가(`quote.receivedAt`) 유효기간(ms)을 분리 적용한다(미지정·비정상 값은 기본 2초 Fail-Closed, 매수는 최대 `MAX_BUY_QUOTE_AGE_MS`·매도는 최대 `MAX_SELL_QUOTE_AGE_MS`로 상한 고정). */
   maxQuoteAgeMs?: number;
 }): OrderbookValidationResult {
   const { orderbook, quote, kind, policy, nowMs, side, maxQuoteAgeMs } = params;
@@ -227,7 +229,7 @@ export function validateOrderbookForExecution(params: {
       : MAX_ORDERBOOK_AGE_MS;
   const effectiveMaxQuoteAgeMs =
     side === 'sell'
-      ? validRequestedQuoteAgeMs
+      ? Math.min(validRequestedQuoteAgeMs, MAX_SELL_QUOTE_AGE_MS)
       : Math.min(validRequestedQuoteAgeMs, MAX_BUY_QUOTE_AGE_MS);
   const quoteAgeMs = nowMs - Date.parse(quote.receivedAt);
   if (!Number.isFinite(quoteAgeMs) || quoteAgeMs < -500 || quoteAgeMs > effectiveMaxQuoteAgeMs) {
@@ -793,7 +795,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
   const minAllowedBidPrice = Math.max(quote.lower, minSlippagePrice);
   const eligibleBids = orderbook.bids.filter((l) => l.price >= minAllowedBidPrice && l.qty > 0);
   const displayedBidQty = eligibleBids.reduce((sum, l) => sum + l.qty, 0);
-  if (eligibleBids.length === 0 || displayedBidQty < 1) {
+  if (displayedBidQty < 1) {
     return {
       ok: false,
       reasonCode: 'NO_ELIGIBLE_BID_DEPTH',

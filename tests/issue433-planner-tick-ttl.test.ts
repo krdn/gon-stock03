@@ -639,7 +639,7 @@ test('안건 A-1: isValidKrxExecutedQuotePrice 및 validateOrderbookForExecution
     assert.equal(buyOnMidpoint.order.price % 100, 0);
   }
 
-  // (3) 비정규 오염값 및 경계 횡단 비정합 중간가(500,250 · 5,002) Fail-Closed 차단
+  // (3) 비정규 오염값 차단 및 가격대 경계 횡단 실제 절사 중간가(499,500/501,000 → 500,250 · 4,995/5,010 → 5,002)의 보수적 Fail-Closed 거부
   const invalidPriceCases: Array<{
     kind: 'stock' | 'etf';
     price: number;
@@ -653,6 +653,7 @@ test('안건 A-1: isValidKrxExecutedQuotePrice 및 validateOrderbookForExecution
     { kind: 'etf', price: 40_001, tickSize: 5, lower: 28_000, upper: 52_000, expectedCode: 'TICK_UNIT_MISMATCH' },
     { kind: 'etf', price: 40_003, tickSize: 5, lower: 28_000, upper: 52_000, expectedCode: 'TICK_UNIT_MISMATCH' },
     { kind: 'etf', price: 40_004, tickSize: 5, lower: 28_000, upper: 52_000, expectedCode: 'TICK_UNIT_MISMATCH' },
+    // 가격대 경계(500,000원 · 5,000원) 횡단 호가에서 발생 가능한 실제 절사 중간가이나 보수적 Fail-Closed 정책으로 거부(#442)
     { kind: 'stock', price: 500_250, tickSize: 1_000, lower: 350_000, upper: 650_000, expectedCode: 'TICK_UNIT_MISMATCH' },
     { kind: 'stock', price: 5_002, tickSize: 10, lower: 3_500, upper: 6_500, expectedCode: 'TICK_UNIT_MISMATCH' },
     { kind: 'stock', price: 1_270_500.5, tickSize: 1_000, lower: 891_000, upper: 1_653_000, expectedCode: 'QUOTE_STALE_OR_INVALID' },
@@ -850,8 +851,26 @@ test('안건 B-1: validateOrderbookForExecution은 명시 maxQuoteAgeMs 주입 �
     assert.equal(defaultSellStale.reason, '현재가 수신 시각이 2초 유효기간을 초과했습니다.');
   }
 
-  // 비정상 maxQuoteAgeMs(0, -1, NaN, Infinity) 주입 시에도 Fail-Closed 기본 2초 유지
-  for (const invalidOpt of [0, -1_000, Number.NaN, Number.POSITIVE_INFINITY]) {
+  // 비정상 maxQuoteAgeMs(0, 음수, NaN, ±Infinity) 주입 시에도 Fail-Closed 기본 2초 폴백 유지(#442)
+  for (const invalidOpt of [
+    0,
+    -1,
+    -1_000,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ]) {
+    const within2s = validateOrderbookForExecution({
+      orderbook: freshBook,
+      quote: makeQuote(TEST_NOW_MS - 2_000),
+      kind: 'stock',
+      policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+      nowMs: TEST_NOW_MS,
+      side: 'sell',
+      maxQuoteAgeMs: invalidOpt,
+    });
+    assert.equal(within2s.ok, true);
+
     const res = validateOrderbookForExecution({
       orderbook: freshBook,
       quote: makeQuote(TEST_NOW_MS - 2_001),
@@ -862,6 +881,37 @@ test('안건 B-1: validateOrderbookForExecution은 명시 maxQuoteAgeMs 주입 �
       maxQuoteAgeMs: invalidOpt,
     });
     assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.reasonCode, 'QUOTE_STALE_OR_INVALID');
+      assert.equal(res.reason, '현재가 수신 시각이 2초 유효기간을 초과했습니다.');
+    }
+  }
+
+  // 과대 maxQuoteAgeMs(예: 60,000ms) 주입 시에도 side === 'sell'은 MAX_SELL_QUOTE_AGE_MS(10,000ms)로 상한 클램핑(#442)
+  const clampedSellAtBound = validateOrderbookForExecution({
+    orderbook: freshBook,
+    quote: makeQuote(TEST_NOW_MS - MAX_SELL_QUOTE_AGE_MS),
+    kind: 'stock',
+    policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+    nowMs: TEST_NOW_MS,
+    side: 'sell',
+    maxQuoteAgeMs: 60_000,
+  });
+  assert.equal(clampedSellAtBound.ok, true);
+
+  const clampedSellOverBound = validateOrderbookForExecution({
+    orderbook: freshBook,
+    quote: makeQuote(TEST_NOW_MS - (MAX_SELL_QUOTE_AGE_MS + 1)),
+    kind: 'stock',
+    policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+    nowMs: TEST_NOW_MS,
+    side: 'sell',
+    maxQuoteAgeMs: 60_000,
+  });
+  assert.equal(clampedSellOverBound.ok, false);
+  if (!clampedSellOverBound.ok) {
+    assert.equal(clampedSellOverBound.reasonCode, 'QUOTE_STALE_OR_INVALID');
+    assert.equal(clampedSellOverBound.reason, '현재가 수신 시각이 10초 유효기간을 초과했습니다.');
   }
 
   // (2) planAutopilotSellOrder 및 명시 maxQuoteAgeMs=MAX_SELL_QUOTE_AGE_MS(10,000ms): 9.9s·10.0s 통과 / 10.001s 차단 / -501ms·NaN 차단
@@ -1557,5 +1607,90 @@ test('통합 회귀(PaperAutopilot + PR #431): 000660 1주 보유(1,270,500원 5
   } finally {
     autopilot.close();
     h.cleanup();
+  }
+});
+
+test('이슈 #437: planAutopilotSellOrder는 displayedBidQty < 1(NO_ELIGIBLE_BID_DEPTH) 및 비정수/NaN 산출 수량(INVALID_TARGET_QTY)을 직접 Fail-Closed로 차단한다', (t) => {
+  syncClock(t, TEST_NOW_MS);
+  const risk: Risk = {
+    maxOrder: 1_000_000,
+    maxPosition: 3_000_000,
+    dailyLoss: 300_000,
+    halted: false,
+  };
+  const midQuote = makeQuote(TEST_NOW_MS, {
+    price: 400_000,
+    tickSize: 500,
+    lower: 280_000,
+    upper: 520_000,
+  });
+
+  // 1) 호가 검증 이후 호가 깊이 합산 단계에서 유효 매수 호가가 비어 있으면(displayedBidQty === 0 < 1) NO_ELIGIBLE_BID_DEPTH 반환
+  let emptyBidsReads = 0;
+  const validBids = [{ level: 1, price: 400_000, qty: 10 }];
+  const emptyOnDepthBook = {
+    ...makeOrderbook(TEST_NOW_MS, {
+      asks: [{ level: 1, price: 400_500, qty: 10 }],
+      bids: validBids,
+    }),
+    get bids() {
+      emptyBidsReads += 1;
+      // validateOrderbookForExecution 내부 3회(length, bids[0], 루프) 통과 후 깊이 필터링에서 빈 배열 반환
+      return emptyBidsReads <= 4 ? validBids : [];
+    },
+  } as KisOrderbook;
+
+  const noDepthRes = planAutopilotSellOrder({
+    code: '000660',
+    kind: 'stock',
+    intent: 'rule_exit',
+    policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+    risk,
+    quote: midQuote,
+    orderbook: emptyOnDepthBook,
+    nowMs: TEST_NOW_MS,
+    sellableQty: 2,
+  });
+  assert.equal(noDepthRes.ok, false);
+  if (!noDepthRes.ok) {
+    assert.equal(noDepthRes.reasonCode, 'NO_ELIGIBLE_BID_DEPTH');
+  }
+
+  // 2) 산출 수량(targetQty)이 비정수(1.5) 또는 NaN으로 오염될 경우 INVALID_TARGET_QTY로 즉시 차단(단주 미만/비정수 발주 원천 봉쇄)
+  for (const corruptedDepthQty of [1.5, Number.NaN]) {
+    let qtyReads = 0;
+    const dynamicBidLevel = {
+      level: 1,
+      price: 400_000,
+      get qty() {
+        qtyReads += 1;
+        // validateOrderbookForExecution(bid1.qty, row.qty*2) 및 filter(l.qty > 0) 통과 후 reduce 합산 시 오염값 주입
+        return qtyReads <= 4 ? 10 : corruptedDepthQty;
+      },
+    };
+    const corruptedDepthBook = makeOrderbook(TEST_NOW_MS, {
+      asks: [{ level: 1, price: 400_500, qty: 10 }],
+      bids: [dynamicBidLevel],
+    });
+
+    const invalidTargetRes = planAutopilotSellOrder({
+      code: '000660',
+      kind: 'stock',
+      intent: 'take_profit_exit',
+      policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+      risk,
+      quote: midQuote,
+      orderbook: corruptedDepthBook,
+      nowMs: TEST_NOW_MS,
+      sellableQty: 3,
+    });
+    assert.equal(invalidTargetRes.ok, false);
+    if (!invalidTargetRes.ok) {
+      assert.equal(invalidTargetRes.reasonCode, 'INVALID_TARGET_QTY');
+      assert.equal(
+        invalidTargetRes.reason,
+        '산출된 청산 주문 수량이 1주 미만이어서 자율 매도를 보류합니다.',
+      );
+    }
   }
 });
