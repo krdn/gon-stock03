@@ -1452,10 +1452,11 @@ function makeSqliteBusyError(): Error {
   });
 }
 
-function seedActiveKisStrategyForPause(store: Store, code = '000660'): void {
+function seedActiveKisStrategyForPause(store: Store, code = '000660'): string {
+  const id = `kis-m1-${randomUUID().slice(0, 8)}`;
   store.update((s) => {
     s.strategies.push({
-      id: `kis-m1-${randomUUID().slice(0, 8)}`,
+      id,
       name: 'M1 잠금 격리 검증 전략',
       code,
       fast: 2,
@@ -1469,6 +1470,7 @@ function seedActiveKisStrategyForPause(store: Store, code = '000660'): void {
       run: 1,
     });
   });
+  return id;
 }
 
 test('#434-7: [R2 M1 회귀] 구독 ACK 및 체결통보(H0STCNI9) 경로에서 REST 대조 실패/unknown 주문/3회 상한 소진과 pauseStrategies SQLITE_BUSY가 동시에 발생해도 unhandledRejection 0건·ordersAllowed=false·morningArmed=false·DEFENSE_ONLY 전이를 보장한다', async (t) => {
@@ -1720,6 +1722,143 @@ test('#434-7: [R2 M1 회귀] 구독 ACK 및 체결통보(H0STCNI9) 경로에서 
           'Morning 체결통보 대조 실패 + SQLITE_BUSY 시에도 morningArmed=false 전이가 보장되어야 한다',
         );
       }
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
+test('#444: [R2 Nit n1~n4] autoReconcile 실패(REST 예외·unknown 주문·3회 상한 소진·onReady 예외) 시 반환 Promise는 undefined로 안전 resolve되고 동일 세대 pauseStrategies·invalidate Fail-Closed 불변식을 보장한다', async (t) => {
+  for (const failureCase of [
+    'rest_error',
+    'unknown_order',
+    'exhaust_3_attempts',
+    'on_ready_throw',
+  ] as const) {
+    const h = createIssue434Harness({
+      t,
+      initialNowMs: Date.parse('2026-12-10T10:25:00+09:00'),
+      sessionDate: '2026-12-10',
+    });
+    try {
+      const capturedPromises: Array<Promise<unknown> | undefined> = [];
+      let reconcileFailedCount = 0;
+      let throwInOnReady = false;
+
+      h.realtime.setAutopilotHooks({
+        isArmed: () => true,
+        onReady: () => {
+          if (throwInOnReady) {
+            throw new Error('simulated onReady callback throw');
+          }
+        },
+        onNotice: (reconcilePromise) => {
+          capturedPromises.push(reconcilePromise);
+        },
+        onReconcileFailed: () => {
+          reconcileFailedCount += 1;
+        },
+      });
+      h.realtime.setSession(
+        {
+          approvalKey: `${FIXTURE_SECRETS.approvalPrefix}_N444`,
+          htsId: FIXTURE_SECRETS.htsId,
+          session: { date: '2026-12-10', open: '09:00', close: '15:30', verified: true },
+        },
+        'autopilot',
+      );
+      h.realtime.startAutopilot(['000660']);
+      const ws = h.sockets[0]!;
+      ws.emit('open');
+      ws.acknowledgeAll(['000660'], FIXTURE_SECRETS.htsId);
+      await flushMicrotasks(40);
+      ws.frame(buildWsPriceFrame('000660', 90_000, 10_000, '102500', '20261210'));
+      assert.equal(h.realtime.status().phase, 'ready');
+      assert.equal(h.realtime.status().ordersAllowed, true);
+
+      const strategyId = seedActiveKisStrategyForPause(h.store);
+      assert.equal(
+        h.store.read().strategies.find((s) => s.id === strategyId)?.active,
+        true,
+      );
+
+      let injectedNotices = 0;
+      if (failureCase === 'rest_error') {
+        h.mockState.beforeEndpoint = (pathname) => {
+          if (pathname.endsWith('/inquire-daily-ccld')) {
+            throw new Error('simulated REST failure for n3 promise check');
+          }
+        };
+      } else if (failureCase === 'unknown_order') {
+        h.store.savePaper({
+          requestId: randomUUID(),
+          code: '000660',
+          side: 'buy',
+          price: 90_000,
+          qty: 1,
+          status: 'unknown',
+          tradeDate: '20261210',
+          createdAt: new Date(h.now()).toISOString(),
+          filled: 0,
+          remaining: 1,
+          message: 'unresolved unknown order for n3',
+        });
+      } else if (failureCase === 'exhaust_3_attempts') {
+        h.mockState.beforeEndpoint = (pathname) => {
+          if (!pathname.endsWith('/inquire-daily-ccld') || !h.realtime.isAutoReconciling()) return;
+          if (injectedNotices < 3) {
+            injectedNotices += 1;
+            ws.frame(
+              buildEncryptedNoticeFrame([
+                makeKisNoticeRow(25, {
+                  orderNo: String(9600 + injectedNotices).padStart(10, '0'),
+                  symbol: '000660',
+                  noticeKind: '2',
+                }),
+              ]),
+            );
+          }
+        };
+      } else if (failureCase === 'on_ready_throw') {
+        throwInOnReady = true;
+      }
+
+      ws.frame(
+        buildEncryptedNoticeFrame([
+          makeKisNoticeRow(25, { orderNo: '0000009600', symbol: '000660', noticeKind: '1' }),
+        ]),
+      );
+
+      assert.equal(capturedPromises.length >= 1, true, `${failureCase}: onNotice에 Promise가 전달되어야 한다`);
+      const primaryPromise = capturedPromises[0];
+      assert.ok(primaryPromise instanceof Promise, `${failureCase}: 전달된 인자는 Promise 인스턴스여야 한다`);
+
+      // n3: 모든 실패 경로에서 반환 Promise가 reject 없이 정확히 undefined로 안전 resolve됨을 직접 단언
+      const resolvedValue = await primaryPromise;
+      assert.strictEqual(
+        resolvedValue,
+        undefined,
+        `${failureCase}: autoReconcile 실패 시 반환 Promise는 정확히 undefined로 resolve되어야 한다`,
+      );
+      for (const extraPromise of capturedPromises.slice(1)) {
+        assert.strictEqual(await extraPromise, undefined);
+      }
+
+      // n1·n2·n4: status().ordersAllowed=false, phase='reconciling', 실패 안내 문구 정합화, 동일 세대 pauseStrategies 및 onReconcileFailed 보장
+      const statusAfter = h.realtime.status();
+      assert.equal(statusAfter.ordersAllowed, false, `${failureCase}: ordersAllowed=false 보장`);
+      assert.equal(statusAfter.phase, 'reconciling', `${failureCase}: phase='reconciling' 유지`);
+      assert.equal(
+        statusAfter.message,
+        'REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요',
+        `${failureCase}: Fail-Closed 상태 문구 정합화`,
+      );
+      assert.equal(
+        h.store.read().strategies.find((s) => s.id === strategyId)?.active,
+        false,
+        `${failureCase}: 동일 세대 autoReconcile 실패 시 활성 KIS 전략이 일시정지되어야 한다`,
+      );
+      assert.equal(reconcileFailedCount, 1, `${failureCase}: onReconcileFailed 1회 호출 보장`);
     } finally {
       await h.cleanup();
     }

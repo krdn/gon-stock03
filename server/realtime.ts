@@ -61,18 +61,34 @@ const MAX_AUTO_RECONCILE_ATTEMPTS = 3;
 const MAX_WS_CLOSE_REASON_UNITS = 200;
 
 /**
- * WebSocket `close` 이벤트의 `reason`(`string`·`Buffer`·`Uint8Array`·`ArrayBufferView`·`undefined`)을
- * UTF-8 문자열로 안전하게 정규화한다(#460).
+ * WebSocket `close` 이벤트의 `reason`(`string`·`Buffer`·`Uint8Array` 포함 `ArrayBufferView`·`ArrayBuffer`·`undefined`)을
+ * 불필요한 버퍼 복사 없이 UTF-8 문자열로 안전하게 정규화한다(#460, #467).
  */
 function normalizeWsCloseReason(reason: unknown): string {
   if (typeof reason === 'string') return reason;
   if (Buffer.isBuffer(reason)) return reason.toString('utf8');
-  if (reason instanceof Uint8Array) return Buffer.from(reason).toString('utf8');
   if (ArrayBuffer.isView(reason)) {
     return Buffer.from(reason.buffer, reason.byteOffset, reason.byteLength).toString('utf8');
   }
   if (reason instanceof ArrayBuffer) return Buffer.from(reason).toString('utf8');
   return '';
+}
+
+/**
+ * WebSocket `error` 이벤트 인자(`Error`·`ErrorEvent` 유사 객체·문자열·버퍼·기타)에서
+ * 스택 노출 없이 단일 종료 사유 문자열을 추출한다(#467).
+ */
+function normalizeWsErrorReason(err: unknown): string {
+  if (err instanceof Error) return typeof err.message === 'string' ? err.message : '';
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    'message' in err &&
+    typeof (err as { message: unknown }).message === 'string'
+  ) {
+    return (err as { message: string }).message;
+  }
+  return normalizeWsCloseReason(err);
 }
 
 /**
@@ -326,13 +342,22 @@ export class Realtime {
     }
     this.autoReconciling = true;
     const runLoop = async (): Promise<RealtimeRefreshResult | undefined> => {
+      /**
+       * `autoReconcile`이 수렴하지 못한 모든 경로(REST 예외, `unknown`/`sending` 미해결 주문,
+       * 3회 재수렴 상한 소진, 동일 세대 소켓 비개방·`onReady` 예외 등)를 Fail-Closed로 마감한다.
+       * - 주문 차단은 `status()`의 동적 불변식(`phase === 'ready' && reconciledRevision === revision`)으로 강제된다.
+       *   `phase === 'ready'`는 `reconciledRevision === revision`일 때만 성립하므로, 동일 세대에서 리비전이 일치할 때만
+       *   `invalidate()`로 무효화하고 이미 미대조(`reconciling`) 상태이면 불필요한 `revision` 재증가 없이 문구만 정합화한다.
+       * - 동일 세대(`this.generation === attemptedGen`) 내 모든 `autoReconcile` 실패(3회 `stale_revision` 상한 소진 등
+       *   `reconcileInternal` 단독 실패 외 경로 포함)에 대해 활성 KIS 전략(`pauseStrategies`)도 함께 일시정지한다.
+       */
       const applyFailClosed = (attemptedGen: number): undefined => {
-        this.state.ordersAllowed = false;
-        if (
-          this.generation === attemptedGen &&
-          (this.reconciledRevision === this.revision || this.state.phase === 'ready')
-        ) {
-          this.invalidate('REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요');
+        if (this.generation === attemptedGen) {
+          if (this.reconciledRevision === this.revision) {
+            this.invalidate('REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요');
+          } else if (this.state.phase === 'reconciling') {
+            this.state.message = 'REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요';
+          }
         }
         if (isMorning || this.morningArmed) {
           this.morningArmed = false;
@@ -341,7 +366,7 @@ export class Realtime {
           try {
             this.pauseStrategies();
           } catch {
-            /* SQLITE_BUSY 등 저장소 예외 시에도 인메모리 주문 차단 및 onReconcileFailed 전이를 보장한다. */
+            /* SQLITE_BUSY 등 저장소 예외 시에도 리비전 불일치 기반 주문 차단 및 onReconcileFailed 전이를 보장한다. */
           }
         }
         if (this.owner === 'autopilot') {
@@ -356,7 +381,7 @@ export class Realtime {
 
       let latestAttemptedGen = this.generation;
       try {
-        for (let attempt = 1; attempt <= MAX_AUTO_RECONCILE_ATTEMPTS; attempt++) {
+        for (let attempt = 1; ; attempt++) {
           const attemptedGen = this.generation;
           latestAttemptedGen = attemptedGen;
           const attemptedNoticeRev = this.noticeRevision;
@@ -389,7 +414,6 @@ export class Realtime {
 
           return applyFailClosed(attemptedGen);
         }
-        return applyFailClosed(latestAttemptedGen);
       } catch {
         return applyFailClosed(latestAttemptedGen);
       } finally {
@@ -897,9 +921,9 @@ export class Realtime {
     this.store.update(state => record(state, title, message, level, { environment: 'kis-paper', target: 'paper' }));
   }
   private invalidate(message: string) {
+    // status().ordersAllowed는 phase === 'ready' && reconciledRevision === revision 등으로 매 호출 동적 계산된다.
     this.revision++;
     this.state.reconciledAt = null;
-    this.state.ordersAllowed = false;
     this.state.phase = 'reconciling';
     this.state.message = message;
   }
@@ -981,15 +1005,26 @@ export class Realtime {
         this.pendingPingAt = null;
       }
     });
-    socket.on('error', () => this.failed(generation));
-    socket.on('close', (code: unknown, reason: unknown) => {
-      if (generation !== this.generation) return;
+    let closeLogged = false;
+    const emitWsCloseLog = (
+      trigger: 'close' | 'error',
+      code: unknown,
+      rawReasonInput: unknown,
+    ) => {
+      if (closeLogged) return;
+      closeLogged = true;
       // this.failed(generation) 내부 detach()가 this.key / this.iv를 지우기 전에 마스킹 로깅을 먼저 수행하고,
-      // 어떤 로깅 예외도 Fail-Closed 상태 전이를 막지 못하도록 격리한다(#460).
+      // 전송 계층 'error' 선행 시에도 후속 'close' 세대 증가로 종료 로그가 누락되지 않게 단일 기록하며,
+      // 어떤 로깅 예외도 Fail-Closed 상태 전이를 막지 못하도록 격리한다(#460, #467).
       try {
         const safeCode =
-          typeof code === 'number' && Number.isFinite(code) ? Math.trunc(code) : null;
-        const rawReason = normalizeWsCloseReason(reason);
+          trigger === 'close' && typeof code === 'number' && Number.isFinite(code)
+            ? Math.trunc(code)
+            : null;
+        const rawReason =
+          trigger === 'error'
+            ? normalizeWsErrorReason(rawReasonInput)
+            : normalizeWsCloseReason(rawReasonInput);
         const safeReason = sanitizeWsCloseReason(rawReason, [
           this.config?.approvalKey,
           this.config?.htsId,
@@ -1000,6 +1035,7 @@ export class Realtime {
           JSON.stringify({
             event: 'kis_ws_close',
             timestamp: new Date(this.now()).toISOString(),
+            trigger,
             code: safeCode,
             reason: safeReason,
             owner: this.owner,
@@ -1009,6 +1045,15 @@ export class Realtime {
       } catch {
         // 로깅 예외 격리: Fail-Closed 전이(this.failed) 보장
       }
+    };
+    socket.on('error', (err: unknown) => {
+      if (generation !== this.generation) return;
+      emitWsCloseLog('error', null, err);
+      this.failed(generation);
+    });
+    socket.on('close', (code: unknown, reason: unknown) => {
+      if (generation !== this.generation) return;
+      emitWsCloseLog('close', code, reason);
       this.failed(generation);
     });
     this.watchdog = setInterval(() => {
@@ -1442,7 +1487,7 @@ export class Realtime {
           try {
             this.pauseStrategies();
           } catch {
-            /* SQLITE_BUSY 등 저장소 예외 시에도 인메모리 주문 차단(invalidate)은 유지된다. */
+            /* SQLITE_BUSY 등 저장소 예외 시에도 리비전 불일치 기반 주문 차단(invalidate)은 유지된다. */
           }
         }
         return {
@@ -1474,7 +1519,7 @@ export class Realtime {
         try {
           this.pauseStrategies();
         } catch {
-          /* SQLITE_BUSY 등 저장소 예외 시에도 인메모리 주문 차단(invalidate)은 유지된다. */
+          /* SQLITE_BUSY 등 저장소 예외 시에도 리비전 불일치 기반 주문 차단(invalidate)은 유지된다. */
         }
       }
       return {
