@@ -37,6 +37,7 @@ import {
   buildPolicyUpdatePayload,
   classifyCandidateStatus,
   defaultPolicyFormDraft,
+  describeDailyCloseCash,
   describeDefenseMonitorStatus,
   describeSizingStageStatus,
   evaluateArmBlocks,
@@ -107,6 +108,9 @@ export function PaperAutopilotCockpit({
   const policyDetailsRef = useRef<HTMLDetailsElement>(null);
   const policySummaryRef = useRef<HTMLElement>(null);
   const handledPolicyHashKeyRef = useRef<string | null>(null);
+  const handledPolicyNonceRef = useRef<number>(0);
+  const positionRowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
+  const [pendingPositionFocus, setPendingPositionFocus] = useState<{ code: string; nonce: number } | null>(null);
 
   const idPrefix = useId();
   const [activeTab, setActiveTab] = useState<CockpitTabId>('candidates');
@@ -241,7 +245,7 @@ export function PaperAutopilotCockpit({
     focusTarget.focus({ preventScroll: true });
   }, []);
 
-  // URL 해시 `#paper-autopilot-policy` 진입 시 자동 펼침(폴링 갱신 시 수동으로 닫은 `<details>`를 강제로 다시 열지 않음).
+  // URL 해시 `#paper-autopilot-policy` 진입 및 해시 전환 시 자동 펼침(폴링 갱신 시 수동으로 닫은 `<details>`를 강제로 다시 열지 않음).
   useEffect(() => {
     if (!hasAutopilot) return;
     const currentHash = location.hash || (typeof window !== 'undefined' ? window.location.hash : '');
@@ -255,23 +259,31 @@ export function PaperAutopilotCockpit({
     openAndFocusPolicyDetails();
   }, [hasAutopilot, location.key, location.hash, openAndFocusPolicyDetails]);
 
-  // 브라우저 `hashchange` 이벤트로 `#paper-autopilot-policy`로 전환 시 자동 펼침·스크롤·포커스.
-  useEffect(() => {
-    if (!hasAutopilot) return;
-    function handleHashChange() {
-      if (isAutopilotPolicyHash(window.location.hash)) {
-        openAndFocusPolicyDetails();
-      }
-    }
-    window.addEventListener('hashchange', handleHashChange);
-    return () => window.removeEventListener('hashchange', handleHashChange);
-  }, [hasAutopilot, openAndFocusPolicyDetails]);
-
-  // `/paper` 상단 HUD `정책 설정 ↗` 링크 등 외부 요청 시 자동 펼침·스크롤·포커스.
+  // `/paper` 상단 HUD `정책 설정 ↗` 링크 등 외부 요청 시 자동 펼침·스크롤·포커스(소비된 nonce는 hasAutopilot 재발화 시 재실행 금지).
   useEffect(() => {
     if (!hasAutopilot || policyOpenNonce <= 0) return;
+    if (handledPolicyNonceRef.current === policyOpenNonce) return;
+    handledPolicyNonceRef.current = policyOpenNonce;
     openAndFocusPolicyDetails();
   }, [hasAutopilot, policyOpenNonce, openAndFocusPolicyDetails]);
+
+  // 상단 요약 스트립 종목 클릭으로 포지션 탭 전환 후 실제 해당 종목 행으로 포커스 이동(행이 없으면 탭 버튼으로 폴백).
+  useEffect(() => {
+    if (!pendingPositionFocus || activeTab !== 'positions') return;
+    const targetRow = positionRowRefs.current.get(pendingPositionFocus.code);
+    const target = targetRow ?? tabRefs.current.positions;
+    setPendingPositionFocus(null);
+    if (!target) return;
+    const prefersReducedMotion =
+      typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({
+      behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      block: 'nearest',
+    });
+    target.focus({ preventScroll: true });
+  }, [activeTab, pendingPositionFocus]);
 
   function handleHashLinkClick(
     event: MouseEvent<HTMLAnchorElement>,
@@ -385,15 +397,7 @@ export function PaperAutopilotCockpit({
   function jumpToPositionRow(symbolCode: string) {
     setActiveTab('positions');
     setManualChartCode(symbolCode);
-    const prefersReducedMotion =
-      typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    tabRefs.current.positions?.scrollIntoView({
-      behavior: prefersReducedMotion ? 'auto' : 'smooth',
-      block: 'nearest',
-    });
-    tabRefs.current.positions?.focus({ preventScroll: true });
+    setPendingPositionFocus(prev => ({ code: symbolCode, nonce: (prev?.nonce ?? 0) + 1 }));
   }
 
   const availableChartCodes = new Set<string>([
@@ -1598,6 +1602,13 @@ export function PaperAutopilotCockpit({
                       return (
                         <tr
                           key={pos.code}
+                          ref={el => {
+                            if (el) {
+                              positionRowRefs.current.set(pos.code, el);
+                            } else {
+                              positionRowRefs.current.delete(pos.code);
+                            }
+                          }}
                           tabIndex={0}
                           aria-current={isSelected ? 'true' : undefined}
                           data-selected-symbol={isSelected ? 'true' : 'false'}
@@ -1731,13 +1742,19 @@ export function PaperAutopilotCockpit({
                     {formatSignedWon(dailyClose.pnlAmount).text} ({formatSignedPct(dailyClose.pnlPct).text})
                   </dd>
                 </div>
-                <div>
-                  <dt>마감 자산 / 현금</dt>
-                  <dd>
-                    {dailyClose.closingEquity !== null ? `${won(dailyClose.closingEquity)}원` : '미확인'} /{' '}
-                    {dailyClose.closingCash !== null ? `${won(dailyClose.closingCash)}원` : '미확인'}
-                  </dd>
-                </div>
+                {(() => {
+                  const closeCash = describeDailyCloseCash(dailyClose);
+                  return (
+                    <div>
+                      <dt>{closeCash.label}</dt>
+                      <dd>
+                        {closeCash.equityText} /{' '}
+                        <span className={closeCash.cashTone || undefined}>{closeCash.cashText}</span>
+                        {closeCash.subNote && <span className="ap-price-sub"> {closeCash.subNote}</span>}
+                      </dd>
+                    </div>
+                  );
+                })()}
                 <div>
                   <dt>주문 · 체결 건수</dt>
                   <dd>

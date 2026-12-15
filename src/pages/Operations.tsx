@@ -7,6 +7,7 @@ import './Journal.css';
 import { BookOpen, Check, Copy, Download, Square } from 'lucide-react';
 import { useServerNow, useWorkbench } from '../context';
 import { buildRiskMorningFetchKey } from '../lib/risk-morning-key';
+import { formatPaperRiskBaselineSourceLabel } from '../components/paper-autopilot-helpers';
 import { Badge, Empty, Panel } from '../components/ui';
 import { equity, won, type Event as WorkspaceEvent, type Journal as JournalEntry } from '../../shared/model';
 
@@ -832,7 +833,9 @@ export function Risk() {
             <div>
               <dt>선택 환경 · 손실 기준</dt>
               <dd>
-                {demo ? '로컬 합성 · 시작 자산 기준' : `KIS REST · 거래일 ${paperRisk?.day ?? '미확인'} 첫 주문 기준${morningActive ? ' · 장전 운용 계획 병행' : morningSyncNote ? ` · ${morningSyncNote}` : ''}`}
+                {demo
+                  ? '로컬 합성 · 시작 자산 기준'
+                  : `KIS REST · 거래일 ${paperRisk?.day ?? '미확인'} ${formatPaperRiskBaselineSourceLabel(paperRisk?.baselineSource)}${morningActive ? ' · 장전 운용 계획 병행' : morningSyncNote ? ` · ${morningSyncNote}` : ''}`}
                 {!demo && available && morningStatus === 'error' && (
                   <>
                     {' · '}

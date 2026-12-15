@@ -927,3 +927,68 @@ test('computeAllocationSummary는 음수 총자산·음수 정산금(미수)과 
   assert.equal(zeroSummary.available, false);
   assert.equal(zeroSummary.allocReason, '총자산 0원 · 비중 산출 불가');
 });
+
+test('buildDashboardDiagnosticPayload·Markdown은 D+2 정산예정금과 D+0 예수금 라벨을 구분 표기한다 (#472)', () => {
+  const fixedIso = '2026-12-14T01:02:03.000Z';
+  const baseState = initialState();
+  const baseConn: ConnectionState = {
+    ...disconnectedConnection(true),
+    connected: true,
+    checkedAt: fixedIso,
+    balance: {
+      cash: 2_000_000,
+      settlementCash: 1_450_000,
+      nextDayCash: 1_700_000,
+      totalEquity: 2_450_000,
+      positions: [{ code: '005930', name: '삼성전자', qty: 10, average: 95_000, price: 100_000 }],
+    },
+    authentication: { phase: 'ready', lastSuccessAt: fixedIso, validUntil: '2026-12-14T13:02:03.000Z', retryAt: null, failure: null },
+    injection: { phase: 'present', missing: [] },
+    status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true, pages: 1, observedAt: fixedIso, lastSuccessAt: fixedIso, error: null },
+    failure: null,
+    checkStartedAt: null,
+  };
+  const demoPortfolio = portfolioValue(baseState.cash, []);
+  const kisPortfolioD2 = portfolioValue(1_450_000, baseConn.balance!.positions);
+  const ctxD2 = makeBaseContext({ state: baseState, connection: baseConn });
+
+  const d2Payload = buildDashboardDiagnosticPayload({
+    ...ctxD2,
+    hasObservedSnapshot: true,
+    demoPortfolio,
+    kisPortfolio: kisPortfolioD2,
+    radarItems: buildActionRadar(ctxD2),
+    missingSyntheticWatchlistCount: 0,
+  });
+  assert.equal(d2Payload.accounts.kis?.cashSource, 'settlement');
+  assert.equal(d2Payload.accounts.kis?.settlementCash, 1_450_000);
+  assert.equal(d2Payload.accounts.kis?.depositCash, 2_000_000);
+  assert.equal(d2Payload.accounts.kis?.tradableCash, 1_450_000);
+
+  const d2Md = buildDashboardDiagnosticMarkdown(d2Payload);
+  assert.match(d2Md, /D\+2 정산예정금 1,450,000원 \(예수금 D\+0 2,000,000원 · 주문가용 1,450,000원\)/);
+
+  // D+2 미제공(D+0 폴백) 케이스
+  const d0Conn: ConnectionState = {
+    ...baseConn,
+    balance: {
+      cash: 2_000_000,
+      totalEquity: 3_000_000,
+      positions: baseConn.balance!.positions,
+    },
+  };
+  const kisPortfolioD0 = portfolioValue(2_000_000, d0Conn.balance!.positions);
+  const ctxD0 = makeBaseContext({ state: baseState, connection: d0Conn });
+  const d0Payload = buildDashboardDiagnosticPayload({
+    ...ctxD0,
+    hasObservedSnapshot: true,
+    demoPortfolio,
+    kisPortfolio: kisPortfolioD0,
+    radarItems: buildActionRadar(ctxD0),
+    missingSyntheticWatchlistCount: 0,
+  });
+  assert.equal(d0Payload.accounts.kis?.cashSource, 'dnca_fallback');
+  assert.equal(d0Payload.accounts.kis?.settlementCash, null);
+  const d0Md = buildDashboardDiagnosticMarkdown(d0Payload);
+  assert.match(d0Md, /예수금\(D\+0\) 2,000,000원/);
+});
