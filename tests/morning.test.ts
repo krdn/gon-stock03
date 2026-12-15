@@ -1416,7 +1416,7 @@ test('장후 마감 경고는 승인과 마감 시각·세션·결과에 따라 
       missing: true, reason: 'missing', canClose: true, reasonCode: 'MISSING_CLOSE',
       reasons: ['장후 마감 기록이 없습니다.'],
     });
-    const unconfirmedDay = '2027-01-04';
+    const unconfirmedDay = '2028-01-03';
     now = Date.parse(`${unconfirmedDay}T16:00:00+09:00`);
     const unconfirmedReport = buildMorning(store, disconnectedConnection(false), Date.parse(`${unconfirmedDay}T08:00:00+09:00`), [], []);
     unconfirmedReport.cash = unconfirmedReport.equity = 100;

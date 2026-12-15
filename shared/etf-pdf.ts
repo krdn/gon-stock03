@@ -492,6 +492,8 @@ export function classifyEtfPdfRow(
     };
   }
 
+  // m2 점검(#424): 마스터(`knownStockCodes`) 적재 시 등록 국내 주식(`kind === 'stock'`)만 `equity`로 승인하여
+  // 해외 6자리 코드·미등록 비주식 코드와의 충돌을 원천 차단하며, 미적재 폴백에서도 KRX 비주식 대역(5~8)을 배제한다.
   const isExplicitKnownStock = Boolean(context?.knownStockCodes?.has(code));
   if (KRX_NON_EQUITY_BAND_CODE_REGEX.test(code) && !isExplicitKnownStock) {
     return {
@@ -729,6 +731,8 @@ export function validateAndNormalizeEtfPdfRows(
     return reject('MIXED_WEIGHT_BASIS', '일부 행에만 평가금액(evalA)이 존재하여 기준 혼용을 거부합니다.');
   }
 
+  // #463 M-3 명세 정합: evalA 전무(!hasAllEval) + 일부 행만 reportedRatio 존재 시 UNVALUED_SHARES_ROW/MISSING_WEIGHT_BASIS보다
+  // PARTIAL_REPORTED_RATIO를 우선 반환한다(세 사유 모두 CONTENT_REJECTION_REASONS 내용 위반 등급으로 직전 스냅샷 무효화 동작 동일).
   if (!hasAllEval && hasAnyRatio && !hasAllRatio) {
     return reject('PARTIAL_REPORTED_RATIO', '일부 행에만 공시비중(reported_ratio)이 존재합니다.');
   }
@@ -852,6 +856,7 @@ export function validateAndNormalizeEtfPdfRows(
     } else if (classified.kind === 'cash') {
       cashWeight += weight;
     } else {
+      // #424 라이브 4종 실측(2026-12-10)에서 비주식 0비중 shares=null 오탐 0건 확인 — 무음 누락 방지를 위해 Fail-Closed 유지.
       if (weight === 0 && raw.shares === null) {
         return reject(
           'ZERO_WEIGHT_UNKNOWN_SHARES',

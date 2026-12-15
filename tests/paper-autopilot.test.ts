@@ -6452,7 +6452,7 @@ test('2026-12-30 마감 후 2027-01-04 기준자산 승계, 미공지 특수일(
     now: h.now,
   });
   try {
-    h.setNow(Date.parse('2027-01-04T15:45:00+09:00'));
+    h.setNow(Date.parse('2027-01-04T15:35:00+09:00'));
     assert.equal(await autopilotNoNotice.runPostCloseIfDue('2027-01-04'), null);
     h.setNow(Date.parse('2027-11-18T15:45:00+09:00'));
     assert.equal(await autopilotNoNotice.runPostCloseIfDue('2027-11-18'), null);
@@ -6551,7 +6551,7 @@ test('R3: 미공지 2027-01-04·2027-11-18에서 Realtime.sessionOpen·Autopilot
   });
 
   try {
-    // 1) 미공지 2027-01-04 09:05 및 10:05, 미공지 2027-11-18 09:05 모두 Fail-Closed(false)
+    // 1) 내장 10:00 개장 특수일 09:05 개장 전 차단 및 10:05 정규장 진입 확인
     assert.equal(rtNoNotice.sessionOpen(), false);
     assert.equal(
       apNoNotice.isWithinRegularSession('2027-01-04', Date.parse('2027-01-04T09:05:00+09:00')),
@@ -6559,7 +6559,7 @@ test('R3: 미공지 2027-01-04·2027-11-18에서 Realtime.sessionOpen·Autopilot
     );
     assert.equal(
       apNoNotice.isWithinRegularSession('2027-01-04', Date.parse('2027-01-04T10:05:00+09:00')),
-      false,
+      true,
     );
     assert.equal(
       apNoNotice.isWithinRegularSession('2027-11-18', Date.parse('2027-11-18T09:05:00+09:00')),
@@ -6577,8 +6577,8 @@ test('R3: 미공지 2027-01-04·2027-11-18에서 Realtime.sessionOpen·Autopilot
     h.setNow(Date.parse('2027-11-18T09:05:00+09:00'));
     assert.equal(rtNoNotice.sessionOpen(), false);
 
-    // 2) 미공지 2027-01-04 09:05 및 10:05에 PaperBroker.submit(자율운용 컨텍스트) 호출 시 KisNotSent 차단 및 브로커 POST 0건
-    for (const ts of ['2027-01-04T09:05:00+09:00', '2027-01-04T10:05:00+09:00']) {
+    // 2) 내장 2027-01-04(10:00~15:30) 개장 전(09:05) 및 마감 후(15:35) PaperBroker.submit 차단 및 브로커 POST 0건
+    for (const ts of ['2027-01-04T09:05:00+09:00', '2027-01-04T15:35:00+09:00']) {
       h.setNow(Date.parse(ts));
       await assert.rejects(
         paperNoNotice.submit(
@@ -6760,38 +6760,9 @@ test('R3: 미공지 2027-01-04·2027-11-18에서 Realtime.sessionOpen·Autopilot
           sellPolicy: 'deny',
         };
 
-        h.setNow(Date.parse('2027-01-05T10:05:02+09:00'));
-        const cPaper = new PaperBroker(cStore, h.kis, undefined, contract);
-        const rtUnconfirmed = new Realtime(
-          cStore,
-          cPaper,
-          {
-            approvalKey: SECRET_CANARIES.approvalKey,
-            htsId: SECRET_CANARIES.htsId,
-            session: { date: '2027-01-05', open: '09:00', close: '15:30', verified: true },
-          },
-          h.connect,
-          h.now,
-        );
-        rtUnconfirmed.start('005930');
-        const wsUnconf = h.sockets.at(-1)!;
-        wsUnconf.emit('open');
-        wsUnconf.acknowledgeAll(['005930'], SECRET_CANARIES.htsId);
-        wsUnconf.frame(buildWsPriceFrame('005930', 70_000, 5, '100500', '20270105'));
-        await rtUnconfirmed.reconcile();
-        rtUnconfirmed.setStrategyActive(stratId, true);
-        wsUnconf.frame(buildWsPriceFrame('005930', 70_000, 10, '100501', '20270105'));
-        await new Promise((r) => setTimeout(r, 30));
-        assert.equal(
-          cStore.read().strategies.find((s) => s.id === stratId)?.evaluations?.[0]?.reason,
-          '직전 거래일 확정 일봉 미확인',
-        );
-        assert.equal(h.submittedOrders.length, 0);
-        rtUnconfirmed.stop(true);
-
-        // 이제 2027-01-04 공지를 주입한 Realtime에서는 동일 룩백이 통과되어 확정 일봉 매수 주문 전송
+        // 내장 2027-01-04 세션(10:00~15:30) 등록으로 외부 공지 주입 없이도 2027-01-05 Realtime 확정 일봉 룩백 통과
         h.setNow(Date.parse('2027-01-05T10:05:03+09:00'));
-        cPaper.setEnvExchangeNotice(jan4Notice);
+        const cPaper = new PaperBroker(cStore, h.kis, undefined, contract);
         const rtConfirmed = new Realtime(
           cStore,
           cPaper,
@@ -6802,8 +6773,6 @@ test('R3: 미공지 2027-01-04·2027-11-18에서 Realtime.sessionOpen·Autopilot
           },
           h.connect,
           h.now,
-          undefined,
-          jan4Notice,
         );
         rtConfirmed.start('005930');
         const wsConf = h.sockets.at(-1)!;
@@ -6873,7 +6842,7 @@ test('R3: server/http.ts makeServer에서 KRX_EXCHANGE_NOTICE 환경변수만으
       });
       assert.equal(rtStartRes.status, 400);
 
-      hUnconf.setNow(Date.parse('2027-11-18T18:00:00+09:00'));
+      hUnconf.setNow(Date.parse('2027-11-18T16:35:00+09:00'));
       const dailyStartUnconf = await fetch(`${baseUnconf}/api/data/daily`, {
         method: 'POST',
         headers: localHeaders,
@@ -7203,7 +7172,7 @@ test('R4: 미공지 2027-01-04 10:30 KST에 잔고 관측 시 openCutoffMs가 09
     assert.equal(persisted.unverified, true);
     assert.equal(h.store.isAutopilotBaselineUnverified(acct, '2027-01-04'), true);
     assert.equal(snap.effectiveLimits.ledgerBuyAllowed, false);
-    assert.equal(snap.phase, 'pre_open_ready');
+    assert.equal(snap.phase, 'arming');
   } finally {
     autopilot.close();
     realtime.stop(true);

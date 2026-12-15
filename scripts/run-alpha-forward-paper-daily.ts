@@ -928,7 +928,15 @@ function clearPendingWitnessLocalState(ledgerDir: string): void {
   }
 }
 
-function findUnanchoredLatestIntentDigest(params: {
+/**
+ * 최신 봉인 주문서(`INTENT_SEALED`) 중 아직 증인 레코드가 고정되지 않았거나(`witnessState === undefined`),
+ * 채널 승격(`local_only` → `external`) 또는 운영자 명시 재고정(`allowReanchorMissing === true`) 대상인
+ * 다이제스트를 복원해 반환한다.
+ * - `R2-n2`: 정산·봉인 직후 증인 레코드(`WITNESS_ANCHORED` / `WITNESS_MISSING`) 및 로컬 대기 파일(`pending-witness.json`)
+ *   기록 직전에 프로세스가 비정상 종료되고, 이후 `targetExecDate` 정산(`settledExecDates`)이 선행된 희소 창에서도
+ *   `witnessState === undefined`인 미고정 최신 주문서를 조기 탈락시키지 않고 누락 없이 복구한다.
+ */
+export function findUnanchoredLatestIntentDigest(params: {
   readonly records: readonly ForwardChainRecord[];
   readonly state: ReconstructedForwardChainState;
   readonly fallbackGitCommitSha: string;
@@ -948,7 +956,11 @@ function findUnanchoredLatestIntentDigest(params: {
     );
   if (!latestIntent) return null;
 
+  const witnessState = params.state.witnessByIntentSeq.get(latestIntent.seq);
+  const isUnrecordedCrashOnActiveWitnessChain =
+    witnessState === undefined && params.state.witnessByIntentSeq.size > 0;
   if (
+    !isUnrecordedCrashOnActiveWitnessChain &&
     params.state.settledExecDates.has(latestIntent.payload.targetExecDate) &&
     params.savedPending?.intentSeq !== latestIntent.seq &&
     params.allowReanchorMissing !== true
@@ -956,7 +968,6 @@ function findUnanchoredLatestIntentDigest(params: {
     return null;
   }
 
-  const witnessState = params.state.witnessByIntentSeq.get(latestIntent.seq);
   if (
     witnessState?.status === 'external_anchored' ||
     witnessState?.status === 'external_late_reanchored'
@@ -969,7 +980,10 @@ function findUnanchoredLatestIntentDigest(params: {
   ) {
     return null;
   }
-  if (witnessState?.status === 'missing' && params.allowReanchorMissing !== true) {
+  if (
+    witnessState?.status === 'missing' &&
+    (params.allowReanchorMissing !== true || params.desiredWitnessKind !== 'external')
+  ) {
     return null;
   }
 
@@ -1550,6 +1564,14 @@ export async function runAlphaForwardPaperDailyBatch(
           forbiddenSecrets,
         );
 
+        // R2-n2: T_0 봉인 직후 증인 게시·기록 도중 비정상 종료되더라도 미고정 주문서를 추적할 수 있도록 선행 기록
+        writePendingWitnessLocalState(paths.ledgerDir, {
+          intentSeq: t0Intent.seq,
+          gitCommitSha,
+          lastFailureReason: 'WITNESS_ANCHOR_IN_PROGRESS',
+          lastAttemptAtIso: preWitnessKst.normalizedKstIso,
+        });
+
         if (
           witnessChannelKind === 'external' &&
           hasWitnessDeadlineExpired({
@@ -1567,6 +1589,7 @@ export async function runAlphaForwardPaperDailyBatch(
               failureReason: `T_0 증인 게시 시점(${preWitnessKst.normalizedKstIso})이 마감(${t0Intent.payload.targetExecDate} 08:30 KST)을 초과함`,
             },
           });
+          clearPendingWitnessLocalState(paths.ledgerDir);
           witnessStatus = 'missing_expired';
         } else {
           try {
@@ -1792,19 +1815,19 @@ export async function runAlphaForwardPaperDailyBatch(
             savedPending: readPendingWitnessLocalState(paths.ledgerDir),
             forbiddenSecrets: [effectiveWitnessToken],
             desiredWitnessKind: witnessChannelKind,
-            allowReanchorMissing:
-              isExplicitOperatorRetry && witnessChannelKind === 'external',
+            allowReanchorMissing: isExplicitOperatorRetry,
           })
         : null;
 
       const preRetryKst = readNowKst();
-      const deadlineAlreadyExpired = pendingWitness
-        ? hasWitnessDeadlineExpired({
-            targetExecDate: pendingWitness.intentRecord.payload.targetExecDate,
-            todayKst: preRetryKst.todayKst,
-            nowKstMinutes: preRetryKst.nowKstMinutes,
-          })
-        : false;
+      const deadlineAlreadyExpired =
+        witnessChannelKind === 'external' && pendingWitness
+          ? hasWitnessDeadlineExpired({
+              targetExecDate: pendingWitness.intentRecord.payload.targetExecDate,
+              todayKst: preRetryKst.todayKst,
+              nowKstMinutes: preRetryKst.nowKstMinutes,
+            })
+          : false;
 
       if (
         pendingWitness &&
@@ -2140,6 +2163,14 @@ export async function runAlphaForwardPaperDailyBatch(
         forbiddenSecrets,
       );
 
+      // R2-n2: 정산·봉인 직후 증인 게시·기록 도중 프로세스 비정상 종료 시에도 미고정 최신 주문서를 복구할 수 있도록 선행 기록
+      writePendingWitnessLocalState(paths.ledgerDir, {
+        intentSeq: finalStep.intentRecord.seq,
+        gitCommitSha,
+        lastFailureReason: 'WITNESS_ANCHOR_IN_PROGRESS',
+        lastAttemptAtIso: preWitnessKst.normalizedKstIso,
+      });
+
       // S3-m2: 정산 완료 후 증인 게시 진입 시점에 08:30 KST 마감이 이미 경과했는지 실시간 재검증
       if (
         witnessChannelKind === 'external' &&
@@ -2158,6 +2189,7 @@ export async function runAlphaForwardPaperDailyBatch(
             failureReason: `증인 게시 진입 시점(${preWitnessKst.normalizedKstIso})이 마감(${finalStep.intentRecord.payload.targetExecDate} 08:30 KST)을 초과함`,
           },
         });
+        clearPendingWitnessLocalState(paths.ledgerDir);
         witnessStatus = 'missing_expired';
       } else {
         try {

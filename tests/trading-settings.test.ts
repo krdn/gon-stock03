@@ -438,10 +438,19 @@ test('R4: KRX_EXCHANGE_NOTICE 환경변수만 설정된 상태에서 특수일(2
         };
         const saved = saveTradingDraft(f.store, { expectedId: null, terms });
 
-        // 1) KRX_EXCHANGE_NOTICE 미설정 시 fixTradingDraft 및 preparedApprovalSchema 모두 Fail-Closed 거부
+        // 1) 내장 10:00 개장 특수일에서 09:00~09:50(개장 전) 세션은 Fail-Closed 거부
         delete process.env.KRX_EXCHANGE_NOTICE;
+        const preOpenTerms: TradingTerms = {
+          ...terms,
+          policy: {
+            ...defaultOncePolicy(spec.date),
+            exchangeNotice: undefined,
+            session: { open: '09:00', close: '09:50' },
+          },
+        };
+        const preOpenSaved = saveTradingDraft(f.store, { expectedId: saved.draft.id, terms: preOpenTerms });
         assert.throws(
-          () => fixTradingDraft(f.store, f.kis, { kind: 'once', expectedId: saved.draft.id }),
+          () => fixTradingDraft(f.store, f.kis, { kind: 'once', expectedId: preOpenSaved.draft.id }),
           /남은 KRX 실행 시간창/,
         );
         assert.equal(
@@ -454,19 +463,20 @@ test('R4: KRX_EXCHANGE_NOTICE 환경변수만 설정된 상태에서 특수일(2
             maxQty: 1,
             maxAmount: 150_000,
             assetKind: 'stock',
-            policy: terms.policy,
+            policy: preOpenTerms.policy,
           }).success,
           false,
         );
+        const restoredSaved = saveTradingDraft(f.store, { expectedId: preOpenSaved.draft.id, terms });
 
         // 2) KRX_EXCHANGE_NOTICE 환경변수만 설정된 상태에서는 fixTradingDraft · readPreparedRun · PaperBroker 생성이 모두 통과
         process.env.KRX_EXCHANGE_NOTICE = JSON.stringify(spec);
-        const fixed = fixTradingDraft(f.store, f.kis, { kind: 'once', expectedId: saved.draft.id });
+        const fixed = fixTradingDraft(f.store, f.kis, { kind: 'once', expectedId: restoredSaved.draft.id });
         assert.equal(fixed.draft.fixed, true);
         const manifest = join(
           f.dir,
           'trading-runs',
-          `approval-${saved.draft.id}`,
+          `approval-${restoredSaved.draft.id}`,
           `approval-${fixed.draft.runId}.json`,
         );
         const prepared = readPreparedRun(manifest, 'once');
@@ -588,7 +598,7 @@ test('Phase 0-B P1-6: validWindow는 평일 KRX 휴장일을 차단하고 장기
 
       for (const [startsAt, endsAt] of [
         ['2026-12-31T09:00:00+09:00', '2027-01-01T15:00:00+09:00'], // 평일 공휴일 단독
-        ['2027-01-04T09:00:00+09:00', '2027-01-04T15:00:00+09:00'], // 미공지 특수일 단독
+        ['2027-05-03T09:00:00+09:00', '2027-05-03T15:00:00+09:00'], // 2027 노동절 대체공휴일 단독
         ['2028-01-03T09:00:00+09:00', '2028-01-03T15:00:00+09:00'], // 2028+ 미검증 연도 단독
       ] as const) {
         const stratPre = evaluateStrategyPreflight(
@@ -685,26 +695,26 @@ test('Phase 0-B P1-6: validWindow는 평일 KRX 휴장일을 차단하고 장기
       f3.close();
     }
 
-    // 2027-11-18(2028학년도 수능일) 15:40~16:20 연장 전용 세션: 2027-11-01~11-25 장기 계약에서도 하드코딩 없이 공지 유무로 일관 검증
+    // 2027-11-18(2028학년도 수능일, 내장 10:00~16:30): 16:35~16:55는 기본 차단되고 15:40~16:20은 내장 세션으로 즉시 통과
     t.mock.timers.enable({ apis: ['Date'], now: new Date('2027-11-01T08:30:00+09:00') });
     const f4 = fixture();
     try {
-      const unconfirmedCsat = saveTradingDraft(f4.store, {
+      const outOfCsatBounds = saveTradingDraft(f4.store, {
         expectedId: null,
         terms: {
           ...strategyDraft,
           startsAt: '2027-11-01T09:00:00+09:00',
           endsAt: '2027-11-25T17:00:00+09:00',
-          policy: { ...defaultStrategyPolicy(), session: { open: '15:40', close: '16:20' } },
+          policy: { ...defaultStrategyPolicy(), session: { open: '16:35', close: '16:55' } },
         },
       });
       assert.throws(
-        () => fixTradingDraft(f4.store, f4.kis, { kind: 'strategy', expectedId: unconfirmedCsat.draft.id }),
+        () => fixTradingDraft(f4.store, f4.kis, { kind: 'strategy', expectedId: outOfCsatBounds.draft.id }),
         /겹치지 않습니다/,
       );
 
-      const confirmedCsat = saveTradingDraft(f4.store, {
-        expectedId: unconfirmedCsat.draft.id,
+      const builtinCsat = saveTradingDraft(f4.store, {
+        expectedId: outOfCsatBounds.draft.id,
         terms: {
           ...strategyDraft,
           startsAt: '2027-11-01T09:00:00+09:00',
@@ -712,17 +722,11 @@ test('Phase 0-B P1-6: validWindow는 평일 KRX 휴장일을 차단하고 장기
           policy: {
             ...defaultStrategyPolicy(),
             session: { open: '15:40', close: '16:20' },
-            exchangeNotice: {
-              date: '2027-11-18',
-              open: '10:00',
-              close: '16:30',
-              source: 'https://kind.krx.co.kr/external/2027/11/04/2028-csat.htm',
-            },
           },
         },
       });
       assert.equal(
-        fixTradingDraft(f4.store, f4.kis, { kind: 'strategy', expectedId: confirmedCsat.draft.id }).draft.fixed,
+        fixTradingDraft(f4.store, f4.kis, { kind: 'strategy', expectedId: builtinCsat.draft.id }).draft.fixed,
         true,
       );
     } finally {
