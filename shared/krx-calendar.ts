@@ -17,9 +17,11 @@ import type { ExchangeNotice } from './trading-policy.ts';
 // 연도별 공식 평일 휴장일 데이터는 무의존성 단일 원천(`shared/quant/krx-holidays-data.ts`)에서 공유한다.
 export const calendarSource = KRX_HOLIDAYS_SOURCE_URL;
 
-// Keep the required dates even when the exchange notice itself is unavailable.
-// - 2027-01-04(연초 개장일) 및 2027-11-18(교육부 2025-06-01 확정 2028학년도 수능일)은 KRX 공식 시간 변경 공지가
-//   아직 발행되지 않았으므로 KRX_REQUIRED_SESSION_NOTICE_DATES에만 등록하고 기본 sessions에는 포함하지 않는다(공지 미주입 시 Fail-Closed).
+// 특별 개장일 정규장 세션 시각 스냅샷:
+// - 2026-01-02(연초 개장일 10:00~15:30), 2026-11-19(수능일 10:00~16:30)
+// - 2027-01-04(연초 개장일 10:00~15:30), 2027-11-18(2028학년도 수능일 10:00~16:30)
+// - 외부 공지(`explicit` / `policy.exchangeNotice` / `KRX_EXCHANGE_NOTICE`) 주입 시 내장 기본값보다 우선하며,
+//   `verifyCalendar`에 커스텀 공지 해석기를 주입해 미공지/비공식 출처가 반환되면 여전히 Fail-Closed 차단된다.
 /** 공식 정규장 시간 변경 공지 확인이 필수인 KRX 특별 개장일 목록(`YYYY-MM-DD`). */
 export const KRX_REQUIRED_SESSION_NOTICE_DATES: readonly string[] = Object.freeze([
   '2026-01-02',
@@ -39,6 +41,8 @@ const sessions: readonly ExchangeNotice[] = Object.freeze([
     close: '16:30',
     source: 'https://kind.krx.co.kr/external/2026/11/05/000141/20261105000216/99303.htm',
   }),
+  Object.freeze({ date: '2027-01-04', open: '10:00', close: '15:30', source: calendarSource }),
+  Object.freeze({ date: '2027-11-18', open: '10:00', close: '16:30', source: calendarSource }),
 ]);
 
 interface ParsedCalendarDay {
@@ -91,6 +95,8 @@ export function isCalendarSnapshotFresh(yearOrDay: number | string): boolean {
 
 export const CALENDAR_VERIFIED_THROUGH = '2027-12-31';
 export const CALENDAR_WARNING_DAYS = 30;
+/** 2028+ Fail-Closed 전면 차단을 예방하기 위한 차기 연도(2028년) KRX 달력 스냅샷 사전 갱신 목표 기한(`YYYY-MM`). */
+export const KRX_NEXT_YEAR_SNAPSHOT_RENEWAL_DEADLINE_YM = '2027-11' as const;
 
 export interface CalendarFreshnessStatus {
   fresh: boolean;

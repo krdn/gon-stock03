@@ -144,20 +144,38 @@ function stripAllSensitiveAndAlertEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   );
 }
 
+/**
+ * 환경변수 경로 문자열의 선행 `~`(`~` 또는 `~/...`)를 유효 홈 디렉터리(`env.HOME` 또는 `os.homedir()`)로 전개한다.
+ */
+function expandLeadingTilde(rawPath: string, env: NodeJS.ProcessEnv): string {
+  if (rawPath !== '~' && !rawPath.startsWith('~/') && !rawPath.startsWith('~\\')) {
+    return rawPath;
+  }
+  const envHome = env.HOME?.trim();
+  const baseHome = envHome && isAbsolute(envHome) ? resolve(envHome) : resolve(homedir());
+  return rawPath === '~' ? baseHome : join(baseHome, rawPath.slice(2));
+}
+
 function collectExplicitCandidateDbPaths(
   env: NodeJS.ProcessEnv,
   cwd: string,
 ): Array<{ envVar: string; resolvedPath: string }> {
   const out: Array<{ envVar: string; resolvedPath: string }> = [];
   if (env.STOCK_DATA_DIR?.trim()) {
-    out.push({ envVar: 'STOCK_DATA_DIR', resolvedPath: resolve(cwd, env.STOCK_DATA_DIR.trim()) });
+    out.push({
+      envVar: 'STOCK_DATA_DIR',
+      resolvedPath: resolve(cwd, expandLeadingTilde(env.STOCK_DATA_DIR.trim(), env)),
+    });
   }
   if (env.DATA_DIR?.trim()) {
-    out.push({ envVar: 'DATA_DIR', resolvedPath: resolve(cwd, env.DATA_DIR.trim()) });
+    out.push({
+      envVar: 'DATA_DIR',
+      resolvedPath: resolve(cwd, expandLeadingTilde(env.DATA_DIR.trim(), env)),
+    });
   }
   const stockDb = env.STOCK_DB?.trim();
   if (stockDb && stockDb !== ':memory:') {
-    const resolvedDb = resolve(cwd, stockDb);
+    const resolvedDb = resolve(cwd, expandLeadingTilde(stockDb, env));
     out.push({ envVar: 'STOCK_DB', resolvedPath: resolvedDb });
     out.push({ envVar: 'STOCK_DB(parent)', resolvedPath: dirname(resolvedDb) });
   }
@@ -187,9 +205,15 @@ export function assertNormalDevNotTargetingExternalProdDirs(options: {
       resolveCanonicalPhysicalPath(join(h, '.local', 'share', 'gon-stock03', 'data')),
     );
     externalProdProtected.add(
+      resolveCanonicalPhysicalPath(join(h, '.local', 'share', 'gon-stock03', 'paper-forward')),
+    );
+    externalProdProtected.add(
       resolveCanonicalPhysicalPath(join(h, '.local', 'state', 'gon-stock03', 'backups')),
     );
     externalProdProtected.add(resolveCanonicalPhysicalPath(join(h, 'srv', 'gon-stock03', 'data')));
+    externalProdProtected.add(
+      resolveCanonicalPhysicalPath(join(h, 'srv', 'gon-stock03', 'paper-forward')),
+    );
   }
 
   for (const candidate of collectExplicitCandidateDbPaths(options.env, cwd)) {
@@ -267,13 +291,16 @@ export function prepareIsolatedDevEnvironment(options: {
   const defaultIsolatedForwardPaperDir = join(isolatedRuntimeRoot, 'paper-forward');
   const explicitForwardPaperRaw = options.env.GON_ALPHA_FORWARD_PAPER_DIR?.trim();
   const effectiveForwardPaperDir = explicitForwardPaperRaw
-    ? resolve(cwd, explicitForwardPaperRaw)
+    ? resolve(cwd, expandLeadingTilde(explicitForwardPaperRaw, options.env))
     : defaultIsolatedForwardPaperDir;
 
   if (explicitForwardPaperRaw) {
     const canonicalFpDir = resolveCanonicalPhysicalPath(effectiveForwardPaperDir);
     for (const protectedDir of protectedDirs) {
-      if (isSameOrInsidePath(canonicalFpDir, protectedDir)) {
+      if (
+        isSameOrInsidePath(canonicalFpDir, protectedDir) ||
+        isSameOrInsidePath(protectedDir, canonicalFpDir)
+      ) {
         throw new Error(
           `격리 개발 모드에서는 보호된 운영 데이터·백업 경로(${protectedDir})를 GON_ALPHA_FORWARD_PAPER_DIR(${effectiveForwardPaperDir})로 사용할 수 없습니다.`,
         );

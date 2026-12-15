@@ -18,6 +18,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -396,12 +397,21 @@ test('1. [M1 · m5] 시각·달력 Fail-Closed 가드: 주말·공휴일 무호�
       assert.equal(existsSync(ledgerDir), false);
     }
 
-    // (1-c) 미검증 특수 세션일(2027-01-04 연초 개장일, 2027-11-18 수능일) 및 CALENDAR_VERIFIED_THROUGH 초과(2028-01-03) Fail-Closed
-    for (const unverifiedNow of [
-      '2027-01-04T18:20:00+09:00',
-      '2027-11-18T18:20:00+09:00',
-      '2028-01-03T18:20:00+09:00',
-    ]) {
+    // (1-c) 2027 특수 세션일(2027-11-18 수능일 16:35 PRE_CLOSE 차단, 18:20 통과) 및 2028-01-03 UNVERIFIED_KRX_SESSION_HOURS 검증
+    const csatPreCloseRes = await runAlphaForwardPaperDailyBatch(
+      { mode: 'run', ledgerDir, kisLockFile: lockFile },
+      { ...baseDeps, nowKstFn: () => '2027-11-18T16:35:00+09:00' },
+    );
+    assert.equal(csatPreCloseRes.code, 'PRE_CLOSE_SETTLEMENT_FORBIDDEN');
+    for (const confirmedSpecialNow of ['2027-01-04T18:20:00+09:00', '2027-11-18T18:20:00+09:00']) {
+      const specialRes = await runAlphaForwardPaperDailyBatch(
+        { mode: 'run', ledgerDir, kisLockFile: lockFile },
+        { ...baseDeps, nowKstFn: () => confirmedSpecialNow },
+      );
+      assert.notEqual(specialRes.code, 'UNVERIFIED_KRX_SESSION_HOURS');
+      assert.equal(specialRes.kisTotalHttpCalls, 0);
+    }
+    for (const unverifiedNow of ['2028-01-03T18:20:00+09:00']) {
       const res = await runAlphaForwardPaperDailyBatch(
         {
           mode: 'run',
@@ -2241,5 +2251,108 @@ test('8. [R2: S2-m1 · S2-n1] scripts/dev.ts 격리 개발 서버 GON_ALPHA_FORW
     assert.equal(statsAfterStep.hits, 2);
     assert.equal(readAfterStep.progress.settledTradingDays, 1);
     assert.notEqual(readAfterStep, firstRead);
+  });
+});
+
+test('Slice 3 잔여 Nit 보강 (#435): R2-n1 dev:isolated 호스트 paper-forward 거부 및 R2-n2 정산 직후 증인 미기록 크래시 복구', async () => {
+  const { FIXED_PROTECTED_LIVE_DIRS, resolveFixedProtectedLiveDirs } = await import('../server/backup.ts');
+  const { assertNormalDevNotTargetingExternalProdDirs } = await import('../scripts/dev.ts');
+  const { findUnanchoredLatestIntentDigest } = await import('../scripts/run-alpha-forward-paper-daily.ts');
+
+  assert.ok(FIXED_PROTECTED_LIVE_DIRS.includes('/home/gon/.local/share/gon-stock03/paper-forward'));
+  await withTempDir('r2-n1-isolated-', async (rootDir) => {
+    const fakeHome = join(rootDir, 'fake-home');
+    const hostPaperForward = join(fakeHome, '.local', 'share', 'gon-stock03', 'paper-forward');
+    const xdgDataHome = join(rootDir, 'xdg-share');
+    const xdgPaperForward = join(xdgDataHome, 'gon-stock03', 'paper-forward');
+    const symlinkToHostFp = join(rootDir, 'symlink-paper-forward');
+    mkdirSync(hostPaperForward, { recursive: true, mode: 0o700 });
+    mkdirSync(xdgPaperForward, { recursive: true, mode: 0o700 });
+    symlinkSync(hostPaperForward, symlinkToHostFp);
+
+    const resolved = resolveFixedProtectedLiveDirs({ env: { HOME: fakeHome, XDG_DATA_HOME: xdgDataHome } });
+    assert.ok(resolved.includes(hostPaperForward) && resolved.includes(xdgPaperForward));
+
+    for (const forbiddenFp of [
+      hostPaperForward, join(hostPaperForward, 'sub'), '~/.local/share/gon-stock03/paper-forward',
+      '/home/gon/.local/share/gon-stock03/paper-forward', xdgPaperForward, symlinkToHostFp,
+      join(fakeHome, '.local', 'share', 'gon-stock03'),
+    ]) {
+      assert.throws(
+        () => prepareIsolatedDevEnvironment({ env: { HOME: fakeHome, XDG_DATA_HOME: xdgDataHome, GON_ALPHA_FORWARD_PAPER_DIR: forbiddenFp }, cwd: rootDir, ensureDirectories: false }),
+        /격리 개발 모드에서는 보호된 운영 데이터·백업 경로/,
+      );
+    }
+    assert.throws(
+      () => assertNormalDevNotTargetingExternalProdDirs({ env: { HOME: fakeHome, STOCK_DATA_DIR: '~/.local/share/gon-stock03/paper-forward' }, cwd: rootDir }),
+      /보호된 운영 데이터·백업 경로/,
+    );
+    const safeFp = join(rootDir, 'custom-isolated-fp');
+    assert.equal(prepareIsolatedDevEnvironment({ env: { HOME: fakeHome, GON_ALPHA_FORWARD_PAPER_DIR: safeFp }, cwd: rootDir, ensureDirectories: false }).serverEnv.GON_ALPHA_FORWARD_PAPER_DIR, safeFp);
+  });
+
+  await withTempDir('r2-n2-crash-', async (rootDir) => {
+    const ledgerDir = join(rootDir, 'paper-forward');
+    const lockFile = join(rootDir, 'kis.lock');
+    const mockKis = createDeterministicMockKisBaseTransport({
+      tradingDatesYmd: krxHistoricalTradingDates('20240102', '20261215'),
+      symbolConfigs: {},
+    });
+    const baseRunDeps = {
+      resolveKisCredentials: async () => TEST_FAKE_CREDS,
+      baseKisTransport: mockKis.baseTransport,
+      kisSpacingMs: 0,
+      minWarmupBars: 140,
+      fullLookbackCalendarDays: 260,
+    };
+
+    const boot = await runAlphaForwardPaperDailyBatch(
+      { mode: 'bootstrap', t0Date: '2026-12-07', ledgerDir, kisLockFile: lockFile, configInput: MINI_TEST_CONFIG, witnessMode: 'local-only' },
+      { ...baseRunDeps, nowKstFn: () => '2026-12-07T18:15:00+09:00' },
+    );
+    assert.equal(boot.code, 'BOOTSTRAPPED_AND_SEALED');
+
+    // T_1 정산·봉인 직후 증인 기록 직전 크래시 + 익일 08:04(봉인 마감 초과) 정산으로 targetExecDate가 settledExecDates에 편입된 희소 창 재현
+    await runAlphaForwardPaperDailyBatch(
+      { mode: 'run', ledgerDir, kisLockFile: lockFile, witnessMode: 'disabled' },
+      { ...baseRunDeps, nowKstFn: () => '2026-12-08T18:15:00+09:00' },
+    );
+    let morningClock = '2026-12-10T07:58:00+09:00';
+    const morningSettleOnly = await runAlphaForwardPaperDailyBatch(
+      { mode: 'run', ledgerDir, kisLockFile: lockFile, witnessMode: 'disabled' },
+      {
+        ...baseRunDeps,
+        nowKstFn: () => morningClock,
+        kisLockChunkSize: 2,
+        onBetweenKisLockChunks: async (idx) => {
+          if (idx === 0) morningClock = '2026-12-10T08:04:00+09:00';
+        },
+      },
+    );
+    assert.equal(morningSettleOnly.code, 'SETTLED_SEAL_SKIPPED_DEADLINE');
+
+    const verifiedBefore = verifyForwardPaperChain(ledgerDir);
+    assert.equal(verifiedBefore.state?.settledExecDates.has('2026-12-09'), true);
+    const recovered = findUnanchoredLatestIntentDigest({
+      records: verifiedBefore.records,
+      state: verifiedBefore.state!,
+      fallbackGitCommitSha: '9a2322b2a7221c4936a0d72e7b455d2e0c9a7ab0',
+      savedPending: null,
+      forbiddenSecrets: [],
+      desiredWitnessKind: 'local_only',
+      allowReanchorMissing: false,
+    });
+    assert.ok(recovered !== null && recovered.intentRecord.payload.targetExecDate === '2026-12-09');
+
+    const recoveredRun = await runAlphaForwardPaperDailyBatch(
+      { mode: 'run', ledgerDir, kisLockFile: lockFile, witnessMode: 'local-only' },
+      { ...baseRunDeps, nowKstFn: () => '2026-12-10T08:10:00+09:00' },
+    );
+    assert.equal(recoveredRun.code, 'WITNESS_RETRY_ANCHORED');
+    assert.equal(recoveredRun.kisTotalHttpCalls, 0);
+    assert.equal(
+      verifyForwardPaperChain(ledgerDir).state?.witnessByIntentSeq.get(recovered.intentRecord.seq)?.status,
+      'local_only',
+    );
   });
 });

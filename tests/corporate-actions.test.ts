@@ -1943,17 +1943,26 @@ test('14. [#337 2-2 회귀] append-only 트리거 대조 SELECT의 BEGIN IMMEDIA
     publicStore.close();
     assert.equal(publicHookInvoked, false, '공개 ResearchStore 생성자는 임의 주입된 configureDatabase를 실행하지 않아야 합니다.');
 
-    let testingHookInvoked = false;
-    const testingStore = createResearchStoreForTesting(
-      { researchDbPath: capPath, workspaceDbPath: wsPath },
-      {
-        configureDatabase: () => {
-          testingHookInvoked = true;
-        },
+    let testingHookInvoked = 0;
+    const rawOpts = {
+      researchDbPath: capPath,
+      workspaceDbPath: wsPath,
+      configureDatabase: () => { publicHookInvoked = true; },
+    } as unknown as ResearchStoreOptions;
+    const testingStore = createResearchStoreForTesting(rawOpts, {
+      configureDatabase: () => {
+        testingHookInvoked += 1;
+        const nestedStore = new ResearchStore(rawOpts);
+        nestedStore.close();
       },
-    );
+    });
     testingStore.close();
-    assert.equal(testingHookInvoked, true, 'createResearchStoreForTesting 헬퍼는 configureDatabase 훅을 정상 실행해야 합니다.');
+    assert.equal(publicHookInvoked, false);
+    assert.equal(testingHookInvoked, 1);
+    assert.throws(
+      () => createResearchStoreForTesting({ researchDbPath: capPath, workspaceDbPath: wsPath }, { configureDatabase: 'bad' as unknown as () => void }),
+      TypeError,
+    );
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
