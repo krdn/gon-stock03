@@ -135,7 +135,8 @@ function resolveOrigin(
   morning: { ids: Set<string>; complete: boolean },
   autopilotIds: Set<string>,
 ): OrderOrigin | undefined {
-  if (order.strategy) return 'strategy';
+  // 단일 출처 우선순위 규약: `strategy` > `autopilot` > `morning` > `manual`
+  if (order.strategy || order.signalSource === 'strategy') return 'strategy';
   if (
     order.signalSource === 'autopilot' ||
     (typeof order.requestId === 'string' && autopilotIds.has(order.requestId))
@@ -148,7 +149,6 @@ function resolveOrigin(
   ) {
     return 'morning';
   }
-  if (order.signalSource === 'strategy') return 'strategy';
   if (order.signalSource === 'manual' || morning.complete) return 'manual';
   return undefined;
 }

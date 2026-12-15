@@ -108,6 +108,8 @@ export interface BrokerExecutionRecord {
   readonly strategyId: string | null;
   readonly signalSource: string | null;
   readonly observedAt: string;
+  /** 동일 주문 분할 체결 묶음의 최초 체결 관측 시각(`listBrokerExecutions` 조회 시 채워짐 · 기존 호출자 하위 호환용 선택 필드). */
+  readonly firstObservedAt?: string;
 }
 
 export type BrokerExecutionContradictionCode =
@@ -6155,6 +6157,9 @@ export class Store {
       strategyId: typeof raw.strategy_id === 'string' ? raw.strategy_id : null,
       signalSource: typeof raw.signal_source === 'string' ? raw.signal_source : null,
       observedAt: String(raw.observed_at),
+      ...(typeof raw.first_observed_at === 'string' && raw.first_observed_at.length > 0
+        ? { firstObservedAt: raw.first_observed_at }
+        : {}),
     };
   }
 
@@ -6178,7 +6183,7 @@ export class Store {
   /**
    * 지정 계좌(생략 시 전체)의 정규화 체결 원장(`broker_executions`)에서
    * 주문(`account_fingerprint`, `trade_date`, `organization`, `broker_id`)별 최신 누적 체결 스냅샷 1건씩만
-   * 거래일·관측시각 오름차순으로 읽기 전용 조회한다.
+   * 거래일·최초 체결 관측시각(`first_observed_at`) 오름차순으로 읽기 전용 조회한다.
    */
   listBrokerExecutions(accountFingerprint?: string): BrokerExecutionRecord[] {
     const rows =
@@ -6186,28 +6191,36 @@ export class Store {
         ? (this.db
             .prepare(
               `SELECT * FROM (
-                 SELECT *, ROW_NUMBER() OVER (
-                   PARTITION BY account_fingerprint, trade_date, organization, broker_id
-                   ORDER BY cum_filled_qty DESC, id DESC
-                 ) AS rn
+                 SELECT *,
+                   ROW_NUMBER() OVER (
+                     PARTITION BY account_fingerprint, trade_date, organization, broker_id
+                     ORDER BY cum_filled_qty DESC, id DESC
+                   ) AS rn,
+                   MIN(observed_at) OVER (
+                     PARTITION BY account_fingerprint, trade_date, organization, broker_id
+                   ) AS first_observed_at
                  FROM broker_executions
                  WHERE account_fingerprint = ?
                )
                WHERE rn = 1
-               ORDER BY trade_date ASC, observed_at ASC, id ASC`,
+               ORDER BY trade_date ASC, first_observed_at ASC, id ASC`,
             )
             .all(accountFingerprint) as Record<string, unknown>[])
         : (this.db
             .prepare(
               `SELECT * FROM (
-                 SELECT *, ROW_NUMBER() OVER (
-                   PARTITION BY account_fingerprint, trade_date, organization, broker_id
-                   ORDER BY cum_filled_qty DESC, id DESC
-                 ) AS rn
+                 SELECT *,
+                   ROW_NUMBER() OVER (
+                     PARTITION BY account_fingerprint, trade_date, organization, broker_id
+                     ORDER BY cum_filled_qty DESC, id DESC
+                   ) AS rn,
+                   MIN(observed_at) OVER (
+                     PARTITION BY account_fingerprint, trade_date, organization, broker_id
+                   ) AS first_observed_at
                  FROM broker_executions
                )
                WHERE rn = 1
-               ORDER BY trade_date ASC, observed_at ASC, id ASC`,
+               ORDER BY trade_date ASC, first_observed_at ASC, id ASC`,
             )
             .all() as Record<string, unknown>[]);
     return rows.map((r) => this.mapBrokerExecutionRow(r));
@@ -7587,8 +7600,10 @@ export class Store {
           Number.isFinite(local.decisionMidPrice) &&
           local.decisionMidPrice > 0;
         const strategyId = local.strategy?.id ?? null;
-        const signalSource =
-          local.signalSource ?? this.inferOrderSignalSourceInTx(local.requestId, strategyId);
+        // 단일 출처 우선순위 규약: `strategy` > `autopilot` > `morning` > `manual`
+        const signalSource = strategyId
+          ? 'strategy'
+          : (local.signalSource ?? this.inferOrderSignalSourceInTx(local.requestId, strategyId));
         return {
           requestId: local.requestId,
           decisionQuotePrice: hasValidDecisionPrice ? local.decisionQuotePrice! : null,

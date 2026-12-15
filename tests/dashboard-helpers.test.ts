@@ -901,3 +901,29 @@ test('R3: formatTodayTodoOverflowSummary는 경보·긴급 레이더·기타 주
     '외 긴급 조치 1건 · 기타 주의 1건 더 있음',
   );
 });
+
+test('computeAllocationSummary는 음수 총자산·음수 정산금(미수)과 총자산 0원을 명확히 구분하고 비중 산출을 보류한다', () => {
+  const negativeTotal = portfolioValue(-1_500_000, [
+    { code: '005930', name: '삼성전자', qty: 10, average: 100_000, price: 100_000 },
+  ]);
+  const negSummary = computeAllocationSummary(true, negativeTotal);
+  assert.equal(negSummary.available, false);
+  assert.equal(negSummary.allocReason, '음수 총자산 · 비중 산출 불가');
+  assert.equal(negSummary.cashWeight, null);
+  assert.equal(negSummary.segments, null);
+
+  const deficitCash = portfolioValue(-300_000, [
+    { code: '005930', name: '삼성전자', qty: 10, average: 100_000, price: 100_000 },
+  ]);
+  const deficitSummary = computeAllocationSummary(true, deficitCash);
+  assert.equal(deficitSummary.available, false);
+  assert.equal(deficitSummary.allocReason, 'D+2 정산 부족(음수 현금) · 비중 산출 보류');
+  assert.equal(deficitSummary.cashWeight, null);
+  assert.equal(deficitSummary.investedWeight, null);
+  assert.equal(deficitSummary.segments, null);
+
+  const zeroTotal = portfolioValue(0, []);
+  const zeroSummary = computeAllocationSummary(true, zeroTotal);
+  assert.equal(zeroSummary.available, false);
+  assert.equal(zeroSummary.allocReason, '총자산 0원 · 비중 산출 불가');
+});

@@ -1070,6 +1070,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
             {realizedSummary.unmatchedSellCount > 0 && (
               <span>이월·원가 미확인 {realizedSummary.unmatchedSellCount}건 제외</span>
             )}
+            <span className="orders-perf-scope">현재 탭 로컬 원장 기준 (전체 계좌 통합 체결 원장은 포트폴리오 참조)</span>
           </div>
           <Link className="text-link" to="/portfolio?environment=demo&tab=trades">
             매매 손익·승률 상세
@@ -2511,6 +2512,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
             {realizedSummary.unmatchedSellCount > 0 && (
               <span>이월·원가 미확인 {realizedSummary.unmatchedSellCount}건 제외</span>
             )}
+            <span className="orders-perf-scope">현재 탭 로컬 원장 기준 (전체 계좌 통합 체결 원장은 포트폴리오 참조)</span>
           </div>
           <Link className="text-link" to="/portfolio?tab=trades">
             매매 손익·승률 상세

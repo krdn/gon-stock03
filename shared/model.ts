@@ -125,6 +125,8 @@ export interface StateSnapshot extends State {
   realtime?: import('./realtime.ts').RealtimeStatus;
   instanceId: string;
   startedAt: string;
+  /** `STOCK_DEV_DEMO_ONLY=1` 격리 개발 환경 여부(`dev:isolated`에서만 `true` 직렬화, 일반 운영·E2E에서는 생략). */
+  isolated?: boolean;
   status: DataStatus;
   connection: ConnectionState;
   paperRisk?: PaperRiskSnapshot;

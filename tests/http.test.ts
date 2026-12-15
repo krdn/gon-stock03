@@ -459,3 +459,34 @@ test('R2 Minor #2·#3: 전송 이후 order-cash HTTP 500·네트워크 실패는
   }
 });
 
+test('GET /api/state serializes isolated: true only when STOCK_DEV_DEMO_ONLY=1 and omits it otherwise', async () => {
+  const { stateSnapshotSchema } = await import('../shared/contracts.ts');
+  const prevEnv = process.env.STOCK_DEV_DEMO_ONLY;
+  const store = new Store(':memory:');
+  const { url: baseUrl, close } = await startTestServer(
+    store,
+    new KisClient({ key: '', secret: '', account: '', product: '' }),
+  );
+  try {
+    delete process.env.STOCK_DEV_DEMO_ONLY;
+    const normalBody = await (await fetch(`${baseUrl}/api/state`)).json();
+    assert.equal('isolated' in normalBody, false, '일반 환경에서는 isolated 필드를 생략해야 함');
+    stateSnapshotSchema.parse(normalBody);
+
+    process.env.STOCK_DEV_DEMO_ONLY = '0';
+    const zeroBody = await (await fetch(`${baseUrl}/api/state`)).json();
+    assert.equal('isolated' in zeroBody, false, 'STOCK_DEV_DEMO_ONLY=0에서는 isolated 필드를 생략해야 함');
+
+    process.env.STOCK_DEV_DEMO_ONLY = '1';
+    const isolatedBody = await (await fetch(`${baseUrl}/api/state`)).json();
+    assert.equal(isolatedBody.isolated, true);
+    const parsedIsolated = stateSnapshotSchema.parse(isolatedBody);
+    assert.equal(parsedIsolated.isolated, true);
+  } finally {
+    if (prevEnv === undefined) delete process.env.STOCK_DEV_DEMO_ONLY;
+    else process.env.STOCK_DEV_DEMO_ONLY = prevEnv;
+    await close();
+    store.close();
+  }
+});
+

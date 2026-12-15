@@ -113,16 +113,22 @@ export function makeNormalizedBrokerKey(
   return `${normalizeIsoDay(tradeDate)}|${normalizeBrokerOrderId(organization)}|${normalizeBrokerOrderId(brokerId)}`;
 }
 
+/** KIS 계좌 지문이 미설정(`unconfigured` 또는 빈 문자열)인지 판별한다. */
+function isUnconfiguredAccount(account: string): boolean {
+  const normalized = account.trim().toLowerCase();
+  return !normalized || normalized === 'unconfigured';
+}
+
 /** KIS 로컬 원장(`broker_executions` 1차 + 레거시 `paper_orders`/`paper_orders_archive` 중복 제거 보강)에서 체결 이벤트를 수집한다. */
 function collectKisTradeEvents(
   store: Store,
   account: string,
   symbolMeta: ReadonlyMap<string, SymbolMeta>,
 ): PerformanceTradeEvent[] {
-  const normalizedAccount = account.trim();
-  if (!normalizedAccount || normalizedAccount === 'unconfigured') {
+  if (isUnconfiguredAccount(account)) {
     return [];
   }
+  const normalizedAccount = account.trim();
 
   const events: PerformanceTradeEvent[] = [];
   const seenRequestIds = new Set<string>();
@@ -160,7 +166,7 @@ function collectKisTradeEvents(
       side: exec.side,
       qty: exec.cumFilledQty,
       amountWon: exec.cumFilledAmtWon,
-      executedAt: exec.observedAt,
+      executedAt: exec.firstObservedAt ?? exec.observedAt,
       tradeDay: normalizeIsoDay(exec.tradeDate),
       assetKind,
       feeWon: exec.cumEstimatedFeeWon,
@@ -541,6 +547,26 @@ export function buildPerformanceSnapshot(
   }
 
   const account = deps.getAccountFingerprint();
+  if (isUnconfiguredAccount(account)) {
+    const emptySeries = computeDailyPerformanceSeries([], null, query.range);
+    const summary = summarizePerformance({
+      mode: 'kis',
+      series: emptySeries,
+      roundTrips: [],
+      unrealizedPnlWon: null,
+      unrealizedReturnPct: null,
+      extraNotices: [],
+    });
+    return performanceSnapshotSchema.parse({
+      mode: 'kis',
+      range: query.range,
+      observedAt: nowDate.toISOString(),
+      summary,
+      series: [],
+      roundTrips: [],
+    });
+  }
+
   const connection = deps.getConnection();
   const symbolMeta = buildSymbolMetaMap(deps.store, connection);
 
@@ -576,11 +602,15 @@ export function buildPerformanceSnapshot(
 
 /**
  * `/api/state`에 첨부할 경량 KIS 누적 성과 요약(`KisPerformanceSummary`)을 계산한다.
- * 대시보드가 추가 HTTP 요청 없이 관측 누적 수익률·당일 손익을 표시할 수 있게 한다.
+ * 대시보드가 추가 HTTP 요청 없이 관측 누적 수익률·당일 손익을 표시할 수 있게 하며,
+ * 계좌가 미설정(`unconfigured`·빈 문자열)이면 DB 조회·장중 포인트 합성 없이 `null`을 조기 반환한다.
  */
-export function buildKisPerformanceSummary(deps: PerformanceDeps): KisPerformanceSummary {
-  const nowDate = deps.now ? deps.now() : new Date();
+export function buildKisPerformanceSummary(deps: PerformanceDeps): KisPerformanceSummary | null {
   const account = deps.getAccountFingerprint();
+  if (isUnconfiguredAccount(account)) {
+    return null;
+  }
+  const nowDate = deps.now ? deps.now() : new Date();
   const dailyCloses = deps.store.listAutopilotDailyCloses(account);
   const intradayPoint = buildKisIntradayPoint(deps, dailyCloses, [], nowDate);
   const series = computeDailyPerformanceSeries(dailyCloses, intradayPoint, 'all');

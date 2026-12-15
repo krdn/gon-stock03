@@ -1301,10 +1301,36 @@ export function computeAllocationSummary(
       topHolding,
     };
   }
-  if (portfolio.total <= 0) {
+  if (portfolio.total < 0) {
+    return {
+      available: false,
+      allocReason: '음수 총자산 · 비중 산출 불가',
+      cashWeight: null,
+      investedWeight: null,
+      segments: null,
+      gainCount,
+      lossCount,
+      flatCount,
+      topHolding,
+    };
+  }
+  if (portfolio.total === 0) {
     return {
       available: false,
       allocReason: '총자산 0원 · 비중 산출 불가',
+      cashWeight: null,
+      investedWeight: null,
+      segments: null,
+      gainCount,
+      lossCount,
+      flatCount,
+      topHolding,
+    };
+  }
+  if (portfolio.cash < 0 || portfolio.cashWeight === null || portfolio.investedWeight === null) {
+    return {
+      available: false,
+      allocReason: 'D+2 정산 부족(음수 현금) · 비중 산출 보류',
       cashWeight: null,
       investedWeight: null,
       segments: null,

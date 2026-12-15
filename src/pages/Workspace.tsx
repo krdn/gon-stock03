@@ -19,9 +19,14 @@ import {
   type PerformanceSnapshot,
   type PerformanceSummary,
 } from '../../shared/performance';
-import { portfolioValue } from '../../shared/portfolio';
+import {
+  applyKisLiveWsPrices,
+  portfolioValue,
+  resolveKisCashBreakdown,
+} from '../../shared/portfolio';
 import { BALANCE_STALE_MS } from '../../shared/status';
 import './portfolio.css';
+import { getValidServerNow } from './dashboard-helpers';
 import { MarketExplorer } from './MarketExplorer';
 
 export { Dashboard, InstrumentTable } from './Dashboard';
@@ -116,7 +121,7 @@ function compareNullable(a: number | null, b: number | null, dir: 'desc' | 'asc'
 }
 
 export function Portfolio() {
-  const { state, status, connection, paperRisk, act, busy, available } = useWorkbench();
+  const { state, status, connection, paperRisk, autopilot, act, busy, available } = useWorkbench();
   const serverNow = useServerNow();
   const pageVisible = usePageVisibility();
   const [params, setParams] = useSearchParams();
@@ -245,16 +250,31 @@ export function Portfolio() {
     setParams(next);
   }
   const hasDemoSnapshot = available || Boolean(status.lastSuccessAt);
-  const balance = kis ? connection.balance : hasDemoSnapshot ? {
-    cash: state.cash,
-    positions: state.positions.map(p => {
-      const instrument = state.instruments.find(s => s.code === p.code);
-      return { ...p, name: instrument?.name ?? p.code, price: instrument?.price ?? null };
-    }),
-  } : null;
+  const validServerNow = getValidServerNow(serverNow);
+  const kisCash = kis && connection.balance ? resolveKisCashBreakdown(connection.balance) : null;
+  const kisWsOverlay = kis && connection.balance
+    ? applyKisLiveWsPrices(
+        connection.balance.positions,
+        autopilot,
+        validServerNow ?? NaN,
+        connection.status.lastSuccessAt,
+      )
+    : null;
   const dataStatus = kis ? connection.status : status;
   const current = dataStatus.phase === 'ready' && dataStatus.complete;
-  const portfolio = balance ? portfolioValue(balance.cash, balance.positions) : null;
+  const portfolio = kis
+    ? (connection.balance && kisCash && kisWsOverlay
+        ? portfolioValue(kisCash.effectiveCash, kisWsOverlay.positions)
+        : null)
+    : (hasDemoSnapshot
+        ? portfolioValue(
+            state.cash,
+            state.positions.map(p => {
+              const instrument = state.instruments.find(s => s.code === p.code);
+              return { ...p, name: instrument?.name ?? p.code, price: instrument?.price ?? null };
+            }),
+          )
+        : null);
   const money = (value: number | null) => value === null ? '평가 불가' : `${won(value)}원`;
   const weight = (value: number | null) => value === null ? '산출 불가' : `${value.toFixed(1)}%`;
   function profit(value: number | null) {
@@ -352,9 +372,11 @@ export function Portfolio() {
     : 0;
   const kisSellableSummary = (() => {
     if (!portfolio || portfolio.positions.length === 0) return '주문가능 0주';
-    const known = portfolio.positions.filter(p => p.sellable !== undefined);
+    const known = portfolio.positions.filter(
+      (p): p is typeof p & { sellable: number } => 'sellable' in p && typeof p.sellable === 'number',
+    );
     if (known.length === 0) return '주문가능 미확인';
-    const sellableSum = known.reduce((sum, p) => sum + p.sellable!, 0);
+    const sellableSum = known.reduce((sum, p) => sum + p.sellable, 0);
     const unknownSellableCount = portfolio.positions.length - known.length;
     if (unknownSellableCount === 0) return `주문가능 ${sellableSum.toLocaleString('ko-KR')}주`;
     return `주문가능 확인 ${sellableSum.toLocaleString('ko-KR')}주 (${unknownSellableCount}종목 미확인)`;
@@ -418,17 +440,24 @@ export function Portfolio() {
               ? `긴급정지 꺼짐 (손실 기준 미설정) · 1회 ${won(state.risk.maxOrder)}원 · 일일 손실 ${won(state.risk.dailyLoss)}원`
               : `긴급정지 꺼짐 (정상) · 1회 ${won(state.risk.maxOrder)}원 · 일일 손실 ${won(state.risk.dailyLoss)}원`;
 
-  const allocSegments = portfolio && portfolio.total !== null && portfolio.total > 0 && portfolio.unpriced === 0
-    ? [
-      { key: 'cash', label: '현금', weight: portfolio.cashWeight ?? 0, color: 'var(--teal)' },
-      ...portfolio.positions.map((p, index) => ({
-        key: p.code,
-        label: p.name,
-        weight: p.weight ?? 0,
-        color: ALLOC_SEGMENT_COLORS[index % ALLOC_SEGMENT_COLORS.length],
-      })),
-    ]
-    : null;
+  const allocSegments =
+    portfolio &&
+    portfolio.cash >= 0 &&
+    portfolio.total !== null &&
+    portfolio.total > 0 &&
+    portfolio.unpriced === 0 &&
+    portfolio.cashWeight !== null &&
+    portfolio.investedWeight !== null
+      ? [
+          { key: 'cash', label: '현금', weight: portfolio.cashWeight, color: 'var(--teal)' },
+          ...portfolio.positions.map((p, index) => ({
+            key: p.code,
+            label: p.name,
+            weight: p.weight ?? 0,
+            color: ALLOC_SEGMENT_COLORS[index % ALLOC_SEGMENT_COLORS.length],
+          })),
+        ]
+      : null;
 
   const activePerf =
     perfSnapshot && perfSnapshot.mode === perfMode && perfSnapshot.range === perfRange
@@ -523,6 +552,15 @@ export function Portfolio() {
     <div className="portfolio-source" role="group" aria-label="포트폴리오 조회 상태">
       <strong>{kis ? 'KIS 모의 잔고 · REST' : 'DEMO 계좌 · 로컬 합성 데이터'}</strong>
       <Badge tone={current ? 'teal' : 'neutral'}>{phaseLabels[dataStatus.phase]}</Badge>
+      {kis && kisWsOverlay && (
+        <Badge tone={kisWsOverlay.feedMode === 'rest' ? 'neutral' : 'teal'}>
+          {kisWsOverlay.feedMode === 'ws_all'
+            ? 'WS 실시간'
+            : kisWsOverlay.feedMode === 'ws_partial'
+              ? `WS 실시간 (${kisWsOverlay.wsAppliedCount}/${kisWsOverlay.activePositionCount}) · REST 스냅샷 병행`
+              : 'REST 스냅샷'}
+        </Badge>
+      )}
       <span>{kis ? '잔고 최종 전체 성공' : '로컬 확인'} {confirmedAt(dataStatus.lastSuccessAt)}</span>
     </div>
     {!current && (loading || portfolio || incomplete || dataStatus.error) && <div className="portfolio-warning" role="status">
@@ -539,10 +577,35 @@ export function Portfolio() {
       {kis && available && !loading && !incomplete && !dataStatus.error && <> <Link to="/settings">연결·설정 확인</Link></>}
     </Empty> : <>
       {portfolio.unpriced > 0 && <div className="notice warning" role="status">현재가 누락 {portfolio.unpriced}종목 · 해당 평가액·손익과 전체 평가 합계·비중은 평가 불가입니다.</div>}
-      {portfolio.total === 0 && <p className="notice" role="status">총자산 0원 · 비중을 산출하지 않습니다.</p>}
+      {kis && kisCash?.isSettlementDeficit && (
+        <div className="notice warning" role="status">
+          D+2 정산예정금 음수({money(kisCash.settlementCash!)} · 미수·정산 부족) · 주문 가용 현금은 0원으로 제한되며 비중 산출을 보류합니다.
+        </div>
+      )}
+      {portfolio.total === 0 && !kisCash?.isSettlementDeficit && <p className="notice" role="status">총자산 0원 · 비중을 산출하지 않습니다.</p>}
+      {portfolio.total !== null && portfolio.total < 0 && !kisCash?.isSettlementDeficit && (
+        <div className="notice warning" role="status">음수 총자산({money(portfolio.total)}) · 비중을 산출하지 않습니다.</div>
+      )}
       <section className="stats-grid" aria-label="포트폴리오 요약">
-        <Stat label="총 평가자산" value={money(portfolio.total)} />
-        <Stat label={kis ? 'KIS 모의 예수금' : 'DEMO 보유 현금'} value={money(portfolio.cash)} sub={kis ? '주문 가능 금액과 다름' : '예약액 차감 전'} />
+        <Stat
+          label="총 평가자산"
+          value={money(portfolio.total)}
+          sub={
+            kis && kisCash?.hasSettlementCash && connection.balance
+              ? `D+2 정산 기준 · KIS API 총평가 ${won(connection.balance.totalEquity)}원`
+              : undefined
+          }
+        />
+        {kis && kisCash?.hasSettlementCash ? (
+          <Stat
+            label="D+2 정산예정금"
+            value={money(kisCash.settlementCash!)}
+            tone={kisCash.isSettlementDeficit ? 'down' : undefined}
+            sub={`예수금(D+0) ${won(kisCash.depositCash)}원${kisCash.nextDayCash !== undefined ? ` · D+1 ${won(kisCash.nextDayCash)}원` : ''} · 주문가용 ${won(kisCash.tradableCash)}원`}
+          />
+        ) : (
+          <Stat label={kis ? 'KIS 모의 예수금' : 'DEMO 보유 현금'} value={money(portfolio.cash)} sub={kis ? '주문 가능 금액과 다름' : '예약액 차감 전'} />
+        )}
         <Stat label="보유 평가손익" {...profit(portfolio.profit)} sub="평균 매입가 기준 · 비용 전" />
         <Stat label="주식·ETF 평가액" value={money(portfolio.invested)} />
       </section>
@@ -611,7 +674,7 @@ export function Portfolio() {
               return <tr role="row" key={p.code}>
                 <td role="cell" data-label="종목"><span className="record-value"><Link className="stock-name" to={`${kis ? '/paper?code=' : '/trade?mode=demo&code='}${encodeURIComponent(p.code)}`}>{p.name}<small>{p.code}</small></Link></span></td>
                 <td role="cell" className="number" data-label="보유수량"><span className="record-value">{p.qty.toLocaleString('ko-KR')}주</span></td><td role="cell" className="number" data-label="평균 매입가"><span className="record-value">{formatAveragePrice(p.average)}</span></td>
-                <td role="cell" className="number" data-label="현재가"><span className="record-value">{p.price !== null && p.price > 0 ? money(p.price) : '평가 불가'}</span></td>
+                <td role="cell" className="number" data-label="현재가"><span className="record-value">{p.price !== null && p.price > 0 ? money(p.price) : '평가 불가'}{kis && kisWsOverlay && kisWsOverlay.feedMode !== 'rest' && p.price !== null && p.price > 0 && 'priceSource' in p && <span className={`cell-small price-source-tag ${p.priceSource === 'ws' ? 'is-ws' : 'is-rest'}`}>{p.priceSource === 'ws' ? 'WS 실시간' : 'REST 스냅샷'}</span>}</span></td>
                 <td role="cell" className="number" data-label="평가액"><span className="record-value">{money(p.value)}</span></td><td role="cell" className={pnl.tone ? `number ${pnl.tone}` : 'number'} data-label="평가손익"><span className="record-value">{pnl.value}</span></td>
                 <td role="cell" className={rate.tone ? `number ${rate.tone}` : 'number'} data-label="수익률"><span className="record-value">{rate.value}</span></td>
                 <td role="cell" className="number" data-label="비중"><span className="record-value">{weight(p.weight)}</span></td>
@@ -709,7 +772,9 @@ export function Portfolio() {
                 <dt>가용 자금 및 미체결 진단</dt>
                 <dd>
                   {kis
-                    ? `예수금 ${won(portfolio.cash)}원 · ${ordersKnown ? `미체결 ${kisPendingCount}건` : '미체결 미확인'} · ${available && paperRisk ? `불명·전송 중 ${paperRisk.unresolvedCount}건` : '불명·전송 중 미확인'}`
+                    ? kisCash?.hasSettlementCash
+                      ? `D+2 정산예정금 ${won(kisCash.settlementCash!)}원 (예수금 D+0 ${won(kisCash.depositCash)}원 · 주문가용 ${won(kisCash.tradableCash)}원) · ${ordersKnown ? `미체결 ${kisPendingCount}건` : '미체결 미확인'} · ${available && paperRisk ? `불명·전송 중 ${paperRisk.unresolvedCount}건` : '불명·전송 중 미확인'}`
+                      : `예수금 ${won(portfolio.cash)}원 · ${ordersKnown ? `미체결 ${kisPendingCount}건` : '미체결 미확인'} · ${available && paperRisk ? `불명·전송 중 ${paperRisk.unresolvedCount}건` : '불명·전송 중 미확인'}`
                     : `예약 제외 가용 ${won(demoAvailableCash)}원 · 미체결 매수 예약 ${won(demoPendingBuyReserved)}원`}
                 </dd>
               </div>
@@ -745,6 +810,14 @@ export function Portfolio() {
       <details className="portfolio-details" key={kis ? 'kis' : 'demo'}>
         <summary>평가 기준과 자산 배분</summary>
         <p>{kis ? 'KIS 잔고의 예수금과 보유종목 현재가' : '로컬 DEMO 보유 현금과 합성 현재가'}로 총 평가자산을 계산합니다. 손익은 원본 평균 매입가 기준이며 원 단위로 반올림합니다.</p>
+        {kis && connection.balance && kisCash?.hasSettlementCash && (
+          <p>
+            예수금(D+0) {won(kisCash.depositCash)}원
+            {kisCash.nextDayCash !== undefined ? ` · D+1 익일정산금 ${won(kisCash.nextDayCash)}원` : ''}
+            {' · '}D+2 정산예정금 {won(kisCash.settlementCash!)}원 · 주문 가용 현금 {won(kisCash.tradableCash)}원
+            {kisCash.isSettlementDeficit ? ' (미수·정산 부족으로 주문 가용 현금 0원 클램프)' : ''}
+          </p>
+        )}
         {kis && connection.balance && <p>KIS 계좌 총평가액 {money(connection.balance.totalEquity)} · API 참고값으로 결제·미수 반영 기준에 따라 화면 합계와 다를 수 있습니다.</p>}
         <p>최근 관측 {confirmedAt(dataStatus.observedAt)}{kis && ` · ${dataStatus.pages}페이지 · ${dataStatus.complete ? '전체 확인' : '전체 확인 전'}`}</p>
         <div className="allocation">
@@ -755,7 +828,7 @@ export function Portfolio() {
           </svg>
         </div>
         <div className="check-row"><span>주식·ETF 비중</span><strong>{weight(portfolio.investedWeight)}</strong></div>
-        <p>종목 비중은 종목 평가액을 총 평가자산으로 나눕니다. 현재가 누락 또는 총자산 0원이면 비중은 산출 불가입니다.</p>
+        <p>종목 비중은 종목 평가액을 총 평가자산으로 나눕니다. 현재가 누락, 음수 현금(D+2 미수), 또는 총자산 0원 이하이면 비중은 산출 불가입니다.</p>
       </details>
     </>}
       </div>

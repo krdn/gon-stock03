@@ -1,10 +1,11 @@
 import { useMemo, useRef, useState } from 'react';
 import { Download } from 'lucide-react';
 import { won } from '../../../shared/model';
-import type {
-  PerformanceMode,
-  PerformanceSummary,
-  TradeRoundTrip,
+import {
+  buildSafeTradeRoundTripsExportPayload,
+  type PerformanceMode,
+  type PerformanceSummary,
+  type TradeRoundTrip,
 } from '../../../shared/performance';
 import { escapeCsvCell } from '../../pages/paper-helpers';
 import { Badge, Empty, Panel } from '../ui';
@@ -185,26 +186,7 @@ export function TradeRoundTripsPanel({
   }
 
   function exportJson() {
-    const payload = {
-      mode,
-      exportedCount: visibleRows.length,
-      summary: {
-        closedTradesCount: summary.closedTradesCount,
-        winCount: summary.winCount,
-        lossCount: summary.lossCount,
-        flatCount: summary.flatCount,
-        winRatePct: summary.winRatePct,
-        profitFactor: summary.profitFactor,
-        matchedRealizedGrossPnlWon: summary.matchedRealizedGrossPnlWon,
-        matchedRealizedNetPnlWon: summary.matchedRealizedNetPnlWon,
-        estimatedTotalCostWon: summary.estimatedTotalCostWon,
-        unmatchedSellCount: summary.unmatchedSellCount,
-        unmatchedSellQty: summary.unmatchedSellQty,
-        unmatchedSellAmountWon: summary.unmatchedSellAmountWon,
-        isCashFlowAdjusted: summary.isCashFlowAdjusted,
-      },
-      roundTrips: visibleRows.map(({ buyRequestIds: _b, sellRequestId: _s, sellOrderId: _o, ...safe }) => safe),
-    };
+    const payload = buildSafeTradeRoundTripsExportPayload(mode, summary, visibleRows);
     triggerDownload(
       `gon-stock03-trades-${mode}.json`,
       JSON.stringify(payload, null, 2),
@@ -261,6 +243,11 @@ export function TradeRoundTripsPanel({
         title="FIFO 라운드트립 매매 손익 내역"
         action={<Badge>{mode === 'kis' ? 'KIS 모의' : 'DEMO'} · 전체 {roundTrips.length}건</Badge>}
       >
+        <p className="orders-perf-scope">
+          {mode === 'kis'
+            ? '집계 범위: 전체 계좌 통합 체결 원장(아카이브 포함) FIFO 기준 · /orders 현재 탭 로컬 원장 요약과 건수·범위가 다를 수 있습니다.'
+            : '집계 범위: DEMO 전체 체결 원장(초기 보유 시드 로트 포함) FIFO 기준 · /orders 현재 탭 표시 범위와 다를 수 있습니다.'}
+        </p>
         {summary.unmatchedSellCount > 0 && (
           <div className="perf-carryover-box" role="status" data-testid="carryover-notice-box">
             <strong>이월 기보유 매도 {summary.unmatchedSellCount}건 원가 미확인 분리 (Fail-Closed)</strong>

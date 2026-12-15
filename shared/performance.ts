@@ -964,3 +964,60 @@ export function summarizePerformance(input: SummarizePerformanceInput): Performa
     notices,
   };
 }
+
+/**
+ * FIFO 라운드트립 1건을 JSON 내보내기 허용 필드 화이트리스트로 직렬화한다.
+ * 내부 식별자(`id`, `buyRequestIds`, `sellRequestId`, `sellOrderId`, `brokerId`, `organization`, `exec:`, `paper:` 등)를 원천 제외한다.
+ */
+export function serializeSafeTradeRoundTrip(rt: TradeRoundTrip) {
+  return {
+    code: rt.code,
+    name: rt.name,
+    assetKind: rt.assetKind,
+    buyAt: rt.buyAt,
+    sellAt: rt.sellAt,
+    buyDay: rt.buyDay,
+    sellDay: rt.sellDay,
+    holdingDays: rt.holdingDays,
+    qty: rt.qty,
+    buyAvgPrice: rt.buyAvgPrice,
+    sellAvgPrice: rt.sellAvgPrice,
+    buyAmount: rt.buyAmount,
+    sellAmount: rt.sellAmount,
+    grossPnlWon: rt.grossPnlWon,
+    estimatedFeeWon: rt.estimatedFeeWon,
+    estimatedTaxWon: rt.estimatedTaxWon,
+    netPnlWon: rt.netPnlWon,
+    netReturnPct: rt.netReturnPct,
+    costSource: rt.costSource,
+    matchStatus: rt.matchStatus,
+  };
+}
+
+/** `/portfolio?tab=trades` JSON 내보내기용 안전 화이트리스트 페이로드를 구성한다. */
+export function buildSafeTradeRoundTripsExportPayload(
+  mode: PerformanceMode,
+  summary: PerformanceSummary,
+  visibleRows: readonly TradeRoundTrip[],
+) {
+  return {
+    mode,
+    exportedCount: visibleRows.length,
+    summary: {
+      closedTradesCount: summary.closedTradesCount,
+      winCount: summary.winCount,
+      lossCount: summary.lossCount,
+      flatCount: summary.flatCount,
+      winRatePct: summary.winRatePct,
+      profitFactor: summary.profitFactor,
+      matchedRealizedGrossPnlWon: summary.matchedRealizedGrossPnlWon,
+      matchedRealizedNetPnlWon: summary.matchedRealizedNetPnlWon,
+      estimatedTotalCostWon: summary.estimatedTotalCostWon,
+      unmatchedSellCount: summary.unmatchedSellCount,
+      unmatchedSellQty: summary.unmatchedSellQty,
+      unmatchedSellAmountWon: summary.unmatchedSellAmountWon,
+      isCashFlowAdjusted: summary.isCashFlowAdjusted,
+    },
+    roundTrips: visibleRows.map(serializeSafeTradeRoundTrip),
+  };
+}
