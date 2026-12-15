@@ -1539,8 +1539,8 @@ export class PaperBroker {
   }
   /**
    * 당일 KST 기준 모의매매 위험 스냅샷을 읽기 전용(외부 KIS 호출 0건 · DB 쓰기 0건)으로 반환한다.
-   * - 기준자산은 설정된 현재 계좌의 1순위 `autopilotLossLatch`, 2순위 `verifiedOpeningBaselineEquity`(유효 양수 `> 0`)를 우선 채택하고,
-   *   부재하거나 KIS 미설정일 때만 3순위 `paperBaselineValue(day)`로 폴백한다.
+   * - 기준자산은 설정된 현재 계좌의 1순위 `autopilotLossLatch`, 2순위 `verifiedOpeningBaselineEquity`,
+   *   부재하거나 KIS 미설정일 때 3순위 `paperBaselineValue(day)` 순으로 모두 유효 양수(`Number.isFinite(v) && v > 0`)일 때만 채택한다(`#467 Minor-1`).
    */
   riskSnapshot(): PaperRiskSnapshot {
     const day = this.kis.currentKstDate();
@@ -1565,7 +1565,7 @@ export class PaperBroker {
     }
     if (baselineEquity === null) {
       const paperBaseline = this.store.paperBaselineValue(day);
-      if (paperBaseline !== null && Number.isFinite(paperBaseline) && paperBaseline >= 0) {
+      if (paperBaseline !== null && Number.isFinite(paperBaseline) && paperBaseline > 0) {
         baselineEquity = paperBaseline;
         baselineSource = 'paper_first_order';
       }
@@ -4097,12 +4097,41 @@ export class PaperBroker {
         freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
         if (usedPrefetchedBuyQuote && input.side === 'buy') {
           const postBookQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
-          if (!Number.isFinite(postBookQuoteAgeMs) || postBookQuoteAgeMs < -500 || postBookQuoteAgeMs > MAX_BUY_QUOTE_AGE_MS) {
+          const quoteExpired =
+            !Number.isFinite(postBookQuoteAgeMs) ||
+            postBookQuoteAgeMs < -500 ||
+            postBookQuoteAgeMs > MAX_BUY_QUOTE_AGE_MS;
+          // #453 MN-2: 8초 prefetchedQuote 재사용 창 내 급작스러운 거래정지(quote.stopped) 또는 VI·단일가 냉각 진입으로
+          // 최신 호가창에 예상체결가(antc_cnpr > 0)·호가 공백·잔량 0·호가 교차가 관측되면 즉시 최신 현재가를 재조회해 정지·정리매매 여부를 확정한다.
+          const haltOrViSuspected =
+            (freshAutopilotBook.expectedPrice !== undefined && freshAutopilotBook.expectedPrice > 0) ||
+            freshAutopilotBook.asks.length === 0 ||
+            freshAutopilotBook.bids.length === 0 ||
+            (freshAutopilotBook.asks[0]?.qty ?? 0) <= 0 ||
+            (freshAutopilotBook.bids[0]?.qty ?? 0) <= 0 ||
+            (freshAutopilotBook.bids[0]?.price ?? 0) >=
+              (freshAutopilotBook.asks[0]?.price ?? Number.POSITIVE_INFINITY);
+          if (quoteExpired || haltOrViSuspected) {
             quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
             usedPrefetchedBuyQuote = false;
             runSignalCheck(undefined, 'after_quote', quote);
-            freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
+            if (quote.stopped) {
+              throw new KisNotSent('거래정지 종목은 주문할 수 없습니다.');
+            }
+            if (quote.liquidation !== false) {
+              throw new KisNotSent('정리매매 종목은 주문할 수 없습니다.');
+            }
+            if (quoteExpired) {
+              freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
+            }
           }
+        }
+        if (
+          input.side === 'buy' &&
+          freshAutopilotBook.expectedPrice !== undefined &&
+          freshAutopilotBook.expectedPrice > 0
+        ) {
+          throw new KisNotSent('단일가·변동성완화장치(VI) 발동 구간이어서 자율 신규 매수를 보류합니다.');
         }
         const freshBookCheck = validateOrderbookForExecution({
           orderbook: freshAutopilotBook,

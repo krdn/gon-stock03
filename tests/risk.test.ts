@@ -62,10 +62,13 @@ test('risk snapshot is local-only and reading an unset loss baseline does not in
 });
 
 test('#459: paperRisk.baselineEquity 3단 우선순위(autopilot_latch > verified_opening > paper_first_order), 단일 KST day·isoDay 변환, 타 계좌 격리 및 KIS 미설정 폴백', async (t) => {
-  // UTC 날짜(2026-12-13)와 KST 날짜(2026-12-14)가 다른 새벽 경계 시각으로 고정해 kis.currentKstDate() 단일 KST day 계약을 검증한다.
-  const fixedNowMs = Date.parse('2026-12-14T02:00:00+09:00');
-  t.mock.timers.enable({ apis: ['Date'], now: fixedNowMs });
+  // #467 Minor-2: 전역 Date(t.mock.timers -> KST 2026-12-13)와 kis.now 주입 시계(KST 2026-12-14)를 서로 다른 날짜로 분리해
+  // riskSnapshot()이 전역 koreaDate()로 회귀하면 즉시 실패하도록 구성한다.
+  const globalTimerNowMs = Date.parse('2026-12-13T23:30:00+09:00');
+  const injectedKisNowMs = Date.parse('2026-12-14T02:00:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: globalTimerNowMs });
   t.after(() => t.mock.timers.reset());
+  assert.equal(koreaDate(), '20261213');
 
   const store = new Store(':memory:');
   let kisCalls = 0;
@@ -78,21 +81,21 @@ test('#459: paperRisk.baselineEquity 3단 우선순위(autopilot_latch > verifie
     failFetch,
     0,
     undefined,
-    () => fixedNowMs,
+    () => injectedKisNowMs,
   );
   const kisOther = new KisClient(
     { key: 'APP_KEY_B_12345', secret: 'APP_SECRET_B_12345', account: '11112222', product: '01' },
     failFetch,
     0,
     undefined,
-    () => fixedNowMs,
+    () => injectedKisNowMs,
   );
   const kisUnconfigured = new KisClient(
     { key: '', secret: '', account: '', product: '' },
     failFetch,
     0,
     undefined,
-    () => fixedNowMs,
+    () => injectedKisNowMs,
   );
 
   const accountA = kisA.accountFingerprint();
@@ -123,6 +126,9 @@ test('#459: paperRisk.baselineEquity 3단 우선순위(autopilot_latch > verifie
 
   const srv = await startTestServer(store, kisA);
   try {
+    // 전역 koreaDate()(20261213)에 미끼 paper_baseline을 심어도 kis.currentKstDate()(20261214)만 참조해야 함(#467 Minor-2)
+    store.paperBaseline('20261213', 1_111_111);
+
     // 1) 초기 미설정 상태: baselineEquity === null · baselineSource 키 생략 · 읽기 전용(DB 쓰기 0건)
     const emptySnap = brokerA.riskSnapshot();
     assert.equal(emptySnap.day, '20261214');
@@ -130,6 +136,19 @@ test('#459: paperRisk.baselineEquity 3단 우선순위(autopilot_latch > verifie
     assert.equal('baselineSource' in emptySnap, false);
     assert.equal(store.autopilotLossLatch(accountA, '2026-12-14'), null);
     assert.equal(store.paperBaselineValue('20261214'), null);
+
+    // 1-b) #467 Minor-1: 3순위 paper_baseline에 0원·음수·NaN 오염 행이 저장되어 있어도(> 0 통일 가드) 채택하지 않고 null 유지
+    const rawDb = (store as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+    for (const badVal of [0, -50_000, 'NOT_A_NUMBER']) {
+      rawDb.prepare('INSERT OR REPLACE INTO paper_baseline (day, equity) VALUES (?, ?)').run('20261214', badVal);
+      const badSnapA = brokerA.riskSnapshot();
+      assert.equal(badSnapA.baselineEquity, null, `오염된 paper_baseline(${String(badVal)})은 거부되어야 한다`);
+      assert.equal('baselineSource' in badSnapA, false);
+      const badSnapUnconf = brokerUnconfigured.riskSnapshot();
+      assert.equal(badSnapUnconf.baselineEquity, null);
+      assert.equal('baselineSource' in badSnapUnconf, false);
+    }
+    rawDb.prepare('DELETE FROM paper_baseline WHERE day = ?').run('20261214');
 
     // 2) 타 계좌(accountOther) 기준자산 격리: 타 계좌 래치·전일 완전 마감이 존재해도 현재 계좌로 누수되지 않음
     store.saveAutopilotDailyClose(

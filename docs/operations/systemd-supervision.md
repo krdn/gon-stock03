@@ -218,6 +218,19 @@ npm run prod:ctl -- status
   - `deploy/systemd/gon-stock03-auto-arm.timer`(`OnCalendar=Mon..Fri *-*-* 08:40:00 Asia/Seoul`, `Persistent=false`, `AccuracySec=5s`)가 `deploy/systemd/gon-stock03-auto-arm.service`를 트리거해 `scripts/pre-open-auto-arm.ts`를 실행합니다.
   - `Persistent=false`로 고정되어 호스트 지연 부팅 시 `09:00 KST` 정규장 개장 이후 추격 무장이 절대 발생하지 않으며, 스크립트(`08:35:00~08:55:00 KST` 미만)와 서버 `PaperAutopilot.arm()` 최상단 2차 가드(`requirePaperAccount: true`, `expectedExecutionMode: 'live_paper'`, `requirePreOpenWindow: true`)가 기무장 `200 OK` 멱등 분기보다 먼저 모의 계좌·실행 모드·장전 시각 창을 이중 검증합니다.
   - 스크립트는 `node:sqlite`·`server/store` 등 DB 모듈을 일절 로드하지 않는 순수 `127.0.0.1:4304` 루프백 HTTP 클라이언트로 동작(`SIGBUS` 원천 차단)하며, `POST /api/autopilot/arm` `200 OK` 직후에도 `GET /api/state`를 재조회해 정식 매수 가능 상태(`ARMED_READY`, `exit 0`)와 당일 매수 차단 상태(`ARMED_DEGRADED`, `exit 1`: `ledgerBuyAllowed=false` · `baselineUnverified` · `protectiveOnlyLatch`)를 명확히 분리해 `journalctl --user`에 비민감 JSON(계좌번호·잔고·시크릿·토큰 원문 0건)으로 기록합니다.
+- **유닛 타임아웃 예산(`TimeoutStartSec=240`) 및 `ARM_OUTCOME_UNKNOWN` 운영자 대응 절차**:
+  - `gon-stock03-auto-arm.service`는 `Type=oneshot`과 **`TimeoutStartSec=240`**(4분)을 명시합니다. 이는 외부 잠금 대기(`/usr/bin/flock -F -w 60`) 최대 60초 + 사전 `GET /api/state`(5초) + `POST /api/kis/check`(20초) + 재확인 `GET /api/state`(5초) + `POST /api/autopilot/arm`(25초) + 사후 검증 `GET /api/state`(5초) 합산 최악 약 120초에 충분한 여유를 두어, systemd 강제 `SIGTERM`으로 인해 사후 상태 대조 JSON 로그가 유실되는 것을 방지합니다.
+  - `POST /api/autopilot/arm` 호출 중 클라이언트 타임아웃·중단(`TimeoutError`/`AbortError`)이 발생하면 스크립트는 **무장 요청을 절대 재전송하지 않고(`armAttempts=1`)** 읽기 전용 `GET /api/state`를 1회 사후 대조한 뒤 **`status="ARM_OUTCOME_UNKNOWN"`(`exit 1`)**으로 안전 종료합니다(`reasonCode`: 서버 무장이 관측된 경우 `ARM_TIMEOUT_OBSERVED_ARMED`, 아직 `arming`/미무장인 경우 `ARM_TIMEOUT_OUTCOME_UNKNOWN`, 사후 조회마저 실패한 경우 `ARM_OUTCOME_UNKNOWN`).
+  - `ARM_OUTCOME_UNKNOWN`(`gon-stock03-auto-arm.service` 실패 알림) 발생 시 운영자는 **`09:00 KST` 정규장 개장 전**에 아래 순서로 실제 무장 상태를 확인하고 조치합니다:
+    ```bash
+    # 1) 자동 무장 유닛의 마지막 비민감 JSON 판정 로그(reasonCode · armed · phase · degradedReasons) 확인
+    journalctl --user -u gon-stock03-auto-arm.service -n 20 --no-pager
+
+    # 2) 상시 서버 최신 상태 확인(또는 브라우저 http://127.0.0.1:4303/paper 관제판 확인)
+    curl -fsS http://127.0.0.1:4304/api/autopilot | jq '{armed, phase, wsMode, ledgerBuyAllowed, baselineUnverified, protectiveOnlyLatch}'
+    ```
+    - 서버에서 뒤늦게 정상 무장이 완료되어 `armed=true`, `phase="pre_open_ready"`, `ledgerBuyAllowed=true`, `baselineUnverified=false`, `protectiveOnlyLatch=false`로 확인되면 추가 재무장 없이 그대로 개장을 대기합니다.
+    - 여전히 `phase="arming"`에 멈춰 있거나 `armed=false`, `baselineUnverified=true`, `ledgerBuyAllowed=false`, 혹은 미해결 주문 경고가 동반된 경우에는 `/paper` 관제판에서 즉시 수동 `해제(Disarm)`(또는 KIS 계좌·원장 대조 후 `08:55 KST` 이전 재무장)하여 불확정 상태로 정규장에 진입하지 않도록 조치합니다.
 - **호스트 `/tmp/gon-stock03-kis.lock` 직렬화 경계 및 향후 `0700` 전용 경로 이전 규칙**:
   - 상시 운영 서버 `gon-stock03.service`는 `PrivateTmp=yes`인 반면, `gon-stock03-auto-arm.service`는 **`PrivateTmp=no`를 명시**하고 `/usr/bin/flock -F -w 60 /tmp/gon-stock03-kis.lock`을 사용합니다(60초 타임아웃 시 무잠금 폴백 없이 즉시 비0 종료).
   - 따라서 호스트 `/tmp/gon-stock03-kis.lock`은 상시 서버 내부와의 잠금이 아니라 **외부 운영 스크립트(`#423` 평일 `08:30` 장전 관찰 생성 · `08:40` 자동 무장 · `prod:ctl` · 수동 운영 CLI) 간 직렬화 전용**입니다. 향후 공용 `/tmp`에서 `0700` 소유자 전용 런타임 디렉터리(예: `%h/.local/state/gon-stock03/kis.lock`)로 이전할 때는 반드시 **`#423`과 `08:40` 자동 무장 유닛 및 `prod:ctl`을 동시에 통일**해야 합니다.
