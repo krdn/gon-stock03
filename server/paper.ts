@@ -1093,6 +1093,8 @@ export interface AutopilotSubmitContext {
   readonly exchangeNotice?: ExchangeNotice;
   /** `service.ts`에서 선행 조회한 매수 시세(`MAX_BUY_QUOTE_AGE_MS` 유효 수명 이내일 때 불필요한 중복 시세 재조회 방지용). */
   readonly prefetchedQuote?: KisQuote;
+  /** 8초 `prefetchedQuote` 재사용 창 내 실시간 WS(`H0STCNT0` `TRHT_YN='Y'`) 거래정지·VI 감지 콜백(`#453 MN-2`). */
+  readonly isRealtimeHalted?: () => boolean;
   readonly bestAsk1?: number;
   readonly bestBid1?: number;
   readonly bestMidPrice?: number;
@@ -1539,8 +1541,8 @@ export class PaperBroker {
   }
   /**
    * 당일 KST 기준 모의매매 위험 스냅샷을 읽기 전용(외부 KIS 호출 0건 · DB 쓰기 0건)으로 반환한다.
-   * - 기준자산은 설정된 현재 계좌의 1순위 `autopilotLossLatch`, 2순위 `verifiedOpeningBaselineEquity`(유효 양수 `> 0`)를 우선 채택하고,
-   *   부재하거나 KIS 미설정일 때만 3순위 `paperBaselineValue(day)`로 폴백한다.
+   * - 기준자산은 설정된 현재 계좌의 1순위 `autopilotLossLatch`, 2순위 `verifiedOpeningBaselineEquity`,
+   *   부재하거나 KIS 미설정일 때 3순위 `paperBaselineValue(day)` 순으로 모두 유효 양수(`Number.isFinite(v) && v > 0`)일 때만 채택한다(`#467 Minor-1`).
    */
   riskSnapshot(): PaperRiskSnapshot {
     const day = this.kis.currentKstDate();
@@ -1565,7 +1567,7 @@ export class PaperBroker {
     }
     if (baselineEquity === null) {
       const paperBaseline = this.store.paperBaselineValue(day);
-      if (paperBaseline !== null && Number.isFinite(paperBaseline) && paperBaseline >= 0) {
+      if (paperBaseline !== null && Number.isFinite(paperBaseline) && paperBaseline > 0) {
         baselineEquity = paperBaseline;
         baselineSource = 'paper_first_order';
       }
@@ -4095,13 +4097,38 @@ export class PaperBroker {
           runSignalCheck(undefined, 'after_quote', quote);
         }
         freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
+        if (input.side === 'buy' && autopilot.isRealtimeHalted?.() === true) {
+          throw new KisNotSent('실시간 거래정지·변동성완화장치(VI)가 감지되어 자율 신규 매수를 보류합니다.');
+        }
         if (usedPrefetchedBuyQuote && input.side === 'buy') {
           const postBookQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
-          if (!Number.isFinite(postBookQuoteAgeMs) || postBookQuoteAgeMs < -500 || postBookQuoteAgeMs > MAX_BUY_QUOTE_AGE_MS) {
+          const quoteExpired =
+            !Number.isFinite(postBookQuoteAgeMs) ||
+            postBookQuoteAgeMs < -500 ||
+            postBookQuoteAgeMs > MAX_BUY_QUOTE_AGE_MS;
+          // #453 MN-2: KIS FHKST01010200의 output2.antc_cnpr은 정규장 연속매매 중에도 시초 예상체결가가 상시 잔류하므로 차단 신호로 쓰지 않고,
+          // 8초 prefetchedQuote 창 내 실제 거래정지·VI 단일가 진입으로 호가 공백·잔량 0·단일가 호가 교차(bid1 >= ask1)가 관측될 때만
+          // 즉시 현재가를 재조회해 거래정지(quote.stopped)·정리매매 여부를 확정한다.
+          const structuralHaltOrViSuspected =
+            freshAutopilotBook.asks.length === 0 ||
+            freshAutopilotBook.bids.length === 0 ||
+            (freshAutopilotBook.asks[0]?.qty ?? 0) <= 0 ||
+            (freshAutopilotBook.bids[0]?.qty ?? 0) <= 0 ||
+            (freshAutopilotBook.bids[0]?.price ?? 0) >=
+              (freshAutopilotBook.asks[0]?.price ?? Number.POSITIVE_INFINITY);
+          if (quoteExpired || structuralHaltOrViSuspected) {
             quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
             usedPrefetchedBuyQuote = false;
             runSignalCheck(undefined, 'after_quote', quote);
-            freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
+            if (quote.stopped) {
+              throw new KisNotSent('거래정지 종목은 주문할 수 없습니다.');
+            }
+            if (quote.liquidation !== false) {
+              throw new KisNotSent('정리매매 종목은 주문할 수 없습니다.');
+            }
+            if (quoteExpired) {
+              freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
+            }
           }
         }
         const freshBookCheck = validateOrderbookForExecution({

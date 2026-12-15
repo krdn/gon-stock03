@@ -925,16 +925,48 @@ export class Store {
         }
         try {
           this.runInImmediateTx(apply);
+          if (attempt > 0) {
+            const recoveredElapsedMs = Math.round(Math.max(0, performance.now() - startedMs));
+            console.warn(
+              JSON.stringify({
+                event: 'store_save_sync_busy',
+                outcome: 'recovered',
+                runId: r.runId,
+                trigger: r.trigger,
+                status: r.status,
+                attempts: attempt + 1,
+                elapsedMs: recoveredElapsedMs,
+                attemptBusyCapMs: baseAttemptCapMs,
+                maxBusyElapsedMs: SAVE_SYNC_MAX_BUSY_ELAPSED_MS,
+              }),
+            );
+          }
           return;
         } catch (err) {
           const elapsedAfterMs = Math.max(0, performance.now() - startedMs);
           const remainingAfterMs = SAVE_SYNC_MAX_BUSY_ELAPSED_MS - elapsedAfterMs;
+          const busyErr = isSqliteBusyError(err);
           if (
             this.closed ||
-            !isSqliteBusyError(err) ||
+            !busyErr ||
             attempt >= SAVE_SYNC_RETRY_DELAYS_MS.length ||
             remainingAfterMs <= 0
           ) {
+            if (busyErr && !this.closed) {
+              console.warn(
+                JSON.stringify({
+                  event: 'store_save_sync_busy',
+                  outcome: 'fast_fail',
+                  runId: r.runId,
+                  trigger: r.trigger,
+                  status: r.status,
+                  attempts: attempt + 1,
+                  elapsedMs: Math.round(elapsedAfterMs),
+                  attemptBusyCapMs: baseAttemptCapMs,
+                  maxBusyElapsedMs: SAVE_SYNC_MAX_BUSY_ELAPSED_MS,
+                }),
+              );
+            }
             throw err;
           }
           const jitterMs = Math.floor(Math.random() * 6);
@@ -1536,6 +1568,20 @@ export class Store {
     return this.db
       .prepare('SELECT body FROM paper_orders_archive ORDER BY seq DESC')
       .all()
+      .map((row) => JSON.parse(String(row.body)) as PaperOrder);
+  }
+  /**
+   * 회전 아카이브(`paper_orders_archive`)에서 지정 거래일(`YYYYMMDD`)의 종결 주문만 SQLite 내부 조건으로 선필터링해 반환한다(`DDL 0건`).
+   * 과거 거래일 아카이브 전량의 V8 문자열 복사·`JSON.parse`를 방지해 장기 누적 시 CPU·GC 부담을 완화한다(`#455 Minor-3`).
+   */
+  archivedPaperOrdersByTradeDate(tradeDateCompact: string): PaperOrder[] {
+    return this.db
+      .prepare(
+        `SELECT body FROM paper_orders_archive
+         WHERE CASE WHEN json_valid(body) THEN json_extract(body, '$.tradeDate') ELSE NULL END = ?
+         ORDER BY seq DESC`,
+      )
+      .all(tradeDateCompact)
       .map((row) => JSON.parse(String(row.body)) as PaperOrder);
   }
   /**
@@ -5680,24 +5726,24 @@ export class Store {
 
     // 200건 상한 초과 정리 시 저중요도 경고 스팸(`order_blocked`)이 `order_submitted`·`halted`·`loss_latched`·`ws_mode`·`armed`·`disarmed` 등
     // 핵심 감사·상태 전환 이벤트를 밀어내 증발시키지 않도록 핵심 이벤트 보존 쿼터(180건) + 최근 차단 이벤트 최소 창(20건) 양방향 공유 정책을 적용한다.
+    // (`#453 N-2`: `workspaceSchemaHash` DDL 불변식을 깨지 않도록 신규 표현식 인덱스 추가 없이 기존 `autopilot_events_account_created` 인덱스를 타고
+    //  SQLite 내부에서 `json_extract(body, '$.kind')` 스칼라만 추출해 201건 전체 JSON 문자열 V8 복사·역직렬화 비용을 제거한다.)
     const PROTECTED_EVENT_MIN_QUOTA = 180;
     const LOW_PRIORITY_EVENT_MIN_QUOTA = MAX_AUTOPILOT_EVENTS - PROTECTED_EVENT_MIN_QUOTA;
     const rows = this.db
-      .prepare('SELECT id, body FROM autopilot_events WHERE account=? ORDER BY created_at DESC, rowid DESC')
-      .all(account) as Array<{ id: string; body: string }>;
+      .prepare(
+        `SELECT id,
+                CASE WHEN json_valid(body) THEN json_extract(body, '$.kind') ELSE NULL END AS kind
+         FROM autopilot_events
+         WHERE account = ?
+         ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(account) as Array<{ id: string; kind: unknown }>;
 
     const protectedIds: string[] = [];
     const lowPriorityIds: string[] = [];
     for (const row of rows) {
-      let kind: unknown = 'order_blocked';
-      try {
-        const parsed = JSON.parse(String(row.body)) as { kind?: unknown };
-        if (parsed && typeof parsed === 'object' && typeof parsed.kind === 'string') {
-          kind = parsed.kind;
-        }
-      } catch {
-        kind = 'order_blocked';
-      }
+      const kind = typeof row.kind === 'string' ? row.kind : 'order_blocked';
       if (kind === 'order_blocked') {
         lowPriorityIds.push(String(row.id));
       } else {
@@ -6086,12 +6132,22 @@ export class Store {
     return 'unknown';
   }
 
-  private inferOrderSignalSourceInTx(requestId: string, strategyId?: string | null): string {
-    if (strategyId) return 'strategy';
-    if (this.db.prepare('SELECT 1 FROM autopilot_claims WHERE request_id = ? LIMIT 1').get(requestId)) {
+  private inferOrderSignalSourceInTx(
+    requestId: string,
+    strategyId?: string | null,
+    hintedSignalSource?: unknown,
+  ): 'strategy' | 'autopilot' | 'morning' | 'manual' {
+    // 단일 출처 우선순위 규약(`server/order-history.ts` resolveOrigin과 완전 일치, `#472`):
+    // `strategy` > `autopilot` > `morning` > `manual` (손상된 레거시 행의 하위 힌트가 상위 DB 청구 근거를 가리지 않도록 단계별 평가)
+    if (strategyId || hintedSignalSource === 'strategy') return 'strategy';
+    if (
+      hintedSignalSource === 'autopilot' ||
+      this.db.prepare('SELECT 1 FROM autopilot_claims WHERE request_id = ? LIMIT 1').get(requestId)
+    ) {
       return 'autopilot';
     }
     if (
+      hintedSignalSource === 'morning' ||
       this.db.prepare('SELECT 1 FROM morning_claim WHERE request = ? LIMIT 1').get(requestId) ||
       this.db.prepare('SELECT 1 FROM morning_signals WHERE request = ? LIMIT 1').get(requestId)
     ) {
@@ -7600,10 +7656,12 @@ export class Store {
           Number.isFinite(local.decisionMidPrice) &&
           local.decisionMidPrice > 0;
         const strategyId = local.strategy?.id ?? null;
-        // 단일 출처 우선순위 규약: `strategy` > `autopilot` > `morning` > `manual`
-        const signalSource = strategyId
-          ? 'strategy'
-          : (local.signalSource ?? this.inferOrderSignalSourceInTx(local.requestId, strategyId));
+        // 단일 출처 우선순위 규약(`order-history.ts` resolveOrigin과 동일): `strategy` > `autopilot` > `morning` > `manual`
+        const signalSource = this.inferOrderSignalSourceInTx(
+          local.requestId,
+          strategyId,
+          local.strategy ? 'strategy' : local.signalSource,
+        );
         return {
           requestId: local.requestId,
           decisionQuotePrice: hasValidDecisionPrice ? local.decisionQuotePrice! : null,
