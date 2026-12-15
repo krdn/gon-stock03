@@ -9,6 +9,9 @@ import {
   AUTOPILOT_EXECUTION_MODE_LABELS,
   AUTOPILOT_POLICY_ANCHOR_ID,
   AUTOPILOT_POLICY_ROUTE,
+  buildAutopilotPolicyLink,
+  describeDailyCloseCash,
+  formatPaperRiskBaselineSourceLabel,
   isAutopilotPolicyHash,
   summarizeAutopilotLimits,
 } from '../src/components/paper-autopilot-helpers.ts';
@@ -137,4 +140,88 @@ test('isAutopilotPolicyHash strictly matches #paper-autopilot-policy anchor', ()
   assert.equal(isAutopilotPolicyHash(''), false);
   assert.equal(isAutopilotPolicyHash(null), false);
   assert.equal(isAutopilotPolicyHash(undefined), false);
+});
+
+test('buildAutopilotPolicyLink preserves ?code= and paperReturn state only when returning from /paper (#437)', () => {
+  assert.deepEqual(
+    buildAutopilotPolicyLink(AUTOPILOT_POLICY_ROUTE, {
+      from: 'paper',
+      code: '069500',
+      paperKey: 'draft-key-1',
+    }),
+    {
+      to: '/paper?code=069500#paper-autopilot-policy',
+      state: { paperReturn: 'draft-key-1' },
+    },
+  );
+
+  assert.deepEqual(
+    buildAutopilotPolicyLink(AUTOPILOT_POLICY_ROUTE, {
+      from: 'paper',
+      code: null,
+      paperKey: undefined,
+    }),
+    {
+      to: '/paper?code=005930#paper-autopilot-policy',
+    },
+  );
+
+  assert.deepEqual(
+    buildAutopilotPolicyLink(AUTOPILOT_POLICY_ROUTE, {
+      from: 'risk',
+      code: '069500',
+      paperKey: 'draft-key-1',
+    }),
+    {
+      to: '/paper#paper-autopilot-policy',
+    },
+  );
+});
+
+test('formatPaperRiskBaselineSourceLabel maps all baselineSource tiers with legacy fallback (#467)', () => {
+  assert.equal(formatPaperRiskBaselineSourceLabel('autopilot_latch'), '자율매매 개장 기준');
+  assert.equal(formatPaperRiskBaselineSourceLabel('verified_opening'), '전일 마감 검증 기준');
+  assert.equal(formatPaperRiskBaselineSourceLabel('paper_first_order'), '첫 주문 기준');
+  assert.equal(formatPaperRiskBaselineSourceLabel(undefined), '첫 주문 기준');
+});
+
+test('describeDailyCloseCash displays D+2 closingSettlementCash without conflating null with D+0 closingCash (#467)', () => {
+  const positive = describeDailyCloseCash({
+    closingEquity: 10_050_000,
+    closingCash: 9_800_000,
+    closingSettlementCash: 9_946_930,
+  });
+  assert.equal(positive.label, '마감 자산 / D+2 정산예정금');
+  assert.equal(positive.equityText, '10,050,000원');
+  assert.equal(positive.cashText, '9,946,930원');
+  assert.equal(positive.cashTone, '');
+  assert.equal(positive.subNote, '(예수금 D+0 9,800,000원)');
+
+  const deficit = describeDailyCloseCash({
+    closingEquity: 500_000,
+    closingCash: 100_000,
+    closingSettlementCash: -15_420,
+  });
+  assert.equal(deficit.label, '마감 자산 / D+2 정산예정금');
+  assert.equal(deficit.cashText, '-15,420원');
+  assert.equal(deficit.cashTone, 'down');
+  assert.equal(deficit.subNote, '(예수금 D+0 100,000원)');
+
+  const explicitNull = describeDailyCloseCash({
+    closingEquity: 10_000_000,
+    closingCash: 9_500_000,
+    closingSettlementCash: null,
+  });
+  assert.equal(explicitNull.label, '마감 자산 / 현금');
+  assert.equal(explicitNull.cashText, '9,500,000원');
+  assert.equal(explicitNull.subNote, '(D+2 정산예정금 미확인)');
+
+  const legacyUndefined = describeDailyCloseCash({
+    closingEquity: 10_000_000,
+    closingCash: 9_500_000,
+    closingSettlementCash: undefined,
+  });
+  assert.equal(legacyUndefined.label, '마감 자산 / 현금');
+  assert.equal(legacyUndefined.cashText, '9,500,000원');
+  assert.equal(legacyUndefined.subNote, null);
 });

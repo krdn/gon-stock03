@@ -15,7 +15,7 @@ import {
   type PaperAutopilotWsMode,
   type VoteValue,
 } from '../../shared/paper-autopilot';
-import { won, type PaperRiskSnapshot, type State, type StateSnapshot } from '../../shared/model';
+import { won, type PaperRiskBaselineSource, type PaperRiskSnapshot, type State, type StateSnapshot } from '../../shared/model';
 import {
   buildSymbolNameMap,
   formatSignedPct,
@@ -975,5 +975,98 @@ export function filterAutopilotEvents(
     blockedCount,
     nonBlockedCount,
     nonWarningCount,
+  };
+}
+
+/** `/settings/trading*`에서 `/paper#paper-autopilot-policy`로 이동할 때 주문 초안·종목코드 복원 링크 모델. */
+export interface AutopilotPolicyLinkTarget {
+  to: string;
+  state?: { paperReturn?: unknown };
+}
+
+/**
+ * `/settings/trading` 또는 `/settings/trading/general?from=paper&code=...`의
+ * `자율매매 정책 설정 열기 ↗` 링크 목적지와 `paperReturn` 상태를 계산한다.
+ * - `/paper`에서 유입된 경우(`from === 'paper'`) `?code=`와 `paperReturn` 상태를 함께 전달해
+ *   `/paper` 복귀 시 주문 초안과 종목코드를 복원하고 `#paper-autopilot-policy` 자동 펼침을 유지한다.
+ */
+export function buildAutopilotPolicyLink(
+  defaultPolicyHref: string,
+  options: {
+    from?: string | null;
+    code?: string | null;
+    paperKey?: unknown;
+  },
+): AutopilotPolicyLinkTarget {
+  if (options.from !== 'paper') {
+    return { to: defaultPolicyHref };
+  }
+  const safeCode = options.code?.trim() ? options.code.trim() : '005930';
+  const to = `/paper?code=${encodeURIComponent(safeCode)}#${AUTOPILOT_POLICY_ANCHOR_ID}`;
+  return options.paperKey !== undefined
+    ? { to, state: { paperReturn: options.paperKey } }
+    : { to };
+}
+
+/** `paperRisk.baselineSource` 값을 위험관리 화면의 한국어 손실 기준 라벨로 변환한다. */
+export function formatPaperRiskBaselineSourceLabel(
+  source: PaperRiskBaselineSource | undefined,
+): string {
+  switch (source) {
+    case 'autopilot_latch':
+      return '자율매매 개장 기준';
+    case 'verified_opening':
+      return '전일 마감 검증 기준';
+    case 'paper_first_order':
+    default:
+      return '첫 주문 기준';
+  }
+}
+
+/** 장후 마감 카드의 마감 자산·현금(D+2 정산예정금 우선, 미제공 시 D+0 폴백) 표시 모델. */
+export interface DailyCloseCashDisplay {
+  label: string;
+  equityText: string;
+  cashText: string;
+  cashTone: '' | 'down';
+  subNote: string | null;
+}
+
+/**
+ * `dailyClose` 스냅샷의 마감 자산·D+2 정산예정금(`closingSettlementCash`)·D+0 예수금(`closingCash`)을
+ * Fail-Closed 규약에 맞춰 요약한다(`closingSettlementCash === null`일 때 `closingCash`를 D+2로 오표시하지 않음).
+ */
+export function describeDailyCloseCash(
+  dailyClose: Pick<
+    NonNullable<PaperAutopilotSnapshot['dailyClose']>,
+    'closingEquity' | 'closingCash' | 'closingSettlementCash'
+  >,
+): DailyCloseCashDisplay {
+  const equityText =
+    dailyClose.closingEquity !== null && Number.isFinite(dailyClose.closingEquity)
+      ? `${won(dailyClose.closingEquity)}원`
+      : '미확인';
+  const hasD0Cash = dailyClose.closingCash !== null && Number.isFinite(dailyClose.closingCash);
+  const hasD2Settlement =
+    typeof dailyClose.closingSettlementCash === 'number'
+    && Number.isFinite(dailyClose.closingSettlementCash);
+
+  if (hasD2Settlement) {
+    const settlement = dailyClose.closingSettlementCash!;
+    return {
+      label: '마감 자산 / D+2 정산예정금',
+      equityText,
+      cashText: `${won(settlement)}원`,
+      cashTone: settlement < 0 ? 'down' : '',
+      subNote: hasD0Cash ? `(예수금 D+0 ${won(dailyClose.closingCash!)}원)` : null,
+    };
+  }
+
+  return {
+    label: '마감 자산 / 현금',
+    equityText,
+    cashText: hasD0Cash ? `${won(dailyClose.closingCash!)}원` : '미확인',
+    cashTone: '',
+    subNote: dailyClose.closingSettlementCash === null ? '(D+2 정산예정금 미확인)' : null,
   };
 }

@@ -15,7 +15,7 @@ import {
   type MorningCloseWarning,
   type MorningReport,
 } from '../../shared/morning.ts';
-import { portfolioValue } from '../../shared/portfolio.ts';
+import { portfolioValue, resolveKisCashBreakdown } from '../../shared/portfolio.ts';
 import type { RealtimeStatus } from '../../shared/realtime.ts';
 import { BALANCE_STALE_MS } from '../../shared/status.ts';
 
@@ -1449,6 +1449,10 @@ export interface DashboardDiagnosticPayload {
       screenTotal: number | null;
       apiTotalEquity: number;
       cash: number;
+      cashSource: 'settlement' | 'dnca_fallback';
+      depositCash: number;
+      settlementCash: number | null;
+      tradableCash: number;
       invested: number | null;
       profit: number | null;
       holdingsCount: number;
@@ -1608,6 +1612,7 @@ export function buildDashboardDiagnosticPayload(input: DashboardDiagnosticInput)
           const isCurrent = input.connection.connected
             && input.connection.status.phase === 'ready'
             && input.connection.status.complete;
+          const kisCash = resolveKisCashBreakdown(input.connection.balance);
           return {
             isCurrent,
             freshness: isCurrent ? 'current' : 'stale-previous',
@@ -1616,6 +1621,10 @@ export function buildDashboardDiagnosticPayload(input: DashboardDiagnosticInput)
             screenTotal: input.kisPortfolio.total,
             apiTotalEquity: input.connection.balance.totalEquity,
             cash: input.kisPortfolio.cash,
+            cashSource: kisCash.source,
+            depositCash: kisCash.depositCash,
+            settlementCash: kisCash.settlementCash ?? null,
+            tradableCash: kisCash.tradableCash,
             invested: input.kisPortfolio.invested,
             profit: input.kisPortfolio.profit,
             holdingsCount: input.kisPortfolio.positions.length,
@@ -1733,8 +1742,13 @@ export function buildDashboardDiagnosticMarkdown(payload: DashboardDiagnosticPay
   const kisFreshnessNote = payload.accounts.kis && !payload.accounts.kis.isCurrent
     ? ` [이전 전체 성공값 · 최신 아님, 기준 ${payload.accounts.kis.lastSuccessAtKst}]`
     : '';
+  const kisCashLabel = payload.accounts.kis
+    ? payload.accounts.kis.cashSource === 'settlement' && payload.accounts.kis.settlementCash !== null
+      ? `D+2 정산예정금 ${won(payload.accounts.kis.settlementCash)}원 (예수금 D+0 ${won(payload.accounts.kis.depositCash)}원 · 주문가용 ${won(payload.accounts.kis.tradableCash)}원)`
+      : `예수금(D+0) ${won(payload.accounts.kis.cash)}원`
+    : '';
   const kisLine = payload.accounts.kis
-    ? `- KIS 모의 계좌${kisFreshnessNote}: 화면 합계 ${formatMoney(payload.accounts.kis.screenTotal)} · API 총평가 참고 ${won(payload.accounts.kis.apiTotalEquity)}원 · 예수금 ${won(payload.accounts.kis.cash)}원 · 보유 ${payload.accounts.kis.holdingsCount}종목 · ${payload.accounts.kis.ordersKnown ? `미체결 ${payload.accounts.kis.pendingOrdersCount}건` : '미체결 미확인'} · 불명·전송 중 ${payload.accounts.kis.unresolvedCount !== null ? `${payload.accounts.kis.unresolvedCount}건` : '미확인'}`
+    ? `- KIS 모의 계좌${kisFreshnessNote}: 화면 합계 ${formatMoney(payload.accounts.kis.screenTotal)} · API 총평가 참고 ${won(payload.accounts.kis.apiTotalEquity)}원 · ${kisCashLabel} · 보유 ${payload.accounts.kis.holdingsCount}종목 · ${payload.accounts.kis.ordersKnown ? `미체결 ${payload.accounts.kis.pendingOrdersCount}건` : '미체결 미확인'} · 불명·전송 중 ${payload.accounts.kis.unresolvedCount !== null ? `${payload.accounts.kis.unresolvedCount}건` : '미확인'}`
     : payload.available
       ? '- KIS 모의 계좌: 잔고 조회 전'
       : '- KIS 모의 계좌: 미확인';

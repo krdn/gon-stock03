@@ -809,7 +809,7 @@ export function Portfolio() {
       </section>
       <details className="portfolio-details" key={kis ? 'kis' : 'demo'}>
         <summary>평가 기준과 자산 배분</summary>
-        <p>{kis ? 'KIS 잔고의 예수금과 보유종목 현재가' : '로컬 DEMO 보유 현금과 합성 현재가'}로 총 평가자산을 계산합니다. 손익은 원본 평균 매입가 기준이며 원 단위로 반올림합니다.</p>
+        <p>{kis ? (kisCash?.hasSettlementCash ? 'KIS 잔고의 D+2 정산예정금과 보유종목 현재가' : 'KIS 잔고의 예수금과 보유종목 현재가') : '로컬 DEMO 보유 현금과 합성 현재가'}로 총 평가자산을 계산합니다. 손익은 원본 평균 매입가 기준이며 원 단위로 반올림합니다.</p>
         {kis && connection.balance && kisCash?.hasSettlementCash && (
           <p>
             예수금(D+0) {won(kisCash.depositCash)}원
