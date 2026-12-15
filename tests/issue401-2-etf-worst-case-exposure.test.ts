@@ -1214,6 +1214,10 @@ test('401-2-417B. summarizeEtfWeightsFailure 단방향 선형 태그 제거 및 
       ['internalCorpHost', internalCorpHost, ['broker-gw']],
       ['sessionNodeToken', sessionNodeToken, ['JSESSIONID', '4F2A9B1C']],
       ['hexPairToken', hexPairToken, ['7f3a9c', '1b2e4d']],
+      ['dotKisAccount', '50123456.01', ['50123456']],
+      ['dotBankAccount', '110.234.567890', ['567890']],
+      ['shortJwt5CharHdr', `${['eyJ', '0e'].join('')}.${['eyJ', '1c'].join('')}.s9`, ['eyJ0e', 'eyJ1c']],
+      ['midJwtFragment', `hdr.${['eyJ1', 'c2Vy'].join('')}.sig`, ['eyJ1c2Vy']],
     ] as const) {
       const out = summarizeEtfWeightsFailure(new Error(`Upstream error ${rawToken}.`));
       for (const probe of probes) {
@@ -1234,6 +1238,7 @@ test('401-2-417B. summarizeEtfWeightsFailure 단방향 선형 태그 제거 및 
       'TypeError: res.body.getReader is not a function',
       'Invalid ratio 99.42 in output2.0.ratio (schema v1.2.3)',
       'Upstream error err.cause.code ECONNRESET.',
+      'KIS gateway auth.failed and token.expired on session.timeout',
     ]) {
       const out = summarizeEtfWeightsFailure(new Error(readableMsg));
       assert.equal(out, `request_failed(${readableMsg})`, `정상 실패 사유 과마스킹 감지: ${out}`);

@@ -45,24 +45,28 @@ const STRICT_NUMERIC_TEXT_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
 const CLOUDFLARE_PEEK_MAX_BYTES = 64 * 1024;
 
 /**
- * HTTP 200 Content-Type 불일치(`text/html`)에서도 오탐 없이 판별하는 명시적 Cloudflare 챌린지 시그니처.
+ * HTTP 200 응답(`text/html`)에서도 Cloudflare JS Detections(`/cdn-cgi/challenge-platform/scripts/jsd/...`) 정상 HTML 오탐 없이
+ * 실제 Cloudflare 인터스티셜·턴스타일 챌린지만 식별하는 정규식(#463 M-1).
  */
 const CLOUDFLARE_CHALLENGE_EXPLICIT_BODY_RE =
-  /\/cdn-cgi\/challenge-platform\/|cf-browser-verification|__cf_chl_(?:opt|tk|rt_tk)|_cf_chl_opt|challenges\.cloudflare\.com\/turnstile|<title>\s*Attention Required!\s*\|\s*Cloudflare\s*<\/title>|cf-error-details/i;
+  /\/cdn-cgi\/challenge-platform\/(?:h\/[^"'\s<>]*\/)?orchestrate\/(?:chl_page|managed|jsch)|cf-browser-verification|__cf_chl_(?:opt|tk|rt_tk|f_tk)|_cf_chl_opt|challenges\.cloudflare\.com\/turnstile|<title>\s*Attention Required!\s*\|\s*Cloudflare\s*<\/title>|cf-error-details/i;
 
 /**
- * 비정상 상태 코드(`403`/`503` 등) 또는 HTML 기대 응답에서 Cloudflare 챌린지 본문을 판별하는 정규식.
+ * 비정상 상태 코드(`403`/`503` 등)에서 Cloudflare 차단·챌린지 본문을 판별하는 정규식(`scripts/jsd/` 정상 스크립트는 제외).
  */
 const CLOUDFLARE_CHALLENGE_BODY_RE =
-  /\/cdn-cgi\/challenge-platform\/|cf-browser-verification|__cf_chl_(?:opt|tk|rt_tk)|_cf_chl_opt|challenges\.cloudflare\.com\/turnstile|<title>\s*(?:Just a moment\.\.\.|Attention Required!\s*\|\s*Cloudflare)\s*<\/title>|Enable JavaScript and cookies to continue|cf-error-details/i;
+  /\/cdn-cgi\/challenge-platform\/(?!scripts\/jsd\/)|cf-browser-verification|__cf_chl_(?:opt|tk|rt_tk|f_tk)|_cf_chl_opt|challenges\.cloudflare\.com\/turnstile|<title>\s*(?:Just a moment\.\.\.|Attention Required!\s*\|\s*Cloudflare)\s*<\/title>|Enable JavaScript and cookies to continue|cf-error-details/i;
+
+/** 호스트 서킷브레이커 `Retry-After` / 후속 쿨다운 최대 상한 (`15분`). */
+export const MAX_ETF_PDF_HOST_COOLDOWN_MS = 15 * 60_000;
 
 /**
- * 3순위 자동수집 풀에서 제외할 비-국내주식(해외·커버드콜·채권·TDF) ETF 명칭 판별 정규식.
+ * 3순위 자동수집 풀에서 제외할 비-국내주식(레버리지·인버스·선물·원자재·해외·커버드콜·채권·TDF) ETF 명칭 판별 정규식(#424 · #462).
  * - 보유 포지션(1순위)·감시/후보 유니버스(2순위)·명시적 단건 코드 요청에는 적용하지 않으며,
- *   3순위 잔여 슬롯 채우기에서만 국내주식 ETF를 우선 편입하기 위한 보수적 필터다.
+ *   3순위 잔여 슬롯 채우기에서만 파생·비국내주식 ETF 자동 편입으로 인한 기본 CLI `exit 1`을 방지한다.
  */
 const AUTO_SYNC_TIER3_EXCLUDED_ETF_NAME_RE =
-  /(?:미국|차이나|중국|일본|인도|유로|유럽|독일|베트남|글로벌|선진국|신흥국|아시아|대만|홍콩|영국|호주|캐나다|브라질|멕시코|인도네시아|나스닥|다우존스|필라델피아|항셍|니케이|토픽스|해외|달러|엔화|유로화|위안화|유로스톡스|니프티|커버드콜|타겟프리미엄|타겟위클리|프리미엄배당|배당\+?\d*%?프리미엄|채권|국채|국고채|회사채|단기채|종합채|통안채|특수채|은행채|금융채|크레딧|하이일드|금리|머니마켓|단기자금|초단기|만기매칭|국채선물)|(?:^|[^A-Za-z])(?:TDF|TRF|NASDAQ|S&P\s*500|CSI\s*300|FANG|STOXX|KOFR|SOFR|CD금리|MSCI\s*(?:World|EM|ACWI|EAFE|USA|US|Japan|China|Europe)|FTSE\s*(?:China|Europe|Developed|Emerging|US))(?=$|[^A-Za-z])/i;
+  /(?:레버리지|인버스|곱버스|선물|원유|골드|실버|구리|농산물|탄소배출권|미국|차이나|중국|일본|인도|유로|유럽|독일|베트남|글로벌|선진국|신흥국|아시아|대만|홍콩|영국|호주|캐나다|브라질|멕시코|인도네시아|나스닥|다우존스|필라델피아|항셍|니케이|토픽스|해외|달러|엔화|유로화|위안화|유로스톡스|니프티|커버드콜|타겟프리미엄|타겟위클리|프리미엄배당|배당\+?\d*%?프리미엄|채권|국채|국고채|회사채|단기채|종합채|통안채|특수채|은행채|금융채|크레딧|하이일드|금리|머니마켓|단기자금|초단기|만기매칭|국채선물)|(?:^|[^A-Za-z])(?:2X|TDF|TRF|NASDAQ|S&P\s*500|CSI\s*300|FANG|STOXX|KOFR|SOFR|CD금리|MSCI\s*(?:World|EM|ACWI|EAFE|USA|US|Japan|China|Europe)|FTSE\s*(?:China|Europe|Developed|Emerging|US))(?=$|[^A-Za-z])/i;
 
 /**
  * 3순위 자동수집 풀에서 제외해야 하는 비-국내주식(해외·커버드콜·채권·TDF) ETF 명칭 여부를 판별한다.
@@ -347,6 +351,10 @@ export interface EtfPdfSyncServiceOptions {
   readonly requestTimeoutMs?: number;
   readonly maxStreamBytes?: number;
   readonly joinWaitTimeoutMs?: number;
+  /** 서킷브레이커 트립 후 다음 `sync()` 실행 간 유지할 기본 호스트 쿨다운 ms (`Retry-After` 헤더가 더 길면 헤더 우선, 기본 `0` · #463 M-4). */
+  readonly hostCooldownMs?: number;
+  /** 비치명 파싱 폴백(예: 비정상 `pdfBaseDate` → `fixDate`) 구조화 경고 콜백(#463 N-2). */
+  readonly onWarn?: (warning: { readonly code: string; readonly etfCode: string; readonly detail: string }) => void;
   /** KIS 큐·토큰을 호출하지 않고 메모리상 현재 보유 종목코드만 읽기 전용으로 조회하는 콜백. */
   readonly getHeldCodes?: () => readonly string[];
   /** 현재 계좌 지문(메모리 조회 전용 · KIS 네트워크 비호출). */
@@ -364,6 +372,8 @@ export class EtfPdfSyncService {
   private readonly requestTimeoutMs: number;
   private readonly maxStreamBytes: number;
   private readonly defaultJoinWaitTimeoutMs: number;
+  private readonly hostCooldownMs: number;
+  private readonly onWarn?: (warning: { readonly code: string; readonly etfCode: string; readonly detail: string }) => void;
   private readonly getHeldCodes?: () => readonly string[];
   private readonly getAccountFingerprint?: () => string;
 
@@ -387,6 +397,11 @@ export class EtfPdfSyncService {
     string,
     { readonly httpStatus?: number; readonly detail: string }
   >();
+  /** `Retry-After` 또는 `hostCooldownMs`에 의해 run 경계를 넘어 유지되는 호스트 쿨다운 맵(#463 M-4). */
+  private readonly hostCooldownUntilMs = new Map<
+    string,
+    { readonly untilMs: number; readonly httpStatus?: number; readonly detail: string }
+  >();
 
   constructor(options: EtfPdfSyncServiceOptions) {
     this.store = options.store;
@@ -407,6 +422,8 @@ export class EtfPdfSyncService {
     this.maxStreamBytes = options.maxStreamBytes ?? ETF_PDF_MAX_STREAM_BYTES;
     this.defaultJoinWaitTimeoutMs =
       options.joinWaitTimeoutMs ?? DEFAULT_ETF_PDF_JOIN_WAIT_TIMEOUT_MS;
+    this.hostCooldownMs = Math.max(0, Math.min(MAX_ETF_PDF_HOST_COOLDOWN_MS, options.hostCooldownMs ?? 0));
+    this.onWarn = options.onWarn;
     this.getHeldCodes = options.getHeldCodes;
     this.getAccountFingerprint = options.getAccountFingerprint;
   }
@@ -566,10 +583,28 @@ export class EtfPdfSyncService {
     return ordered.slice(0, ETF_PDF_MAX_SYNC_CODES);
   }
 
-  private tripHostCircuitBreaker(hostname: string, httpStatus: number | undefined, detail: string): void {
-    if (!this.trippedHostsInRun.has(hostname)) {
-      this.trippedHostsInRun.set(hostname, { httpStatus, detail });
-    }
+  private getActiveHostTrip(hostname: string): { readonly httpStatus?: number; readonly detail: string } | null {
+    const inRun = this.trippedHostsInRun.get(hostname);
+    if (inRun) return inRun;
+    const cd = this.hostCooldownUntilMs.get(hostname);
+    if (!cd) return null;
+    if (this.now() >= cd.untilMs) { this.hostCooldownUntilMs.delete(hostname); return null; }
+    return { httpStatus: cd.httpStatus, detail: `${cd.detail} (cooldown)` };
+  }
+
+  private parseRetryAfterCooldownMs(rawHeader: string | null): number {
+    const t = rawHeader?.trim() ?? '';
+    if (!t) return 0;
+    if (/^\d+$/.test(t)) return Math.min(MAX_ETF_PDF_HOST_COOLDOWN_MS, Number.parseInt(t, 10) * 1_000);
+    const parsedDate = Date.parse(t);
+    return Number.isFinite(parsedDate) ? Math.max(0, Math.min(MAX_ETF_PDF_HOST_COOLDOWN_MS, parsedDate - this.now())) : 0;
+  }
+
+  private tripHostCircuitBreaker(hostname: string, httpStatus: number | undefined, detail: string, retryAfter: string | null = null): void {
+    const normalizedStatus = httpStatus !== undefined && httpStatus >= 400 ? httpStatus : undefined;
+    if (!this.trippedHostsInRun.has(hostname)) this.trippedHostsInRun.set(hostname, { httpStatus: normalizedStatus, detail });
+    const cooldownMs = Math.max(this.hostCooldownMs, this.parseRetryAfterCooldownMs(retryAfter));
+    if (cooldownMs > 0) this.hostCooldownUntilMs.set(hostname, { untilMs: this.now() + cooldownMs, httpStatus: normalizedStatus, detail });
   }
 
   /**
@@ -620,7 +655,7 @@ export class EtfPdfSyncService {
     await prev;
     let executedUpstream = false;
     try {
-      if (!this.trippedHostsInRun.has(hostname) && this.canWriteStore() && this.hostPacingMs > 0) {
+      if (!this.getActiveHostTrip(hostname) && this.canWriteStore() && this.hostPacingMs > 0) {
         const lastCompletedAt = this.lastHostFetchCompletedAtMs.get(hostname);
         if (lastCompletedAt !== undefined) {
           const rawRand = this.randomFn();
@@ -634,10 +669,10 @@ export class EtfPdfSyncService {
           }
         }
       }
-      executedUpstream = !this.trippedHostsInRun.has(hostname) && this.canWriteStore();
+      executedUpstream = !this.getActiveHostTrip(hostname) && this.canWriteStore();
       return await run();
     } finally {
-      if (executedUpstream) {
+      if (executedUpstream && !this.getActiveHostTrip(hostname)) {
         this.lastHostFetchCompletedAtMs.set(hostname, Date.now());
       }
       releaseNext();
@@ -675,12 +710,12 @@ export class EtfPdfSyncService {
       };
     }
     const parsedReqUrl = new URL(requestUrl);
-    const preTripped = this.trippedHostsInRun.get(parsedReqUrl.hostname);
+    const preTripped = this.getActiveHostTrip(parsedReqUrl.hostname);
     if (preTripped) {
       return {
         ok: false,
         reasonCode: 'UPSTREAM_HTTP_ERROR',
-        httpStatus: preTripped.httpStatus,
+        ...(preTripped.httpStatus !== undefined ? { httpStatus: preTripped.httpStatus } : {}),
         detail: `호스트(${parsedReqUrl.hostname}) 서킷브레이커 작동 중으로 요청을 즉시 중단했습니다(${preTripped.detail}).`,
       };
     }
@@ -694,12 +729,12 @@ export class EtfPdfSyncService {
         };
       }
 
-      const trippedAfterWait = this.trippedHostsInRun.get(parsedReqUrl.hostname);
+      const trippedAfterWait = this.getActiveHostTrip(parsedReqUrl.hostname);
       if (trippedAfterWait) {
         return {
           ok: false,
           reasonCode: 'UPSTREAM_HTTP_ERROR',
-          httpStatus: trippedAfterWait.httpStatus,
+          ...(trippedAfterWait.httpStatus !== undefined ? { httpStatus: trippedAfterWait.httpStatus } : {}),
           detail: `호스트(${parsedReqUrl.hostname}) 서킷브레이커 작동 중으로 요청을 즉시 중단했습니다(${trippedAfterWait.detail}).`,
         };
       }
@@ -770,7 +805,7 @@ export class EtfPdfSyncService {
             response.status === 429
               ? 'HTTP 429'
               : `cf-mitigated:${cfMitigated!.trim()}`;
-          this.tripHostCircuitBreaker(parsedReqUrl.hostname, response.status, reason);
+          this.tripHostCircuitBreaker(parsedReqUrl.hostname, response.status, reason, response.headers.get('retry-after'));
           return {
             ok: false,
             reasonCode: 'UPSTREAM_HTTP_ERROR',
@@ -800,6 +835,7 @@ export class EtfPdfSyncService {
               parsedReqUrl.hostname,
               response.status,
               `HTTP ${response.status} Cloudflare challenge`,
+              response.headers.get('retry-after'),
             );
             return {
               ok: false,
@@ -831,14 +867,14 @@ export class EtfPdfSyncService {
             if (CLOUDFLARE_CHALLENGE_EXPLICIT_BODY_RE.test(htmlSnippet)) {
               this.tripHostCircuitBreaker(
                 parsedReqUrl.hostname,
-                response.status,
-                'Cloudflare challenge HTML',
+                undefined,
+                `HTTP ${response.status} Cloudflare challenge HTML`,
+                response.headers.get('retry-after'),
               );
               return {
                 ok: false,
                 reasonCode: 'UPSTREAM_HTTP_ERROR',
-                httpStatus: response.status,
-                detail: '외부 원천 Cloudflare 챌린지 본문이 감지되어 호스트 서킷브레이커를 작동했습니다.',
+                detail: `외부 원천 HTTP ${response.status} 위장 Cloudflare 챌린지 본문이 감지되어 호스트 서킷브레이커를 작동했습니다.`,
               };
             }
           } else {
@@ -894,17 +930,17 @@ export class EtfPdfSyncService {
         }
 
         const bodyText = Buffer.concat(chunks).toString('utf8');
-        if (options.expectedContentType === 'html' && CLOUDFLARE_CHALLENGE_BODY_RE.test(bodyText)) {
+        if (options.expectedContentType === 'html' && CLOUDFLARE_CHALLENGE_EXPLICIT_BODY_RE.test(bodyText)) {
           this.tripHostCircuitBreaker(
             parsedReqUrl.hostname,
-            response.status,
-            'Cloudflare challenge HTML',
+            undefined,
+            `HTTP ${response.status} Cloudflare challenge HTML`,
+            response.headers.get('retry-after'),
           );
           return {
             ok: false,
             reasonCode: 'UPSTREAM_HTTP_ERROR',
-            httpStatus: response.status,
-            detail: '외부 원천 Cloudflare 챌린지 본문이 감지되어 호스트 서킷브레이커를 작동했습니다.',
+            detail: `외부 원천 HTTP ${response.status} 위장 Cloudflare 챌린지 본문이 감지되어 호스트 서킷브레이커를 작동했습니다.`,
           };
         }
 
@@ -1347,6 +1383,9 @@ export class EtfPdfSyncService {
 
     if (!rawPdfBaseDate && !rawFixDate) {
       return { kind: 'empty_unpublished' };
+    }
+    if (rawPdfBaseDate && !normalizedPdfBaseDate && normalizedFixDate) {
+      this.onWarn?.({ code: 'TIGER_MALFORMED_PDF_BASE_DATE_FALLBACK', etfCode: expectedEtfCode, detail: 'TIGER pdfBaseDate 비정상 → fixDate 폴백' });
     }
     const asOfDate = normalizedPdfBaseDate ?? normalizedFixDate;
     if (!asOfDate) {
