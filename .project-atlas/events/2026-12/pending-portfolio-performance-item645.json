@@ -1,0 +1,20 @@
+{
+  "id": "evt-pending-portfolio-performance-item645",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-15",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "feat",
+  "status": "done",
+  "affectedNodes": [
+    "screen-portfolio-ops"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "계좌 전체 누적 수익률·일별 추이 차트·FIFO 매매 손익 분석(/portfolio 3탭·GET /api/performance·/orders·/dashboard 연계) 구축",
+    "why": "계좌 기준 누적 수익률(TWR 병기·입출금 미조정 고지)과 FIFO 실현손익(이월 기보유 Fail-Closed 분리)을 외부 KIS API 추가 호출·DB 스키마 변경 없이 로컬 원장에서 즉시 분석하기 위함",
+    "impact": "shared/performance.ts, server/performance.ts, GET /api/performance, /portfolio 3탭, /orders 실현손익 칩 및 autopilot 출처 매핑, /dashboard 관측 성과 스트립"
+  },
+  "before": "/portfolio는 보유자산 단일 뷰만 제공했고, /orders에서 autopilot 체결 출처가 출처 미확인으로 표시되었음",
+  "after": "/portfolio 3탭(?tab=holdings|performance|trades)과 GET /api/performance(KIS API 0건·마이그레이션 0건), /orders FIFO 실현손익 칩·자율 출처 표기, /dashboard 관측 누적 수익률 스트립 제공"
+}

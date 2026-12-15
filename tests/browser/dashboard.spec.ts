@@ -847,3 +847,38 @@ test('N7: 1440×900에서 우측 오늘 할 일에 긴 알림 3건이 들어가�
   await expect(page.getByRole('region', { name: 'DEMO 계좌 요약' })).toBeInViewport({ ratio: 1 });
   await expect(page.getByRole('region', { name: 'KIS 계좌 요약' }).getByText('2,600원', { exact: true })).toBeInViewport({ ratio: 1 });
 });
+
+test('대시보드 KIS 카드 보조 영역은 관측 누적 수익률·당일 손익과 /portfolio?tab=performance 링크를 POST 0건으로 표시한다', async ({ page }) => {
+  const state = dashboardState();
+  state.performanceSummary = {
+    baselineEquity: 10_000_000,
+    baselineDay: '2026-12-10',
+    currentEquity: 10_250_000,
+    totalPnlWon: 250_000,
+    totalReturnPct: 2.5,
+    twrReturnPct: 2.48,
+    dailyPnlWon: 85_000,
+    dailyReturnPct: 0.84,
+    observedDays: 4,
+    isCashFlowAdjusted: false,
+  };
+  const apiPaths: string[] = [];
+  let posts = 0;
+  page.on('request', req => {
+    const url = new URL(req.url());
+    if (url.pathname.startsWith('/api/')) apiPaths.push(`${req.method()} ${url.pathname}`);
+    if (req.method() === 'POST') posts++;
+  });
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/dashboard');
+
+  const perfBar = page.getByLabel('KIS 관측 누적 성과 요약');
+  await expect(perfBar).toBeVisible();
+  await expect(perfBar).toContainText('+2.50%');
+  await expect(perfBar).toContainText('+85,000원');
+  await expect(perfBar).toContainText('4거래일 · 입출금 미조정');
+  await expect(perfBar.getByRole('link', { name: /수익·추이/ })).toHaveAttribute('href', '/portfolio?tab=performance');
+  expect(posts).toBe(0);
+  expect(apiPaths.every(entry => entry === 'GET /api/state' || entry === 'GET /api/morning')).toBe(true);
+});

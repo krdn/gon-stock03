@@ -1,4 +1,5 @@
 import './orders-current-v2.css';
+import '../components/portfolio/portfolio-performance.css';
 import {
   memo,
   useCallback,
@@ -43,6 +44,8 @@ import {
   calcFillProgressPct,
   computeDemoOrdersSummary,
   computeKisOrdersSummary,
+  computeOrdersRealizedPnlForDemo,
+  computeOrdersRealizedPnlForKis,
   countActiveExtraFilters,
   filterAndSortDemoOrders,
   filterAndSortKisOrders,
@@ -70,6 +73,7 @@ import {
   validateDemoCancelSuccessBody,
   validateDemoReviseSuccessBody,
   type OrderPeriodFilter,
+  type OrderRealizedPnlBadge,
   type OrderSideFilter,
   type OrderSnapshotState,
   type OrderSortKey,
@@ -499,6 +503,10 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
 
   // 전체 원장 단일 순회 KPI 집계 (필터·페이지·도움말 변경과 독립)
   const summary = useMemo(() => computeDemoOrdersSummary(orders), [orders]);
+  const realizedSummary = useMemo(
+    () => computeOrdersRealizedPnlForDemo({ orders, positions, instruments }),
+    [orders, positions, instruments],
+  );
 
   const verifiedKstDateRef = useRef<{ instanceId: string; date: string | null }>({
     instanceId: serverInstanceId,
@@ -1033,6 +1041,42 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
         </section>
       )}
 
+      {hasSnapshot && (realizedSummary.closedCount > 0 || realizedSummary.unmatchedSellCount > 0) && (
+        <section className="orders-perf-strip" aria-label="DEMO 매칭 실현손익 요약">
+          <div className="orders-perf-metrics">
+            <span>
+              매칭 실현 순손익{' '}
+              <strong
+                className={
+                  realizedSummary.matchedNetPnlWon > 0
+                    ? 'up'
+                    : realizedSummary.matchedNetPnlWon < 0
+                      ? 'down'
+                      : ''
+                }
+              >
+                {realizedSummary.matchedNetPnlWon > 0 ? '+' : ''}
+                {won(realizedSummary.matchedNetPnlWon)}원
+              </strong>
+            </span>
+            <span>
+              승률{' '}
+              <strong>
+                {realizedSummary.winRatePct !== null
+                  ? `${realizedSummary.winRatePct.toFixed(1)}% (${realizedSummary.winCount}승 ${realizedSummary.lossCount}패)`
+                  : '—'}
+              </strong>
+            </span>
+            {realizedSummary.unmatchedSellCount > 0 && (
+              <span>이월·원가 미확인 {realizedSummary.unmatchedSellCount}건 제외</span>
+            )}
+          </div>
+          <Link className="text-link" to="/portfolio?environment=demo&tab=trades">
+            매매 손익·승률 상세
+          </Link>
+        </section>
+      )}
+
       {showControls && (
         <div className="orders-unified-toolbar" role="region" aria-label="주문 세부 필터 및 표시 제어">
           <div className="orders-toolbar-primary">
@@ -1326,6 +1370,7 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
                 remainingQty={remainingQty}
                 fillPct={fillPct}
                 sourceLabel={sourceLabel}
+                realizedBadge={o.side === 'sell' && o.status === 'filled' ? realizedSummary.bySellKey.get(o.id) : undefined}
                 available={available}
                 busy={busy}
                 mutatingAny={Boolean(mutating)}
@@ -1579,6 +1624,7 @@ function DemoOrderRowGroup({
   remainingQty,
   fillPct,
   sourceLabel,
+  realizedBadge,
   available,
   busy,
   mutatingAny,
@@ -1603,6 +1649,7 @@ function DemoOrderRowGroup({
   remainingQty: number;
   fillPct: number;
   sourceLabel: string;
+  realizedBadge?: OrderRealizedPnlBadge;
   available: boolean;
   busy: boolean;
   mutatingAny: boolean;
@@ -1655,6 +1702,16 @@ function DemoOrderRowGroup({
         </td>
         <td role="cell" className="order-avg-price">
           {o.status === 'filled' && typeof o.filledPrice === 'number' ? `${won(o.filledPrice)}원` : '—'}
+          {realizedBadge && (
+            <div>
+              <span
+                className={`orders-realized-chip${realizedBadge.tone ? ` ${realizedBadge.tone}` : ''}`}
+                data-testid="order-realized-pnl-chip"
+              >
+                {realizedBadge.label}
+              </span>
+            </div>
+          )}
         </td>
         <td role="cell" className="order-observation">
           {o.filledAt ? (
@@ -2211,6 +2268,10 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
 
   // 단일 순회 KIS 원장 KPI 집계
   const summary = useMemo(() => computeKisOrdersSummary(kisOrders), [kisOrders]);
+  const realizedSummary = useMemo(
+    () => computeOrdersRealizedPnlForKis(kisOrders, instruments),
+    [kisOrders, instruments],
+  );
 
   const verifiedKstDateRef = useRef<{ instanceId: string; date: string | null }>({
     instanceId: serverInstanceId,
@@ -2421,6 +2482,42 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
         </section>
       )}
 
+      {hasSnapshot && (realizedSummary.closedCount > 0 || realizedSummary.unmatchedSellCount > 0) && (
+        <section className="orders-perf-strip" aria-label="KIS 매칭 실현손익 요약">
+          <div className="orders-perf-metrics">
+            <span>
+              매칭 실현 순손익{' '}
+              <strong
+                className={
+                  realizedSummary.matchedNetPnlWon > 0
+                    ? 'up'
+                    : realizedSummary.matchedNetPnlWon < 0
+                      ? 'down'
+                      : ''
+                }
+              >
+                {realizedSummary.matchedNetPnlWon > 0 ? '+' : ''}
+                {won(realizedSummary.matchedNetPnlWon)}원
+              </strong>
+            </span>
+            <span>
+              승률{' '}
+              <strong>
+                {realizedSummary.winRatePct !== null
+                  ? `${realizedSummary.winRatePct.toFixed(1)}% (${realizedSummary.winCount}승 ${realizedSummary.lossCount}패)`
+                  : '—'}
+              </strong>
+            </span>
+            {realizedSummary.unmatchedSellCount > 0 && (
+              <span>이월·원가 미확인 {realizedSummary.unmatchedSellCount}건 제외</span>
+            )}
+          </div>
+          <Link className="text-link" to="/portfolio?tab=trades">
+            매매 손익·승률 상세
+          </Link>
+        </section>
+      )}
+
       {showControls && (
         <div className="orders-unified-toolbar" role="region" aria-label="주문 세부 필터 및 표시 제어">
           <div className="orders-toolbar-primary">
@@ -2479,6 +2576,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
                   ['all', '전체'],
                   ['manual', '수동·일반'],
                   ['strategy', '전략 주문'],
+                  ['autopilot', '전략 자동(자율)'],
                   ['morning', '장전 포트폴리오'],
                 ] as const).map(([id, label]) => (
                   <button
@@ -2663,6 +2761,7 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
             const avgFill = formatKisAverageFillPrice(o);
             const fillPct = calcFillProgressPct(o.filled, o.qty);
             const originShort = formatKisOrderOrigin(o);
+            const realizedBadge = o.side === 'sell' && o.filled > 0 ? realizedSummary.bySellKey.get(o.requestId) : undefined;
             const auditState = auditMap[o.requestId];
 
             return (
@@ -2704,6 +2803,16 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
                 </td>
                 <td role="cell" className="order-avg-price">
                   {avgFill.text}
+                  {realizedBadge && (
+                    <div>
+                      <span
+                        className={`orders-realized-chip${realizedBadge.tone ? ` ${realizedBadge.tone}` : ''}`}
+                        data-testid="order-realized-pnl-chip"
+                      >
+                        {realizedBadge.label}
+                      </span>
+                    </div>
+                  )}
                 </td>
                 <td role="cell" className="order-observation">
                   {o.lastMatchedAt ? (
@@ -3068,12 +3177,16 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
                 <div>
                   <dt>출처 분포</dt>
                   <dd>
-                    수동·일반 {summary.manual}건 · 전략 자동 {summary.strategy}건 · 장전 {summary.morning}건
+                    수동·일반 {summary.manual}건 · 전략 자동 {summary.strategy}건
+                    {summary.autopilot > 0 ? ` · 자율 ${summary.autopilot}건` : ''} · 장전 {summary.morning}건
                     {summary.originUnknown > 0 ? ` · 미확인 ${summary.originUnknown}건` : ''}
                   </dd>
                 </div>
               </dl>
               <div className="orders-hub-links">
+                <Link className="text-link" to="/portfolio?tab=trades">
+                  매매 손익·승률
+                </Link>
                 <Link className="text-link" to="/paper">
                   KIS 모의 매매·복구 이동
                 </Link>

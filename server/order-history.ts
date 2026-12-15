@@ -131,14 +131,25 @@ function loadAutopilotClaimIds(db: DatabaseSync): Set<string> {
 }
 
 function resolveOrigin(
-  order: Pick<PaperOrder, 'strategy' | 'requestId'>,
+  order: Pick<PaperOrder, 'strategy' | 'requestId' | 'signalSource'>,
   morning: { ids: Set<string>; complete: boolean },
   autopilotIds: Set<string>,
 ): OrderOrigin | undefined {
   if (order.strategy) return 'strategy';
-  if (typeof order.requestId === 'string' && autopilotIds.has(order.requestId)) return 'autopilot';
-  if (typeof order.requestId === 'string' && morning.ids.has(order.requestId)) return 'morning';
-  if (morning.complete) return 'manual';
+  if (
+    order.signalSource === 'autopilot' ||
+    (typeof order.requestId === 'string' && autopilotIds.has(order.requestId))
+  ) {
+    return 'autopilot';
+  }
+  if (
+    order.signalSource === 'morning' ||
+    (typeof order.requestId === 'string' && morning.ids.has(order.requestId))
+  ) {
+    return 'morning';
+  }
+  if (order.signalSource === 'strategy') return 'strategy';
+  if (order.signalSource === 'manual' || morning.complete) return 'manual';
   return undefined;
 }
 

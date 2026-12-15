@@ -438,6 +438,7 @@ export default function App() {
   }, [compactOrders, environmentWarning]);
   const paperRisk = snapshot.current?.paperRisk;
   const realtime = snapshot.current?.realtime;
+  const performanceSummary = snapshot.current?.performanceSummary;
   const workbenchValue = useMemo<Workbench>(
     () => ({
       state,
@@ -445,6 +446,7 @@ export default function App() {
       connection,
       server,
       paperRisk,
+      performanceSummary,
       realtime,
       busy,
       available,
@@ -462,6 +464,7 @@ export default function App() {
       connection,
       server,
       paperRisk,
+      performanceSummary,
       realtime,
       busy,
       available,

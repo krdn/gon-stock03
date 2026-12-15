@@ -5790,6 +5790,23 @@ export class Store {
       .get(account, day);
     return row ? this.parseStoredAutopilotDailyClose(String(row.body)) : null;
   }
+  /**
+   * 지정 계좌의 일별 마감 스냅샷(`autopilot_daily_close`) 전체를 거래일 오름차순(`ORDER BY day ASC`)으로 읽기 전용 조회한다.
+   */
+  listAutopilotDailyCloses(account: string): PaperAutopilotDailyClose[] {
+    const rows = this.db
+      .prepare('SELECT body FROM autopilot_daily_close WHERE account = ? ORDER BY day ASC')
+      .all(account) as { body: unknown }[];
+    const parsed: PaperAutopilotDailyClose[] = [];
+    for (const row of rows) {
+      try {
+        parsed.push(this.parseStoredAutopilotDailyClose(String(row.body)));
+      } catch {
+        // 손상된 단일 레코드가 전체 조회를 중단시키지 않도록 건너뛴다.
+      }
+    }
+    return parsed;
+  }
   latestPriorAutopilotDailyClose(account: string, currentDay: string): PaperAutopilotDailyClose | null {
     const prevTradingDay = previousKrxTradingDay(currentDay);
     if (!prevTradingDay) return null;
@@ -6154,6 +6171,44 @@ export class Store {
             .all(accountFingerprint) as Record<string, unknown>[])
         : (this.db
             .prepare('SELECT * FROM broker_executions ORDER BY trade_date ASC, id ASC')
+            .all() as Record<string, unknown>[]);
+    return rows.map((r) => this.mapBrokerExecutionRow(r));
+  }
+
+  /**
+   * 지정 계좌(생략 시 전체)의 정규화 체결 원장(`broker_executions`)에서
+   * 주문(`account_fingerprint`, `trade_date`, `organization`, `broker_id`)별 최신 누적 체결 스냅샷 1건씩만
+   * 거래일·관측시각 오름차순으로 읽기 전용 조회한다.
+   */
+  listBrokerExecutions(accountFingerprint?: string): BrokerExecutionRecord[] {
+    const rows =
+      accountFingerprint !== undefined
+        ? (this.db
+            .prepare(
+              `SELECT * FROM (
+                 SELECT *, ROW_NUMBER() OVER (
+                   PARTITION BY account_fingerprint, trade_date, organization, broker_id
+                   ORDER BY cum_filled_qty DESC, id DESC
+                 ) AS rn
+                 FROM broker_executions
+                 WHERE account_fingerprint = ?
+               )
+               WHERE rn = 1
+               ORDER BY trade_date ASC, observed_at ASC, id ASC`,
+            )
+            .all(accountFingerprint) as Record<string, unknown>[])
+        : (this.db
+            .prepare(
+              `SELECT * FROM (
+                 SELECT *, ROW_NUMBER() OVER (
+                   PARTITION BY account_fingerprint, trade_date, organization, broker_id
+                   ORDER BY cum_filled_qty DESC, id DESC
+                 ) AS rn
+                 FROM broker_executions
+               )
+               WHERE rn = 1
+               ORDER BY trade_date ASC, observed_at ASC, id ASC`,
+            )
             .all() as Record<string, unknown>[]);
     return rows.map((r) => this.mapBrokerExecutionRow(r));
   }

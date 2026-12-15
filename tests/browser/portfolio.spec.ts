@@ -650,3 +650,266 @@ test('portfolio guards unresolved KIS exposure, dailyLoss exact boundary, unheld
 
   expect(mutations).toBe(0);
 });
+
+test('portfolio 3-tab performance view renders cumulative chart, TWR disclosure, FIFO round-trips and carryover isolation with zero overflow', async ({ page }) => {
+  const state = portfolioState();
+  const perfCalls: string[] = [];
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  let mutations = 0;
+
+  page.on('pageerror', e => pageErrors.push(e.message));
+  page.on('console', msg => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
+  page.on('request', req => { if (req.method() === 'POST') mutations++; });
+
+  const perfFixture = {
+    mode: 'kis',
+    range: 'all',
+    observedAt: '2026-12-12T06:40:00.000Z',
+    summary: {
+      baselineEquity: 10_000_000,
+      baselineDay: '2026-12-10',
+      baselineOrigin: 'autopilot_daily_close',
+      currentEquity: 10_320_000,
+      totalPnlWon: 320_000,
+      totalReturnPct: 3.2,
+      twrReturnPct: 3.18,
+      dailyPnlWon: 120_000,
+      dailyReturnPct: 1.18,
+      maxDrawdownPct: -1.45,
+      maxDrawdownDay: '2026-12-11',
+      observedDays: 3,
+      positiveDays: 2,
+      negativeDays: 1,
+      flatDays: 0,
+      partialDays: 0,
+      matchedRealizedGrossPnlWon: 80_000,
+      matchedRealizedNetPnlWon: 74_200,
+      estimatedTotalCostWon: 5_800,
+      unrealizedPnlWon: 100,
+      unrealizedReturnPct: 10,
+      combinedPnlWon: 74_300,
+      closedTradesCount: 2,
+      winCount: 1,
+      lossCount: 1,
+      flatCount: 0,
+      winRatePct: 50,
+      profitFactor: 3.47,
+      avgWinWon: 104_200,
+      avgLossWon: -30_000,
+      unmatchedSellCount: 1,
+      unmatchedSellQty: 3,
+      unmatchedSellAmountWon: 600_000,
+      isCashFlowAdjusted: false,
+      notices: [
+        'KIS 누적 수익률은 최초 관측 기준자산 대비 단순 누적 수익률과 일별 수익률 복리 체이닝(TWR)을 함께 표시하며, 입출금 조정은 반영되지 않습니다(관측 시작일 기준 · 입출금 미조정).',
+        '로컬 매수 기록이 없는 이월 기보유 매도 1건(3주 · 600,000원)은 원가 미확인으로 분리했으며, 실현손익 합계 및 승률 분모에서 제외했습니다.',
+      ],
+    },
+    series: [
+      {
+        day: '2026-12-10',
+        completeness: 'complete',
+        baselineEquity: 10_000_000,
+        closingEquity: 10_350_000,
+        dailyPnlWon: 350_000,
+        dailyReturnPct: 3.5,
+        cumulativePnlWon: 350_000,
+        cumulativeReturnPct: 3.5,
+        twrReturnPct: 3.5,
+        drawdownPct: 0,
+        ordersCount: 2,
+        filledBuyCount: 1,
+        filledSellCount: 1,
+      },
+      {
+        day: '2026-12-11',
+        completeness: 'complete',
+        baselineEquity: 10_350_000,
+        closingEquity: 10_200_000,
+        dailyPnlWon: -150_000,
+        dailyReturnPct: -1.45,
+        cumulativePnlWon: 200_000,
+        cumulativeReturnPct: 2.0,
+        twrReturnPct: 1.9993,
+        drawdownPct: -1.45,
+        ordersCount: 2,
+        filledBuyCount: 1,
+        filledSellCount: 1,
+      },
+      {
+        day: '2026-12-12',
+        completeness: 'intraday',
+        baselineEquity: 10_200_000,
+        closingEquity: 10_320_000,
+        dailyPnlWon: 120_000,
+        dailyReturnPct: 1.18,
+        cumulativePnlWon: 320_000,
+        cumulativeReturnPct: 3.2,
+        twrReturnPct: 3.18,
+        drawdownPct: -0.29,
+        ordersCount: 1,
+        filledBuyCount: 0,
+        filledSellCount: 1,
+      },
+    ],
+    roundTrips: [
+      {
+        id: 'rt-win',
+        code: '005930',
+        name: '삼성전자',
+        assetKind: 'stock',
+        buyAt: '2026-12-10T01:00:00.000Z',
+        sellAt: '2026-12-11T04:00:00.000Z',
+        buyDay: '2026-12-10',
+        sellDay: '2026-12-11',
+        holdingDays: 1,
+        qty: 10,
+        buyAvgPrice: 70_000,
+        sellAvgPrice: 81_000,
+        buyAmount: 700_000,
+        sellAmount: 810_000,
+        grossPnlWon: 110_000,
+        estimatedFeeWon: 2_800,
+        estimatedTaxWon: 3_000,
+        netPnlWon: 104_200,
+        netReturnPct: 14.89,
+        costSource: 'estimated',
+        matchStatus: 'matched',
+        buyRequestIds: ['req-b1'],
+        sellRequestId: 'req-s1',
+        sellOrderId: 'exec-1',
+      },
+      {
+        id: 'rt-loss',
+        code: '069500',
+        name: 'KODEX 200',
+        assetKind: 'etf',
+        buyAt: '2026-12-10T02:00:00.000Z',
+        sellAt: '2026-12-12T02:00:00.000Z',
+        buyDay: '2026-12-10',
+        sellDay: '2026-12-12',
+        holdingDays: 2,
+        qty: 10,
+        buyAvgPrice: 38_000,
+        sellAvgPrice: 35_000,
+        buyAmount: 380_000,
+        sellAmount: 350_000,
+        grossPnlWon: -30_000,
+        estimatedFeeWon: 0,
+        estimatedTaxWon: 0,
+        netPnlWon: -30_000,
+        netReturnPct: -7.89,
+        costSource: 'estimated',
+        matchStatus: 'matched',
+        buyRequestIds: ['req-b2'],
+        sellRequestId: 'req-s2',
+        sellOrderId: 'exec-2',
+      },
+      {
+        id: 'rt-carry',
+        code: '000660',
+        name: 'SK하이닉스',
+        assetKind: 'stock',
+        buyAt: null,
+        sellAt: '2026-12-12T03:00:00.000Z',
+        buyDay: null,
+        sellDay: '2026-12-12',
+        holdingDays: null,
+        qty: 3,
+        buyAvgPrice: null,
+        sellAvgPrice: 200_000,
+        buyAmount: null,
+        sellAmount: 600_000,
+        grossPnlWon: null,
+        estimatedFeeWon: 90,
+        estimatedTaxWon: 1_200,
+        netPnlWon: null,
+        netReturnPct: null,
+        costSource: 'estimated',
+        matchStatus: 'unmatched_carryover',
+        buyRequestIds: [],
+        sellRequestId: 'req-carry',
+        sellOrderId: 'exec-3',
+      },
+    ],
+  };
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  let failRange20d = false;
+  await page.route('**/api/performance*', route => {
+    const url = new URL(route.request().url());
+    const range = url.searchParams.get('range') ?? 'all';
+    const mode = url.searchParams.get('mode') ?? 'kis';
+    perfCalls.push(`${mode}:${range}`);
+    if (failRange20d && range === '20d') {
+      return route.fulfill({ status: 500, json: { error: '조회 실패' } });
+    }
+    return route.fulfill({ json: { ...perfFixture, mode, range } });
+  });
+
+  await page.goto('/portfolio');
+
+  // 상단 성과 종합 요약 스트립 및 투명성 배지 확인
+  const perfStrip = page.getByRole('region', { name: '계좌 누적 성과 요약' });
+  await expect(perfStrip).toBeVisible();
+  await expect(perfStrip.getByTestId('perf-cashflow-disclosure')).toContainText('관측 시작일(2026-12-10) 기준 · 입출금 미조정');
+  await expect(perfStrip).toContainText('+3.20%');
+  await expect(perfStrip).toContainText('TWR +3.18%');
+  await expect(perfStrip).toContainText('이월 미확인 1건 제외');
+
+  // 3탭 전환: 누적 수익·추이 (URL ?tab=performance)
+  const tabPerf = page.getByRole('tab', { name: /누적 수익·추이/ });
+  await tabPerf.click();
+  await expect(page).toHaveURL(/tab=performance/);
+  await expect(page.getByTestId('portfolio-performance-panel')).toBeVisible();
+  await expect(page.getByTestId('equity-curve-canvas')).toBeVisible();
+
+  // 차트 지표 전환 및 기간 필터 (m2: 선택 기간 라벨 반영)
+  await page.getByRole('button', { name: '계좌 총평가자산 (원)', exact: true }).click();
+  await expect(page.getByRole('button', { name: '계좌 총평가자산 (원)', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await page.getByRole('button', { name: '5거래일', exact: true }).click();
+  await expect.poll(() => perfCalls.includes('kis:5d')).toBe(true);
+  await expect(perfStrip).toContainText('최근 5거래일 수익률');
+  await expect(perfStrip.getByTestId('perf-cashflow-disclosure')).toContainText('최근 5거래일 시작(2026-12-10) 기준 · 입출금 미조정');
+  await expect(page.getByRole('table', { name: '일별 마감 성과 표' })).toContainText('2026-12-12');
+  expect(consoleErrors).toEqual([]);
+
+  // m3: /api/performance 조회 실패 시 오류 배너 표시 및 이전 기간 stale 스냅샷 미잔류 확인
+  failRange20d = true;
+  await page.getByRole('button', { name: '20거래일', exact: true }).click();
+  await expect(page.getByTestId('perf-fetch-error')).toBeVisible();
+  await expect(page.getByRole('region', { name: '계좌 누적 성과 요약' })).toHaveCount(0);
+  failRange20d = false;
+  await page.getByTestId('perf-fetch-error').getByRole('button', { name: '다시 불러오기' }).click();
+  await expect(page.getByTestId('perf-fetch-error')).toHaveCount(0);
+  await expect(page.getByRole('region', { name: '계좌 누적 성과 요약' })).toContainText('최근 20거래일 수익률');
+
+  // 키보드(ArrowRight)로 매매 손익·승률 탭 이동 (URL ?tab=trades)
+  await tabPerf.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page).toHaveURL(/tab=trades/);
+  const tradesPanel = page.getByTestId('portfolio-trades-panel');
+  await expect(tradesPanel).toBeVisible();
+  await expect(tradesPanel.getByTestId('carryover-notice-box')).toContainText('이월 기보유 매도 1건 원가 미확인 분리');
+
+  const tradeRows = tradesPanel.locator('tbody tr');
+  await expect(tradeRows).toHaveCount(3);
+  await tradesPanel.getByRole('button', { name: '익절', exact: true }).click();
+  await expect(tradeRows).toHaveCount(1);
+  await expect(tradeRows.first()).toContainText('삼성전자');
+  await tradesPanel.getByRole('button', { name: '원가 미확인(이월)', exact: true }).click();
+  await expect(tradeRows).toHaveCount(1);
+  await expect(tradeRows.first()).toContainText('SK하이닉스');
+  await tradesPanel.getByRole('button', { name: '전체', exact: true }).click();
+  await expect(tradeRows).toHaveCount(3);
+
+  // 모바일 390px · 320px 가로 넘침 0px 검증
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  }
+
+  expect(mutations).toBe(0);
+  expect(pageErrors).toEqual([]);
+});

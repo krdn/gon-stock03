@@ -1,12 +1,24 @@
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { MorningPortfolio } from '../components/MorningPortfolio';
 import { PortfolioHelpPanel } from '../components/PortfolioHelpPanel';
+import { PerformanceSummaryStrip } from '../components/portfolio/PerformanceSummaryStrip';
+import { EquityCurveChart } from '../components/portfolio/EquityCurveChart';
+import { TradeRoundTripsPanel } from '../components/portfolio/TradeRoundTripsPanel';
+import '../components/portfolio/portfolio-performance.css';
 import { Link, useSearchParams } from 'react-router-dom';
 import { BookOpen, RefreshCw } from 'lucide-react';
 import { useServerNow, useWorkbench } from '../context';
+import { usePageVisibility } from '../lib/usePageVisibility';
 import { Badge, Empty, Panel, Stat, confirmedAt, phaseLabels } from '../components/ui';
 import { calcDemoFee } from '../../shared/contracts';
 import { equity, won } from '../../shared/model';
+import {
+  performanceSnapshotSchema,
+  type PerformanceMode,
+  type PerformanceRange,
+  type PerformanceSnapshot,
+  type PerformanceSummary,
+} from '../../shared/performance';
 import { portfolioValue } from '../../shared/portfolio';
 import { BALANCE_STALE_MS } from '../../shared/status';
 import './portfolio.css';
@@ -20,6 +32,58 @@ export function Market({ watchOnly = false }: { watchOnly?: boolean }) {
 
 type PnlFilter = 'all' | 'gain' | 'loss' | 'flat';
 type PortfolioSort = 'default' | 'value-desc' | 'weight-desc' | 'profit-desc' | 'profit-asc' | 'return-desc';
+type PortfolioTab = 'holdings' | 'performance' | 'trades';
+
+const PORTFOLIO_TABS: readonly { id: PortfolioTab; label: string }[] = [
+  { id: 'holdings', label: '보유자산' },
+  { id: 'performance', label: '누적 수익·추이' },
+  { id: 'trades', label: '매매 손익·승률' },
+];
+
+function parsePortfolioTab(raw: string | null): PortfolioTab {
+  if (raw === 'performance' || raw === 'trades') return raw;
+  return 'holdings';
+}
+
+function emptyPerformanceSummary(): PerformanceSummary {
+  return {
+    baselineEquity: null,
+    baselineDay: null,
+    baselineOrigin: 'unobserved',
+    currentEquity: null,
+    totalPnlWon: null,
+    totalReturnPct: null,
+    twrReturnPct: null,
+    dailyPnlWon: null,
+    dailyReturnPct: null,
+    maxDrawdownPct: null,
+    maxDrawdownDay: null,
+    observedDays: 0,
+    positiveDays: 0,
+    negativeDays: 0,
+    flatDays: 0,
+    partialDays: 0,
+    matchedRealizedGrossPnlWon: 0,
+    matchedRealizedNetPnlWon: 0,
+    estimatedTotalCostWon: 0,
+    unrealizedPnlWon: null,
+    unrealizedReturnPct: null,
+    combinedPnlWon: null,
+    closedTradesCount: 0,
+    winCount: 0,
+    lossCount: 0,
+    flatCount: 0,
+    winRatePct: null,
+    profitFactor: null,
+    avgWinWon: null,
+    avgLossWon: null,
+    unmatchedSellCount: 0,
+    unmatchedSellQty: 0,
+    unmatchedSellAmountWon: 0,
+    isCashFlowAdjusted: false,
+    notices: [],
+  };
+}
 
 /** 자산 구성 비율 바 종목별 세그먼트 색상 팔레트. */
 const ALLOC_SEGMENT_COLORS = ['#2f62ad', '#3e8476', '#b6802e', '#765aa6', '#b23b44', '#397b91'];
@@ -54,8 +118,22 @@ function compareNullable(a: number | null, b: number | null, dir: 'desc' | 'asc'
 export function Portfolio() {
   const { state, status, connection, paperRisk, act, busy, available } = useWorkbench();
   const serverNow = useServerNow();
+  const pageVisible = usePageVisibility();
   const [params, setParams] = useSearchParams();
   const kis = params.get('environment') !== 'demo';
+  const perfMode: PerformanceMode = kis ? 'kis' : 'demo';
+  const activeTab: PortfolioTab = parsePortfolioTab(params.get('tab'));
+  const [perfRange, setPerfRange] = useState<PerformanceRange>('all');
+  const [perfSnapshot, setPerfSnapshot] = useState<PerformanceSnapshot | null>(null);
+  const [perfLoading, setPerfLoading] = useState(false);
+  const [perfError, setPerfError] = useState<string | null>(null);
+  const [perfReloadNonce, setPerfReloadNonce] = useState(0);
+  const tabIdPrefix = useId();
+  const tabRefs = useRef<Record<PortfolioTab, HTMLButtonElement | null>>({
+    holdings: null,
+    performance: null,
+    trades: null,
+  });
   const [helpOpen, setHelpOpen] = useState(false);
   const helpPanelId = useId();
   const helpToggleRef = useRef<HTMLButtonElement>(null);
@@ -63,6 +141,87 @@ export function Portfolio() {
   const [pnlFilter, setPnlFilter] = useState<PnlFilter>('all');
   const [sortBy, setSortBy] = useState<PortfolioSort>('default');
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!pageVisible) return;
+    if (!available && !status.lastSuccessAt) {
+      setPerfSnapshot(null);
+      setPerfError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setPerfLoading(true);
+    setPerfError(null);
+    setPerfSnapshot((prev) =>
+      prev && prev.mode === perfMode && prev.range === perfRange ? prev : null,
+    );
+    fetch(`/api/performance?mode=${encodeURIComponent(perfMode)}&range=${encodeURIComponent(perfRange)}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const json: unknown = await res.json();
+        const parsed = performanceSnapshotSchema.safeParse(json);
+        if (!parsed.success) {
+          throw new Error('INVALID_PERFORMANCE_PAYLOAD');
+        }
+        return parsed.data;
+      })
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setPerfSnapshot(data);
+          setPerfError(null);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setPerfSnapshot(null);
+          setPerfError('계좌 성과 데이터를 불러오지 못했습니다. 로컬 서버 연결을 확인한 뒤 다시 시도해 주세요.');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setPerfLoading(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    perfMode,
+    perfRange,
+    perfReloadNonce,
+    pageVisible,
+    available,
+    status.lastSuccessAt,
+    state.revision,
+    connection.status.lastSuccessAt,
+  ]);
+
+  function selectTab(nextTab: PortfolioTab) {
+    if (nextTab === activeTab) return;
+    const next = new URLSearchParams(params);
+    if (nextTab === 'holdings') {
+      next.delete('tab');
+    } else {
+      next.set('tab', nextTab);
+    }
+    setParams(next);
+  }
+
+  function handleTabKeyDown(event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
+    let nextIndex = currentIndex;
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % PORTFOLIO_TABS.length;
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + PORTFOLIO_TABS.length) % PORTFOLIO_TABS.length;
+    else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = PORTFOLIO_TABS.length - 1;
+    else return;
+    event.preventDefault();
+    const target = PORTFOLIO_TABS[nextIndex];
+    selectTab(target.id);
+    tabRefs.current[target.id]?.focus();
+  }
 
   function closeHelp() {
     setHelpOpen(false);
@@ -271,6 +430,19 @@ export function Portfolio() {
     ]
     : null;
 
+  const activePerf =
+    perfSnapshot && perfSnapshot.mode === perfMode && perfSnapshot.range === perfRange
+      ? perfSnapshot
+      : null;
+  const activePerfSummary = activePerf?.summary ?? emptyPerformanceSummary();
+  const showSummaryStrip =
+    activePerf !== null &&
+    (activeTab !== 'holdings' ||
+      (portfolio !== null &&
+        (activePerf.summary.observedDays > 0 ||
+          activePerf.summary.closedTradesCount > 0 ||
+          activePerf.summary.unmatchedSellCount > 0)));
+
   return <div className="portfolio-page">
     <div className="portfolio-toolbar" role="group" aria-label="포트폴리오 환경">
       <button type="button" className={`button ${kis ? 'primary' : 'secondary'}`} aria-pressed={kis} onClick={() => selectEnvironment('kis-paper')}>KIS 모의</button>
@@ -289,6 +461,64 @@ export function Portfolio() {
       </button>
     </div>
     {helpOpen && <PortfolioHelpPanel panelId={helpPanelId} onClose={closeHelp} />}
+    <div className="perf-tabs-bar" role="tablist" aria-label="포트폴리오 보기 탭">
+      {PORTFOLIO_TABS.map((tab, index) => {
+        const selected = activeTab === tab.id;
+        const count =
+          tab.id === 'holdings'
+            ? portfolio?.positions.length
+            : tab.id === 'performance'
+              ? activePerf?.series.length
+              : activePerf?.roundTrips.length;
+        return (
+          <button
+            key={tab.id}
+            ref={(el) => { tabRefs.current[tab.id] = el; }}
+            id={`${tabIdPrefix}-tab-${tab.id}`}
+            type="button"
+            role="tab"
+            className={`perf-tab-btn${selected ? ' active' : ''}`}
+            aria-selected={selected}
+            aria-controls={`${tabIdPrefix}-panel-${tab.id}`}
+            tabIndex={selected ? 0 : -1}
+            onClick={() => selectTab(tab.id)}
+            onKeyDown={(e) => handleTabKeyDown(e, index)}
+          >
+            <span>{tab.label}</span>
+            {typeof count === 'number' && count > 0 && (
+              <span className="perf-tab-count">{count}</span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+    {perfError && activeTab !== 'holdings' && (
+      <div className="notice warning" role="alert" data-testid="perf-fetch-error">
+        <span>{perfError}</span>
+        <button
+          type="button"
+          className="text-link"
+          onClick={() => setPerfReloadNonce((n) => n + 1)}
+        >
+          다시 불러오기
+        </button>
+      </div>
+    )}
+    {showSummaryStrip && (
+      <PerformanceSummaryStrip
+        mode={perfMode}
+        range={perfRange}
+        summary={activePerfSummary}
+        loading={perfLoading}
+      />
+    )}
+    {activeTab === 'holdings' && (
+      <div
+        id={`${tabIdPrefix}-panel-holdings`}
+        role="tabpanel"
+        aria-labelledby={`${tabIdPrefix}-tab-holdings`}
+        className="portfolio-page"
+      >
     {kis && <MorningPortfolio />}
     <div className="portfolio-source" role="group" aria-label="포트폴리오 조회 상태">
       <strong>{kis ? 'KIS 모의 잔고 · REST' : 'DEMO 계좌 · 로컬 합성 데이터'}</strong>
@@ -528,5 +758,37 @@ export function Portfolio() {
         <p>종목 비중은 종목 평가액을 총 평가자산으로 나눕니다. 현재가 누락 또는 총자산 0원이면 비중은 산출 불가입니다.</p>
       </details>
     </>}
+      </div>
+    )}
+    {activeTab === 'performance' && (
+      <div
+        id={`${tabIdPrefix}-panel-performance`}
+        role="tabpanel"
+        aria-labelledby={`${tabIdPrefix}-tab-performance`}
+      >
+        <EquityCurveChart
+          mode={perfMode}
+          range={perfRange}
+          onRangeChange={setPerfRange}
+          series={activePerf?.series ?? []}
+          summary={activePerfSummary}
+          loading={perfLoading}
+        />
+      </div>
+    )}
+    {activeTab === 'trades' && (
+      <div
+        id={`${tabIdPrefix}-panel-trades`}
+        role="tabpanel"
+        aria-labelledby={`${tabIdPrefix}-tab-trades`}
+      >
+        <TradeRoundTripsPanel
+          mode={perfMode}
+          summary={activePerfSummary}
+          roundTrips={activePerf?.roundTrips ?? []}
+          loading={perfLoading}
+        />
+      </div>
+    )}
   </div>;
 }

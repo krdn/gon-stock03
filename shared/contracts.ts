@@ -394,6 +394,19 @@ export const alertingStatusSummarySchema = z.strictObject({
   lastSentAt: z.string().nullable(),
   lastErrorAt: z.string().nullable(),
 });
+export const kisPerformanceSummarySchema = z.strictObject({
+  baselineEquity: z.number().nonnegative().nullable(),
+  baselineDay: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable(),
+  currentEquity: z.number().nonnegative().nullable(),
+  totalPnlWon: z.number().nullable(),
+  totalReturnPct: z.number().nullable(),
+  twrReturnPct: z.number().nullable(),
+  dailyPnlWon: z.number().nullable(),
+  dailyReturnPct: z.number().nullable(),
+  observedDays: z.number().int().nonnegative(),
+  isCashFlowAdjusted: z.literal(false),
+});
+
 export const stateSnapshotSchema = z.object({
   cash: z.number(), startingEquity: z.number(),
   instruments: z.array(z.object({ code: codeSchema, name: z.string(), market: z.enum(['KOSPI', 'KOSDAQ', 'ETF']), sector: z.string(), price: z.number(), change: z.number(), volume: z.number(), history: z.array(z.number()) })),
@@ -418,4 +431,5 @@ export const stateSnapshotSchema = z.object({
   protectiveOnlyLatch: z.boolean().optional(),
   lastProtectiveResumeEvaluation: protectiveResumeEvaluationSchema.nullable().optional(),
   autopilot: paperAutopilotSnapshotSchema.optional(),
+  performanceSummary: kisPerformanceSummarySchema.optional(),
 }) satisfies z.ZodType<StateSnapshot>;

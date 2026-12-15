@@ -50,6 +50,8 @@ import type { PromotedStudioCandidateInput } from './autopilot/signal-book.ts';
 import { P0AlertNotifier } from './notifier.ts';
 import { MacroQueryValidationError } from '../shared/macro-history.ts';
 import { MacroHistoryService } from './macro-history.ts';
+import { performanceModeSchema, performanceRangeSchema } from '../shared/performance.ts';
+import { buildKisPerformanceSummary, buildPerformanceSnapshot } from './performance.ts';
 import {
   evaluateEtfSnapshotFreshness,
   normalizeEtfAsOfDate,
@@ -866,6 +868,19 @@ export function makeServer(
           process.env,
           redactFn,
         );
+        const perfDeps = {
+          store,
+          getAccountFingerprint: account,
+          getConnection: () => kis.connection(),
+          getAutopilotSnapshot: () => rawAutopilotSnap,
+          getPaperRiskSnapshot: () => paper.riskSnapshot(),
+        };
+        let performanceSummary: StateSnapshot['performanceSummary'];
+        try {
+          performanceSummary = buildKisPerformanceSummary(perfDeps);
+        } catch {
+          performanceSummary = undefined;
+        }
         const snapshot: StateSnapshot = {
           ...sanitizeDemoStateForResponse(store.read()),
           events: safeEvents,
@@ -880,8 +895,43 @@ export function makeServer(
           ...protectiveStatus,
           realtime: redactSensitiveValue(realtime.status(), [], process.env, redactFn),
           autopilot: autopilotSnap,
+          ...(performanceSummary ? { performanceSummary } : {}),
         };
         json(res, 200, snapshot); return;
+      }
+      if (path === '/api/performance' && req.method === 'GET') {
+        const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
+        const params = parsedUrl.searchParams;
+        const allowedKeys = new Set(['mode', 'range']);
+        const keysValid = [...params.keys()].every((key) => allowedKeys.has(key));
+        const modes = params.getAll('mode');
+        const ranges = params.getAll('range');
+        if (!keysValid || modes.length > 1 || ranges.length > 1) {
+          json(res, 400, { error: '조회 쿼리(mode, range)를 확인하세요.' });
+          return;
+        }
+        const modeParsed = performanceModeSchema.safeParse(modes[0] ?? 'kis');
+        const rangeParsed = performanceRangeSchema.safeParse(ranges[0] ?? 'all');
+        if (!modeParsed.success || !rangeParsed.success) {
+          json(res, 400, { error: '지원하지 않는 성과 조회 모드 또는 기간입니다(mode=kis|demo, range=all|5d|20d|mtd).' });
+          return;
+        }
+        try {
+          const payload = buildPerformanceSnapshot(
+            {
+              store,
+              getAccountFingerprint: account,
+              getConnection: () => kis.connection(),
+              getAutopilotSnapshot: () => autopilot.snapshot({ skipPendingFlush: true }),
+              getPaperRiskSnapshot: () => paper.riskSnapshot(),
+            },
+            { mode: modeParsed.data, range: rangeParsed.data },
+          );
+          json(res, 200, payload);
+        } catch {
+          json(res, 500, { error: '계좌 성과 스냅샷을 계산하지 못했습니다.' });
+        }
+        return;
       }
       if (path === '/api/autopilot' && req.method === 'GET') {
         json(res, 200, autopilot.snapshot()); return;

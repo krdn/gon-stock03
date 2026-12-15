@@ -1,0 +1,510 @@
+/* 포트폴리오 통합 성과·누적 추이·FIFO 매매 손익 (Clean Light v2 토큰 준수) */
+
+.perf-tabs-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  min-width: 0;
+}
+
+.perf-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 7px 14px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #425560;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  transition: background .15s ease, color .15s ease;
+}
+
+.perf-tab-btn:hover {
+  background: #edf4f2;
+  color: #105e56;
+}
+
+.perf-tab-btn.active {
+  background: var(--teal);
+  color: #fff;
+  font-weight: 600;
+}
+
+.perf-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  background: rgba(16, 29, 41, 0.08);
+  color: inherit;
+}
+
+.perf-tab-btn.active .perf-tab-count {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
+
+/* 상단 성과 종합 요약 스트립 */
+.perf-summary-strip {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  min-width: 0;
+}
+
+.perf-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.perf-summary-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #20333e;
+  min-width: 0;
+}
+
+.perf-disclosure-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid #d5e2df;
+  background: #f2f8f6;
+  color: #175c54;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.perf-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.perf-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 13px;
+  border: 1px solid #e8eef1;
+  border-radius: 8px;
+  background: #fbfdfd;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.perf-kpi-card.is-warn {
+  border-color: #ecdcb9;
+  background: #fffaf0;
+}
+
+.perf-kpi-label {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.perf-kpi-value {
+  font-size: clamp(16px, 1.7vw, 20px);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.3px;
+  font-variant-numeric: tabular-nums;
+  color: #1c2f3a;
+  overflow-wrap: anywhere;
+}
+
+.perf-kpi-value.up {
+  color: var(--red);
+}
+
+.perf-kpi-value.down {
+  color: var(--blue);
+}
+
+.perf-kpi-sub {
+  font-size: 11px;
+  color: #4f6470;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.perf-notice-list {
+  display: grid;
+  gap: 4px;
+  padding: 8px 11px;
+  border-radius: 7px;
+  border: 1px solid #e4ecea;
+  background: #f6faf9;
+  font-size: 11px;
+  line-height: 1.55;
+  color: #425a63;
+  margin: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.perf-notice-list li {
+  overflow-wrap: anywhere;
+}
+
+/* 누적 수익·추이 차트 패널 */
+.perf-panel-stack {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.perf-chart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.perf-seg-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid #dce3e7;
+  border-radius: 7px;
+  background: #f5f8f9;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.perf-seg-btn {
+  min-height: 30px;
+  padding: 5px 10px;
+  border-radius: 5px;
+  border: 0;
+  background: transparent;
+  color: #425560;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.perf-seg-btn:hover {
+  background: #e7f0ee;
+  color: #135951;
+}
+
+.perf-seg-btn.active {
+  background: var(--teal);
+  color: #fff;
+  font-weight: 600;
+}
+
+.perf-chart-canvas-wrap {
+  position: relative;
+  width: 100%;
+  min-height: 290px;
+  border: 1px solid #edf1f4;
+  border-radius: 8px;
+  background: #fff;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.perf-chart-loading {
+  display: grid;
+  place-items: center;
+  min-height: 290px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.perf-chart-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: #4b616c;
+  font-variant-numeric: tabular-nums;
+}
+
+.perf-completeness-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.perf-completeness-badge.complete {
+  background: #e6f4ef;
+  color: #086a57;
+}
+
+.perf-completeness-badge.partial {
+  background: #fff4df;
+  color: #8c5c19;
+}
+
+.perf-completeness-badge.intraday {
+  background: #e8f1fb;
+  color: #26549a;
+}
+
+/* 매매 손익·승률 패널 */
+.perf-trades-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.perf-trades-export {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.perf-carryover-box {
+  display: grid;
+  gap: 4px;
+  padding: 11px 14px;
+  border: 1px solid #ead8b6;
+  border-left: 3px solid #b6802e;
+  border-radius: 7px;
+  background: #fff8eb;
+  color: #6f4818;
+  font-size: 12px;
+  line-height: 1.55;
+  margin-bottom: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.perf-status-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.perf-status-chip.matched {
+  background: #e6f4ef;
+  color: #086a57;
+}
+
+.perf-status-chip.partial {
+  background: #e8f1fb;
+  color: #26549a;
+}
+
+.perf-status-chip.unmatched_carryover {
+  background: #fff3dc;
+  color: #8c5c19;
+}
+
+/* /orders 연계 미니 성과 스트립 및 매도 행 실현손익 칩 */
+.orders-perf-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 9px 14px;
+  border: 1px solid #dce6e3;
+  border-radius: 8px;
+  background: #f8fbfa;
+  font-size: 12px;
+  color: #2c414d;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.orders-perf-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.orders-perf-metrics strong.up {
+  color: var(--red);
+}
+
+.orders-perf-metrics strong.down {
+  color: var(--blue);
+}
+
+.orders-realized-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: #eef2f5;
+  color: #465b67;
+}
+
+.orders-realized-chip.up {
+  background: #fdf0f1;
+  color: var(--red);
+}
+
+.orders-realized-chip.down {
+  background: #edf3fc;
+  color: var(--blue);
+}
+
+.orders-realized-chip.carryover {
+  background: #fff4df;
+  color: #8c5c19;
+}
+
+/* /dashboard KIS 카드 보조 성과 스트립 (높이 절제 · 1줄 컴팩트) */
+.dash-perf-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid #e3ece9;
+  background: #f8fbfa;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #364b56;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.dash-perf-metrics {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.dash-perf-metrics strong.up {
+  color: var(--red);
+}
+
+.dash-perf-metrics strong.down {
+  color: var(--blue);
+}
+
+.dash-perf-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  color: var(--teal);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dash-perf-link:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 1040px) {
+  .perf-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 700px) {
+  .perf-tabs-bar {
+    gap: 4px;
+  }
+
+  .perf-tab-btn {
+    flex: 1 1 auto;
+    min-height: 44px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+
+  .perf-kpi-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .perf-seg-btn {
+    min-height: 40px;
+    flex: 1 1 auto;
+    text-align: center;
+  }
+
+  .perf-trades-export {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .perf-trades-export .button {
+    flex: 1 1 auto;
+    min-height: 44px;
+  }
+
+  .perf-summary-strip {
+    padding: 12px;
+  }
+}
