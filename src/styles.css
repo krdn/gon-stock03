@@ -241,24 +241,6 @@
     padding: 10px 12px;
     font-size: 11px;
   }
-  .title-actions .design-shortcut {
-    position: relative;
-    width: 44px;
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0;
-    gap: 0;
-    flex-shrink: 0;
-  }
-  .title-actions .design-shortcut-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
 }
 @media (max-width: 700px) {
   main { padding: 14px 16px 18px; }
@@ -282,13 +264,6 @@
     padding: 0 10px;
     gap: 5px;
     font-size: 11px;
-  }
-  .title-actions .button.design-shortcut {
-    width: 44px;
-    min-width: 44px;
-    min-height: 44px;
-    padding: 0;
-    gap: 0;
   }
 }
 @media (max-width: 360px) {

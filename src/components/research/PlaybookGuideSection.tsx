@@ -23,6 +23,7 @@ import {
   Trophy,
 } from 'lucide-react';
 import { Badge } from '../ui';
+import { copyToClipboard } from '../../lib/clipboard';
 import type {
   AutopilotStatusResponse,
   ExternalRsiRunEntry,
@@ -126,20 +127,16 @@ export function PlaybookGuideSection({
 
   async function handleCopyCommand(presetId: string, command: string) {
     setCopyFallbackMessage('');
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(command);
-        setCopiedPresetId(presetId);
-        window.setTimeout(() => {
-          setCopiedPresetId(prev => (prev === presetId ? null : prev));
-        }, 2500);
-        return;
-      }
-      throw new Error('CLIPBOARD_UNAVAILABLE');
-    } catch {
-      setCopiedPresetId(null);
-      setCopyFallbackMessage(`자동 복사가 제한된 환경입니다. 아래 명령을 직접 선택해 복사하세요: ${command}`);
+    const copied = await copyToClipboard(command);
+    if (copied) {
+      setCopiedPresetId(presetId);
+      window.setTimeout(() => {
+        setCopiedPresetId(prev => (prev === presetId ? null : prev));
+      }, 2500);
+      return;
     }
+    setCopiedPresetId(null);
+    setCopyFallbackMessage(`자동 복사가 제한된 환경입니다. 아래 명령을 직접 선택해 복사하세요: ${command}`);
   }
 
   return (

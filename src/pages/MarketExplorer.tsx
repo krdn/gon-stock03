@@ -18,6 +18,8 @@ import {
   X,
 } from 'lucide-react';
 import { useServerNow, useWorkbench } from '../context';
+import { copyToClipboard } from '../lib/clipboard';
+import { downloadLocalFile } from '../lib/download';
 import { Badge, Change, Empty, Panel } from '../components/ui';
 import { MarketHelpPanel } from '../components/MarketHelpPanel';
 import { WatchlistHelpPanel } from '../components/WatchlistHelpPanel';
@@ -94,30 +96,13 @@ import './watchlist.css';
 const markets = ['전체', 'KOSPI', 'KOSDAQ', 'ETF'];
 const EMPTY_WATCHLIST_ROWS: MarketRow[] = [];
 
-/** 브라우저 내부에서만 로컬 진단 백업 파일을 내려받는다(서버 쓰기 호출 0건). */
-function downloadLocalFile(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 /** `/watchlist` 상세 전용 종목코드 복사 위젯. */
 function CopyStockCode({ code }: { code: string }) {
   const [result, setResult] = useState<'idle' | 'copied' | 'error'>('idle');
   async function copy() {
     setResult('idle');
-    try {
-      await navigator.clipboard.writeText(code);
-      setResult('copied');
-    } catch {
-      setResult('error');
-    }
+    const copied = await copyToClipboard(code);
+    setResult(copied ? 'copied' : 'error');
   }
   return <div>
     <button type="button" className="button secondary" onClick={copy}>종목코드 복사</button>
@@ -788,13 +773,10 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
 
   async function handleCopyMarkdown() {
     const markdown = buildMarketDiagnosticMarkdown(buildCurrentDiagnostic());
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-        throw new Error('clipboard unavailable');
-      }
-      await navigator.clipboard.writeText(markdown);
+    const copied = await copyToClipboard(markdown);
+    if (copied) {
       setBackupFeedback('진단 요약(Markdown)을 클립보드에 복사했습니다. 비밀값·계좌번호·주문번호·오류 원문 0바이트.');
-    } catch {
+    } else {
       setBackupFeedback('클립보드 복사에 실패했습니다. 브라우저 권한을 확인하거나 파일 저장을 이용하세요.');
     }
   }
@@ -821,26 +803,20 @@ export function MarketExplorer({ watchOnly = false }: { watchOnly?: boolean }) {
       setBackupFeedback('복사할 관심종목 코드가 없습니다.');
       return;
     }
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-        throw new Error('clipboard unavailable');
-      }
-      await navigator.clipboard.writeText(codeText);
+    const copied = await copyToClipboard(codeText);
+    if (copied) {
       setBackupFeedback(`관심종목 코드 목록(${codeText.split(', ').length}건)을 클립보드에 복사했습니다.`);
-    } catch {
+    } else {
       setBackupFeedback('클립보드 복사에 실패했습니다. 브라우저 권한을 확인하거나 파일 저장을 이용하세요.');
     }
   }
 
   async function handleCopyWatchlistMarkdown() {
     const markdown = buildWatchlistDiagnosticMarkdown(buildCurrentWatchlistDiagnostic());
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-        throw new Error('clipboard unavailable');
-      }
-      await navigator.clipboard.writeText(markdown);
+    const copied = await copyToClipboard(markdown);
+    if (copied) {
       setBackupFeedback('관심종목 진단 요약(Markdown)을 클립보드에 복사했습니다. 비밀값·계좌번호·주문번호·일지 본문·오류 원문 0바이트.');
-    } catch {
+    } else {
       setBackupFeedback('클립보드 복사에 실패했습니다. 브라우저 권한을 확인하거나 파일 저장을 이용하세요.');
     }
   }

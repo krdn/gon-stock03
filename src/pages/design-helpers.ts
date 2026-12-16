@@ -6,6 +6,7 @@ import {
   type State,
 } from '../../shared/model.ts';
 import type { RealtimeStatus } from '../../shared/realtime.ts';
+import { REALTIME_PHASE_LABELS } from '../lib/realtime-phase-labels.ts';
 import { screens, sources, type ScreenSpec } from '../specs.ts';
 
 /** 한국 표준시(UTC+9) 밀리초 오프셋. */
@@ -64,15 +65,8 @@ export const DESIGN_DATA_PHASE_LABELS: Record<DataStatus['phase'], string> = {
   error: '오류',
 };
 
-/** 실시간 WebSocket 단계 한국어 라벨. */
-export const DESIGN_REALTIME_PHASE_LABELS: Record<RealtimeStatus['phase'], string> = {
-  stopped: '미연결',
-  connecting: '연결 중',
-  reconciling: 'REST 대조 필요',
-  ready: 'REST 대조 완료',
-  disconnected: '수신 중단',
-  error: '오류',
-};
+/** 실시간 WebSocket 단계 한국어 라벨 (공용 SSOT 재노출). */
+export const DESIGN_REALTIME_PHASE_LABELS = REALTIME_PHASE_LABELS;
 
 /** 로컬 설계 진단 백업에서 설계상 제외되는 민감·자유 오류 분류 목록. */
 export const DESIGN_DIAGNOSTIC_EXCLUDED_CATEGORIES = [

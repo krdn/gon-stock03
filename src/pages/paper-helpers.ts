@@ -12,6 +12,7 @@ import {
 } from '../../shared/model.ts';
 import type { RealtimeStatus } from '../../shared/realtime.ts';
 import type { PaperAutopilotSnapshot } from '../../shared/paper-autopilot.ts';
+import { REALTIME_PHASE_LABELS } from '../lib/realtime-phase-labels.ts';
 
 /** 한국 표준시(UTC+9) 밀리초 오프셋. */
 export const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
@@ -44,15 +45,8 @@ export const PAPER_ORDER_STATUS_LABELS: Record<PaperOrder['status'], string> = {
   cancelled: '취소',
 };
 
-/** 실시간 WebSocket 단계 한국어 라벨. */
-export const PAPER_REALTIME_PHASE_LABELS: Record<RealtimeStatus['phase'], string> = {
-  stopped: '미연결',
-  connecting: '연결 중',
-  reconciling: 'REST 대조 필요',
-  ready: 'REST 대조 완료',
-  disconnected: '수신 중단',
-  error: '오류',
-};
+/** 실시간 WebSocket 단계 한국어 라벨 (공용 SSOT 재노출). */
+export const PAPER_REALTIME_PHASE_LABELS = REALTIME_PHASE_LABELS;
 
 /** 감사 이력 액션 한국어 라벨. */
 const PAPER_AUDIT_ACTION_LABELS: Record<string, string> = {

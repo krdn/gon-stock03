@@ -18,6 +18,7 @@ import {
 import { portfolioValue, resolveKisCashBreakdown } from '../../shared/portfolio.ts';
 import type { RealtimeStatus } from '../../shared/realtime.ts';
 import { BALANCE_STALE_MS } from '../../shared/status.ts';
+import { REALTIME_PHASE_LABELS } from '../lib/realtime-phase-labels.ts';
 
 /** 한국 표준시(UTC+9) 밀리초 오프셋. */
 export const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
@@ -39,15 +40,8 @@ export { calcDemoFee };
 /** 자산 배분 세그먼트 색상 팔레트. */
 export const DASH_ALLOC_COLORS = ['#2f62ad', '#3e8476', '#b6802e', '#765aa6', '#b23b44', '#397b91'] as const;
 
-/** 실시간 WebSocket 단계 한국어 라벨. */
-export const REALTIME_PHASE_LABELS: Record<RealtimeStatus['phase'], string> = {
-  stopped: '미연결',
-  connecting: '연결 중',
-  reconciling: 'REST 대조 필요',
-  ready: 'REST 대조 완료',
-  disconnected: '수신 중단',
-  error: '오류',
-};
+/** 실시간 WebSocket 단계 한국어 라벨 (공용 SSOT 재노출). */
+export { REALTIME_PHASE_LABELS };
 
 /** 데이터 조회 단계 한국어 라벨. */
 export const DATA_PHASE_LABELS: Record<DataStatus['phase'], string> = {
