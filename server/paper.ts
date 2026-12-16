@@ -256,14 +256,23 @@ export function projectPaperRiskOrderRow(
   if (!Number.isSafeInteger(row.filled) || row.filled <= 0) {
     return projected;
   }
-  const hasSameQtyConflict =
+  const hasExecutionConflict =
     options?.contradictedOrZeroGrace === true ||
     row.fillAmountProvidedZero === true ||
+    (row.cancelled && row.remaining > 0) ||
+    (Number.isSafeInteger(row.qty) && row.qty > 0 && row.filled > row.qty) ||
     (exec !== undefined &&
-      exec.cumFilledQty === row.filled &&
-      row.fillAmount !== undefined &&
-      row.fillAmount !== exec.cumFilledAmtWon);
-  if (hasSameQtyConflict) {
+      (exec.tradeDate !== row.date ||
+        exec.code !== row.code ||
+        exec.side !== row.side ||
+        row.filled < exec.cumFilledQty ||
+        (exec.cumFilledQty === row.filled &&
+          row.fillAmount !== undefined &&
+          row.fillAmount !== exec.cumFilledAmtWon) ||
+        (row.filled > exec.cumFilledQty &&
+          row.fillAmount !== undefined &&
+          (!Number.isSafeInteger(row.fillAmount) || row.fillAmount <= exec.cumFilledAmtWon))));
+  if (hasExecutionConflict) {
     return projected;
   }
   const matchedExec = exec !== undefined && exec.cumFilledQty === row.filled ? exec : undefined;
@@ -2334,6 +2343,15 @@ export class PaperBroker {
         }
 
         // 미결(!settled) 로컬 주문: broker_executions 누적·차분 무결성을 먼저 검증하여 모순 시 오염 전이를 차단
+        if (!matched || byBrokerId.filter((candRow) => candRow.date === day).length > 1) {
+          for (const candRow of byBrokerId) {
+            if (candRow.date === day) {
+              blockedRiskRowExecKeys.add(
+                normalizeBrokerExecutionLookupKey(candRow.organization, candRow.brokerId),
+              );
+            }
+          }
+        }
         if (matched && row && !row.quantityInconsistent) {
           const execRes = this.store.reconcileBrokerExecutionInTx({
             accountFingerprint,
@@ -2829,6 +2847,11 @@ export class PaperBroker {
       day,
       observedAt: new Date().toISOString(),
       rows: orders.map((o) => {
+        if (o.date !== day) {
+          return projectPaperRiskOrderRow(o, undefined, {
+            contradictedOrZeroGrace: true,
+          });
+        }
         const execKey = normalizeBrokerExecutionLookupKey(o.organization, o.brokerId);
         const blocked = blockedRiskRowExecKeys.has(execKey);
         return projectPaperRiskOrderRow(o, blocked ? undefined : latestExecByKey.get(execKey), {
@@ -3549,6 +3572,9 @@ export class PaperBroker {
         }
         if (input.side === 'buy' && autopilot.intent !== 'entry') {
           throw new KisNotSent('자율 모의매매 매수 의도 계약이 일치하지 않습니다.');
+        }
+        if (input.side === 'buy' && autopilot.isRealtimeHalted?.() === true) {
+          throw new KisNotSent('실시간 거래정지·변동성완화장치(VI)가 감지되어 자율 신규 매수를 보류합니다.');
         }
         if (input.side === 'sell' && !isAutopilotExitIntent(autopilot.intent)) {
           throw new KisNotSent('자율 모의매매 매도 의도 계약이 일치하지 않습니다.');

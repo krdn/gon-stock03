@@ -916,8 +916,15 @@ test('#479-KIS-3: ALLOWED_KIS_AUTH_ERROR_CODES에 EGW00215가 포함되어 인�
 });
 
 test('#479-AP-1: handleSupervisorError는 300s 지수 상한·주입 random ±20% 지터·[4_000, 300_000]ms 클램프·NaN/경계값 방어를 보장한다', async (t) => {
-  // 1) 순수 클램프 및 백오프 수식 경계값 검증
+  // 1) 순수 클램프 및 백오프 수식 경계값 검증(비수치 런타임 입력 방어 포함, #483 Nit 1)
   assert.equal(clampAutopilotUnitRandom(Number.NaN), 0.5);
+  assert.equal(clampAutopilotUnitRandom(undefined as unknown as number), 0.5);
+  assert.equal(clampAutopilotUnitRandom(null as unknown as number), 0.5);
+  assert.equal(clampAutopilotUnitRandom('0.2' as unknown as number), 0.5);
+  assert.equal(clampAutopilotUnitRandom({} as unknown as number), 0.5);
+  assert.equal(clampAutopilotUnitRandom(true as unknown as number), 0.5);
+  assert.equal(computeSupervisorBackoffMs(0, undefined as unknown as number), 5_000);
+  assert.equal(computePostCloseJitterOffsetMs(null as unknown as number), 2_500);
   assert.equal(clampAutopilotUnitRandom(-Infinity), 0);
   assert.equal(clampAutopilotUnitRandom(-0.25), 0);
   assert.equal(clampAutopilotUnitRandom(0), 0);
@@ -1268,5 +1275,116 @@ test('#479-AP-3: runSupervisorTick은 일반일(15:40)과 특수일(16:40)에 �
     assert.equal(hGuard.autopilot.hasActivePostCloseJitterTimer(), true);
     hGuard.autopilot.close();
     assert.equal(hGuard.autopilot.hasActivePostCloseJitterTimer(), false, 'close()는 유예 타이머를 확실히 해제해야 한다');
+  }
+
+  // 4) [#483 Minor 1 · Minor 2] autoPostClose=false 즉시 전이 · pendingPostCloseWakeup microtask 재기동 · 익일 롤오버 재샘플링
+  {
+    // (a) autoPostClose === false: 불필요한 1~4초 지터 타이머 예약이나 random 샘플링 없이 즉시 post_close_done 전이
+    let noPostCloseRandomCalls = 0;
+    const hDisabled = createIssue479AutopilotHarness({
+      t, dayIso: '2026-12-10', initialNowMs: Date.parse('2026-12-10T15:25:00+09:00'),
+      random: () => { noPostCloseRandomCalls += 1; return 1; },
+    });
+    hDisabled.store.updateAutopilotPolicy(hDisabled.store.autopilotConfig().revision, {
+      executionMode: 'live_paper',
+      autoPostClose: false,
+    });
+    await hDisabled.autopilot.arm({ requirePaperAccount: true });
+    assert.equal(hDisabled.realtime.socketOwner(), 'autopilot');
+
+    const balanceBeforeDisabledClose = hDisabled.state.balanceCalls;
+    hDisabled.setNow(Date.parse('2026-12-10T15:40:00.000+09:00'));
+    await hDisabled.autopilot.runSupervisorTick();
+    assert.equal(hDisabled.realtime.socketOwner(), null);
+    assert.equal(hDisabled.autopilot.hasActivePostCloseJitterTimer(), false);
+    assert.equal(noPostCloseRandomCalls, 0);
+    assert.equal(hDisabled.state.balanceCalls, balanceBeforeDisabledClose);
+    assert.equal(hDisabled.autopilot.snapshot().wsMode, 'idle');
+    assert.equal(hDisabled.autopilot.snapshot().phase, 'post_close_done');
+    assert.equal(hDisabled.autopilot.snapshot().dailyClose, null);
+
+    // (b) pendingPostCloseWakeup microtask 재기동: supervisorRunning=true 진행 중 타이머 발화 시 종료 직후 microtask로 자동 완료
+    const hPendingWake = createIssue479AutopilotHarness({
+      t, dayIso: '2026-12-10', initialNowMs: Date.parse('2026-12-10T15:25:00+09:00'), random: () => 0,
+    });
+    await hPendingWake.autopilot.arm({ requirePaperAccount: true });
+    const pendingInternal = hPendingWake.autopilot as unknown as {
+      armGeneration: number; supervisorRunning: boolean; pendingPostCloseWakeup: boolean;
+      wsMode: string; lastDefensePollMs: number;
+      schedulePostCloseJitterTimer(delayMs: number, expectedArmGen: number): void;
+    };
+    hPendingWake.store.saveAutopilotPosition(hPendingWake.account, {
+      code: '005930', name: '삼성전자', kind: 'stock', qty: 1, sellableQty: 1, managedQty: 1,
+      averagePrice: 70_000, currentPrice: 70_000, highestPrice: 70_000, atrValue: 1_000,
+      stopLossPrice: 68_000, chandelierStopPrice: 68_000, effectiveStopPrice: 68_000, takeProfitPrice: 75_000,
+      distanceToStopPct: 2.85, entryDay: '2026-12-10', carriedOver: false,
+      updatedAt: '2026-12-10T06:25:00.000Z', managedByAutopilot: true, positionGeneration: 1,
+    });
+    hPendingWake.setNow(Date.parse('2026-12-10T15:28:00.000+09:00'));
+    pendingInternal.wsMode = 'defense_only_rest';
+    pendingInternal.lastDefensePollMs = -Infinity;
+    let releaseInflightBalance!: () => void;
+    const inflightBalanceGate = new Promise<void>((resolve) => { releaseInflightBalance = resolve; });
+    const origRefresh = hPendingWake.paper.refresh.bind(hPendingWake.paper);
+    let gatedOnce = false;
+    (hPendingWake.paper as unknown as { refresh: typeof origRefresh }).refresh = async (fresh?: boolean) => {
+      if (!gatedOnce) { gatedOnce = true; await inflightBalanceGate; }
+      return origRefresh(fresh);
+    };
+
+    const inflightTickPromise = hPendingWake.autopilot.runSupervisorTick();
+    await Promise.resolve();
+    assert.equal(pendingInternal.supervisorRunning, true);
+
+    pendingInternal.schedulePostCloseJitterTimer(15, pendingInternal.armGeneration);
+    assert.equal(hPendingWake.autopilot.hasActivePostCloseJitterTimer(), true);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(hPendingWake.autopilot.hasActivePostCloseJitterTimer(), false);
+    assert.equal(pendingInternal.pendingPostCloseWakeup, true);
+
+    hPendingWake.setNow(Date.parse('2026-12-10T15:40:01.200+09:00'));
+    releaseInflightBalance();
+    await inflightTickPromise;
+    for (let wait = 0; wait < 20 && hPendingWake.autopilot.snapshot().phase !== 'post_close_done'; wait++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(pendingInternal.pendingPostCloseWakeup, false);
+    assert.equal(hPendingWake.autopilot.snapshot().phase, 'post_close_done');
+    assert.ok(hPendingWake.autopilot.snapshot().dailyClose);
+
+    // (c) 익일(2026-12-10 -> 2026-12-11) 롤오버 시 resolvePostCloseJitterOffsetMs(day) 거래일별 재샘플링 검증
+    const daySamples = [0, 1]; // Day 1: 0 -> 1,000ms / Day 2: 1 -> 4,000ms
+    let daySampleIdx = 0;
+    const hRollover = createIssue479AutopilotHarness({
+      t, dayIso: '2026-12-10', initialNowMs: Date.parse('2026-12-10T15:25:00+09:00'),
+      random: () => daySamples[Math.min(daySampleIdx++, daySamples.length - 1)]!,
+    });
+    await hRollover.autopilot.arm({ requirePaperAccount: true });
+
+    hRollover.setNow(Date.parse('2026-12-10T15:40:00.000+09:00'));
+    await hRollover.autopilot.runSupervisorTick();
+    assert.equal(daySampleIdx, 1);
+    assert.notEqual(hRollover.autopilot.snapshot().phase, 'post_close_done');
+    hRollover.setNow(Date.parse('2026-12-10T15:40:01.000+09:00'));
+    await hRollover.autopilot.runSupervisorTick();
+    assert.equal(hRollover.autopilot.snapshot().phase, 'post_close_done');
+    assert.equal(daySampleIdx, 1);
+
+    hRollover.setNow(Date.parse('2026-12-11T08:45:00.000+09:00'));
+    await hRollover.autopilot.runSupervisorTick();
+    assert.equal(hRollover.autopilot.snapshot().day, '2026-12-11');
+    assert.equal(hRollover.autopilot.snapshot().phase, 'pre_open_ready');
+
+    hRollover.setNow(Date.parse('2026-12-11T15:40:02.000+09:00'));
+    await hRollover.autopilot.runSupervisorTick();
+    assert.equal(daySampleIdx, 2);
+    assert.equal(hRollover.autopilot.hasActivePostCloseJitterTimer(), true);
+    assert.notEqual(hRollover.autopilot.snapshot().phase, 'post_close_done');
+
+    hRollover.setNow(Date.parse('2026-12-11T15:40:04.000+09:00'));
+    await hRollover.autopilot.runSupervisorTick();
+    assert.equal(hRollover.autopilot.hasActivePostCloseJitterTimer(), false);
+    assert.equal(hRollover.autopilot.snapshot().phase, 'post_close_done');
+    assert.equal(hRollover.autopilot.snapshot().dailyClose?.day, '2026-12-11');
   }
 });
