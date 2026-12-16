@@ -173,6 +173,43 @@ export const DEFAULT_SYNC_UNIVERSE_CODES = Object.freeze([
   '015760',
 ] as const);
 
+/**
+ * 코어 28종목(`DEFAULT_SYNC_UNIVERSE_CODES`)의 표준 한글 종목명 폴백 매핑.
+ * KRX 마스터 미수집 초기·격리 환경에서도 `/strategies` 드롭다운과 전략 카드에서 종목명을 즉시 표시한다.
+ */
+export const DEFAULT_SYNC_UNIVERSE_NAMES: Readonly<
+  Record<(typeof DEFAULT_SYNC_UNIVERSE_CODES)[number], string>
+> = Object.freeze({
+  '069500': 'KODEX 200',
+  '229200': 'KODEX 코스닥150',
+  '102110': 'TIGER 200',
+  '091160': 'KODEX 반도체',
+  '091170': 'KODEX 은행',
+  '143860': 'TIGER 헬스케어',
+  '005930': '삼성전자',
+  '000660': 'SK하이닉스',
+  '373220': 'LG에너지솔루션',
+  '005380': '현대차',
+  '000270': '기아',
+  '012450': '한화에어로스페이스',
+  '329180': 'HD현대중공업',
+  '105560': 'KB금융',
+  '055550': '신한지주',
+  '006800': '미래에셋증권',
+  '000810': '삼성화재',
+  '207940': '삼성바이오로직스',
+  '068270': '셀트리온',
+  '035420': 'NAVER',
+  '035720': '카카오',
+  '017670': 'SK텔레콤',
+  '034020': '두산에너빌리티',
+  '051910': 'LG화학',
+  '005490': 'POSCO홀딩스',
+  '028260': '삼성물산',
+  '003230': '삼양식품',
+  '015760': '한국전력',
+});
+
 export const DEFAULT_SYNC_SYMBOL_LIMIT = 35;
 export const MAX_SYNC_SYMBOL_LIMIT = 50;
 export const scopeNotice = '우선 범위 수집 기준(범위 밖 미검증)';

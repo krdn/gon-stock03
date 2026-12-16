@@ -744,7 +744,7 @@ test('item 535 PR-1 [1]: empty daily_bars DB + 28 core symbols -> 1 sync loads >
     assert.equal(shortBarVetoes.length, 0, '0 symbols should be vetoed for < 20 bars');
     assert.ok(book.subscribedCodes.length <= MAX_AUTOPILOT_WS_SUBSCRIPTIONS);
 
-    // symbols(run) 우선순위 검증: tier1(기준 ETF·보유·이월·장전 후보) -> watchlist -> strategies -> DEFAULT_SYNC_UNIVERSE_CODES -> instrumentSeeds
+    // symbols(run) 우선순위 검증: tier1(기준 ETF·보유·이월·장전 후보) -> DEFAULT_SYNC_UNIVERSE_CODES -> watchlist -> strategies -> instrumentSeeds
     store.saveMasters([
       {
         exchange: 'KOSPI',
@@ -796,9 +796,9 @@ test('item 535 PR-1 [1]: empty daily_bars DB + 28 core symbols -> 1 sync loads >
     const orderSync = new MarketDataSync(store, orderKis, orderMarket, () => false);
     assert.equal(orderSync.start({ targetDate: '20261208', includeMaster: false }).code, 202);
     await orderSync.waitForIdle();
-    // tier1(069500, 229200, 000150) -> watchlist(000100) -> strategies(000120) -> 나머지 DEFAULT_SYNC_UNIVERSE_CODES(26종) -> instrumentSeeds(247540) = 32종목 (<= scopeLimit 35), 정지종목 999999 제외
-    assert.deepEqual(observedOrder.slice(0, 5), ['069500', '229200', '000150', '000100', '000120']);
-    assert.equal(observedOrder.at(-1), '247540');
+    // tier1(069500, 229200, 000150) -> 나머지 DEFAULT_SYNC_UNIVERSE_CODES(26종) -> watchlist(000100) -> strategies(000120) -> instrumentSeeds(247540) = 32종목 (<= scopeLimit 35), 정지종목 999999 제외
+    assert.deepEqual(observedOrder.slice(0, 3), ['069500', '229200', '000150']);
+    assert.deepEqual(observedOrder.slice(-3), ['000100', '000120', '247540']);
     assert.equal(observedOrder.includes('999999'), false);
     assert.equal(observedOrder.length, 32);
   } finally {

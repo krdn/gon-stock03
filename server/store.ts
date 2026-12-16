@@ -874,7 +874,7 @@ export class Store {
         (id,trigger,source_label,target_date,status,reason_code,calendar_source,calendar_verified,scope_limit,total_symbols,
          succeeded_symbols,failed_symbols,master_refreshed,started_at,finished_at,summary_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET status=excluded.status,reason_code=excluded.reason_code,calendar_verified=excluded.calendar_verified,
-         total_symbols=excluded.total_symbols,succeeded_symbols=excluded.succeeded_symbols,failed_symbols=excluded.failed_symbols,
+         scope_limit=excluded.scope_limit,total_symbols=excluded.total_symbols,succeeded_symbols=excluded.succeeded_symbols,failed_symbols=excluded.failed_symbols,
          master_refreshed=excluded.master_refreshed,finished_at=excluded.finished_at,summary_json=excluded.summary_json`)
         .run(r.runId,r.trigger,r.sourceLabel,r.targetDate,r.status,r.reasonCode,r.calendarSource,+r.calendarVerified,r.scopeLimit,
           r.totalSymbols,r.succeededSymbols,r.failedSymbols,+r.masterRefreshed,r.startedAt,r.finishedAt,JSON.stringify(r.summary));

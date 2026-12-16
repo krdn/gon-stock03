@@ -16,9 +16,12 @@ import {
 } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { BookOpen, Lock, Plus, ShieldAlert } from 'lucide-react';
+import { masterDataSchema, type MasterDataSnapshot } from '../../../shared/market-data';
+import type { Strategy } from '../../../shared/model';
 import { useWorkbench } from '../../context';
 import {
   defaultEditorDraft,
+  editorDraftFromStrategy,
   editorDraftFromTransfer,
   evaluationLabels,
   evaluationTime,
@@ -495,7 +498,13 @@ export function Strategies() {
           </select>
         </label>
         <div className="studio-tools-actions">
-          <Link className="button secondary" to={{ search: location.search, hash: '#strategy-editor' }}>
+          <Link
+            className="button secondary"
+            to={{ search: location.search, hash: '#strategy-editor' }}
+            onClick={() => {
+              if (editorDraft.editingId) setEditorDraft(defaultEditorDraft());
+            }}
+          >
             <Plus size={15} />새 전략 만들기
           </Link>
         </div>
@@ -751,6 +760,60 @@ export function StrategyStudio({
     .sort((a, b) => Date.parse(b.evaluations![0].at) - Date.parse(a.evaluations![0].at))[0];
   const evaluation = latest?.evaluations?.[0];
   const [savedId, setSavedId] = useState('');
+  const [masterData, setMasterData] = useState<MasterDataSnapshot | null>(null);
+  const [masterLoading, setMasterLoading] = useState(false);
+  const masterFetchedRef = useRef(false);
+
+  useEffect(() => {
+    if (!kis || !available || masterFetchedRef.current) return;
+    masterFetchedRef.current = true;
+    const controller = new AbortController();
+    setMasterLoading(true);
+    fetch('/api/data/master', { signal: controller.signal })
+      .then(res => (res.ok ? res.json() : null))
+      .then(raw => {
+        if (controller.signal.aborted || !raw) return;
+        const parsed = masterDataSchema.safeParse(raw);
+        if (parsed.success) {
+          setMasterData(parsed.data);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          masterFetchedRef.current = false;
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setMasterLoading(false);
+        }
+      });
+    return () => {
+      controller.abort();
+      if (!masterData) masterFetchedRef.current = false;
+    };
+  }, [kis, available, masterData]);
+
+  const handleEditStrategy = useCallback(
+    (strategy: Strategy) => {
+      setEditorDraft(editorDraftFromStrategy(strategy));
+      navigate({ search, hash: '#strategy-editor' }, { replace: true });
+      requestAnimationFrame(() => {
+        const heading = document.getElementById('strategy-editor');
+        heading?.focus({ preventScroll: true });
+        heading?.scrollIntoView({ block: 'start' });
+      });
+    },
+    [setEditorDraft, navigate, search],
+  );
+
+  const handleDeletedStrategy = useCallback(
+    (deletedId: string) => {
+      setEditorDraft(prev => (prev.editingId === deletedId ? defaultEditorDraft() : prev));
+    },
+    [setEditorDraft],
+  );
+
   useEffect(() => {
     if (savedId) {
       setSavedId('');
@@ -851,7 +914,15 @@ export function StrategyStudio({
         </div>
         {!strategies.length && <p className="studio-meta">{emptyList}</p>}
         {strategies.map(strategy => (
-          <StrategyCard key={strategy.id} strategy={strategy} kis={kis} />
+          <StrategyCard
+            key={strategy.id}
+            strategy={strategy}
+            kis={kis}
+            masterInstruments={masterData?.instruments}
+            isEditing={editorDraft.editingId === strategy.id}
+            onEdit={handleEditStrategy}
+            onDeleted={handleDeletedStrategy}
+          />
         ))}
         <details className="panel studio-rules">
           <summary>실행 규칙</summary>
@@ -884,6 +955,8 @@ export function StrategyStudio({
         onSaved={setSavedId}
         draft={editorDraft}
         setDraft={setEditorDraft}
+        masterData={masterData}
+        masterLoading={masterLoading}
       />
     </div>
   );

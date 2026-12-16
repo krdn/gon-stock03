@@ -1,7 +1,14 @@
 import { z } from 'zod';
-import { DEMO_FEE_BPS } from '../../shared/contracts';
+import { codeSchema, DEMO_FEE_BPS, resolveStrategyRevision } from '../../shared/contracts';
 import { backtestResultSchema, portfolioResultSchema, type Experiment } from '../../shared/backtest';
-import { masterCodeSchema } from '../../shared/market-data';
+import {
+  DEFAULT_SYNC_UNIVERSE_CODES,
+  DEFAULT_SYNC_UNIVERSE_NAMES,
+  masterCodeSchema,
+  type MasterDataSnapshot,
+  type MasterInstrument,
+} from '../../shared/market-data';
+import type { Instrument, Strategy } from '../../shared/model';
 import {
   PORTFOLIO_CATALOG,
   isPortfolioRule,
@@ -174,6 +181,12 @@ export interface StrategyEditorDraft {
   attempted: boolean;
   formError: string;
   draftSourceCode?: string;
+  /** 편집 모드일 때 수정 대상 전략 ID. */
+  editingId?: string;
+  /** 편집 모드 진입 시 정규화된 CAS 기대 리비전. */
+  editingExpectedRevision?: number;
+  /** 편집 대상 전략의 소속 환경. */
+  editingEnvironment?: StrategyEnvironment;
 }
 
 /** 백테스트 자금·비용 가정 입력 상태. */
@@ -1812,6 +1825,219 @@ export function editorDraftFromTransfer(draft: StrategyTransferDraft): StrategyE
     attempted: false,
     formError: '',
     draftSourceCode: code,
+  };
+}
+
+/** 기존 저장 전략으로부터 편집 모드 초안 상태를 생성한다. */
+export function editorDraftFromStrategy(strategy: Strategy): StrategyEditorDraft {
+  const effectiveRule: AnyStrategyRule = strategy.rule ?? {
+    kind: 'ma_crossover',
+    maType: 'sma',
+    fast: strategy.fast,
+    slow: strategy.slow,
+  };
+  const ruleForm = formFromRule(
+    effectiveRule,
+    isPortfolioRule(effectiveRule) ? undefined : strategy.overlay,
+  );
+  const code = isPortfolioRule(effectiveRule) ? effectiveRule.assets[0] : strategy.code;
+  return {
+    name: strategy.name,
+    code,
+    ruleForm,
+    evidence: strategy.evidence,
+    qty: String(strategy.qty),
+    attempted: false,
+    formError: '',
+    draftSourceCode: strategy.evidence ? code : undefined,
+    editingId: strategy.id,
+    editingExpectedRevision: resolveStrategyRevision(strategy),
+    editingEnvironment: strategy.environment ?? 'demo',
+  };
+}
+
+/** 저장 전략의 KIS 모의매매 적용 경로 배지 분류 결과. */
+export interface StrategyExecutionPathBadge {
+  readonly kind: 'demo-only' | 'kis-contract-eligible' | 'backtest-studio-only';
+  readonly label:
+    | 'DEMO 가상 전용 · KIS 미연동'
+    | 'KIS 전용 계약 가능 · 자율매매 별도'
+    | '백테스트·스튜디오 검증 전용';
+  readonly tone: 'neutral' | 'teal' | 'warning';
+}
+
+/**
+ * `/strategies` 카드에서 실행 경로(DEMO 전용 / KIS 전용 계약 가능 / 백테스트·스튜디오 검증 전용)를 명확히 판정한다.
+ */
+export function resolveStrategyExecutionPathBadge(
+  strategy: Pick<Strategy, 'environment' | 'code' | 'slow' | 'rule' | 'overlay'>,
+): StrategyExecutionPathBadge {
+  const env = strategy.environment ?? 'demo';
+  if (env === 'demo') {
+    return {
+      kind: 'demo-only',
+      label: 'DEMO 가상 전용 · KIS 미연동',
+      tone: 'neutral',
+    };
+  }
+  const blockReason = kisRealtimeBlockReason(strategy.rule, strategy.overlay, strategy.slow);
+  const contractCodeValid = codeSchema.safeParse(strategy.code).success;
+  if (!blockReason && contractCodeValid) {
+    return {
+      kind: 'kis-contract-eligible',
+      label: 'KIS 전용 계약 가능 · 자율매매 별도',
+      tone: 'teal',
+    };
+  }
+  return {
+    kind: 'backtest-studio-only',
+    label: '백테스트·스튜디오 검증 전용',
+    tone: 'warning',
+  };
+}
+
+/** `StrategyEditor`의 `kis-paper` 종목 선택 옵션 항목. */
+export interface StrategyInstrumentOption {
+  readonly code: string;
+  readonly name: string;
+  readonly exchange?: string;
+  readonly isCore28: boolean;
+}
+
+/** KRX 마스터 행이 전략 저장 가능(`ST`/`EF` 정상 거래) 종목인지 판정한다. */
+export function isMasterRowEligibleForStrategy(
+  row: Pick<MasterInstrument, 'group' | 'tradingHalted' | 'liquidation'> | undefined,
+): boolean {
+  return Boolean(
+    row &&
+      row.tradingHalted === false &&
+      row.liquidation === false &&
+      (row.group === 'ST' || row.group === 'EF'),
+  );
+}
+
+/** 종목 코드에 대응하는 표시용 한글 종목명을 조회한다. */
+export function resolveStrategyInstrumentName(
+  code: string,
+  stateInstruments: readonly Pick<Instrument, 'code' | 'name'>[],
+  masterInstruments?: readonly Pick<MasterInstrument, 'code' | 'name'>[],
+): string | undefined {
+  const masterMatch = masterInstruments?.find(item => item.code === code);
+  if (masterMatch?.name) return masterMatch.name;
+  const seedMatch = stateInstruments.find(item => item.code === code);
+  if (seedMatch?.name) return seedMatch.name;
+  const coreName = (DEFAULT_SYNC_UNIVERSE_NAMES as Readonly<Record<string, string>>)[code];
+  return coreName;
+}
+
+/**
+ * `kis-paper` 모드 에디터의 코어 28종목 우선 그룹·선택된 비코어 마스터 종목·KRX 마스터 검색 결과를 조립한다.
+ */
+export function buildKisPaperInstrumentPool(params: {
+  readonly stateInstruments: readonly Pick<Instrument, 'code' | 'name'>[];
+  readonly masterData?: Pick<MasterDataSnapshot, 'instruments' | 'removed'> | null;
+  readonly selectedCode: string;
+  readonly searchQuery: string;
+  readonly maxSearchResults?: number;
+}): {
+  readonly coreOptions: StrategyInstrumentOption[];
+  readonly selectedMasterOption: StrategyInstrumentOption | null;
+  readonly searchResults: StrategyInstrumentOption[];
+  readonly allValidCodes: ReadonlySet<string>;
+} {
+  const { stateInstruments, masterData, selectedCode, searchQuery, maxSearchResults = 40 } = params;
+  const masterList = masterData?.instruments ?? [];
+  const removedCodes = new Set((masterData?.removed ?? []).map(r => r.code));
+  const masterByCode = new Map(masterList.map(row => [row.code, row]));
+  const seedNameByCode = new Map(stateInstruments.map(row => [row.code, row.name]));
+  const coreSet = new Set<string>(DEFAULT_SYNC_UNIVERSE_CODES);
+
+  const validCodes = new Set<string>();
+
+  // 1) 코어 28종목 우선 그룹 (마스터 수집 후 거래정지·정리매매·제외로 확인된 종목은 제외)
+  const coreOptions: StrategyInstrumentOption[] = [];
+  for (const code of DEFAULT_SYNC_UNIVERSE_CODES) {
+    if (removedCodes.has(code)) continue;
+    const masterRow = masterByCode.get(code);
+    if (masterRow && !isMasterRowEligibleForStrategy(masterRow)) continue;
+    if (masterList.length > 0 && !masterRow && !seedNameByCode.has(code)) continue;
+    const name =
+      masterRow?.name ??
+      seedNameByCode.get(code) ??
+      DEFAULT_SYNC_UNIVERSE_NAMES[code] ??
+      code;
+    coreOptions.push({
+      code,
+      name,
+      exchange: masterRow?.exchange,
+      isCore28: true,
+    });
+    validCodes.add(code);
+  }
+
+  // 시드 8종 중 코어 28종목 외 종목(예: 247540 에코프로비엠)도 마스터에서 정지되지 않았다면 허용 유지
+  for (const seed of stateInstruments) {
+    if (validCodes.has(seed.code) || removedCodes.has(seed.code)) continue;
+    const masterRow = masterByCode.get(seed.code);
+    if (masterRow && !isMasterRowEligibleForStrategy(masterRow)) continue;
+    coreOptions.push({
+      code: seed.code,
+      name: masterRow?.name ?? seed.name,
+      exchange: masterRow?.exchange,
+      isCore28: false,
+    });
+    validCodes.add(seed.code);
+  }
+
+  // 2) 마스터 전체 정상 ST/EF 종목 풀 등록 및 검색어 필터링
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const searchResults: StrategyInstrumentOption[] = [];
+  let selectedMasterOption: StrategyInstrumentOption | null = null;
+
+  for (const row of masterList) {
+    if (removedCodes.has(row.code) || !isMasterRowEligibleForStrategy(row)) continue;
+    validCodes.add(row.code);
+    const isCore = coreSet.has(row.code);
+    if (!isCore && row.code === selectedCode && !coreOptions.some(c => c.code === row.code)) {
+      selectedMasterOption = {
+        code: row.code,
+        name: row.name,
+        exchange: row.exchange,
+        isCore28: false,
+      };
+    }
+    if (normalizedQuery.length > 0 && searchResults.length < maxSearchResults) {
+      const codeMatch = row.code.toLowerCase().includes(normalizedQuery);
+      const nameMatch = row.name.toLowerCase().includes(normalizedQuery);
+      if (codeMatch || nameMatch) {
+        searchResults.push({
+          code: row.code,
+          name: row.name,
+          exchange: row.exchange,
+          isCore28: isCore,
+        });
+      }
+    }
+  }
+
+  // 마스터 미수집 상태에서도 코어 28종목 내 검색이 동작하도록 보강
+  if (masterList.length === 0 && normalizedQuery.length > 0) {
+    for (const opt of coreOptions) {
+      if (searchResults.length >= maxSearchResults) break;
+      if (
+        opt.code.toLowerCase().includes(normalizedQuery) ||
+        opt.name.toLowerCase().includes(normalizedQuery)
+      ) {
+        searchResults.push(opt);
+      }
+    }
+  }
+
+  return {
+    coreOptions,
+    selectedMasterOption,
+    searchResults,
+    allValidCodes: validCodes,
   };
 }
 

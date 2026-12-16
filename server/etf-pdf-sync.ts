@@ -60,6 +60,22 @@ const CLOUDFLARE_CHALLENGE_BODY_RE =
 /** 호스트 서킷브레이커 `Retry-After` / 후속 쿨다운 최대 상한 (`15분`). */
 export const MAX_ETF_PDF_HOST_COOLDOWN_MS = 15 * 60_000;
 
+/** `kodex_api` HTTP 429(호출 제한) 발생 시 지수 백오프 최대 재시도 횟수 (`3회`). */
+export const DEFAULT_KODEX_429_MAX_RETRIES = 3;
+/** `kodex_api` HTTP 429 지수 백오프 기본 대기 시간 (`2,000ms` → `2s`, `4s`, `8s`). */
+export const DEFAULT_KODEX_429_RETRY_BASE_DELAY_MS = 2_000;
+/** `kodex_api` HTTP 429 백오프 지터 최대폭 (`500ms`). */
+export const DEFAULT_KODEX_429_RETRY_JITTER_MS = 500;
+/** 연속 KODEX ETF 종목 간 최소 페이싱 간격 (`2,500ms`). */
+export const DEFAULT_KODEX_INTER_SYMBOL_PACING_MS = 2_500;
+
+/** `tiger_ajax` `TIGER_SNAPSHOT_DRIFT` 감지 시 스냅샷 재수집 최대 재시도 횟수 (`3회`). */
+export const DEFAULT_TIGER_DRIFT_MAX_RETRIES = 3;
+/** `tiger_ajax` `TIGER_SNAPSHOT_DRIFT` 재수집 기본 대기 시간 (`500ms` → `500ms`, `1000ms`, `1500ms`). */
+export const DEFAULT_TIGER_DRIFT_RETRY_BASE_DELAY_MS = 500;
+/** `tiger_ajax` `TIGER_SNAPSHOT_DRIFT` 재수집 지터 최대폭 (`200ms`). */
+export const DEFAULT_TIGER_DRIFT_RETRY_JITTER_MS = 200;
+
 /**
  * 3순위 자동수집 풀에서 제외할 비-국내주식(레버리지·인버스·선물·원자재·해외·커버드콜·채권·TDF) ETF 명칭 판별 정규식(#424 · #462).
  * - 보유 포지션(1순위)·감시/후보 유니버스(2순위)·명시적 단건 코드 요청에는 적용하지 않으며,
@@ -347,6 +363,13 @@ export interface EtfPdfSyncServiceOptions {
   readonly sleepFn?: (ms: number) => Promise<void>;
   readonly hostPacingMs?: number;
   readonly hostPacingJitterMs?: number;
+  readonly kodex429MaxRetries?: number;
+  readonly kodex429RetryBaseDelayMs?: number;
+  readonly kodex429RetryJitterMs?: number;
+  readonly kodexInterSymbolPacingMs?: number;
+  readonly tigerDriftMaxRetries?: number;
+  readonly tigerDriftRetryBaseDelayMs?: number;
+  readonly tigerDriftRetryJitterMs?: number;
   readonly randomFn?: () => number;
   readonly requestTimeoutMs?: number;
   readonly maxStreamBytes?: number;
@@ -368,6 +391,13 @@ export class EtfPdfSyncService {
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly hostPacingMs: number;
   private readonly hostPacingJitterMs: number;
+  private readonly kodex429MaxRetries: number;
+  private readonly kodex429RetryBaseDelayMs: number;
+  private readonly kodex429RetryJitterMs: number;
+  private readonly kodexInterSymbolPacingMs: number;
+  private readonly tigerDriftMaxRetries: number;
+  private readonly tigerDriftRetryBaseDelayMs: number;
+  private readonly tigerDriftRetryJitterMs: number;
   private readonly randomFn: () => number;
   private readonly requestTimeoutMs: number;
   private readonly maxStreamBytes: number;
@@ -391,6 +421,7 @@ export class EtfPdfSyncService {
   private lastSkippedConcurrentJoin: EtfPdfSyncRunSummary | null = null;
   private readonly activeAborts = new Set<AbortController>();
   private readonly lastHostFetchCompletedAtMs = new Map<string, number>();
+  private lastKodexSymbolCompletedAtMs: number | null = null;
   private readonly hostChains = new Map<string, Promise<void>>();
   /** 현재 동기화 실행(`sync()`) 중 429·Cloudflare 챌린지로 차단된 호스트 서킷브레이커 맵. */
   private readonly trippedHostsInRun = new Map<
@@ -417,6 +448,37 @@ export class EtfPdfSyncService {
     this.hostPacingMs = options.hostPacingMs ?? ETF_PDF_HOST_PACING_MS;
     this.hostPacingJitterMs =
       options.hostPacingJitterMs ?? (this.hostPacingMs > 0 ? ETF_PDF_HOST_PACING_JITTER_MS : 0);
+    this.kodex429MaxRetries = Math.max(
+      0,
+      Math.min(5, Math.trunc(options.kodex429MaxRetries ?? DEFAULT_KODEX_429_MAX_RETRIES)),
+    );
+    this.kodex429RetryBaseDelayMs = Math.max(
+      0,
+      options.kodex429RetryBaseDelayMs ?? DEFAULT_KODEX_429_RETRY_BASE_DELAY_MS,
+    );
+    this.kodex429RetryJitterMs = Math.max(
+      0,
+      options.kodex429RetryJitterMs ??
+        (this.kodex429RetryBaseDelayMs > 0 ? DEFAULT_KODEX_429_RETRY_JITTER_MS : 0),
+    );
+    this.kodexInterSymbolPacingMs = Math.max(
+      0,
+      options.kodexInterSymbolPacingMs ??
+        (this.hostPacingMs > 0 ? DEFAULT_KODEX_INTER_SYMBOL_PACING_MS : 0),
+    );
+    this.tigerDriftMaxRetries = Math.max(
+      0,
+      Math.min(5, Math.trunc(options.tigerDriftMaxRetries ?? DEFAULT_TIGER_DRIFT_MAX_RETRIES)),
+    );
+    this.tigerDriftRetryBaseDelayMs = Math.max(
+      0,
+      options.tigerDriftRetryBaseDelayMs ?? DEFAULT_TIGER_DRIFT_RETRY_BASE_DELAY_MS,
+    );
+    this.tigerDriftRetryJitterMs = Math.max(
+      0,
+      options.tigerDriftRetryJitterMs ??
+        (this.tigerDriftRetryBaseDelayMs > 0 ? DEFAULT_TIGER_DRIFT_RETRY_JITTER_MS : 0),
+    );
     this.randomFn = options.randomFn ?? Math.random;
     this.requestTimeoutMs = options.requestTimeoutMs ?? ETF_PDF_REQUEST_TIMEOUT_MS;
     this.maxStreamBytes = options.maxStreamBytes ?? ETF_PDF_MAX_STREAM_BYTES;
@@ -583,6 +645,35 @@ export class EtfPdfSyncService {
     return ordered.slice(0, ETF_PDF_MAX_SYNC_CODES);
   }
 
+  private computeBoundedJitter(maxJitterMs: number): number {
+    if (maxJitterMs <= 0) return 0;
+    const rawRand = this.randomFn();
+    const clampedRand = Number.isFinite(rawRand) ? Math.max(0, Math.min(1, rawRand)) : 0;
+    return Math.floor(clampedRand * maxJitterMs);
+  }
+
+  /**
+   * 연속 KODEX ETF(`www.samsungfund.com`) 수집 시 종목 간 최소 페이싱 필요 대기 시간(ms)을 동기 계산한다.
+   * 대기 불필요(`0ms`)일 때 불필요한 마이크로태스크 지연을 만들지 않도록 동기로 판정한다.
+   */
+  private computeKodexInterSymbolWaitMs(): { readonly waitMs: number; readonly requiredGapMs: number } {
+    if (
+      this.kodexInterSymbolPacingMs <= 0 ||
+      this.lastKodexSymbolCompletedAtMs === null ||
+      this.getActiveHostTrip('www.samsungfund.com') ||
+      !this.canWriteStore()
+    ) {
+      return { waitMs: 0, requiredGapMs: 0 };
+    }
+    const jitterMs = this.computeBoundedJitter(this.hostPacingJitterMs);
+    const requiredGapMs = this.kodexInterSymbolPacingMs + jitterMs;
+    const elapsed = Date.now() - this.lastKodexSymbolCompletedAtMs;
+    return {
+      waitMs: elapsed < requiredGapMs ? requiredGapMs - elapsed : 0,
+      requiredGapMs,
+    };
+  }
+
   private getActiveHostTrip(hostname: string): { readonly httpStatus?: number; readonly detail: string } | null {
     const inRun = this.trippedHostsInRun.get(hostname);
     if (inRun) return inRun;
@@ -721,98 +812,160 @@ export class EtfPdfSyncService {
     }
 
     return await this.scheduleHostSlot(parsedReqUrl.hostname, async () => {
-      if (!this.canWriteStore()) {
-        return {
-          ok: false,
-          reasonCode: 'SERVICE_CLOSED',
-          detail: '서비스 종료 중으로 외부 수집을 중단했습니다.',
-        };
-      }
+      const isKodexHost = parsedReqUrl.hostname === 'www.samsungfund.com';
+      const max429Retries = isKodexHost ? this.kodex429MaxRetries : 0;
 
-      const trippedAfterWait = this.getActiveHostTrip(parsedReqUrl.hostname);
-      if (trippedAfterWait) {
-        return {
-          ok: false,
-          reasonCode: 'UPSTREAM_HTTP_ERROR',
-          ...(trippedAfterWait.httpStatus !== undefined ? { httpStatus: trippedAfterWait.httpStatus } : {}),
-          detail: `호스트(${parsedReqUrl.hostname}) 서킷브레이커 작동 중으로 요청을 즉시 중단했습니다(${trippedAfterWait.detail}).`,
-        };
-      }
-
-      const controller = new AbortController();
-      this.activeAborts.add(controller);
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, this.requestTimeoutMs);
-      timer.unref?.();
-
-      try {
-        const response = await this.transport(requestUrl, {
-          method: options.method,
-          redirect: 'error',
-          signal: controller.signal,
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            ...(options.headers ?? {}),
-          },
-          ...(options.body !== undefined ? { body: options.body } : {}),
-        });
-
-        const cancelBody = async () => {
-          try {
-            await response.body?.cancel();
-          } catch {
-            // 스트림 정리 예외 무시
-          }
-        };
-
-        if (
-          response.redirected ||
-          (response.status >= 300 && response.status < 400) ||
-          response.headers.get('location') !== null
-        ) {
-          await cancelBody();
+      for (let attempt = 0; ; attempt += 1) {
+        if (!this.canWriteStore()) {
           return {
             ok: false,
-            reasonCode: 'UPSTREAM_REDIRECT_BLOCKED',
-            httpStatus: response.status,
-            detail: '외부 응답 리다이렉트가 보안 정책에 의해 차단되었습니다.',
+            reasonCode: 'SERVICE_CLOSED',
+            detail: '서비스 종료 중으로 외부 수집을 중단했습니다.',
           };
         }
 
-        if (
-          typeof response.url === 'string' &&
-          response.url.length > 0 &&
-          !isAllowedEtfPdfUpstreamUrl(response.url, parsedReqUrl.hostname)
-        ) {
-          await cancelBody();
-          return {
-            ok: false,
-            reasonCode: 'UPSTREAM_RESPONSE_URL_MISMATCH',
-            httpStatus: response.status,
-            detail: '외부 응답 최종 URL 출처 검증에 실패했습니다.',
-          };
-        }
-
-        const cfMitigated = response.headers.get('cf-mitigated');
-        const hasCfMitigated = typeof cfMitigated === 'string' && cfMitigated.trim().length > 0;
-        if (response.status === 429 || hasCfMitigated) {
-          await cancelBody();
-          const reason =
-            response.status === 429
-              ? 'HTTP 429'
-              : `cf-mitigated:${cfMitigated!.trim()}`;
-          this.tripHostCircuitBreaker(parsedReqUrl.hostname, response.status, reason, response.headers.get('retry-after'));
+        const trippedAfterWait = this.getActiveHostTrip(parsedReqUrl.hostname);
+        if (trippedAfterWait) {
           return {
             ok: false,
             reasonCode: 'UPSTREAM_HTTP_ERROR',
-            httpStatus: response.status,
-            detail: `외부 원천 제한·챌린지(${reason})가 감지되어 호스트 서킷브레이커를 작동했습니다.`,
+            ...(trippedAfterWait.httpStatus !== undefined
+              ? { httpStatus: trippedAfterWait.httpStatus }
+              : {}),
+            detail: `호스트(${parsedReqUrl.hostname}) 서킷브레이커 작동 중으로 요청을 즉시 중단했습니다(${trippedAfterWait.detail}).`,
           };
         }
+
+        const controller = new AbortController();
+        this.activeAborts.add(controller);
+        let timedOut = false;
+        const timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, this.requestTimeoutMs);
+        timer.unref?.();
+
+        try {
+          const response = await this.transport(requestUrl, {
+            method: options.method,
+            redirect: 'error',
+            signal: controller.signal,
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              ...(options.headers ?? {}),
+            },
+            ...(options.body !== undefined ? { body: options.body } : {}),
+          });
+
+          const cancelBody = async () => {
+            try {
+              await response.body?.cancel();
+            } catch {
+              // 스트림 정리 예외 무시
+            }
+          };
+
+          if (
+            response.redirected ||
+            (response.status >= 300 && response.status < 400) ||
+            response.headers.get('location') !== null
+          ) {
+            await cancelBody();
+            return {
+              ok: false,
+              reasonCode: 'UPSTREAM_REDIRECT_BLOCKED',
+              httpStatus: response.status,
+              detail: '외부 응답 리다이렉트가 보안 정책에 의해 차단되었습니다.',
+            };
+          }
+
+          if (
+            typeof response.url === 'string' &&
+            response.url.length > 0 &&
+            !isAllowedEtfPdfUpstreamUrl(response.url, parsedReqUrl.hostname)
+          ) {
+            await cancelBody();
+            return {
+              ok: false,
+              reasonCode: 'UPSTREAM_RESPONSE_URL_MISMATCH',
+              httpStatus: response.status,
+              detail: '외부 응답 최종 URL 출처 검증에 실패했습니다.',
+            };
+          }
+
+          const cfMitigated = response.headers.get('cf-mitigated');
+          const hasCfMitigated = typeof cfMitigated === 'string' && cfMitigated.trim().length > 0;
+          if (hasCfMitigated) {
+            await cancelBody();
+            const reason = `cf-mitigated:${cfMitigated!.trim()}`;
+            this.tripHostCircuitBreaker(
+              parsedReqUrl.hostname,
+              response.status,
+              reason,
+              response.headers.get('retry-after'),
+            );
+            return {
+              ok: false,
+              reasonCode: 'UPSTREAM_HTTP_ERROR',
+              httpStatus: response.status,
+              detail: `외부 원천 제한·챌린지(${reason})가 감지되어 호스트 서킷브레이커를 작동했습니다.`,
+            };
+          }
+
+          if (response.status === 429) {
+            const retryAfterRaw = response.headers.get('retry-after');
+            const snippet429 = await this.peekBoundedBodyText(
+              response,
+              controller.signal,
+              CLOUDFLARE_PEEK_MAX_BYTES,
+            );
+            if (CLOUDFLARE_CHALLENGE_BODY_RE.test(snippet429)) {
+              this.tripHostCircuitBreaker(
+                parsedReqUrl.hostname,
+                429,
+                'HTTP 429 Cloudflare challenge',
+                retryAfterRaw,
+              );
+              return {
+                ok: false,
+                reasonCode: 'UPSTREAM_HTTP_ERROR',
+                httpStatus: 429,
+                detail:
+                  '외부 원천 Cloudflare 챌린지(HTTP 429)가 감지되어 호스트 서킷브레이커를 작동했습니다.',
+              };
+            }
+
+            if (attempt < max429Retries) {
+              const retryAfterMs = this.parseRetryAfterCooldownMs(retryAfterRaw);
+              const expDelayMs = this.kodex429RetryBaseDelayMs * 2 ** attempt;
+              const jitterMs = this.computeBoundedJitter(this.kodex429RetryJitterMs);
+              const backoffMs = Math.min(
+                MAX_ETF_PDF_HOST_COOLDOWN_MS,
+                Math.max(expDelayMs + jitterMs, retryAfterMs),
+              );
+              if (!this.canWriteStore()) {
+                return {
+                  ok: false,
+                  reasonCode: 'SERVICE_CLOSED',
+                  detail: '서비스 종료 중으로 외부 수집을 중단했습니다.',
+                };
+              }
+              if (backoffMs > 0) {
+                await this.sleepFn(backoffMs);
+              }
+              continue;
+            }
+
+            const reason = max429Retries > 0 ? `HTTP 429 (재시도 ${max429Retries}회 소진)` : 'HTTP 429';
+            this.tripHostCircuitBreaker(parsedReqUrl.hostname, 429, reason, retryAfterRaw);
+            return {
+              ok: false,
+              reasonCode: 'UPSTREAM_HTTP_ERROR',
+              httpStatus: 429,
+              detail: `외부 원천 제한·챌린지(${reason})가 감지되어 호스트 서킷브레이커를 작동했습니다.`,
+            };
+          }
 
         if (response.status === 404) {
           await cancelBody();
@@ -971,9 +1124,10 @@ export class EtfPdfSyncService {
           reasonCode: 'UPSTREAM_NETWORK_ERROR',
           detail: '외부 원천 통신 실패 또는 리다이렉트 차단 오류가 발생했습니다.',
         };
-      } finally {
-        clearTimeout(timer);
-        this.activeAborts.delete(controller);
+        } finally {
+          clearTimeout(timer);
+          this.activeAborts.delete(controller);
+        }
       }
     });
   }
@@ -1810,10 +1964,17 @@ export class EtfPdfSyncService {
       }
     }
 
-    // KODEX fId 준비(캐시 우선 → 부재/무효 시 product.do?srchVal=단일 조회)
+    // KODEX 연속 ETF 종목 간 최소 페이싱 보장 후 fId 준비(캐시 우선 → 부재/무효 시 product.do?srchVal=단일 조회)
     let kodexFid: string | null = null;
     let kodexFidFromCache = false;
     if (adapterKind === 'kodex_api') {
+      const { waitMs, requiredGapMs } = this.computeKodexInterSymbolWaitMs();
+      if (waitMs > 0) {
+        await this.sleepFn(waitMs);
+        if (requiredGapMs >= this.hostPacingMs) {
+          this.lastHostFetchCompletedAtMs.delete('www.samsungfund.com');
+        }
+      }
       const cached = this.store.getEtfSourceMapping(etfCode, 'kodex_api');
       if (cached && KODEX_FID_REGEX.test(cached.externalId)) {
         kodexFid = cached.externalId;
@@ -1903,11 +2064,32 @@ export class EtfPdfSyncService {
         return attempt;
       }
 
-      const tigerRes = await this.fetchSingleTigerPdfQuery({
+      let tigerRes = await this.fetchSingleTigerPdfQuery({
         etfCode,
         isin: masterRow!.isin,
         queryYmd,
       });
+      for (
+        let driftRetry = 0;
+        tigerRes.kind === 'error' &&
+        tigerRes.reasonCode === 'TIGER_SNAPSHOT_DRIFT' &&
+        driftRetry < this.tigerDriftMaxRetries &&
+        this.canWriteStore();
+        driftRetry += 1
+      ) {
+        const baseDelay = this.tigerDriftRetryBaseDelayMs * (driftRetry + 1);
+        const jitter = this.computeBoundedJitter(this.tigerDriftRetryJitterMs);
+        const waitMs = baseDelay + jitter;
+        if (waitMs > 0) {
+          await this.sleepFn(waitMs);
+        }
+        if (!this.canWriteStore()) break;
+        tigerRes = await this.fetchSingleTigerPdfQuery({
+          etfCode,
+          isin: masterRow!.isin,
+          queryYmd,
+        });
+      }
       if (tigerRes.kind === 'binding_error') {
         if (this.canWriteStore()) {
           this.store.deleteEtfSourceMapping(etfCode, 'tiger_ajax');
@@ -2299,6 +2481,9 @@ export class EtfPdfSyncService {
           knownEtfCodes,
           knownStockCodes,
         });
+        if (outcome.sourceKind === 'kodex_api' && !this.getActiveHostTrip('www.samsungfund.com')) {
+          this.lastKodexSymbolCompletedAtMs = Date.now();
+        }
         results.push(outcome);
       }
 
