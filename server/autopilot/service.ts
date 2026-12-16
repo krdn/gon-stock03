@@ -5,7 +5,7 @@ import {
   isKrxTradingDay,
   resolveConfirmedKrxHours,
 } from '../../shared/krx-calendar.ts';
-import type { BrokerOrder, ConnectionState, KisQuote, PaperOrder } from '../../shared/model.ts';
+import type { BrokerOrder, ConnectionFailure, ConnectionState, KisQuote, PaperOrder } from '../../shared/model.ts';
 import {
   AUTOPILOT_LEDGER_BUY_CAP,
   AUTOPILOT_LEDGER_HARD_CAP,
@@ -37,6 +37,7 @@ import {
 } from '../../shared/paper-autopilot.ts';
 import { afterCloseBuffer, type ExchangeNotice } from '../../shared/trading-policy.ts';
 import {
+  KisFailure,
   KisNotSent,
   assertPaperKisRestEndpoint,
   resolveEffectiveExchangeNotice,
@@ -396,6 +397,113 @@ class PrioritySerialQueue {
   }
 }
 
+const SUPERVISOR_BACKOFF_BASE_MS = 5_000;
+const SUPERVISOR_BACKOFF_MIN_MS = 4_000;
+const SUPERVISOR_BACKOFF_MAX_MS = 300_000;
+const SUPERVISOR_BACKOFF_MAX_EXPONENT = 6;
+const SUPERVISOR_BACKOFF_JITTER_RATIO = 0.2;
+const POST_CLOSE_JITTER_MIN_MS = 1_000;
+const POST_CLOSE_JITTER_MAX_MS = 4_000;
+const MAX_OPEN_UNIT_RANDOM = 1 - Number.EPSILON;
+
+/**
+ * 주입된 난수 반환값을 반개구간 `[0, 1)` 내 유한 실수로 안전 클램프한다.
+ * - `NaN`은 중립 중앙값(`0.5`), `0` 이하는 `0`, `1` 이상은 `1 - Number.EPSILON`으로 보정한다.
+ */
+export function clampAutopilotUnitRandom(raw: number): number {
+  if (Number.isNaN(raw)) return 0.5;
+  if (raw <= 0) return 0;
+  if (raw >= 1) return MAX_OPEN_UNIT_RANDOM;
+  return raw;
+}
+
+/**
+ * 수퍼바이저 연속 실패 횟수에 따른 지수 백오프(선언 상한 300초)에 ±20% 지터를 적용하고 `[4_000, 300_000]ms`로 클램프한다.
+ */
+export function computeSupervisorBackoffMs(failureCount: number, rawRandom: number): number {
+  const safeCount = Number.isFinite(failureCount) ? Math.max(0, Math.trunc(failureCount)) : 0;
+  const baseMs = Math.min(
+    SUPERVISOR_BACKOFF_MAX_MS,
+    SUPERVISOR_BACKOFF_BASE_MS * 2 ** Math.min(SUPERVISOR_BACKOFF_MAX_EXPONENT, safeCount),
+  );
+  const u = clampAutopilotUnitRandom(rawRandom);
+  const jitterMultiplier = 1 + (u * 2 - 1) * SUPERVISOR_BACKOFF_JITTER_RATIO;
+  const candidateMs = Math.round(baseMs * jitterMultiplier);
+  return Math.min(SUPERVISOR_BACKOFF_MAX_MS, Math.max(SUPERVISOR_BACKOFF_MIN_MS, candidateMs));
+}
+
+/**
+ * 장후 마감 버퍼 도달 직후 VTS 정각 스파이크 회피를 위한 거래일별 1~4초(`1_000..4_000ms`) 지터 오프셋을 계산한다.
+ */
+export function computePostCloseJitterOffsetMs(rawRandom: number): number {
+  const u = clampAutopilotUnitRandom(rawRandom);
+  const spanMs = POST_CLOSE_JITTER_MAX_MS - POST_CLOSE_JITTER_MIN_MS;
+  const candidateMs = POST_CLOSE_JITTER_MIN_MS + Math.round(u * spanMs);
+  return Math.min(POST_CLOSE_JITTER_MAX_MS, Math.max(POST_CLOSE_JITTER_MIN_MS, candidateMs));
+}
+
+export type SupervisorErrorCategory = 'transient' | 'permanent' | 'runtime';
+
+export interface SupervisorErrorClassification {
+  readonly level: 'warning' | 'error';
+  readonly category: SupervisorErrorCategory;
+  readonly kind: ConnectionFailure['kind'] | 'unknown';
+  readonly tag: `[${SupervisorErrorCategory}:${ConnectionFailure['kind'] | 'unknown'}]`;
+  readonly code?: string;
+}
+
+/**
+ * 수퍼바이저 루프에서 포착된 예외를 `ConnectionFailure.kind` 9종 및 비-`KisFailure` 런타임 예외로 전수 분류한다.
+ * - 일시 오류(`rate-limit`, `upstream`, `network`, `expired`): `warning` + `[transient:<kind>]`
+ * - 영구·거부 오류(`permission`, `invalid`, `missing`, `contract`, `rejected`): `error` + `[permanent:<kind>]`
+ * - 비-`KisFailure` 런타임 예외: `error` + `[runtime:unknown]`
+ */
+export function classifySupervisorError(err: unknown): SupervisorErrorClassification {
+  if (err instanceof KisFailure) {
+    switch (err.kind) {
+      case 'rate-limit':
+      case 'upstream':
+      case 'network':
+      case 'expired':
+        return {
+          level: 'warning',
+          category: 'transient',
+          kind: err.kind,
+          tag: `[transient:${err.kind}]`,
+          ...(err.code ? { code: err.code } : {}),
+        };
+      case 'permission':
+      case 'invalid':
+      case 'missing':
+      case 'contract':
+      case 'rejected':
+        return {
+          level: 'error',
+          category: 'permanent',
+          kind: err.kind,
+          tag: `[permanent:${err.kind}]`,
+          ...(err.code ? { code: err.code } : {}),
+        };
+      default: {
+        const _exhaustive: never = err.kind;
+        void _exhaustive;
+        return {
+          level: 'error',
+          category: 'runtime',
+          kind: 'unknown',
+          tag: '[runtime:unknown]',
+        };
+      }
+    }
+  }
+  return {
+    level: 'error',
+    category: 'runtime',
+    kind: 'unknown',
+    tag: '[runtime:unknown]',
+  };
+}
+
 export interface PaperAutopilotOptions {
   store: Store;
   kis: KisClient;
@@ -404,6 +512,8 @@ export interface PaperAutopilotOptions {
   sync: MarketDataSync;
   dedicatedRun: boolean;
   now?: () => number;
+  /** 결정론 단위 테스트용 난수 생성기(기본 `Math.random`, 반환값은 `[0, 1)`로 안전 클램프). */
+  random?: () => number;
   notice?: ExchangeNotice;
   readPromotedStudioCandidates?: () => readonly PromotedStudioCandidateInput[];
   accountLease?: AccountLeaseManager;
@@ -418,6 +528,7 @@ export class PaperAutopilot {
   private readonly sync: MarketDataSync;
   private readonly dedicatedRun: boolean;
   private readonly now: () => number;
+  private readonly random: () => number;
   private readonly notice?: ExchangeNotice;
   private readonly readPromotedStudioCandidates?: () => readonly PromotedStudioCandidateInput[];
   private readonly accountLease: AccountLeaseManager;
@@ -451,6 +562,9 @@ export class PaperAutopilot {
   private supervisorTimer?: ReturnType<typeof setInterval>;
   private wsReconnectTimer?: ReturnType<typeof setTimeout>;
   private pendingReconnect = false;
+  private postCloseJitterTimer?: ReturnType<typeof setTimeout>;
+  private pendingPostCloseWakeup = false;
+  private postCloseJitterSample: { day: string; offsetMs: number } | null = null;
   private pendingPersistenceTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
   private supervisorRunning = false;
@@ -521,6 +635,7 @@ export class PaperAutopilot {
     this.sync = options.sync;
     this.dedicatedRun = options.dedicatedRun;
     this.now = options.now ?? Date.now;
+    this.random = options.random ?? Math.random;
     this.notice = options.notice;
     this.readPromotedStudioCandidates = options.readPromotedStudioCandidates;
     this.accountLease = options.accountLease ?? options.store.accountLease;
@@ -1399,13 +1514,80 @@ export class PaperAutopilot {
     });
   }
 
+  private sampleRawRandom(): number {
+    try {
+      return this.random();
+    } catch {
+      return Number.NaN;
+    }
+  }
+
+  private resolvePostCloseJitterOffsetMs(day: string): number {
+    if (this.postCloseJitterSample && this.postCloseJitterSample.day === day) {
+      return this.postCloseJitterSample.offsetMs;
+    }
+    const offsetMs = computePostCloseJitterOffsetMs(this.sampleRawRandom());
+    this.postCloseJitterSample = { day, offsetMs };
+    return offsetMs;
+  }
+
   private handleSupervisorError(err: unknown, context = '수퍼바이저 루프 예외'): void {
     const nowMs = this.now();
-    const backoffMs = Math.min(300_000, 5_000 * 2 ** Math.min(5, this.supervisorFailureCount));
+    const backoffMs = computeSupervisorBackoffMs(this.supervisorFailureCount, this.sampleRawRandom());
     this.supervisorFailureCount += 1;
     this.nextSupervisorRetryAtMs = nowMs + backoffMs;
-    const detail = err instanceof Error ? err.message : '알 수 없는 비동기 오류';
-    this.recordEvent('warning', 'ws_mode', context, `${detail} · ${Math.round(backoffMs / 1_000)}초 백오프 후 재시도합니다.`);
+    const classification = classifySupervisorError(err);
+    const rawDetail = err instanceof Error ? err.message : '알 수 없는 비동기 오류';
+    const safeDetail = this.sanitizeText(rawDetail).slice(0, 500);
+    this.recordEvent(
+      classification.level,
+      'ws_mode',
+      context,
+      `${classification.tag} ${safeDetail} · ${Math.round(backoffMs / 1_000)}초 백오프 후 재시도합니다.`,
+    );
+  }
+
+  private clearPostCloseJitterTimer(): void {
+    if (this.postCloseJitterTimer !== undefined) {
+      clearTimeout(this.postCloseJitterTimer);
+      this.postCloseJitterTimer = undefined;
+    }
+    this.pendingPostCloseWakeup = false;
+  }
+
+  /**
+   * 장후 버퍼 시각(`폐장 + 10분`) 도달 직후 거래일별 1~4초 지터 오프셋 미도달 시
+   * 블로킹 대기 없이 목표 시각에 수퍼바이저를 깨우는 단일 `unref()` 타이머를 예약한다.
+   */
+  private schedulePostCloseJitterTimer(delayMs: number, expectedArmGen: number): void {
+    this.clearPostCloseJitterTimer();
+    if (this.closed || !this.armed || this.phase === 'halted' || this.armGeneration !== expectedArmGen) {
+      return;
+    }
+    const boundedDelayMs = Math.max(0, Number.isFinite(delayMs) ? Math.ceil(delayMs) : 0);
+    this.postCloseJitterTimer = setTimeout(() => {
+      this.postCloseJitterTimer = undefined;
+      if (
+        this.closed ||
+        !this.armed ||
+        this.phase === 'halted' ||
+        this.armGeneration !== expectedArmGen
+      ) {
+        return;
+      }
+      if (this.supervisorRunning) {
+        this.pendingPostCloseWakeup = true;
+        return;
+      }
+      void this.runSupervisorTick().catch((err) => {
+        this.handleSupervisorError(err);
+      });
+    }, boundedDelayMs);
+    this.postCloseJitterTimer.unref();
+  }
+
+  hasActivePostCloseJitterTimer(): boolean {
+    return this.postCloseJitterTimer !== undefined;
   }
 
   private clearWsReconnectTimer(): void {
@@ -1465,6 +1647,7 @@ export class PaperAutopilot {
       this.supervisorTimer = undefined;
     }
     this.clearWsReconnectTimer();
+    this.clearPostCloseJitterTimer();
   }
 
   private startSupervisorTimer(): void {
@@ -5510,11 +5693,29 @@ export class PaperAutopilot {
         shortBusyTimeout: true,
       });
 
-      if (afterCloseBuffer(postRollDayCompact, postRollNowMs, this.effectiveNoticeFor(postRollDay))) {
+      const effectiveCloseNotice = this.effectiveNoticeFor(postRollDay);
+      if (afterCloseBuffer(postRollDayCompact, postRollNowMs, effectiveCloseNotice)) {
         this.clearWsReconnectTimer();
         if (this.realtime.socketOwner() === 'autopilot') {
           this.realtime.stopAutopilot();
         }
+        this.wsMode = 'idle';
+        if (!this.protectiveOnlyLatch && this.phase !== 'post_close_done') {
+          const confirmedCloseHours = resolveConfirmedKrxHours(postRollDay, effectiveCloseNotice);
+          if (confirmedCloseHours) {
+            const closeBufferAtMs =
+              Date.parse(`${postRollDay}T${confirmedCloseHours.close}:00+09:00`) + 600_000;
+            const jitterOffsetMs = this.resolvePostCloseJitterOffsetMs(postRollDay);
+            const jitterTargetMs = closeBufferAtMs + jitterOffsetMs;
+            if (Number.isFinite(jitterTargetMs) && postRollNowMs < jitterTargetMs) {
+              this.schedulePostCloseJitterTimer(jitterTargetMs - postRollNowMs, expectedGen);
+              this.supervisorFailureCount = 0;
+              this.nextSupervisorRetryAtMs = -Infinity;
+              return;
+            }
+          }
+        }
+        this.clearPostCloseJitterTimer();
         if (!this.protectiveOnlyLatch && cfg.policy.autoPostClose) {
           await this.runPostCloseIfDue(postRollDay);
         }
@@ -5641,6 +5842,30 @@ export class PaperAutopilot {
       this.handleSupervisorError(err);
     } finally {
       this.supervisorRunning = false;
+      if (this.pendingPostCloseWakeup) {
+        this.pendingPostCloseWakeup = false;
+        if (
+          !this.closed &&
+          this.armed &&
+          this.phase !== 'halted' &&
+          expectedGen === this.armGeneration
+        ) {
+          queueMicrotask(() => {
+            if (
+              this.closed ||
+              !this.armed ||
+              this.phase === 'halted' ||
+              expectedGen !== this.armGeneration ||
+              this.supervisorRunning
+            ) {
+              return;
+            }
+            void this.runSupervisorTick().catch((err) => {
+              this.handleSupervisorError(err);
+            });
+          });
+        }
+      }
       if (this.pendingReconnect) {
         this.pendingReconnect = false;
         if (
