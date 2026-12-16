@@ -863,6 +863,24 @@ export class Realtime {
       reconciledRevision: this.reconciledRevision,
     };
   }
+  /**
+   * 자율 운용(`owner === 'autopilot'`) 구독 종목의 최신 실시간 체결 프레임(`H0STCNT0`)이
+   * 거래정지·변동성완화장치(`TRHT_YN = 'Y'`, `tick.stopped === true`) 상태인지 조회한다(`#453`).
+   * - `autopilotTick(code)`의 정지 시 Fail-Closed `null` 반환 불변식을 그대로 보존하면서,
+   *   `!latestTick`(`QUOTE_STALE`) 선행 평가 전에 실시간 정지 여부를 명시적으로 식별한다.
+   */
+  isAutopilotSymbolHalted(code: string): boolean {
+    if (
+      this.owner !== 'autopilot' ||
+      !this.autopilotCodes.has(code) ||
+      this.state.phase !== 'ready' ||
+      this.revision !== this.reconciledRevision ||
+      !this.sessionOpen()
+    ) {
+      return false;
+    }
+    return this.ticks.get(code)?.stopped === true;
+  }
   autopilotSubscribedCodes(): string[] {
     return this.owner === 'autopilot' ? [...this.autopilotCodes] : [];
   }

@@ -584,3 +584,141 @@ test('#467 · #472 · #424: 60초 approvalCooldown 말미 1초 방어 폴링·�
     await h.cleanup();
   }
 });
+
+test('#453 R2 후속: Realtime.isAutopilotSymbolHalted + 실제 H0STCNT0(TRHT_YN=Y) WS 프레임 VI_OR_AUCTION 분류 및 tryEstablishWsOrFallback reserveAutopilot 예외 로깅 대칭화', async (t) => {
+  const buildH0stcnt0Frame = (code: string, price: number, volume: number, hms: string, yyyymmdd: string, trhtYn: 'Y' | 'N'): string => {
+    const row = Array(47).fill('0');
+    row[0] = code; row[1] = hms; row[2] = String(price); row[13] = String(volume); row[33] = yyyymmdd; row[35] = trhtYn;
+    return `0|H0STCNT0|001|${row.join('^')}`;
+  };
+
+  const h = createPr4bHarness(t);
+  try {
+    h.store.updateAutopilotPolicy(h.store.autopilotConfig().revision, {
+      executionMode: 'live_paper',
+      buyOrderMode: 'marketable_limit',
+    });
+    const cand = makeCandidate({
+      code: '005930', lastClose: 70_000, entryTriggerPrice: 69_500, stopPrice: 67_000,
+      allocatedBudget: 350_000, originalAllocatedBudget: 350_000,
+    });
+    const book = makeBook(TEST_DAY_ISO, [cand], ['005930']);
+    h.store.saveAutopilotSignalBook(h.account, TEST_DAY_ISO, book.inputsHash, book, book.generatedAt);
+
+    const internal = h.autopilot as unknown as {
+      armed: boolean; activeDay: string | null;
+      armGeneration: number; supervisorFailureCount: number; nextSupervisorRetryAtMs: number;
+      wsMode: string; phase: string; wsReconnectAttempts: number;
+      pendingWsResubscribe: { day: string; codes: string[]; expectedGen: number } | null;
+      tryEstablishWsOrFallback(day: string, codes: string[], expectedGen?: number): Promise<void>;
+    };
+    await h.paper.refresh(true);
+    internal.armed = true;
+    internal.activeDay = TEST_DAY_ISO;
+    internal.phase = 'arming';
+    internal.wsMode = 'defense_only_rest';
+
+    // 1) WS 구독 완료 -> 정상 체결 프레임(TRHT_YN='N') 후 정지 프레임(TRHT_YN='Y') 수신 시 계약 검증
+    const initWsPromise = internal.tryEstablishWsOrFallback(TEST_DAY_ISO, ['005930'], internal.armGeneration);
+    for (let i = 0; i < 20 && h.sockets.length === 0; i++) await new Promise((r) => setImmediate(r));
+    const sock = h.sockets.at(-1)!;
+    sock.emit('open');
+    sock.acknowledgeAll(['005930'], TEST_HTS_ID);
+    await initWsPromise;
+    for (let i = 0; i < 20 && h.realtime.status().phase !== 'ready'; i++) await new Promise((r) => setImmediate(r));
+    internal.wsMode = 'live_ws';
+    internal.phase = 'live_ws';
+    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+    const origOrderbook = h.kis.orderbook.bind(h.kis);
+    let injectedWsHaltDuringOrderbook = false;
+    (h.kis as unknown as { orderbook: typeof origOrderbook }).orderbook = async (code: string, requireFresh?: boolean) => {
+      const res = await origOrderbook(code, requireFresh);
+      if (!injectedWsHaltDuringOrderbook && h.state.orderbookCalls >= 2) {
+        injectedWsHaltDuringOrderbook = true;
+        sock.frame(buildH0stcnt0Frame('005930', 70_000, 10_000, '101500', TEST_DAY_COMPACT, 'Y'));
+      }
+      return res;
+    };
+
+    sock.frame(buildH0stcnt0Frame('005930', 70_000, 10_000, '101500', TEST_DAY_COMPACT, 'N'));
+    for (let i = 0; i < 40 && !h.store.autopilotEvents(h.account).some((e) => e.kind === 'order_blocked'); i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    (h.kis as unknown as { orderbook: typeof origOrderbook }).orderbook = origOrderbook;
+
+    // 기존 Fail-Closed 불변식 유지: 정지(TRHT_YN='Y') 시 autopilotTick(code)은 null, isAutopilotSymbolHalted(code)는 true
+    assert.equal(h.realtime.autopilotTick('005930'), null);
+    assert.equal(h.realtime.isAutopilotSymbolHalted('005930'), true);
+    assert.equal(h.store.paperOrders().filter((o) => !o.notSent).length, 0);
+
+    const blockedEvents = h.store.autopilotEvents(h.account).filter((e) => e.kind === 'order_blocked' && e.code === '005930');
+    assert.equal(blockedEvents.length, 1);
+    assert.match(blockedEvents[0]!.detail, /변동성완화장치\(VI\)/);
+    assert.equal(classifyEntrySubmitBlockedReasonKey('SUBMIT_VALIDATION_FAILED', blockedEvents[0]!.detail), 'SUBMIT_VALIDATION_FAILED:VI_OR_AUCTION');
+
+    h.advanceMs(65_000);
+    sock.frame(buildH0stcnt0Frame('005930', 70_100, 10_500, '101605', TEST_DAY_COMPACT, 'N'));
+    assert.equal(h.realtime.isAutopilotSymbolHalted('005930'), false);
+    assert.notEqual(h.realtime.autopilotTick('005930'), null);
+
+    // (1-b) buyingPower 직후(paper.submit 진입·signalCheck 단계) H0STCNT0(TRHT_YN='Y') 도착 + 6초 경과(>5,000ms) 시에도 QUOTE_STALE 대신 VI_OR_AUCTION 선행 분류 검증
+    const origBuyingPower = h.kis.buyingPower.bind(h.kis);
+    let injectedDuringBp = false;
+    (h.kis as unknown as { buyingPower: typeof origBuyingPower }).buyingPower = async (code: string, price: number) => {
+      const bp = await origBuyingPower(code, price);
+      if (!injectedDuringBp) {
+        injectedDuringBp = true;
+        sock.frame(buildH0stcnt0Frame('005930', 70_150, 10_600, '101605', TEST_DAY_COMPACT, 'Y'));
+        h.advanceMs(6_000);
+      }
+      return bp;
+    };
+    const blockedBeforeBp = h.store.autopilotEvents(h.account).filter((e) => e.kind === 'order_blocked' && e.code === '005930').length;
+    sock.frame(buildH0stcnt0Frame('005930', 70_150, 10_600, '101605', TEST_DAY_COMPACT, 'N'));
+    for (let i = 0; i < 40 && h.store.autopilotEvents(h.account).filter((e) => e.kind === 'order_blocked' && e.code === '005930').length <= blockedBeforeBp; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    (h.kis as unknown as { buyingPower: typeof origBuyingPower }).buyingPower = origBuyingPower;
+    const latestBlocked = h.store.autopilotEvents(h.account).find((e) => e.kind === 'order_blocked' && e.code === '005930')!;
+    assert.equal(classifyEntrySubmitBlockedReasonKey('SUBMIT_VALIDATION_FAILED', latestBlocked.detail), 'SUBMIT_VALIDATION_FAILED:VI_OR_AUCTION');
+
+    // 2) tryEstablishWsOrFallback reserveAutopilot 예외 발생 시 enterDefenseOnly + handleSupervisorError 로깅 대칭화 검증
+    const origReserve = h.realtime.reserveAutopilot.bind(h.realtime);
+
+    // (2-a) 초기 codes=[] 진입 경로
+    h.realtime.stopAutopilot();
+    assert.equal(h.realtime.socketOwner(), null);
+    const failuresBeforeA = internal.supervisorFailureCount;
+    h.realtime.reserveAutopilot = () => { throw new Error('장전 포트폴리오 운용이 활성화되어 있어 자율 운용 세션을 예약할 수 없습니다.'); };
+    await internal.tryEstablishWsOrFallback(TEST_DAY_ISO, [], internal.armGeneration);
+    assert.equal(internal.wsMode, 'defense_only_rest');
+    assert.equal(internal.phase, 'defense_only_rest');
+    assert.equal(internal.supervisorFailureCount, failuresBeforeA + 1);
+    assert.ok(Number.isFinite(internal.nextSupervisorRetryAtMs));
+    assert.ok(h.store.autopilotEvents(h.account).some((e) => e.kind === 'ws_mode' && e.title === '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패'));
+
+    // (2-b) approvalKey 발급 대기 중 pendingWsResubscribe(codes=[]) 병합 경로
+    h.realtime.reserveAutopilot = origReserve;
+    internal.wsReconnectAttempts = 2;
+    let releaseApproval2!: () => void;
+    h.state.approvalGate = () => new Promise<void>((resolve) => { releaseApproval2 = resolve; });
+    const establishPromise = internal.tryEstablishWsOrFallback(TEST_DAY_ISO, ['005930'], internal.armGeneration);
+    await new Promise((r) => setImmediate(r));
+    internal.pendingWsResubscribe = { day: TEST_DAY_ISO, codes: [], expectedGen: internal.armGeneration };
+    h.realtime.reserveAutopilot = () => { throw new Error('활성 KIS 전략이 있어 자율 운용 세션을 예약할 수 없습니다.'); };
+    const failuresBeforeB = internal.supervisorFailureCount;
+    h.state.approvalGate = null;
+    releaseApproval2();
+    await establishPromise;
+    h.realtime.reserveAutopilot = origReserve;
+
+    assert.equal(internal.wsMode, 'defense_only_rest');
+    assert.equal(internal.phase, 'defense_only_rest');
+    assert.equal(internal.supervisorFailureCount, failuresBeforeB + 1);
+    const wsErrEventsB = h.store.autopilotEvents(h.account).filter((e) => e.kind === 'ws_mode' && e.title === '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패');
+    assert.equal(wsErrEventsB.length, 2);
+  } finally {
+    await h.cleanup();
+  }
+});
