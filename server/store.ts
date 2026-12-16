@@ -6298,7 +6298,8 @@ export class Store {
   /**
    * 지정 계좌·거래일(`YYYYMMDD`)의 정규화 체결 원장(`broker_executions`)에서
    * 주문(`organization`, `broker_id`)별 최신 누적 체결 스냅샷(`rn = 1`)만 읽기 전용 조회한다(`#480`).
-   * 기존 `idx_broker_executions_account_date_code` 선두 프리픽스(`account_fingerprint`, `trade_date`)를 활용하며 DDL 변경이 없다.
+   * `UNIQUE(account_fingerprint, trade_date, organization, broker_id, cum_filled_qty)` 제약으로 생성되는
+   * `sqlite_autoindex_broker_executions_1` 선두 프리픽스를 활용하며 DDL 변경이 없다.
    */
   listLatestBrokerExecutionsByDay(
     accountFingerprint: string,

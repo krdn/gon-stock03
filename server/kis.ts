@@ -318,9 +318,9 @@ export interface KisClientOptions {
   retryBackoffMinMs?: number;
   /** 화이트리스트 GET 재시도 백오프 최대 대기시간(ms). */
   retryBackoffMaxMs?: number;
-  /** EGW00201 수신 시 다음 직렬 큐 요청에 추가할 초기 동적 쿨다운(ms, 최대 2500ms). */
+  /** EGW00201/EGW00215 수신 시 다음 직렬 큐 요청에 추가할 초기 동적 쿨다운(ms, 최대 2500ms). */
   rateLimitCooldownMs?: number;
-  /** EGW00201 동적 쿨다운의 단조 시각 자동 만료 TTL(ms, 기본 30,000ms). */
+  /** EGW00201/EGW00215 동적 쿨다운의 단조 시각 자동 만료 TTL(ms, 기본 30,000ms). */
   rateLimitCooldownTtlMs?: number;
   /** 정상(2xx) 응답 본문 스트림 최대 바이트 상한(기본 1 MiB). */
   maxResponseBytes?: number;
@@ -1086,7 +1086,7 @@ export class KisClient {
       }
     }
   }
-  /** 현재 단조 시각 TTL 만료 및 프로세스 간 IPC 공유 상태를 반영한 유효 EGW00201 동적 쿨다운 값(ms)을 반환한다. */
+  /** 현재 단조 시각 TTL 만료 및 프로세스 간 IPC 공유 상태를 반영한 유효 EGW00201/EGW00215 동적 쿨다운 값(ms)을 반환한다. */
   currentDynamicCooldownMs(): number {
     let localActive = 0;
     if (this.dynamicCooldownMs > 0) {
@@ -1278,7 +1278,7 @@ export class KisClient {
       console.warn(line);
     }
   }
-  /** EGW00201 수신 시 연속 발생 횟수에 따라 단계 증가(상한 캡) 및 단조 시각 TTL을 갱신한다. */
+  /** EGW00201/EGW00215 수신 시 연속 발생 횟수에 따라 단계 증가(상한 캡) 및 단조 시각 TTL을 갱신한다. */
   private applyRateLimitCooldown() {
     if (this.isShuttingDown()) return;
     if (this.rateLimitCooldownMs <= 0) return;
@@ -2464,7 +2464,7 @@ export class KisClient {
               }
               throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
             }
-            // POST 요청은 HTTP 500/502/503, EGW00201, 타임아웃, 인증 오류 등 어떤 경우에도 절대 재시도하지 않는다.
+            // POST 요청은 HTTP 500/502/503, EGW00201/EGW00215, 타임아웃, 인증 오류 등 어떤 경우에도 절대 재시도하지 않는다.
             if (post) throw error;
 
           if (canRetryIdempotentGet && error instanceof KisAuthExpired) {

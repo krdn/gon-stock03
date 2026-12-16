@@ -572,10 +572,106 @@ test('#480 조건 2·3·5: projectPaperRiskOrderRow 순수 계약 — quantityIn
   assert.equal('estimatedTaxWon' in nonEstProjected, false);
   assert.equal('costSource' in nonEstProjected, false);
 
-  // (e) computeDailyCloseEstimatedCostWon: cumFilledQty !== row.filled 불완전 스냅샷 1건 존재 시 Fail-Closed null
+  // (e) computeDailyCloseEstimatedCostWon: cumFilledQty !== row.filled 불완전 스냅샷 1건 존재 및 정규화 키 중복(#483 Nit 2) 시 Fail-Closed null
   assert.equal(computeDailyCloseEstimatedCostWon([row89MissingAmt], [sampleExec]), null);
   assert.equal(computeDailyCloseEstimatedCostWon([], []), 0);
   assert.equal(computeDailyCloseEstimatedCostWon([exactQtyRow], [sampleExec]), 165 + 2_196);
+  assert.equal(
+    computeDailyCloseEstimatedCostWon([exactQtyRow], [sampleExec, { ...sampleExec, id: 2, organization: '09125', brokerId: '0012345' }]),
+    null,
+  );
+
+  // (f) [#483 Minor 1] projectPaperRiskOrderRow 단독 호출 시 비동일수량 모순(수량 감소·증분 금액 비증가·거래일 불일치·취소+잔량 모순) Fail-Closed 생략
+  assert.deepEqual(projectPaperRiskOrderRow({ ...exactQtyRow, qty: 40, filled: 20, remaining: 20, fillAmount: 549_000, avgFillPrice: 27_450 }, sampleExec), {
+    code: '015760', side: 'sell', price: 27_350, remaining: 20, cancelled: false, qty: 40, filled: 20,
+  });
+  assert.deepEqual(projectPaperRiskOrderRow({ ...exactQtyRow, qty: 89, filled: 50, remaining: 39, fillAmount: 1_098_000, avgFillPrice: 21_960 }, sampleExec), {
+    code: '015760', side: 'sell', price: 27_350, remaining: 39, cancelled: false, qty: 89, filled: 50,
+  });
+  assert.deepEqual(projectPaperRiskOrderRow({ ...exactQtyRow, date: '20261215' }, sampleExec), {
+    code: '015760', side: 'sell', price: 27_350, remaining: 0, cancelled: false, qty: 40, filled: 40,
+  });
+  assert.deepEqual(projectPaperRiskOrderRow({ ...exactQtyRow, remaining: 5, cancelled: true }, undefined), {
+    code: '015760', side: 'sell', price: 27_350, remaining: 5, cancelled: true, qty: 40, filled: 40,
+  });
+});
+
+test('#483(#482 후속): 미결 !matched 모순 행 blockedRiskRowExecKeys 차단 · riskOrders.rows o.date===day 대칭 가드 · sqlite_autoindex_broker_executions_1 플랜 확인', async (t) => {
+  const fixedNowMs = Date.parse('2026-12-16T11:30:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: fixedNowMs });
+  t.after(() => t.mock.timers.reset());
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-issue483-paper-risk-'));
+  const store = new Store(join(tmpDir, 'workspace.sqlite'));
+  let dailyPayload: Array<Record<string, string>> = [];
+  const kis = new KisClient(
+    { key: 'K483', secret: 'S483', account: '50123456', product: '01' },
+    async (input) => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname === '/oauth2/tokenP') return Response.json({ access_token: 'T483', expires_in: 86_400 });
+      if (pathname.endsWith('/inquire-balance')) return Response.json({ rt_cd: '0', output1: [], output2: [{ dnca_tot_amt: '9000000', tot_evlu_amt: '9000000' }] });
+      if (pathname.endsWith('/inquire-daily-ccld')) return Response.json({ rt_cd: '0', output1: dailyPayload });
+      throw new Error(`Unexpected: ${pathname}`);
+    },
+    0, undefined, () => fixedNowMs,
+  );
+  const paper = new PaperBroker(store, kis);
+
+  try {
+    const rawDb = (store as unknown as { db: DatabaseSync }).db;
+    const planRows = rawDb.prepare(
+      `EXPLAIN QUERY PLAN SELECT * FROM (
+         SELECT *, ROW_NUMBER() OVER (PARTITION BY organization, broker_id ORDER BY cum_filled_qty DESC, id DESC) AS rn
+         FROM broker_executions WHERE account_fingerprint = ? AND trade_date = ?
+       ) WHERE rn = 1 ORDER BY id ASC`,
+    ).all('fp', '20261216') as Array<{ detail?: string }>;
+    assert.ok(planRows.some((r) => String(r.detail ?? '').includes('sqlite_autoindex_broker_executions_1')));
+
+    store.savePaper({
+      requestId: 'c3d4e5f6-a7b8-4901-8cde-f01234567891', code: '005930', side: 'buy', qty: 10, price: 70_000,
+      createdAt: '2026-12-16T01:00:00.000Z', tradeDate: '20261216', status: 'accepted',
+      brokerId: '55555', organization: '9125', filled: 0, remaining: 10, message: '접수',
+    });
+
+    dailyPayload = [{
+      odno: '0055555', ord_dt: '20261216', ord_tmd: '100000', pdno: '005930', prdt_name: '삼성전자',
+      sll_buy_dvsn_cd: '02', ord_qty: '10', ord_unpr: '70000', tot_ccld_qty: '4', tot_ccld_amt: '280000',
+      rmn_qty: '6', cncl_yn: 'N', ord_gno_brno: '09125',
+    }];
+    await paper.refresh(true);
+    const firstRows = paper.riskSnapshot().orders?.rows ?? [];
+    assert.equal(firstRows.length, 1);
+    assert.equal(firstRows[0]?.fillAmount, 280_000);
+    assert.equal(firstRows[0]?.costSource, 'estimated');
+
+    dailyPayload = [
+      {
+        odno: '0055555', ord_dt: '20261216', ord_tmd: '100000', pdno: '005930', prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02', ord_qty: '10', ord_unpr: '71000', tot_ccld_qty: '4', tot_ccld_amt: '280000',
+        avg_prvs: '70000', rmn_qty: '6', cncl_yn: 'N', ord_gno_brno: '09125',
+      },
+      {
+        odno: '0055555', ord_dt: '20261215', ord_tmd: '140000', pdno: '005930', prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02', ord_qty: '4', ord_unpr: '70000', tot_ccld_qty: '4', tot_ccld_amt: '280000',
+        avg_prvs: '70000', rmn_qty: '0', cncl_yn: 'N', ord_gno_brno: '09125',
+      },
+    ];
+    await paper.refresh(true);
+    assert.equal(store.paperOrders()[0]?.status, 'unknown');
+    const secondRows = paper.riskSnapshot().orders?.rows ?? [];
+    assert.equal(secondRows.length, 2);
+    for (const projectedRow of secondRows) {
+      assert.equal('fillAmount' in projectedRow, false);
+      assert.equal('avgFillPrice' in projectedRow, false);
+      assert.equal('estimatedFeeWon' in projectedRow, false);
+      assert.equal('estimatedTaxWon' in projectedRow, false);
+      assert.equal('costSource' in projectedRow, false);
+    }
+  } finally {
+    kis.close();
+    store.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('#480 조건 5-4: buildPerformanceSnapshot은 최소 필드 paperRisk.orders.rows 및 신규 dailyClose(closingNextDayCash, estimatedCostWon) 포함 시 무회귀 동작한다', () => {

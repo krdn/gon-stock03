@@ -414,10 +414,10 @@ const MAX_OPEN_UNIT_RANDOM = 1 - Number.EPSILON;
 
 /**
  * 주입된 난수 반환값을 반개구간 `[0, 1)` 내 유한 실수로 안전 클램프한다.
- * - `NaN`은 중립 중앙값(`0.5`), `0` 이하는 `0`, `1` 이상은 `1 - Number.EPSILON`으로 보정한다.
+ * - 비수치 런타임 입력(`typeof raw !== 'number'`)과 `NaN`은 중립 중앙값(`0.5`), `0` 이하는 `0`, `1` 이상은 `1 - Number.EPSILON`으로 보정한다.
  */
 export function clampAutopilotUnitRandom(raw: number): number {
-  if (Number.isNaN(raw)) return 0.5;
+  if (typeof raw !== 'number' || Number.isNaN(raw)) return 0.5;
   if (raw <= 0) return 0;
   if (raw >= 1) return MAX_OPEN_UNIT_RANDOM;
   return raw;
@@ -5206,11 +5206,17 @@ export class PaperAutopilot {
     const myEstablishSeq = ++this.wsEstablishSeq;
     const htsId = this.realtime.configuredHtsId();
     if (!htsId || codes.length === 0) {
-      if (htsId && codes.length === 0 && this.realtime.socketOwner() === null) {
+      if (htsId && codes.length === 0 && this.realtime.socketOwner() !== 'autopilot') {
         try {
           this.realtime.reserveAutopilot(expectedGen);
-        } catch {
-          // 외부 소유권 충돌 시 아래 enterDefenseOnly로 Fail-Closed 전환
+        } catch (reserveErr) {
+          const reserveDetail =
+            reserveErr instanceof Error
+              ? reserveErr.message
+              : '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패';
+          this.enterDefenseOnly(reserveDetail);
+          this.handleSupervisorError(reserveErr, '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패');
+          return;
         }
       }
       this.enterDefenseOnly(
@@ -5266,8 +5272,14 @@ export class PaperAutopilot {
           this.realtime.stopAutopilot(expectedGen);
           try {
             this.realtime.reserveAutopilot(expectedGen);
-          } catch {
-            // ignore reserve race before enterDefenseOnly
+          } catch (reserveErr) {
+            const reserveDetail =
+              reserveErr instanceof Error
+                ? reserveErr.message
+                : '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패';
+            this.enterDefenseOnly(reserveDetail);
+            this.handleSupervisorError(reserveErr, '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패');
+            return;
           }
           this.enterDefenseOnly('실시간 구독 대상 종목 없음');
           return;
@@ -5706,7 +5718,7 @@ export class PaperAutopilot {
           this.realtime.stopAutopilot();
         }
         this.wsMode = 'idle';
-        if (!this.protectiveOnlyLatch && this.phase !== 'post_close_done') {
+        if (!this.protectiveOnlyLatch && cfg.policy.autoPostClose && this.phase !== 'post_close_done') {
           const confirmedCloseHours = resolveConfirmedKrxHours(postRollDay, effectiveCloseNotice);
           if (confirmedCloseHours) {
             const closeBufferAtMs =
@@ -6270,6 +6282,16 @@ export class PaperAutopilot {
       });
   }
 
+  private isRealtimeSymbolHalted(code: string): boolean {
+    if (
+      typeof this.realtime.isAutopilotSymbolHalted === 'function' &&
+      this.realtime.isAutopilotSymbolHalted(code)
+    ) {
+      return true;
+    }
+    return this.realtime.autopilotTick(code)?.stopped === true;
+  }
+
   private async executeEntrySignal(
     day: string,
     account: string,
@@ -6291,9 +6313,26 @@ export class PaperAutopilot {
       return;
     }
     if (this.store.hasAutopilotClaim(signalKey)) return;
+    if (!this.isWithinRegularSession(day, this.now()) || seoulDay(this.now()) !== day) return;
+    if (this.isRealtimeSymbolHalted(code)) {
+      const haltDetail =
+        '실시간 WS 시세에서 거래정지·변동성완화장치(VI)가 감지되어 신규 매수를 보류합니다.';
+      if (this.store.autopilotConfig().policy.executionMode === 'live_paper') {
+        this.recordThrottledOrderBlocked({
+          level: 'warning',
+          day,
+          code,
+          intent: 'entry',
+          reasonKey: classifyEntrySubmitBlockedReasonKey('SUBMIT_VALIDATION_FAILED', haltDetail),
+          title: `신규 매수 차단 (${code})`,
+          detail: haltDetail,
+        });
+      }
+      return;
+    }
 
     const liveTick = this.realtime.autopilotTick(code);
-    if (!liveTick || liveTick.stopped || !this.isWithinRegularSession(day, this.now()) || seoulDay(this.now()) !== day) return;
+    if (!liveTick || liveTick.stopped) return;
 
     const cfg = this.store.autopilotConfig();
     const plannedRevision = cfg.revision;
@@ -6617,7 +6656,7 @@ export class PaperAutopilot {
       expectedPolicyRevision: plannedRevision,
       exchangeNotice: this.effectiveNoticeFor(day),
       prefetchedQuote: quote,
-      isRealtimeHalted: () => this.realtime.autopilotTick(code)?.stopped === true,
+      isRealtimeHalted: () => this.isRealtimeSymbolHalted(code),
       bestAsk1: plan.bestAsk1,
       bestMidPrice: plan.bestMidPrice,
       exposureRoom: cand.exposureRoom,
@@ -6653,6 +6692,9 @@ export class PaperAutopilot {
             throw new KisNotSent('주문 준비 중 정책 리비전 변경 또는 shadow 전환으로 신규 매수를 미전송 종결합니다.');
           }
           assertRiskAndBudgetStillCurrent();
+          if (this.isRealtimeSymbolHalted(code)) {
+            throw new KisNotSent('실시간 WS 시세에서 거래정지·변동성완화장치(VI)가 감지되어 신규 매수를 보류합니다.');
+          }
           const latestTick = this.realtime.autopilotTick(code);
           if (!latestTick || checkNow - latestTick.time + waitMs > 5_000) {
             throw new KisNotSent('실시간 WS 시세가 만료되어 신규 매수를 보류합니다.');
@@ -9209,10 +9251,11 @@ export function computeDailyCloseEstimatedCostWon(
 ): number | null {
   const latestExecByKey = new Map<string, BrokerExecutionRecord>();
   for (const exec of latestExecutions) {
-    latestExecByKey.set(
-      normalizeBrokerExecutionLookupKey(exec.organization, exec.brokerId),
-      exec,
-    );
+    const execKey = normalizeBrokerExecutionLookupKey(exec.organization, exec.brokerId);
+    if (latestExecByKey.has(execKey)) {
+      return null;
+    }
+    latestExecByKey.set(execKey, exec);
   }
 
   const matchedExecKeys = new Set<string>();
