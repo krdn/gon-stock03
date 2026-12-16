@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   resolveStrategyRevision,
   stateSnapshotSchema,
@@ -13,7 +17,7 @@ import {
   type MasterInstrument,
 } from '../shared/market-data.ts';
 import { krxTradingDates } from '../shared/krx-calendar.ts';
-import { planLimits } from '../shared/trading-plan.ts';
+import { planLimits, planStem } from '../shared/trading-plan.ts';
 import { PORTFOLIO_CATALOG } from '../shared/portfolio-rules.ts';
 import { STRATEGY_CATALOG } from '../shared/strategy-rules.ts';
 import { Store } from '../server/store.ts';
@@ -25,6 +29,7 @@ import {
   DEFAULT_KODEX_INTER_SYMBOL_PACING_MS,
   DEFAULT_TIGER_DRIFT_RETRY_BASE_DELAY_MS,
   EtfPdfSyncService,
+  MAX_KODEX_429_INLINE_RETRY_DELAY_MS,
 } from '../server/etf-pdf-sync.ts';
 import {
   buildKisPaperInstrumentPool,
@@ -869,6 +874,116 @@ test('3-A. etf-pdf-sync: kodex_api HTTP 429 지수 백오프 + Retry-After 재�
     assert.equal(exhaustSummary.rejectedCount, 2);
     assert.equal(exhaustSummary.results[0]?.reasonCode, 'UPSTREAM_HTTP_ERROR');
     assert.equal(exhaustSummary.results[1]?.reasonCode, 'UPSTREAM_HTTP_ERROR');
+
+    // (3) [Major-1] Retry-After > MAX_KODEX_429_INLINE_RETRY_DELAY_MS(15초) 시 인라인 대기 0회로 즉시 서킷브레이커 전환
+    const longRetrySleeps: number[] = [];
+    let longRetryCalls = 0;
+    const longRetrySvc = new EtfPdfSyncService({
+      store,
+      now: () => Date.parse('2026-12-14T18:10:00+09:00'),
+      hostPacingMs: 0,
+      sleepFn: async (ms) => {
+        longRetrySleeps.push(ms);
+      },
+      transport: async () => {
+        longRetryCalls += 1;
+        return new Response('Rate Limit Exceeded', {
+          status: 429,
+          headers: { 'Retry-After': '45' }, // 45,000ms > 15,000ms
+        });
+      },
+    });
+    const longRetrySummary = await longRetrySvc.sync({
+      codes: ['069500', '229200'],
+      targetDate: '20261214',
+    });
+    assert.equal(longRetryCalls, 1, '장기 Retry-After(45s)는 재시도 없이 1회 호출 즉시 트립되어야 함');
+    assert.deepEqual(longRetrySleeps, [], '장기 Retry-After 시 인라인 백오프 대기 0회여야 함');
+    assert.equal(longRetrySummary.rejectedCount, 2);
+    assert.equal(longRetrySummary.results[0]?.reasonCode, 'UPSTREAM_HTTP_ERROR');
+    assert.equal(longRetrySummary.results[1]?.reasonCode, 'UPSTREAM_HTTP_ERROR');
+
+    // (4) [Major-1] 요청 타임아웃 타이머(40ms)보다 백오프 대기(80ms)가 길어도 이전 타이머 누수로 다음 시도가 abort되지 않음
+    let timerLeakCalls = 0;
+    const timerCleanSvc = new EtfPdfSyncService({
+      store,
+      now: () => Date.parse('2026-12-14T18:12:00+09:00'),
+      hostPacingMs: 0,
+      requestTimeoutMs: 40,
+      kodex429RetryBaseDelayMs: 80,
+      kodex429RetryJitterMs: 0,
+      transport: async () => {
+        timerLeakCalls += 1;
+        if (timerLeakCalls === 1) {
+          return new Response('Too Many Requests', { status: 429 });
+        }
+        return okKodexPayload();
+      },
+    });
+    const timerCleanRes = await timerCleanSvc.sync({
+      codes: ['069500'],
+      targetDate: '20261214',
+    });
+    assert.equal(timerCleanRes.verifiedCount, 1);
+    assert.equal(timerLeakCalls, 2);
+
+    // (5) [Major-1 + Minor-2] 기본 sleepFn(429 백오프) 및 KODEX 종목 간 페이싱 대기 중 close() 호출 시 즉시 중단 및 SERVICE_CLOSED 처리
+    let closeDuringBackoffCalls = 0;
+    const closeBackoffSvc = new EtfPdfSyncService({
+      store,
+      now: () => Date.parse('2026-12-14T18:15:00+09:00'),
+      hostPacingMs: 0,
+      kodex429RetryBaseDelayMs: 10_000, // 기본 setTimeout 10초 대기 중 close() 즉시 해제 검증
+      kodex429RetryJitterMs: 0,
+      transport: async () => {
+        closeDuringBackoffCalls += 1;
+        setTimeout(() => closeBackoffSvc.close(), 10);
+        return new Response('Too Many Requests', { status: 429 });
+      },
+    });
+    const t0 = Date.now();
+    const closedBackoffSummary = await closeBackoffSvc.sync({
+      codes: ['069500'],
+      targetDate: '20261214',
+    });
+    const closeElapsedMs = Date.now() - t0;
+    assert.ok(closeElapsedMs < 1_000, `close() 후 10초 타이머를 기다리지 않고 즉시 종료되어야 함(${closeElapsedMs}ms)`);
+    assert.equal(closeDuringBackoffCalls, 1);
+    assert.equal(closedBackoffSummary.results[0]?.reasonCode, 'SERVICE_CLOSED');
+
+    // KODEX 종목 간 페이싱 대기 중 close() 호출 시 2번째 종목 네트워크 0회 호출로 즉시 SERVICE_CLOSED 종료
+    let interPacingCalls = 0;
+    let notifyInterSleepEntered!: () => void;
+    const interSleepEntered = new Promise<void>((resolveEntered) => {
+      notifyInterSleepEntered = resolveEntered;
+    });
+    const closeInterPacingSvc = new EtfPdfSyncService({
+      store,
+      now: () => Date.parse('2026-12-14T18:20:00+09:00'),
+      hostPacingMs: 0,
+      kodexInterSymbolPacingMs: 10_000,
+      sleepFn: () => {
+        notifyInterSleepEntered();
+        return new Promise<void>(() => {
+          // 영구 대기 모킹이어도 interruptibleSleep + close()로 즉시 해제되어야 함
+        });
+      },
+      transport: async () => {
+        interPacingCalls += 1;
+        return okKodexPayload();
+      },
+    });
+    const interPacingSyncPromise = closeInterPacingSvc.sync({
+      codes: ['069500', '229200'],
+      targetDate: '20261214',
+    });
+    await interSleepEntered;
+    await delay(5);
+    closeInterPacingSvc.close();
+    const interClosedSummary = await interPacingSyncPromise;
+    assert.equal(interPacingCalls, 1, '종목 간 페이싱 중 close() 시 229200 네트워크 요청은 0회여야 함');
+    assert.equal(interClosedSummary.results[0]?.outcome, 'verified');
+    assert.equal(interClosedSummary.results[1]?.reasonCode, 'SERVICE_CLOSED');
   } finally {
     store.close();
   }
@@ -979,8 +1094,149 @@ test('3-B. etf-pdf-sync: tiger_ajax TIGER_SNAPSHOT_DRIFT 수신 중 기준일·�
     assert.equal(tigerRecovered.results[0]?.constituentCount, 2); // 삼성전자 + SK하이닉스 (원화예금 현금 분리)
     assert.deepEqual(driftSleeps, [DEFAULT_TIGER_DRIFT_RETRY_BASE_DELAY_MS]);
     assert.equal(jsonCallCount, 4); // 1차(사전+사후 드리프트) + 2차(사전+사후 일치)
+
+    // (2) [Nit-1] 영구 드리프트(사전 메타와 사후 확인 메타가 매 시도마다 상이) 시 3회 재시도([500, 1000, 1500]ms) 소진 후 TIGER_SNAPSHOT_DRIFT 반환
+    let persistentJsonCalls = 0;
+    const persistentDriftSleeps: number[] = [];
+    const persistentDriftSvc = new EtfPdfSyncService({
+      store,
+      now: () => Date.parse('2026-12-14T18:30:00+09:00'),
+      hostPacingMs: 0,
+      randomFn: () => 0,
+      sleepFn: async (ms) => {
+        persistentDriftSleeps.push(ms);
+      },
+      transport: async (_input, init) => {
+        const accept = new Headers(init?.headers).get('accept') ?? '';
+        if (accept.includes('application/json')) {
+          persistentJsonCalls += 1;
+          const isConfirmCall = persistentJsonCalls % 2 === 0;
+          return Response.json({
+            rtnData: {
+              ksdFund: 'KR7102110004',
+              pdfBaseDate: isConfirmCall ? '20261214' : '20261211',
+              fixDate: isConfirmCall ? '20261214' : '20261211',
+              totCnt: 2,
+              paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
+            },
+          });
+        }
+        return new Response(
+          [
+            '<tr data-tot-cnt="2"><td>005930</td><td>삼성전자</td><td>100</td><td>990,000</td><td>99.00</td></tr>',
+            '<tr data-tot-cnt="2"><td>KRD010010001</td><td>원화예금</td><td>10,000</td><td>10,000</td><td>1.00</td></tr>',
+          ].join('\n'),
+          { status: 200, headers: { 'Content-Type': 'text/html; charset=UTF-8' } },
+        );
+      },
+    });
+
+    const tigerExhausted = await persistentDriftSvc.sync({
+      codes: ['102110'],
+      targetDate: '20261214',
+    });
+    assert.equal(tigerExhausted.verifiedCount, 0);
+    assert.equal(tigerExhausted.rejectedCount, 1);
+    assert.equal(tigerExhausted.results[0]?.outcome, 'rejected');
+    assert.equal(tigerExhausted.results[0]?.reasonCode, 'TIGER_SNAPSHOT_DRIFT');
+    assert.deepEqual(persistentDriftSleeps, [500, 1_000, 1_500]);
+    assert.equal(persistentJsonCalls, 8); // 초기 1회 + 재시도 3회 = 총 4회 시도 × 2회 메타 JSON 호출
   } finally {
     store.close();
+  }
+});
+
+test('1-D. [Minor-3] 디스크 원장 trading_pins 매니페스트 스키마 불량 시 Fail-Closed 409 차단', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'gon-strategy-pin-schema-'));
+  const store = new Store(join(tempDir, 'workspace.sqlite'));
+  const kis = new KisClient({ key: '', secret: '', account: '', product: '' }, async () => {
+    throw new Error('network forbidden');
+  }, 0);
+
+  // 과거 고정 이력(trading_pins)에 등록된 디스크 매니페스트의 config.strategyId 스키마가 손상된 상태 시뮬레이션
+  const legacyFixedDraftId = randomUUID();
+  const legacyFixedRunId = randomUUID();
+  store.changeTradingPlan('strategy', null, () => ({
+    draft: {
+      id: legacyFixedDraftId,
+      runId: legacyFixedRunId,
+      fixed: true,
+      limits: planLimits(store.read()),
+      terms: {
+        kind: 'strategy',
+        strategyId: 'old-bound-strategy',
+        revision: 1,
+        startsAt: '2027-12-28T09:00:00+09:00',
+        endsAt: '2027-12-30T15:00:00+09:00',
+        maxOrderAmount: 100_000,
+        maxAttempts: 1,
+        maxTotalAmount: 100_000,
+        sellPolicy: 'deny',
+      },
+    },
+  }));
+  // draft와 previous를 모두 새 초안으로 밀어내어 trading_pins 디스크 매니페스트 조회 분기를 타게 구성
+  const nextFixedId = randomUUID();
+  store.changeTradingPlan('strategy', legacyFixedDraftId, () => ({
+    draft: {
+      id: nextFixedId,
+      runId: randomUUID(),
+      fixed: true,
+      limits: planLimits(store.read()),
+      terms: {
+        kind: 'strategy',
+        strategyId: 'another-strategy',
+        revision: 1,
+        startsAt: '2027-12-28T09:00:00+09:00',
+        endsAt: '2027-12-30T15:00:00+09:00',
+        maxOrderAmount: 100_000,
+        maxAttempts: 1,
+        maxTotalAmount: 100_000,
+        sellPolicy: 'deny',
+      },
+    },
+  }));
+  store.changeTradingPlan('strategy', nextFixedId, (old) => ({
+    draft: {
+      id: randomUUID(),
+      fixed: false,
+      limits: planLimits(store.read()),
+      terms: {
+        kind: 'strategy',
+        strategyId: 'draft-only-strategy',
+        revision: 1,
+        startsAt: '2027-12-28T09:00:00+09:00',
+        endsAt: '2027-12-30T15:00:00+09:00',
+        maxOrderAmount: 100_000,
+        maxAttempts: 1,
+        maxTotalAmount: 100_000,
+        sellPolicy: 'deny',
+      },
+    },
+    previous: old?.draft,
+  }));
+
+  const pinDir = join(tempDir, 'trading-runs', planStem('strategy', legacyFixedDraftId));
+  mkdirSync(pinDir, { recursive: true, mode: 0o700 });
+  // 유효한 JSON이지만 config.strategyId가 누락된 손상 스키마
+  writeFileSync(
+    join(pinDir, planStem('strategy', legacyFixedRunId) + '.json'),
+    JSON.stringify({ version: 1, config: { strategyId: 12345 } }),
+  );
+
+  const { url, close } = await startTestServer(store, kis);
+  try {
+    const delRes = await fetch(`${url}/api/strategies/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local', Connection: 'close' },
+      body: JSON.stringify({ id: 'ma-01', expectedRevision: 1 }),
+    });
+    assert.equal(delRes.status, 409, '손상된 trading_pins 매니페스트 감지 시 Fail-Closed 409 거부해야 함');
+    assert.equal(((await delRes.json()) as { code: string }).code, 'STRATEGY_CONTRACT_BOUND');
+  } finally {
+    await close();
+    store.close();
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });
 

@@ -74,6 +74,17 @@ test('/strategies: 전략 수정·2단계 삭제·실행 중 잠금·kis-paper �
   const fixture = await mountIsolatedFixture();
   try {
     await page.setViewportSize({ width: 1440, height: 960 });
+    let masterFetchCalls = 0;
+    let failFirstMasterFetch = true;
+    await page.route('**/api/data/master', async route => {
+      masterFetchCalls += 1;
+      if (failFirstMasterFetch) {
+        failFirstMasterFetch = false;
+        await route.fulfill({ status: 503, json: { error: 'transient master error' } });
+        return;
+      }
+      await route.continue();
+    });
 
     // 1) DEMO 화면: 레거시 ma-01 배지('DEMO 가상 전용 · KIS 미연동') 확인 + 수정 흐름(rev.1 -> rev.2) + 실행 중 수정/삭제 잠금
     await page.goto(`${fixture.baseUrl}/strategies?environment=demo`);
@@ -112,8 +123,34 @@ test('/strategies: 전략 수정·2단계 삭제·실행 중 잠금·kis-paper �
     await expect(updatedDemoCard).toContainText('회당 3주');
     await expect(page.getByRole('heading', { name: '새 전략 만들기', exact: true })).toBeVisible();
 
-    // 2) KIS 모의 화면: 코어 28종목(105560 KB금융) 선택 저장 + KRX 마스터 검색(042700 한미반도체) 저장 + 배지 2종 + 그래프 해설 + 2단계 삭제
+    // 2) KIS 모의 화면: [Minor-1] /api/data/master 503 실패 후 상태 재확인 시 고착 없이 재조회 성공 + 성공 후 중복 재요청 0회 + [Nit-2] optgroup 분리 확인
+    let failStateOnce = false;
+    await page.route('**/api/state', async route => {
+      if (failStateOnce) {
+        await route.fulfill({ status: 503, body: 'offline' });
+        return;
+      }
+      await route.continue();
+    });
+
     await page.getByLabel('전략 환경').selectOption('kis-paper');
+    await expect(page.getByLabel('KRX 마스터 종목 검색')).toBeVisible();
+    // 1차 /api/data/master 503 실패 상태에서도 코어 28종목(정확히 28개)과 기본 시드(코어 외 1개: 247540) optgroup이 분리 제공됨
+    await expect(
+      page.getByLabel('대상 종목').locator('optgroup[label="코어 28종목 (기본 동기화 유니버스)"] option'),
+    ).toHaveCount(28);
+    await expect(
+      page.getByLabel('대상 종목').locator('optgroup[label="기본 시드 종목 (코어 외)"] option'),
+    ).toHaveCount(1);
+    expect(masterFetchCalls).toBe(1);
+
+    // 동일 마운트(StrategyStudio) 내에서 available 단절 -> 복구('다시 확인') 시 고착 없이 /api/data/master 재조회 후 성공하며 중복 3차 호출이 없어야 함
+    failStateOnce = true;
+    await expect(page.getByRole('button', { name: '다시 확인' })).toBeVisible({ timeout: 8000 });
+    failStateOnce = false;
+    await page.getByRole('button', { name: '다시 확인' }).click();
+    await expect(page.getByText(/KRX 마스터 정상 거래\(ST\/EF\)/)).toBeVisible();
+    expect(masterFetchCalls).toBe(2);
 
     // 코어 28종목(시드 8종 밖인 105560 KB금융) 드롭다운 직접 선택 후 확정 일봉 호환 전략 저장
     await page.getByLabel('전략 이름').fill('KIS KB금융 돈키안');

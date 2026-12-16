@@ -359,13 +359,26 @@ export function StrategyEditor({
                         </option>
                       </optgroup>
                     )}
-                    {kisPool.coreOptions.length > 0 && (
+                    {kisPool.coreOptions.some(opt => opt.isCore28) && (
                       <optgroup label="코어 28종목 (기본 동기화 유니버스)">
-                        {kisPool.coreOptions.map(opt => (
-                          <option key={opt.code} value={opt.code}>
-                            {opt.name} ({opt.code})
-                          </option>
-                        ))}
+                        {kisPool.coreOptions
+                          .filter(opt => opt.isCore28)
+                          .map(opt => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.name} ({opt.code})
+                            </option>
+                          ))}
+                      </optgroup>
+                    )}
+                    {kisPool.coreOptions.some(opt => !opt.isCore28) && (
+                      <optgroup label="기본 시드 종목 (코어 외)">
+                        {kisPool.coreOptions
+                          .filter(opt => !opt.isCore28)
+                          .map(opt => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.name} ({opt.code})
+                            </option>
+                          ))}
                       </optgroup>
                     )}
                     {extraMasterMatches.length > 0 && (

@@ -218,7 +218,10 @@ function isStrategyBoundToFixedOrActiveContract(
         const bundle = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
           config?: { strategyId?: unknown };
         };
-        if (bundle?.config?.strategyId === strategyId) return true;
+        if (!bundle || typeof bundle !== 'object' || typeof bundle.config?.strategyId !== 'string') {
+          return true;
+        }
+        if (bundle.config.strategyId === strategyId) return true;
       } catch {
         return true;
       }

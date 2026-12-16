@@ -762,25 +762,34 @@ export function StrategyStudio({
   const [savedId, setSavedId] = useState('');
   const [masterData, setMasterData] = useState<MasterDataSnapshot | null>(null);
   const [masterLoading, setMasterLoading] = useState(false);
-  const masterFetchedRef = useRef(false);
+  const masterLoadedRef = useRef(false);
+  const masterInFlightRef = useRef(false);
 
   useEffect(() => {
-    if (!kis || !available || masterFetchedRef.current) return;
-    masterFetchedRef.current = true;
+    if (!kis || !available || masterLoadedRef.current || masterInFlightRef.current) return;
+    masterInFlightRef.current = true;
     const controller = new AbortController();
     setMasterLoading(true);
     fetch('/api/data/master', { signal: controller.signal })
       .then(res => (res.ok ? res.json() : null))
       .then(raw => {
-        if (controller.signal.aborted || !raw) return;
+        if (controller.signal.aborted) return;
+        if (!raw) {
+          masterInFlightRef.current = false;
+          return;
+        }
         const parsed = masterDataSchema.safeParse(raw);
         if (parsed.success) {
+          masterLoadedRef.current = true;
+          masterInFlightRef.current = false;
           setMasterData(parsed.data);
+        } else {
+          masterInFlightRef.current = false;
         }
       })
       .catch(() => {
         if (!controller.signal.aborted) {
-          masterFetchedRef.current = false;
+          masterInFlightRef.current = false;
         }
       })
       .finally(() => {
@@ -790,9 +799,9 @@ export function StrategyStudio({
       });
     return () => {
       controller.abort();
-      if (!masterData) masterFetchedRef.current = false;
+      masterInFlightRef.current = false;
     };
-  }, [kis, available, masterData]);
+  }, [kis, available]);
 
   const handleEditStrategy = useCallback(
     (strategy: Strategy) => {
