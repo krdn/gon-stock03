@@ -22,10 +22,15 @@ import {
   KRX_REGULAR_SESSION_CLOSE_MARGIN_MS,
 } from '../src/lib/realtime-autopilot-display.ts';
 import {
+  describeDailyCloseCash,
   filterAutopilotEvents,
   resolveCandidateLiveHolding,
   summarizeCockpitHoldingsAndOrders,
 } from '../src/components/paper-autopilot-helpers.ts';
+import { initialState } from '../shared/fixtures.ts';
+import { portfolioValue } from '../shared/portfolio.ts';
+import { emptyStatus } from '../shared/status.ts';
+import { computeKisExposure } from '../src/pages/dashboard-helpers.ts';
 
 const FIXED_DAY = '2026-12-11';
 const FIXED_ISO = '2026-12-11T00:02:30.000Z';
@@ -510,4 +515,102 @@ test('⑤ summarizeCockpitHoldingsAndOrders 및 filterAutopilotEvents가 보유 
   const nonWarningRes = filterAutopilotEvents(events, 'non_warning', 20);
   assert.equal(nonWarningRes.filteredCount, 1);
   assert.equal(nonWarningRes.visibleEvents[0].id, 'fill-1');
+});
+
+test('⑥ #480: 최소 5필드 및 확장 7필드 paperRisk.orders.rows 픽스처에서 summarizePaperRiskTodayOrders(filled===0 && remaining===0 중립 종결 유지) · describeDailyCloseCash · computeKisExposure가 무회귀 동작한다', () => {
+  const nameMap = buildSymbolNameMap({
+    positions: [{ code: '015760', name: '한국전력' }],
+    instruments: [{ code: '005930', name: '삼성전자' }],
+  });
+
+  const mixedPaperRisk: PaperRiskSnapshot = {
+    day: '20261216',
+    baselineEquity: 9_900_000,
+    unresolvedCount: 0,
+    orders: {
+      observedAt: FIXED_ISO,
+      rows: [
+        // (a) 최소 5필드만 가진 구 형식 호환 행
+        { code: '005930', side: 'buy', price: 70_000, remaining: 2, cancelled: false },
+        // (b) filled === 0 && remaining === 0 && !cancelled (거부·취소 확정 등) -> 절대 체결 완료로 오표시하지 않고 중립 '종결 (잔량 0)' 유지
+        { code: '005930', side: 'buy', price: 70_000, remaining: 0, cancelled: false, qty: 3, filled: 0 },
+        // (c) 신규 7개 optional 필드 전수 포함 정상 체결 행(015760 89주 매도, 실측 오차 28원 추정비용 포함)
+        {
+          code: '015760',
+          side: 'sell',
+          price: 27_350,
+          remaining: 0,
+          cancelled: false,
+          qty: 89,
+          filled: 89,
+          fillAmount: 2_443_000,
+          avgFillPrice: 2_443_000 / 89,
+          estimatedFeeWon: 367,
+          estimatedTaxWon: 4_886,
+          costSource: 'estimated',
+        },
+      ],
+    },
+  };
+
+  const summary = summarizePaperRiskTodayOrders(mixedPaperRisk, nameMap);
+  assert.equal(summary.totalCount, 3);
+  assert.equal(summary.openCount, 1);
+  assert.equal(summary.zeroRemainingCount, 2);
+  assert.equal(summary.rows[1].status, 'closed_zero_remaining');
+  assert.equal(summary.rows[1].statusLabel, '종결 (잔량 0)');
+  assert.equal(summary.rows[1].statusLabel.includes('체결 완료'), false);
+  assert.equal(summary.rows[2].status, 'closed_zero_remaining');
+  assert.equal(summary.rows[2].statusLabel, '종결 (잔량 0)');
+
+  // describeDailyCloseCash: 추정 비용(5,253원)을 정산금 역산·덮어쓰기에 절대 사용하지 않고 closingSettlementCash / closingCash 계약을 보존한다
+  const dailyCloseWith480 = {
+    closingEquity: 9_896_805,
+    closingCash: 7_459_030,
+    closingSettlementCash: 9_896_805,
+    closingNextDayCash: 7_459_030,
+    estimatedCostWon: 5_253,
+  };
+  const closeCashDisplay = describeDailyCloseCash(dailyCloseWith480);
+  assert.equal(closeCashDisplay.label, '마감 자산 / D+2 정산예정금');
+  assert.equal(closeCashDisplay.cashText, '9,896,805원');
+  assert.equal(closeCashDisplay.subNote, '(예수금 D+0 7,459,030원)');
+
+  // computeKisExposure: 최소 5필드 행과 확장 7필드 행이 공존해도 미체결 매수 예약액(remaining * price) 계산이 동일해야 한다
+  const state = initialState();
+  const readyConn: ConnectionState = {
+    ...disconnectedConnection(true),
+    configured: true,
+    connected: true,
+    checkedAt: FIXED_ISO,
+    status: {
+      ...emptyStatus('kis-paper'),
+      phase: 'ready',
+      complete: true,
+      observedAt: FIXED_ISO,
+      lastSuccessAt: FIXED_ISO,
+    },
+    balance: {
+      cash: 7_459_030,
+      totalEquity: 9_896_805,
+      settlementCash: 9_896_805,
+      nextDayCash: 7_459_030,
+      positions: [{ code: '005930', name: '삼성전자', qty: 5, sellable: 5, average: 68_000, price: 70_000 }],
+    },
+  };
+  const kisVal = portfolioValue(readyConn.balance!.cash, readyConn.balance!.positions);
+  const minimalOnlyRisk: PaperRiskSnapshot = {
+    day: '20261216',
+    baselineEquity: 9_900_000,
+    unresolvedCount: 0,
+    orders: {
+      observedAt: FIXED_ISO,
+      rows: [{ code: '005930', side: 'buy', price: 70_000, remaining: 2, cancelled: false }],
+    },
+  };
+  const expMinimal = computeKisExposure(true, state, readyConn, kisVal, minimalOnlyRisk, true);
+  const expExtended = computeKisExposure(true, state, readyConn, kisVal, mixedPaperRisk, true);
+  assert.deepEqual(expExtended, expMinimal);
+  assert.equal(expExtended.status, 'ok');
+  assert.equal(expExtended.maxAmount, 5 * 70_000 + 2 * 70_000);
 });

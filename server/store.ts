@@ -6296,6 +6296,33 @@ export class Store {
   }
 
   /**
+   * 지정 계좌·거래일(`YYYYMMDD`)의 정규화 체결 원장(`broker_executions`)에서
+   * 주문(`organization`, `broker_id`)별 최신 누적 체결 스냅샷(`rn = 1`)만 읽기 전용 조회한다(`#480`).
+   * 기존 `idx_broker_executions_account_date_code` 선두 프리픽스(`account_fingerprint`, `trade_date`)를 활용하며 DDL 변경이 없다.
+   */
+  listLatestBrokerExecutionsByDay(
+    accountFingerprint: string,
+    tradeDate: string,
+  ): BrokerExecutionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT *,
+             ROW_NUMBER() OVER (
+               PARTITION BY organization, broker_id
+               ORDER BY cum_filled_qty DESC, id DESC
+             ) AS rn
+           FROM broker_executions
+           WHERE account_fingerprint = ? AND trade_date = ?
+         )
+         WHERE rn = 1
+         ORDER BY id ASC`,
+      )
+      .all(accountFingerprint, tradeDate) as Record<string, unknown>[];
+    return rows.map((r) => this.mapBrokerExecutionRow(r));
+  }
+
+  /**
    * 체결 원장 누적·차분 모순 또는 포지션 소유자 모순(`reconcile_contradiction`) 감지 시
    * 계좌 신규 매수 Fail-Closed 플래그를 영속 잠금하고 신규 잠금 전이(`unlocked -> locked`) 여부를 반환한다.
    */

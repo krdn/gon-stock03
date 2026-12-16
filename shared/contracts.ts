@@ -376,6 +376,20 @@ export const paperRiskBaselineSourceSchema = z.enum([
   'verified_opening',
   'paper_first_order',
 ]);
+export const paperRiskOrderRowSchema = z.object({
+  code: codeSchema,
+  side: z.enum(['buy', 'sell']),
+  price: z.number().nonnegative(),
+  remaining: z.number().int().nonnegative(),
+  cancelled: z.boolean(),
+  qty: z.number().int().positive().optional(),
+  filled: z.number().int().nonnegative().optional(),
+  fillAmount: z.number().int().positive().optional(),
+  avgFillPrice: z.number().positive().optional(),
+  estimatedFeeWon: z.number().int().nonnegative().optional(),
+  estimatedTaxWon: z.number().int().nonnegative().optional(),
+  costSource: z.literal('estimated').optional(),
+});
 export const paperRiskSnapshotSchema = z.object({
   day: z.string().regex(/^\d{8}$/),
   baselineEquity: z.number().nonnegative().nullable(),
@@ -387,15 +401,7 @@ export const paperRiskSnapshotSchema = z.object({
   orders: z
     .object({
       observedAt: z.iso.datetime(),
-      rows: z.array(
-        z.object({
-          code: codeSchema,
-          side: z.enum(['buy', 'sell']),
-          price: z.number().nonnegative(),
-          remaining: z.number().int().nonnegative(),
-          cancelled: z.boolean(),
-        }),
-      ),
+      rows: z.array(paperRiskOrderRowSchema),
       inconsistentBrokerOrders: z.array(inconsistentBrokerOrderSummarySchema).optional(),
     })
     .nullable(),

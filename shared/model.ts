@@ -40,7 +40,25 @@ export interface ConnectionState extends Connection {
 export interface InconsistentBrokerOrderSummary { brokerId: string; organization: string; code: string; side: 'buy' | 'sell' }
 /** 모의매매 당일 기준자산(`paperRisk.baselineEquity`) 채택 출처. `baselineEquity === null`일 때는 생략한다. */
 export type PaperRiskBaselineSource = 'autopilot_latch' | 'verified_opening' | 'paper_first_order';
-export interface PaperRiskSnapshot { day: string; baselineEquity: number | null; baselineSource?: PaperRiskBaselineSource; unresolvedCount: number; inconsistentBrokerOrderCount?: number; inconsistentBrokerOrders?: InconsistentBrokerOrderSummary[]; warning?: string | null; orders: { observedAt: string; rows: Pick<BrokerOrder, 'code' | 'side' | 'price' | 'remaining' | 'cancelled'>[]; inconsistentBrokerOrders?: InconsistentBrokerOrderSummary[] } | null }
+/**
+ * `paperRisk.orders.rows`에 노출되는 당일 브로커 주문 읽기 전용 비민감 관측 행(`#480`).
+ * `brokerId`·`originalBrokerId`·`organization`·`requestId`·`accountFingerprint` 등 식별자는 일절 포함하지 않는다.
+ */
+export interface PaperRiskOrderRow {
+  code: string;
+  side: 'buy' | 'sell';
+  price: number;
+  remaining: number;
+  cancelled: boolean;
+  qty?: number;
+  filled?: number;
+  fillAmount?: number;
+  avgFillPrice?: number;
+  estimatedFeeWon?: number;
+  estimatedTaxWon?: number;
+  costSource?: 'estimated';
+}
+export interface PaperRiskSnapshot { day: string; baselineEquity: number | null; baselineSource?: PaperRiskBaselineSource; unresolvedCount: number; inconsistentBrokerOrderCount?: number; inconsistentBrokerOrders?: InconsistentBrokerOrderSummary[]; warning?: string | null; orders: { observedAt: string; rows: PaperRiskOrderRow[]; inconsistentBrokerOrders?: InconsistentBrokerOrderSummary[] } | null }
 export interface ExecutionBuyHaltSummary {
   locked: boolean;
   reason: string | null;
