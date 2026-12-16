@@ -53,7 +53,7 @@ function smoothSeries(values: readonly number[], period: number, weight: number)
 
   for (let i = period; i < n; i++) {
     const v = values[i];
-    if (!Number.isFinite(v)) {
+    if (!Number.isFinite(v) || !Number.isFinite(current)) {
       current = Number.NaN;
       out[i] = Number.NaN;
       continue;
@@ -91,7 +91,14 @@ export function rsiSeries(closes: readonly number[], period: number): number[] {
   const gains = new Array<number>(n - 1);
   const losses = new Array<number>(n - 1);
   for (let i = 1; i < n; i++) {
-    const diff = closes[i] - closes[i - 1];
+    const prev = closes[i - 1];
+    const curr = closes[i];
+    const diff = curr - prev;
+    if (!Number.isFinite(prev) || !Number.isFinite(curr) || !Number.isFinite(diff)) {
+      gains[i - 1] = Number.NaN;
+      losses[i - 1] = Number.NaN;
+      continue;
+    }
     gains[i - 1] = diff > 0 ? diff : 0;
     losses[i - 1] = diff < 0 ? -diff : 0;
   }

@@ -46,16 +46,29 @@ test('SSOT #1: krxTickSize가 shared/quant/friction.ts 단일 함수로 통합�
     [2_005, 1_999, 50_100, 49_950, 50_005, 49_995],
   );
 
-  for (const partial of [undefined, { costMultiplier: 1.5, halfSpreadBps: 8 }]) {
+  const serializeCfg = (cfg: ReturnType<typeof resolveFrictionConfig>) => JSON.stringify({
+    v: BASE_FRICTION_VERSION, commissionBps: cfg.commissionBps, halfSpreadBps: cfg.halfSpreadBps,
+    etfHalfSpreadBps: cfg.etfHalfSpreadBps, impactCoeff: cfg.impactCoeff, advLookback: cfg.advLookback,
+    volLookback: cfg.volLookback, applyTickRounding: cfg.applyTickRounding, applySellTax: cfg.applySellTax,
+    applyPriceLimits: cfg.applyPriceLimits, costMultiplier: cfg.costMultiplier, maxAdvParticipation: cfg.maxAdvParticipation,
+  });
+  const emptyPadLen = Buffer.byteLength(serializeCfg(resolveFrictionConfig({ costMultiplier: '' as unknown as number })), 'utf8');
+  const boundaryPads = ([55, 56, 0] as const).map((rem) => 'x'.repeat((rem - (emptyPadLen % 64) + 64) % 64));
+
+  for (const partial of [
+    undefined,
+    { costMultiplier: 1.5, halfSpreadBps: 8 },
+    ...boundaryPads.map((s) => ({ costMultiplier: s as unknown as number })),
+    { costMultiplier: '한글패딩검증🧪UTF8' as unknown as number },
+  ]) {
     const cfg = resolveFrictionConfig(partial);
-    const payload = JSON.stringify({
-      v: BASE_FRICTION_VERSION, commissionBps: cfg.commissionBps, halfSpreadBps: cfg.halfSpreadBps,
-      etfHalfSpreadBps: cfg.etfHalfSpreadBps, impactCoeff: cfg.impactCoeff, advLookback: cfg.advLookback,
-      volLookback: cfg.volLookback, applyTickRounding: cfg.applyTickRounding, applySellTax: cfg.applySellTax,
-      applyPriceLimits: cfg.applyPriceLimits, costMultiplier: cfg.costMultiplier, maxAdvParticipation: cfg.maxAdvParticipation,
-    });
+    const payload = serializeCfg(cfg);
     assert.equal(computeFrictionVersion(cfg), `${BASE_FRICTION_VERSION}:${createHash('sha256').update(payload).digest('hex').slice(0, 12)}`);
   }
+  assert.deepEqual(
+    boundaryPads.map((s) => Buffer.byteLength(serializeCfg(resolveFrictionConfig({ costMultiplier: s as unknown as number })), 'utf8') % 64),
+    [55, 56, 0],
+  );
   assert.ok(computeFrictionVersion(DEFAULT_FRICTION_CONFIG).startsWith(`${BASE_FRICTION_VERSION}:`));
 });
 
@@ -150,4 +163,25 @@ test('SSOT #3: shared/indicators.ts의 모든 지표 함수가 shared/quant/indi
   const large = Array.from({ length: 200_000 }, (_, i) => i + 1);
   assert.equal(legacyIndicators.rollingHighest(large, 200_000), 200_000);
   assert.equal(legacyIndicators.rollingLowest(large, 200_000), 1);
+
+  // 1R Major 1 회귀: rsiSeries · rsi에 NaN / ±Infinity / 오버플로 포함 시 유한값(0·50·100)으로 치환되지 않고 NaN(Fail-Closed)을 전파한다
+  for (const poisonedSeed of [
+    [Number.NaN, 100, 99, 98],
+    [100, Number.NaN, 99, 98],
+    [100, Number.POSITIVE_INFINITY, 99, 98],
+    [100, Number.NEGATIVE_INFINITY, 101, 102],
+    [-1e308, 1e308, 100, 90],
+  ]) {
+    const s = quantIndicators.rsiSeries(poisonedSeed, 2);
+    assert.ok(s.every((v) => Number.isNaN(v)), `시드 구간 비유한 입력은 전 구간 NaN이어야 함: ${JSON.stringify(s)}`);
+    assert.ok(Number.isNaN(legacyIndicators.rsi(poisonedSeed, 2)));
+  }
+
+  for (const badVal of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const postSeed = [100, 102, 101, badVal, 95, 90];
+    const s = quantIndicators.rsiSeries(postSeed, 2);
+    assert.ok(Number.isFinite(s[2]), '오염 이전 확정 시점(idx=2)의 RSI는 유한값이어야 함');
+    assert.ok(Number.isNaN(s[3]) && Number.isNaN(s[4]) && Number.isNaN(s[5]), '오염 시점 이후 Wilder 평활이 유한값으로 복구되면 안 됨');
+    assert.ok(Number.isNaN(legacyIndicators.rsi(postSeed, 2)));
+  }
 });
