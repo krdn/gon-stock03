@@ -167,7 +167,9 @@ export const IDEMPOTENT_READ_ENDPOINTS: ReadonlyMap<string, string> = new Map([
 /** 화이트리스트 GET 요청의 기본 지터 백오프 범위(ms). */
 export const DEFAULT_RETRY_BACKOFF_MIN_MS = 600;
 export const DEFAULT_RETRY_BACKOFF_MAX_MS = 1000;
-/** EGW00201 수신 시 직렬 큐 다음 요청에 적용하는 동적 추가 쿨다운 초기 단계값·상한·단조 시각 TTL(ms). */
+/** TPS(초당 거래건수) 초과 시 동적 쿨다운·GET 재시도 대상으로 취급하는 공식 KIS 게이트웨이 오류 코드 단일 집합. */
+export const RATE_LIMIT_TPS_CODES: ReadonlySet<string> = new Set(['EGW00201', 'EGW00215']);
+/** TPS(EGW00201/EGW00215) 수신 시 직렬 큐 다음 요청에 적용하는 동적 추가 쿨다운 초기 단계값·상한·단조 시각 TTL(ms). */
 export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 1100;
 export const MAX_RATE_LIMIT_COOLDOWN_MS = 2500;
 export const DEFAULT_RATE_LIMIT_COOLDOWN_TTL_MS = 30_000;
@@ -214,6 +216,7 @@ export const ALLOWED_KIS_AUTH_ERROR_CODES: ReadonlySet<string> = new Set([
   'EGW00133',
   'EGW00201',
   'EGW00206',
+  'EGW00215',
   'EGW00300',
 ]);
 export const UNKNOWN_AUTH_ERROR_CODE = 'UNKNOWN_AUTH_ERROR';
@@ -431,14 +434,15 @@ class KisAuthExpired extends KisRejected {
 }
 
 /** 화이트리스트 GET에서 1회 백오프 재시도 대상인 일시 업스트림·초당 제한 오류인지 판정한다. */
-function isRetryableReadFailure(error: unknown): boolean {
+export function isRetryableReadFailure(error: unknown): boolean {
   if (!(error instanceof KisFailure) || error instanceof KisAuthExpired || error instanceof KisNotSent) {
     return false;
   }
   // 응답 헤더 수신 후 본문 읽기 타임아웃·중단(network + httpStatus 5xx) 포함 모든 네트워크 오류는 재시도 금지
   if (error.kind === 'network') return false;
-  if (error.code && AUTH_DENIED_CODES.has(error.code)) return false;
-  if (error.code === 'EGW00201') {
+  const normalizedCode = typeof error.code === 'string' ? error.code.trim() : undefined;
+  if (normalizedCode && AUTH_DENIED_CODES.has(normalizedCode)) return false;
+  if (normalizedCode && RATE_LIMIT_TPS_CODES.has(normalizedCode)) {
     return error.httpStatus === undefined || error.httpStatus === 200 || (error.httpStatus >= 500 && error.httpStatus <= 503);
   }
   return error.httpStatus === 500 || error.httpStatus === 502 || error.httpStatus === 503;
@@ -2068,19 +2072,24 @@ export class KisClient {
     }
     const body = data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
     const code = 'msg_cd' in body ? body.msg_cd : 'error_code' in body ? body.error_code : undefined;
+    const normalizedCode = typeof code === 'string' ? code.trim() : undefined;
     // 인증 경로(/oauth2/tokenP, /oauth2/Approval)는 확인된 공식 KIS 오류 코드 allowlist 외의 미등록 코드를 UNKNOWN_AUTH_ERROR로 치환한다(R3-M2).
     const safeMsgCode = isAuthEndpoint
-      ? typeof code === 'string' && code.trim().length > 0
-        ? ALLOWED_KIS_AUTH_ERROR_CODES.has(code.trim())
-          ? (this.extractSafeCode(code.trim()) ?? UNKNOWN_AUTH_ERROR_CODE)
+      ? normalizedCode && normalizedCode.length > 0
+        ? ALLOWED_KIS_AUTH_ERROR_CODES.has(normalizedCode)
+          ? (this.extractSafeCode(normalizedCode) ?? UNKNOWN_AUTH_ERROR_CODE)
           : UNKNOWN_AUTH_ERROR_CODE
         : undefined
-      : this.extractSafeCode(code);
+      : this.extractSafeCode(normalizedCode);
     const msgSummary = isAuthEndpoint ? undefined : this.summarizeUpstreamBody(body, rawText);
-    const rateLimited = code === 'EGW00201' || code === 'EGW00133' || response.status === 429;
-    const authKeyDenied = ['EGW00103', 'EGW00105'].includes(typeof code === 'string' ? code : '');
-    const denied = ['EGW00103', 'EGW00105', 'EGW00121', 'EGW00122'].includes(typeof code === 'string' ? code : '') || response.status === 401 || response.status === 403;
-    if (code === 'EGW00201') {
+    const isTpsRateLimited = normalizedCode !== undefined && RATE_LIMIT_TPS_CODES.has(normalizedCode);
+    const rateLimited = isTpsRateLimited || normalizedCode === 'EGW00133' || response.status === 429;
+    const authKeyDenied = normalizedCode === 'EGW00103' || normalizedCode === 'EGW00105';
+    const denied =
+      (normalizedCode !== undefined && AUTH_DENIED_CODES.has(normalizedCode)) ||
+      response.status === 401 ||
+      response.status === 403;
+    if (isTpsRateLimited) {
       if (this.isShuttingDown()) {
         throwCloseAfterTransportDecision();
       }
@@ -2109,7 +2118,7 @@ export class KisClient {
       ...(!isAuthEndpoint && msgSummary ? { detail: msgSummary } : {}),
     };
     if (!response.ok) {
-      if (!rateLimited && canClassifyAuthExpired && code === 'EGW00123') {
+      if (!rateLimited && canClassifyAuthExpired && normalizedCode === 'EGW00123') {
         this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
         throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
       }
@@ -2159,7 +2168,7 @@ export class KisClient {
         });
         throw new KisFailure('KIS 응답의 결과 코드(rt_cd/msg_cd) 계약을 확인할 수 없습니다.', 'contract', meta);
       }
-      if (!rateLimited && canClassifyAuthExpired && code === 'EGW00123') {
+      if (!rateLimited && canClassifyAuthExpired && normalizedCode === 'EGW00123') {
         this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
         throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
       }
@@ -2197,7 +2206,7 @@ export class KisClient {
         });
         throw new KisFailure('KIS 응답의 오류 코드(error_code) 계약을 확인할 수 없습니다.', 'contract', meta);
       }
-      if (!rateLimited && canClassifyAuthExpired && code === 'EGW00123') {
+      if (!rateLimited && canClassifyAuthExpired && normalizedCode === 'EGW00123') {
         this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
         throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
       }
