@@ -104,16 +104,49 @@ test('prepareIsolatedDevEnvironment: 끊어진 심볼릭 링크·조상/사이�
       );
     }
 
-    // 3) SQLite 사이드카(-wal) 및 기본 격리 paper-forward 경로의 끊어진 심볼릭 링크 조기 차단
-    const dbDir = join(rootDir, 'isolated-db-dir');
-    mkdirSync(dbDir, { recursive: true, mode: 0o700 });
-    const dbFile = join(dbDir, 'workspace.sqlite');
-    writeFileSync(dbFile, '');
-    symlinkSync(join(rootDir, 'missing-wal'), `${dbFile}-wal`);
-    assert.throws(
-      () => prepareIsolatedDevEnvironment({ env: { ...baseEnv, STOCK_DB: dbFile }, cwd: rootDir, ensureDirectories: false }),
-      isSymlinkForbidden,
-    );
+    // 3) SQLite 본체·사이드카·인접 research.sqlite 및 디렉터리 내부(workspace/research + 사이드카), 기본 격리 경로 심볼릭 링크 조기 차단
+    const checkDbDirSymlinkBlocked = (
+      label: string,
+      buildEnv: (dir: string) => NodeJS.ProcessEnv,
+      relativeTarget: string,
+      useContaminatedCwd = false,
+    ) => {
+      const caseRoot = join(rootDir, `db-sym-${label}`);
+      const targetDir = useContaminatedCwd ? join(caseRoot, '.local', 'isolated-runtime', 'data') : caseRoot;
+      mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      symlinkSync(join(rootDir, `missing-${label}`), join(targetDir, relativeTarget));
+      assert.throws(
+        () =>
+          prepareIsolatedDevEnvironment({
+            env: { ...baseEnv, ...buildEnv(targetDir) },
+            cwd: useContaminatedCwd ? caseRoot : rootDir,
+            ensureDirectories: false,
+          }),
+        isSymlinkForbidden,
+      );
+    };
+
+    checkDbDirSymlinkBlocked('stock-db-wal', (d) => {
+      const f = join(d, 'custom.sqlite');
+      writeFileSync(f, '');
+      return { STOCK_DB: f };
+    }, 'custom.sqlite-wal');
+    checkDbDirSymlinkBlocked('stock-db-adj-research', (d) => {
+      const f = join(d, 'custom.sqlite');
+      writeFileSync(f, '');
+      return { STOCK_DB: f };
+    }, 'research.sqlite');
+    checkDbDirSymlinkBlocked('stock-db-adj-research-shm', (d) => {
+      const f = join(d, 'custom.sqlite');
+      writeFileSync(f, '');
+      return { STOCK_DB: f };
+    }, 'research.sqlite-shm');
+    checkDbDirSymlinkBlocked('stock-data-dir-ws', (d) => ({ STOCK_DATA_DIR: d }), 'workspace.sqlite');
+    checkDbDirSymlinkBlocked('stock-data-dir-ws-wal', (d) => ({ STOCK_DATA_DIR: d }), 'workspace.sqlite-wal');
+    checkDbDirSymlinkBlocked('data-dir-research', (d) => ({ DATA_DIR: d }), 'research.sqlite');
+    checkDbDirSymlinkBlocked('data-dir-research-journal', (d) => ({ DATA_DIR: d }), 'research.sqlite-journal');
+    checkDbDirSymlinkBlocked('default-data-ws', () => ({}), 'workspace.sqlite', true);
+    checkDbDirSymlinkBlocked('default-data-research-wal', () => ({}), 'research.sqlite-wal', true);
 
     const contaminatedCwd = join(rootDir, 'contaminated-cwd');
     mkdirSync(join(contaminatedCwd, '.local', 'isolated-runtime'), { recursive: true, mode: 0o700 });
@@ -122,6 +155,37 @@ test('prepareIsolatedDevEnvironment: 끊어진 심볼릭 링크·조상/사이�
       () => prepareIsolatedDevEnvironment({ env: baseEnv, cwd: contaminatedCwd, ensureDirectories: false }),
       isSymlinkForbidden,
     );
+
+    // 4) 기본 저장소(/home/gon/llm-projects/gon-stock03) cwd에서 미지정 기본 격리 경로는 허용하고, 명시적 보호 경로 지정만 차단(디스크 쓰기 0건)
+    const canonicalRepoCwd = '/home/gon/llm-projects/gon-stock03';
+    const canonicalPlan = prepareIsolatedDevEnvironment({
+      env: baseEnv,
+      cwd: canonicalRepoCwd,
+      ensureDirectories: false,
+    });
+    assert.equal(
+      canonicalPlan.serverEnv.GON_ALPHA_FORWARD_PAPER_DIR,
+      join(canonicalRepoCwd, '.local', 'isolated-runtime', 'paper-forward'),
+    );
+    assert.equal(
+      canonicalPlan.serverEnv.STOCK_DATA_DIR,
+      join(canonicalRepoCwd, '.local', 'isolated-runtime', 'data'),
+    );
+    for (const explicitForbiddenFp of [
+      '/home/gon/.local/share/gon-stock03/paper-forward',
+      join(fakeHome, '.local', 'share', 'gon-stock03', 'paper-forward'),
+      join(canonicalRepoCwd, '.local', 'isolated-runtime', 'paper-forward'),
+    ]) {
+      assert.throws(
+        () =>
+          prepareIsolatedDevEnvironment({
+            env: { ...baseEnv, GON_ALPHA_FORWARD_PAPER_DIR: explicitForbiddenFp },
+            cwd: canonicalRepoCwd,
+            ensureDirectories: false,
+          }),
+        /격리 개발 모드에서는 보호된 운영 데이터·백업 경로/,
+      );
+    }
   });
 });
 

@@ -8,9 +8,12 @@ import { z } from 'zod';
 import {
   assertNoSymlinkInChain,
   isSameOrInsidePath,
+  RESEARCH_DB_FILENAME,
+  resolveAdjacentResearchDbPath,
   resolveCanonicalPhysicalPath,
   resolveFixedProtectedLiveDirs,
   SqliteBackupError,
+  WORKSPACE_DB_FILENAME,
 } from '../server/backup.ts';
 import { Realtime } from '../server/realtime.ts';
 import {
@@ -164,8 +167,10 @@ interface ExplicitCandidateRuntimePath {
   checkParentContainment: boolean;
   /** 심볼릭 링크 체인 검증 대상 여부(`STOCK_DB(parent)` 중복 검사 생략). */
   checkSymlinkChain: boolean;
-  /** SQLite DB 파일 경로인 경우 `-wal`/`-shm`/`-journal` 사이드카 심볼릭 링크도 함께 검사한다. */
-  checkSqliteSidecars?: boolean;
+  /** SQLite DB 파일 경로인 경우 본체·사이드카 및 인접 `research.sqlite`(사이드카 포함) 심볼릭 링크를 함께 검사한다. */
+  checkSqliteDbFile?: boolean;
+  /** 데이터 디렉터리 경로인 경우 내부 `workspace.sqlite`·`research.sqlite` 및 각 사이드카 심볼릭 링크를 함께 검사한다. */
+  checkDataDirDbFiles?: boolean;
 }
 
 const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
@@ -174,16 +179,16 @@ function collectExplicitCandidateDbPaths(env: NodeJS.ProcessEnv, cwd: string): E
   const out: ExplicitCandidateRuntimePath[] = [];
   if (env.STOCK_DATA_DIR?.trim()) {
     const resolvedPath = resolve(cwd, expandLeadingTilde(env.STOCK_DATA_DIR.trim(), env));
-    out.push({ envVar: 'STOCK_DATA_DIR', resolvedPath, checkParentContainment: true, checkSymlinkChain: true });
+    out.push({ envVar: 'STOCK_DATA_DIR', resolvedPath, checkParentContainment: true, checkSymlinkChain: true, checkDataDirDbFiles: true });
   }
   if (env.DATA_DIR?.trim()) {
     const resolvedPath = resolve(cwd, expandLeadingTilde(env.DATA_DIR.trim(), env));
-    out.push({ envVar: 'DATA_DIR', resolvedPath, checkParentContainment: true, checkSymlinkChain: true });
+    out.push({ envVar: 'DATA_DIR', resolvedPath, checkParentContainment: true, checkSymlinkChain: true, checkDataDirDbFiles: true });
   }
   const stockDb = env.STOCK_DB?.trim();
   if (stockDb && stockDb !== ':memory:') {
     const resolvedDb = resolve(cwd, expandLeadingTilde(stockDb, env));
-    out.push({ envVar: 'STOCK_DB', resolvedPath: resolvedDb, checkParentContainment: false, checkSymlinkChain: true, checkSqliteSidecars: true });
+    out.push({ envVar: 'STOCK_DB', resolvedPath: resolvedDb, checkParentContainment: false, checkSymlinkChain: true, checkSqliteDbFile: true });
     out.push({ envVar: 'STOCK_DB(parent)', resolvedPath: dirname(resolvedDb), checkParentContainment: false, checkSymlinkChain: false });
   }
   return out;
@@ -237,6 +242,28 @@ function assertIsolatedPathFreeOfSymlinks(
   }
 }
 
+function assertIsolatedDataDirDbFilesFreeOfSymlinks(label: string, dirPath: string): void {
+  assertIsolatedPathFreeOfSymlinks(label, dirPath);
+  for (const dbFilename of [WORKSPACE_DB_FILENAME, RESEARCH_DB_FILENAME]) {
+    assertIsolatedPathFreeOfSymlinks(`${label}(${dbFilename})`, join(dirPath, dbFilename), true);
+  }
+}
+
+function assertIsolatedCandidateFreeOfSymlinks(candidate: ExplicitCandidateRuntimePath): void {
+  if (candidate.checkDataDirDbFiles) {
+    assertIsolatedDataDirDbFilesFreeOfSymlinks(candidate.envVar, candidate.resolvedPath);
+    return;
+  }
+  if (candidate.checkSqliteDbFile) {
+    assertIsolatedPathFreeOfSymlinks(candidate.envVar, candidate.resolvedPath, true);
+    const { researchDbPath } = resolveAdjacentResearchDbPath(candidate.resolvedPath);
+    if (researchDbPath !== ':memory:' && researchDbPath !== candidate.resolvedPath) {
+      assertIsolatedPathFreeOfSymlinks(`${candidate.envVar}(${RESEARCH_DB_FILENAME})`, researchDbPath, true);
+    }
+    return;
+  }
+  assertIsolatedPathFreeOfSymlinks(candidate.envVar, candidate.resolvedPath);
+}
 /**
  * 일반 개발 실행(`npm run dev`)에서 `resolveFixedProtectedLiveDirs`(`XDG_DATA_HOME` 반영 포함)에 정의된
  * 모든 외부 상시 운영 데이터·백업·전진검증 디렉터리를 가리키는 설정을 `dev:isolated`와 대칭으로 즉시 차단한다.
@@ -327,15 +354,22 @@ export function prepareIsolatedDevEnvironment(options: {
     ? resolve(cwd, expandLeadingTilde(explicitForwardPaperRaw, options.env))
     : defaultIsolatedForwardPaperDir;
 
+  // 기본 저장소(/home/gon/llm-projects/gon-stock03)의 FIXED_PROTECTED_LIVE_DATA_DIRS(.local)와
+  // 미지정 기본 격리 경로(<cwd>/.local/isolated-runtime/paper-forward)가 충돌하지 않도록
+  // GON_ALPHA_FORWARD_PAPER_DIR는 외부에서 명시된 경우에만 protectedDirs 대조를 수행한다.
   const allProtectedCheckCandidates: ExplicitCandidateRuntimePath[] = [
     ...explicitCandidates,
     ...explicitBackupCandidates,
-    {
-      envVar: 'GON_ALPHA_FORWARD_PAPER_DIR',
-      resolvedPath: effectiveForwardPaperDir,
-      checkParentContainment: true,
-      checkSymlinkChain: true,
-    },
+    ...(explicitForwardPaperRaw
+      ? [
+          {
+            envVar: 'GON_ALPHA_FORWARD_PAPER_DIR',
+            resolvedPath: effectiveForwardPaperDir,
+            checkParentContainment: true,
+            checkSymlinkChain: true,
+          },
+        ]
+      : []),
   ];
 
   for (const candidate of allProtectedCheckCandidates) {
@@ -354,30 +388,39 @@ export function prepareIsolatedDevEnvironment(options: {
 
   const hasExplicitDb = explicitCandidates.length > 0 || options.env.STOCK_DB?.trim() === ':memory:';
 
-  // 기동 검증 단계에서 모든 지정·기본 격리 경로의 심볼릭 링크(끊어진 심볼릭 링크·조상 심볼릭 링크 포함)를 조기 Fail-Closed 거부한다.
+  // 기동 검증 단계에서 모든 지정·기본 격리 경로(DB 파일·사이드카 포함)의 심볼릭 링크를 조기 Fail-Closed 거부한다.
   for (const candidate of allProtectedCheckCandidates) {
     if (candidate.checkSymlinkChain) {
-      assertIsolatedPathFreeOfSymlinks(
-        candidate.envVar,
-        candidate.resolvedPath,
-        Boolean(candidate.checkSqliteSidecars),
-      );
+      assertIsolatedCandidateFreeOfSymlinks(candidate);
     }
   }
-  const isolatedInternalDirs: Array<{ label: string; dir: string }> = [
+  if (!explicitForwardPaperRaw) {
+    assertIsolatedPathFreeOfSymlinks('GON_ALPHA_FORWARD_PAPER_DIR(default)', defaultIsolatedForwardPaperDir);
+  }
+  const isolatedInternalDirs: Array<{ label: string; dir: string; checkDataDirDbFiles?: boolean }> = [
     { label: 'isolatedRuntimeRoot', dir: isolatedRuntimeRoot },
     { label: 'STOCK_ACCOUNT_LEASE_DIR', dir: accountLeaseDir },
     { label: 'GON_STOCK_KIS_IPC_DIR', dir: kisIpcDir },
-    ...(hasExplicitDb ? [] : [{ label: 'STOCK_DATA_DIR(default)', dir: defaultIsolatedDataDir }]),
+    ...(hasExplicitDb
+      ? []
+      : [{ label: 'STOCK_DATA_DIR(default)', dir: defaultIsolatedDataDir, checkDataDirDbFiles: true }]),
   ];
   for (const item of isolatedInternalDirs) {
-    assertIsolatedPathFreeOfSymlinks(item.label, item.dir);
+    if (item.checkDataDirDbFiles) {
+      assertIsolatedDataDirDbFilesFreeOfSymlinks(item.label, item.dir);
+    } else {
+      assertIsolatedPathFreeOfSymlinks(item.label, item.dir);
+    }
   }
 
   if (options.ensureDirectories !== false) {
     for (const item of isolatedInternalDirs) {
       mkdirSync(item.dir, { recursive: true, mode: 0o700 });
-      assertIsolatedPathFreeOfSymlinks(item.label, item.dir);
+      if (item.checkDataDirDbFiles) {
+        assertIsolatedDataDirDbFilesFreeOfSymlinks(item.label, item.dir);
+      } else {
+        assertIsolatedPathFreeOfSymlinks(item.label, item.dir);
+      }
       chmodSync(item.dir, 0o700);
     }
   }
