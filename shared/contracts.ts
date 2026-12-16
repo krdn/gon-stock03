@@ -61,15 +61,73 @@ export function samePaperIntent(order: PaperOrder, request: PaperOrderInput) {
     (order.orderType ?? 'limit') === ('orderType' in request ? request.orderType : 'limit') &&
     (capped ? order.priceCeiling === request.price : order.priceCeiling === undefined && order.price === request.price);
 }
+/**
+ * 레거시 전략(`ma-01` 등 `revision` 필드 미지정 항목)의 리비전을 기존 화면·실시간 평가 기준과 동일하게 `1`로 정규화한다.
+ */
+export function resolveStrategyRevision(strategy: { revision?: number }): number {
+  return typeof strategy.revision === 'number' &&
+    Number.isInteger(strategy.revision) &&
+    strategy.revision >= 1
+    ? strategy.revision
+    : 1;
+}
+
 const strategyFields = {
   rule: z.union([strategyRuleSchema,portfolioRuleSchema]).optional(), overlay: exitOverlaySchema.optional(),
   evidence: z.strictObject({ experimentId: z.hash('sha256'), inputHash: z.hash('sha256') }).optional(),
 };
 export const strategyInput = z.object({ ...strategyFields, name: z.string().trim().min(1).max(60), code: masterCodeSchema, fast: integer(2, 60), slow: integer(3, 120), qty: integer(1, 10000), environment: z.enum(['demo', 'kis-paper']).default('demo') }).strict().refine(v => v.fast < v.slow, '단기 기간은 장기 기간보다 작아야 합니다.')
-  .refine(v => isPortfolioRule(v.rule) ? v.code === v.rule.assets[0] : codeSchema.safeParse(v.code).success, {path:['code'], message:'대표 종목 코드를 확인하세요.'})
+  .refine(v => isPortfolioRule(v.rule) ? v.code === v.rule.assets[0] : (v.environment === 'kis-paper' ? masterCodeSchema.safeParse(v.code).success : codeSchema.safeParse(v.code).success), {path:['code'], message:'대표 종목 코드를 확인하세요.'})
   .refine(v => !isPortfolioRule(v.rule) || !v.overlay, {path:['overlay'],message:'다종목 전략은 오버레이를 사용할 수 없습니다.'})
   .refine(v => v.rule?.kind === 'ma_crossover' || v.slow <= 100, {path:['slow'],message:'장기 기간은 100 이하여야 합니다.'})
   .refine(v => v.rule?.kind !== 'ma_crossover' || (v.fast === v.rule.fast && v.slow === v.rule.slow), '호환 단기·장기 기간을 규칙과 일치시켜 주세요.');
+
+/** 저장 전략 수정 요청 스키마 (`POST /api/strategies/update`). */
+export const strategyUpdateInput = z
+  .object({
+    ...strategyFields,
+    id: z.string().min(1).max(80),
+    expectedRevision: z.int().nonnegative(),
+    name: z.string().trim().min(1).max(60),
+    code: masterCodeSchema,
+    fast: integer(2, 60),
+    slow: integer(3, 120),
+    qty: integer(1, 10000),
+    environment: z.enum(['demo', 'kis-paper']).optional(),
+  })
+  .strict()
+  .refine(v => v.fast < v.slow, '단기 기간은 장기 기간보다 작아야 합니다.')
+  .refine(
+    v =>
+      isPortfolioRule(v.rule)
+        ? v.code === v.rule.assets[0]
+        : v.environment === 'demo'
+          ? codeSchema.safeParse(v.code).success
+          : masterCodeSchema.safeParse(v.code).success,
+    { path: ['code'], message: '대표 종목 코드를 확인하세요.' },
+  )
+  .refine(v => !isPortfolioRule(v.rule) || !v.overlay, {
+    path: ['overlay'],
+    message: '다종목 전략은 오버레이를 사용할 수 없습니다.',
+  })
+  .refine(v => v.rule?.kind === 'ma_crossover' || v.slow <= 100, {
+    path: ['slow'],
+    message: '장기 기간은 100 이하여야 합니다.',
+  })
+  .refine(
+    v => v.rule?.kind !== 'ma_crossover' || (v.fast === v.rule.fast && v.slow === v.rule.slow),
+    '호환 단기·장기 기간을 규칙과 일치시켜 주세요.',
+  );
+export type StrategyUpdateInput = z.infer<typeof strategyUpdateInput>;
+
+/** 저장 전략 삭제 요청 스키마 (`POST /api/strategies/delete`). */
+export const strategyDeleteInput = z
+  .object({
+    id: z.string().min(1).max(80),
+    expectedRevision: z.int().nonnegative(),
+  })
+  .strict();
+export type StrategyDeleteInput = z.infer<typeof strategyDeleteInput>;
 export const backtestInput = z.object({ code: codeSchema, fast: integer(2, 60), slow: integer(3, 100), capital: integer(100000, 100000000), feeBps: z.number().min(0).max(100), slippageBps: z.number().min(0).max(100) }).strict().refine(v => v.fast < v.slow, '단기 기간은 장기 기간보다 작아야 합니다.');
 export const ruleBacktestInput = z.strictObject({
   code: codeSchema, capital: backtestInput.shape.capital, feeBps: backtestInput.shape.feeBps,

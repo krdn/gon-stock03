@@ -1,6 +1,8 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { BarChart3, Play, Square } from 'lucide-react';
+import { BarChart3, Pencil, Play, Square, Trash2 } from 'lucide-react';
+import { resolveStrategyRevision } from '../../../shared/contracts';
+import type { MasterInstrument } from '../../../shared/market-data';
 import { type Strategy } from '../../../shared/model';
 import { PORTFOLIO_CATALOG, isPortfolioRule, portfolioOnly } from '../../../shared/portfolio-rules';
 import { STRATEGY_CATALOG } from '../../../shared/strategy-rules';
@@ -13,20 +15,38 @@ import {
   isKisConfirmedDailyStrategy,
   isKisTickSmaRule,
   kisRealtimeBlockReason,
+  resolveStrategyExecutionPathBadge,
+  resolveStrategyInstrumentName,
   signalLabels,
   type StrategyTransferDraft,
 } from '../../pages/research-rule-form';
 
 /** 저장된 전략 1건을 규칙 요약·검증 실험 배지·실행 제어와 함께 표시하는 카드. */
-export function StrategyCard({ strategy: s, kis }: { strategy: Strategy; kis: boolean }) {
+export function StrategyCard({
+  strategy: s,
+  kis,
+  masterInstruments,
+  isEditing = false,
+  onEdit,
+  onDeleted,
+}: {
+  strategy: Strategy;
+  kis: boolean;
+  masterInstruments?: readonly Pick<MasterInstrument, 'code' | 'name'>[];
+  isEditing?: boolean;
+  onEdit?: (strategy: Strategy) => void;
+  onDeleted?: (strategyId: string) => void;
+}) {
   const { state, realtime, act, available, busy, status } = useWorkbench();
   const serverNow = useServerNow();
-  const instrument = state.instruments.find(i => i.code === s.code);
+  const resolvedName = resolveStrategyInstrumentName(s.code, state.instruments, masterInstruments);
   const quoteAge = realtime?.lastQuoteAt ? serverNow - Date.parse(realtime.lastQuoteAt) : Infinity;
   const freshQuote = quoteAge >= 0 && quoteAge <= (realtime?.quoteSeconds ?? 5) * 1000;
   const portfolio = isPortfolioRule(s.rule);
   const kisRuleBlock = kis ? kisRealtimeBlockReason(s.rule, s.overlay, s.slow) : '';
   const kisConfirmedDaily = kis && isKisConfirmedDailyStrategy(s.rule, s.overlay, s.slow);
+  const executionBadge = resolveStrategyExecutionPathBadge(s);
+  const normalizedRevision = resolveStrategyRevision(s);
   let blocked = '';
   if (state.risk.halted) blocked = '긴급정지 켜짐';
   else if (kis) {
@@ -49,6 +69,9 @@ export function StrategyCard({ strategy: s, kis }: { strategy: Strategy; kis: bo
   const [historyOpen, setHistoryOpen] = useState(false);
   const [chartOpen, setChartOpen] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const deleteTriggerRef = useRef<HTMLButtonElement>(null);
   const unit = kis && isKisTickSmaRule(s.rule, s.overlay) ? '이벤트' : '봉';
   const rule = s.rule;
   const cardRule = rule ?? { kind: 'ma_crossover' as const, maType: 'sma' as const, fast: s.fast, slow: s.slow };
@@ -58,14 +81,39 @@ export function StrategyCard({ strategy: s, kis }: { strategy: Strategy; kis: bo
     ...(!isPortfolioRule(cardRule) && s.overlay ? { overlay: s.overlay } : {}),
     ...(s.evidence ? { evidence: s.evidence } : {}),
   };
+  const mutationBlockedReason = s.active
+    ? '실행 중인 전략은 먼저 정지한 뒤 수정·삭제할 수 있습니다.'
+    : '';
+  const mutationDisabled = !available || busy || deleting || s.active;
+
+  async function handleConfirmDelete() {
+    if (mutationDisabled) return;
+    setDeleting(true);
+    try {
+      await act('strategies/delete', {
+        id: s.id,
+        expectedRevision: normalizedRevision,
+      });
+      setConfirmDelete(false);
+      onDeleted?.(s.id);
+    } catch {
+      /* 상단 알림이 서버 거부 사유(404/409 등)를 표시합니다. */
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   return (
-    <Panel className="studio-card">
+    <Panel className={`studio-card${isEditing ? ' is-editing' : ''}`}>
       <div className="studio-card-head">
         <h3 id={'strategy-' + s.id} tabIndex={-1}>
           {s.name}
         </h3>
         <div className="studio-card-badges">
+          <Badge tone={executionBadge.tone}>
+            <span data-testid={`strategy-exec-badge-${s.id}`}>{executionBadge.label}</span>
+          </Badge>
+          {isEditing && <Badge tone="teal">편집 중</Badge>}
           {portfolio && <Badge tone="teal">저장 일봉: 다종목 자산배분 (v3)</Badge>}
           {kisConfirmedDaily && <Badge tone="teal">KIS 모의: 확정 일봉 기반</Badge>}
           {s.evidence && (
@@ -79,8 +127,8 @@ export function StrategyCard({ strategy: s, kis }: { strategy: Strategy; kis: bo
         </div>
       </div>
       <p className="studio-meta">
-        {kis ? 'KIS 모의' : 'DEMO'} · revision {s.revision ?? 1} · {instrument?.name ?? s.code}
-        {instrument && ' ' + s.code}
+        {kis ? 'KIS 모의' : 'DEMO'} · revision {normalizedRevision} · {resolvedName ?? s.code}
+        {resolvedName && ' ' + s.code}
         {rule && ` · ${isPortfolioRule(rule) ? PORTFOLIO_CATALOG[rule.kind].title : STRATEGY_CATALOG[rule.kind].title}`}
       </p>
       <div className="studio-terms">
@@ -454,12 +502,18 @@ export function StrategyCard({ strategy: s, kis }: { strategy: Strategy; kis: bo
           시작 후 브라우저를 닫아도 서버는 계속 평가합니다. 전략 정지 후에도 접수된 주문은 유지됩니다.
         </p>
       )}
+      {available && mutationBlockedReason && (
+        <p className="studio-meta" data-testid={`strategy-mutation-lock-${s.id}`}>
+          {mutationBlockedReason}
+        </p>
+      )}
       <div className="button-row">
         <button
           disabled={!available || (s.active ? stopping : busy || Boolean(blocked))}
           className={'button ' + (!available || s.active ? 'secondary' : 'primary')}
           onClick={() => {
             if (s.active) setStopping(true);
+            setConfirmDelete(false);
             void act(
               kis ? 'kis/strategies/run' : 'strategies/toggle',
               kis ? { id: s.id, active: !s.active } : { id: s.id },
@@ -482,7 +536,69 @@ export function StrategyCard({ strategy: s, kis }: { strategy: Strategy; kis: bo
             다음 데모 봉 재생
           </button>
         )}
+        <button
+          type="button"
+          disabled={mutationDisabled}
+          title={mutationBlockedReason || undefined}
+          className="button secondary small-button"
+          data-testid={`strategy-card-edit-${s.id}`}
+          onClick={() => {
+            setConfirmDelete(false);
+            onEdit?.(s);
+          }}
+        >
+          <Pencil size={13} aria-hidden="true" />
+          수정
+        </button>
+        <button
+          ref={deleteTriggerRef}
+          type="button"
+          disabled={mutationDisabled}
+          title={mutationBlockedReason || undefined}
+          aria-expanded={confirmDelete}
+          className="button secondary small-button"
+          data-testid={`strategy-card-delete-${s.id}`}
+          onClick={() => setConfirmDelete(prev => !prev)}
+        >
+          <Trash2 size={13} aria-hidden="true" />
+          삭제
+        </button>
       </div>
+      {confirmDelete && !s.active && (
+        <div
+          className="studio-delete-confirm"
+          role="region"
+          aria-label={`${s.name} 삭제 확인`}
+          data-testid={`strategy-delete-confirm-bar-${s.id}`}
+        >
+          <span>
+            <strong>{s.name}</strong> (rev.{normalizedRevision}) 전략을 삭제하시겠습니까? 삭제 후 복구할 수 없습니다.
+          </span>
+          <div className="studio-delete-confirm-actions">
+            <button
+              type="button"
+              disabled={mutationDisabled}
+              className="button danger small-button"
+              data-testid={`strategy-delete-confirm-${s.id}`}
+              onClick={() => void handleConfirmDelete()}
+            >
+              삭제 확인
+            </button>
+            <button
+              type="button"
+              disabled={deleting}
+              className="button secondary small-button"
+              data-testid={`strategy-delete-cancel-${s.id}`}
+              onClick={() => {
+                setConfirmDelete(false);
+                deleteTriggerRef.current?.focus();
+              }}
+            >
+              삭제 취소
+            </button>
+          </div>
+        </div>
+      )}
     </Panel>
   );
 }

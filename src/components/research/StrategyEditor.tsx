@@ -1,20 +1,23 @@
-import { useRef, type Dispatch, type FormEvent, type SetStateAction } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { FlaskConical, Link2 } from 'lucide-react';
-import { codeSchema } from '../../../shared/contracts';
-import { masterCodeSchema } from '../../../shared/market-data';
+import { codeSchema, resolveStrategyRevision } from '../../../shared/contracts';
+import { masterCodeSchema, type MasterDataSnapshot } from '../../../shared/market-data';
 import { isPortfolioRule } from '../../../shared/portfolio-rules';
 import { useWorkbench } from '../../context';
 import { Panel } from '../ui';
 import {
   badNumberMessage,
+  buildKisPaperInstrumentPool,
   buildRuleAndOverlay,
+  defaultEditorDraft,
   demoFormBlockReason,
   findBadNumberInput,
   isDemoRuleSupported,
   isKisBasicSmaSlowExceeded,
   isKisRealtimeFormSupported,
   isKisTickSmaForm,
+  isMasterRowEligibleForStrategy,
   isPortfolioKind,
   isSameRuleForm,
   kisFormBlockReason,
@@ -25,34 +28,115 @@ import {
 } from '../../pages/research-rule-form';
 import { RuleConfigSection } from './RuleConfigSection';
 
-/** 다중 전략 규칙·프리셋·오버레이 작성 및 `/backtest` 초안 전달 에디터. */
+/** 다중 전략 규칙·프리셋·오버레이 작성, 기존 전략 수정 및 `/backtest` 초안 전달 에디터. */
 export function StrategyEditor({
   environment,
   onSaved,
   draft,
   setDraft,
+  masterData,
+  masterLoading = false,
 }: {
   environment: StrategyEnvironment;
   onSaved: (id: string) => void;
   draft: StrategyEditorDraft;
   setDraft: Dispatch<SetStateAction<StrategyEditorDraft>>;
+  masterData?: MasterDataSnapshot | null;
+  masterLoading?: boolean;
 }) {
   const { state, act, busy, available, server, status } = useWorkbench();
   const navigate = useNavigate();
   const formRef = useRef<HTMLFormElement>(null);
-  const { name, code, ruleForm, evidence, qty, attempted, formError, draftSourceCode } = draft;
+  const [masterQuery, setMasterQuery] = useState('');
+  const {
+    name,
+    code,
+    ruleForm,
+    evidence,
+    qty,
+    attempted,
+    formError,
+    draftSourceCode,
+    editingId,
+    editingExpectedRevision,
+    editingEnvironment,
+  } = draft;
+
+  const isKisEnv = environment === 'kis-paper';
+  const isEditing = Boolean(editingId && (editingEnvironment ?? environment) === environment);
+  const editingTarget = isEditing ? state.strategies.find(s => s.id === editingId) : undefined;
+  const editingActiveBlocked = Boolean(isEditing && editingTarget?.active);
+
+  useEffect(() => {
+    if (editingId && editingEnvironment && editingEnvironment !== environment) {
+      setDraft(prev => ({
+        ...prev,
+        editingId: undefined,
+        editingExpectedRevision: undefined,
+        editingEnvironment: undefined,
+      }));
+    }
+  }, [editingId, editingEnvironment, environment, setDraft]);
 
   const portfolioMode = isPortfolioKind(ruleForm.kind);
   const portfolioPrimaryCode = ruleForm.portfolioAssets[0]?.trim().toUpperCase() ?? '';
   const instruments = server ? state.instruments : [];
+
+  const kisPool = useMemo(
+    () =>
+      buildKisPaperInstrumentPool({
+        stateInstruments: instruments,
+        masterData,
+        selectedCode: code,
+        searchQuery: masterQuery,
+      }),
+    [instruments, masterData, code, masterQuery],
+  );
+
+  const eligibleMasterCount = useMemo(() => {
+    if (!masterData?.instruments.length) return 0;
+    const removedSet = new Set(masterData.removed.map(r => r.code));
+    return masterData.instruments.filter(r => !removedSet.has(r.code) && isMasterRowEligibleForStrategy(r)).length;
+  }, [masterData]);
+
+  const hasSelectableInstruments = isKisEnv ? kisPool.allValidCodes.size > 0 : instruments.length > 0;
   const noSelection = !available
     ? status.phase === 'loading'
       ? '종목 목록 조회 중'
       : '종목 목록 미확인'
-    : instruments.length
+    : hasSelectableInstruments
       ? '종목을 선택하세요'
       : '저장 가능한 종목 없음';
-  const validCode = portfolioMode ? true : instruments.some(i => i.code === code);
+  const validCode = portfolioMode
+    ? true
+    : isKisEnv
+      ? Boolean(server && kisPool.allValidCodes.has(code))
+      : instruments.some(i => i.code === code);
+
+  const extraMasterMatches = useMemo(() => {
+    if (!isKisEnv) return [];
+    const coreCodeSet = new Set(kisPool.coreOptions.map(c => c.code));
+    return kisPool.searchResults.filter(
+      opt => !coreCodeSet.has(opt.code) && opt.code !== kisPool.selectedMasterOption?.code,
+    );
+  }, [isKisEnv, kisPool]);
+
+  const ruleCodeOptions = useMemo(() => {
+    if (!isKisEnv) return instruments.map(i => ({ code: i.code, name: i.name }));
+    const seen = new Set<string>();
+    const combined: { code: string; name?: string }[] = [];
+    for (const item of [
+      ...kisPool.coreOptions,
+      ...(kisPool.selectedMasterOption ? [kisPool.selectedMasterOption] : []),
+      ...kisPool.searchResults,
+    ]) {
+      if (seen.has(item.code)) continue;
+      seen.add(item.code);
+      combined.push({ code: item.code, name: item.name });
+    }
+    return combined;
+  }, [isKisEnv, instruments, kisPool]);
+
   const invalidPeriods =
     attempted &&
     ruleForm.kind === 'ma_crossover' &&
@@ -89,9 +173,21 @@ export function StrategyEditor({
     }));
   }
 
+  function cancelEdit() {
+    setMasterQuery('');
+    setDraft(defaultEditorDraft());
+  }
+
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setDraft(prev => ({ ...prev, attempted: true, formError: '' }));
+    if (editingActiveBlocked) {
+      setDraft(prev => ({
+        ...prev,
+        formError: '실행 중인 전략은 수정할 수 없습니다. 먼저 전략을 정지하세요.',
+      }));
+      return;
+    }
     if (!name.trim()) {
       setDraft(prev => ({ ...prev, formError: '전략 이름을 입력하세요.' }));
       focusField('name');
@@ -146,15 +242,29 @@ export function StrategyEditor({
     if (!isPortfolioRule(built.rule) && built.overlay) payload.overlay = built.overlay;
     if (evidence) payload.evidence = evidence;
     try {
-      const saved = await act<{ id: string }>('strategies', payload);
-      setDraft(prev => ({
-        ...prev,
-        evidence: undefined,
-        draftSourceCode: undefined,
-        attempted: false,
-        formError: '',
-      }));
-      onSaved(saved.id);
+      if (isEditing && editingId) {
+        const expectedRev =
+          editingExpectedRevision ??
+          (editingTarget ? resolveStrategyRevision(editingTarget) : 1);
+        const updated = await act<{ id: string }>('strategies/update', {
+          ...payload,
+          id: editingId,
+          expectedRevision: expectedRev,
+        });
+        setMasterQuery('');
+        setDraft(defaultEditorDraft());
+        onSaved(updated.id);
+      } else {
+        const saved = await act<{ id: string }>('strategies', payload);
+        setDraft(prev => ({
+          ...prev,
+          evidence: undefined,
+          draftSourceCode: undefined,
+          attempted: false,
+          formError: '',
+        }));
+        onSaved(saved.id);
+      }
     } catch {
       /* 워크스페이스 상단 알림이 서버 오류를 표시하고 초안을 유지합니다. */
     }
@@ -183,13 +293,14 @@ export function StrategyEditor({
       focusField(built.focusName);
       return;
     }
+    const fallbackCode = isKisEnv ? kisPool.coreOptions[0]?.code : instruments[0]?.code;
     const targetCode = isPortfolioRule(built.rule)
       ? built.rule.assets[0]
       : validCode
         ? code
         : masterCodeSchema.safeParse(code).success
           ? code
-          : instruments[0]?.code ?? code;
+          : fallbackCode ?? code;
     const strategyDraft: StrategyTransferDraft = {
       code: targetCode,
       rule: built.rule,
@@ -199,13 +310,18 @@ export function StrategyEditor({
     navigate('/backtest', { state: { strategyDraft } });
   }
 
+  const expectedRevDisplay =
+    editingExpectedRevision ?? (editingTarget ? resolveStrategyRevision(editingTarget) : 1);
+
   return (
     <Panel className="studio-editor">
       <h2 id="strategy-editor" tabIndex={-1}>
-        새 전략 만들기
+        {isEditing ? '전략 수정' : '새 전략 만들기'}
       </h2>
       <p className="studio-meta">
-        {environment === 'kis-paper' ? 'KIS 모의' : 'DEMO'} · 새 전략은 revision 1, 정지 상태로 저장됩니다.
+        {isEditing
+          ? `${environment === 'kis-paper' ? 'KIS 모의' : 'DEMO'} · 기존 전략(rev.${expectedRevDisplay})을 수정하면 revision ${expectedRevDisplay + 1}, 정지 상태로 저장됩니다.`
+          : `${environment === 'kis-paper' ? 'KIS 모의' : 'DEMO'} · 새 전략은 revision 1, 정지 상태로 저장됩니다.`}
       </p>
       <form ref={formRef} onSubmit={save} noValidate>
         <label className="field">
@@ -224,22 +340,111 @@ export function StrategyEditor({
             <input name="code" type="text" value={portfolioPrimaryCode} readOnly aria-readonly="true" />
           </label>
         ) : (
-          <label className="field">
-            대상 종목
-            <select
-              required
-              disabled={!available || busy}
-              value={validCode ? code : ''}
-              onChange={e => handleCodeChange(e.target.value)}
-            >
-              {!validCode && <option value="">{noSelection}</option>}
-              {instruments.map(i => (
-                <option key={i.code} value={i.code}>
-                  {i.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <>
+            <label className="field">
+              대상 종목
+              <select
+                required
+                disabled={!available || busy}
+                value={validCode ? code : ''}
+                onChange={e => handleCodeChange(e.target.value)}
+              >
+                {!validCode && <option value="">{noSelection}</option>}
+                {isKisEnv ? (
+                  <>
+                    {kisPool.selectedMasterOption && (
+                      <optgroup label="선택된 KRX 마스터 종목">
+                        <option value={kisPool.selectedMasterOption.code}>
+                          {kisPool.selectedMasterOption.name} ({kisPool.selectedMasterOption.code})
+                        </option>
+                      </optgroup>
+                    )}
+                    {kisPool.coreOptions.some(opt => opt.isCore28) && (
+                      <optgroup label="코어 28종목 (기본 동기화 유니버스)">
+                        {kisPool.coreOptions
+                          .filter(opt => opt.isCore28)
+                          .map(opt => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.name} ({opt.code})
+                            </option>
+                          ))}
+                      </optgroup>
+                    )}
+                    {kisPool.coreOptions.some(opt => !opt.isCore28) && (
+                      <optgroup label="기본 시드 종목 (코어 외)">
+                        {kisPool.coreOptions
+                          .filter(opt => !opt.isCore28)
+                          .map(opt => (
+                            <option key={opt.code} value={opt.code}>
+                              {opt.name} ({opt.code})
+                            </option>
+                          ))}
+                      </optgroup>
+                    )}
+                    {extraMasterMatches.length > 0 && (
+                      <optgroup label={`KRX 마스터 검색 결과 (${extraMasterMatches.length}건)`}>
+                        {extraMasterMatches.map(opt => (
+                          <option key={opt.code} value={opt.code}>
+                            {opt.name} ({opt.code}){opt.exchange ? ` · ${opt.exchange}` : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </>
+                ) : (
+                  instruments.map(i => (
+                    <option key={i.code} value={i.code}>
+                      {i.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+            {isKisEnv && (
+              <div className="studio-master-search">
+                <label className="field">
+                  KRX 마스터 종목 검색
+                  <input
+                    name="masterSearch"
+                    type="search"
+                    placeholder="종목명 또는 6자리 코드 검색 (예: 한미반도체, 042700)"
+                    value={masterQuery}
+                    disabled={!available || busy}
+                    onChange={e => setMasterQuery(e.target.value)}
+                  />
+                </label>
+                <p className="studio-master-search-meta">
+                  {eligibleMasterCount > 0
+                    ? `코어 28종목 우선 제공 · KRX 마스터 정상 거래(ST/EF) ${eligibleMasterCount.toLocaleString('ko-KR')}종 검색·선택 가능`
+                    : masterLoading
+                      ? '코어 28종목 우선 제공 · KRX 마스터 목록을 불러오는 중입니다.'
+                      : '코어 28종목 우선 제공 · 전체 KRX 종목 검색은 데이터 상태에서 마스터 수집 후 활성화됩니다.'}
+                </p>
+                {masterQuery.trim().length > 0 && (
+                  kisPool.searchResults.length > 0 ? (
+                    <div className="studio-master-results" role="group" aria-label="KRX 마스터 검색 결과 빠른 선택">
+                      {kisPool.searchResults.map(opt => (
+                        <button
+                          key={opt.code}
+                          type="button"
+                          disabled={!available || busy}
+                          className={`studio-master-chip${code === opt.code ? ' active' : ''}`}
+                          onClick={() => handleCodeChange(opt.code)}
+                        >
+                          <span>{opt.name}</span>
+                          <code>{opt.code}</code>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="studio-master-search-meta" role="status">
+                      일치하는 정상 거래(ST/EF) 종목이 없습니다.
+                    </p>
+                  )
+                )}
+              </div>
+            )}
+          </>
         )}
         {!portfolioMode && available && draftSourceCode && !validCode && (
           <p className="studio-warning" role="status">
@@ -257,7 +462,7 @@ export function StrategyEditor({
           unit={unit}
           periodError={invalidPeriods}
           periodErrorId="strategy-period-error"
-          codeOptions={instruments.map(i => ({ code: i.code, name: i.name }))}
+          codeOptions={ruleCodeOptions}
           previewCode={portfolioMode ? portfolioPrimaryCode : validCode ? code : undefined}
         />
 
@@ -294,6 +499,11 @@ export function StrategyEditor({
             백테스트로 검증할 수 있습니다.
           </p>
         )}
+        {editingActiveBlocked && (
+          <p className="studio-warning" role="status">
+            실행 중인 전략은 수정할 수 없습니다. 먼저 카드에서 전략을 정지한 뒤 다시 저장하세요.
+          </p>
+        )}
         {formError && !invalidPeriods && (
           <p className="studio-warning" role="alert">
             {formError}
@@ -313,9 +523,28 @@ export function StrategyEditor({
           />
         </label>
 
-        <button disabled={!available || busy || !validCode} className="button primary wide">
-          전략 저장
-        </button>
+        {isEditing ? (
+          <div className="studio-edit-actions">
+            <button
+              disabled={!available || busy || !validCode || editingActiveBlocked}
+              className="button primary wide"
+            >
+              수정 저장
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              className="button secondary wide"
+              onClick={cancelEdit}
+            >
+              취소
+            </button>
+          </div>
+        ) : (
+          <button disabled={!available || busy || !validCode} className="button primary wide">
+            전략 저장
+          </button>
+        )}
         <button type="button" disabled={busy} className="button secondary wide" onClick={openInBacktest}>
           <FlaskConical size={15} />이 설정으로 백테스트
         </button>

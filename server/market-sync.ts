@@ -3,7 +3,9 @@ import { instrumentSeeds } from '../shared/fixtures.ts';
 import { calendarSource, isoDay, krxTradingDates, verifyCalendar } from '../shared/krx-calendar.ts';
 import {
   addDays,
+  DEFAULT_SYNC_SYMBOL_LIMIT,
   DEFAULT_SYNC_UNIVERSE_CODES,
+  MAX_SYNC_SYMBOL_LIMIT,
   scopeNotice,
   syncInput,
   type DailyInput,
@@ -11,6 +13,7 @@ import {
   type DailyRun,
   type SyncRun,
 } from '../shared/market-data.ts';
+import { isPortfolioRule, portfolioCodes } from '../shared/portfolio-rules.ts';
 import type { SyncInventory } from '../shared/data-inventory.ts';
 import { afterCloseBuffer } from '../shared/trading-policy.ts';
 import { koreaDate, type KisClient } from './kis.ts';
@@ -144,6 +147,13 @@ export class MarketDataSync {
       };
     }
     const { trigger, targetDate = koreaDate(), limit, includeMaster } = syncInput.parse(input);
+    const hasExplicitNarrowLimit = Boolean(
+      input &&
+        typeof input === 'object' &&
+        !Array.isArray(input) &&
+        typeof (input as { limit?: unknown }).limit === 'number' &&
+        limit < DEFAULT_SYNC_SYMBOL_LIMIT,
+    );
     const today = koreaDate();
     if (targetDate > today) throw Error('미래일을 수집할 수 없습니다.');
     this.persistFinished();
@@ -188,7 +198,7 @@ export class MarketDataSync {
     if (reasonCode) return { code: 200, body: { ...run, scopeNotice } };
     this.active = run;
     const job = Promise.resolve()
-      .then(() => this.collect(run, includeMaster))
+      .then(() => this.collect(run, includeMaster, hasExplicitNarrowLimit))
       .catch((error) => {
         if (!this.canWriteStore()) return;
         run.status = run.succeededSymbols ? 'partial' : 'failed';
@@ -215,7 +225,7 @@ export class MarketDataSync {
     this.activeJob = job;
     return { code: 202, body: { ...run, scopeNotice, deduplicated: false } };
   }
-  private symbols(run: SyncRun) {
+  private symbols(run: SyncRun, hasExplicitNarrowLimit = false) {
     const day = isoDay(run.targetDate),
       account = this.kis.accountFingerprint();
     const dates = krxTradingDates(addDays(run.targetDate, -30), run.targetDate).slice(-5).reverse();
@@ -245,12 +255,19 @@ export class MarketDataSync {
     const strategies = state.strategies.toSorted(
       (a, b) => Number(b.environment === 'kis-paper') - Number(a.environment === 'kis-paper'),
     );
+    const strategyCodes = strategies.flatMap((s) =>
+      isPortfolioRule(s.rule) ? portfolioCodes(s.rule) : [s.code],
+    );
+    const coreProtected = [...new Set([...tier1, ...DEFAULT_SYNC_UNIVERSE_CODES])].filter(eligible);
+    if (!hasExplicitNarrowLimit && run.scopeLimit < coreProtected.length) {
+      run.scopeLimit = Math.min(MAX_SYNC_SYMBOL_LIMIT, coreProtected.length);
+    }
     const symbols = [
       ...new Set([
         ...tier1,
-        ...state.watchlist,
-        ...strategies.map((s) => s.code),
         ...DEFAULT_SYNC_UNIVERSE_CODES,
+        ...state.watchlist,
+        ...strategyCodes,
         ...instrumentSeeds.map((i) => i.code),
       ]),
     ]
@@ -262,7 +279,7 @@ export class MarketDataSync {
     run.summary.tier1Truncated = run.summary.omitted.length > 0;
     return symbols;
   }
-  private async collect(run: SyncRun, includeMaster: boolean) {
+  private async collect(run: SyncRun, includeMaster: boolean, hasExplicitNarrowLimit = false) {
     if (!this.canWriteStore()) return;
     if (includeMaster) {
       await this.market.syncMastersAtomic(run.runId);
@@ -271,7 +288,7 @@ export class MarketDataSync {
       this.store.saveSync(run);
     }
     if (!this.canWriteStore()) return;
-    const symbols = this.symbols(run);
+    const symbols = this.symbols(run, hasExplicitNarrowLimit);
     run.totalSymbols = symbols.length;
     this.store.saveSync(run);
     if (symbols[0] !== '069500') {

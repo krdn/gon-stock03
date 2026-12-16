@@ -20,29 +20,29 @@ import { applyExposure } from './morning-exposure.ts';
 import { MorningScan } from './morning-scan.ts';
 import { buildMorning, seoulDay } from './morning.ts';
 import { collectNews,collectIndicators } from './morning-news.ts';
-import { fixTradingDraft, saveTradingDraft, tradingSettings } from './trading-plans.ts';
+import { fixTradingDraft, planStem, saveTradingDraft, tradingSettings } from './trading-plans.ts';
 import type { StrategyContract } from './strategy-contract.ts';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve, extname, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z, ZodError } from 'zod';
-import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, kisIntradayInput, kisOrderbookInput, orderInput, orderReviseInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, riskInput, storageErrorMessage, strategyInput } from '../shared/contracts.ts';
+import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, kisIntradayInput, kisOrderbookInput, orderInput, orderReviseInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, resolveStrategyRevision, riskInput, storageErrorMessage, strategyDeleteInput, strategyInput, strategyUpdateInput } from '../shared/contracts.ts';
 import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrderWithMeta, sanitizeDemoOrderForResponse, sanitizeDemoStateForResponse } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { redactSensitiveValue } from './redact.ts';
 import { ForeignOrderAcknowledgeError, Store } from './store.ts';
 import { PaperBroker, PaperLocalRejectedError, paperCapabilities, readPaperPreflightStage, type PaperApproval } from './paper.ts';
-import type { Order, StateSnapshot } from '../shared/model.ts';
+import type { Order, State, StateSnapshot, Strategy } from '../shared/model.ts';
 import { emptyStatus } from '../shared/status.ts';
 import { createExperiment, replayExperiment } from './backtest.ts';
 import { Realtime, type RealtimeConfig, type SocketFactory } from './realtime.ts';
 import { attachInstrumentNames, orderHistory, projectAuditTimeline } from './order-history.ts';
 import { MarketData, MarketDataClosedError } from './market-data.ts';
-import { addDays,marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
+import { addDays, DEFAULT_SYNC_UNIVERSE_CODES, marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
 import { createDegradedResearchMount, createResearchMount, isResearchSecurityError, type ResearchMountHandle, type ResearchMountOptions } from './research/routes.ts';
 import { validateStrategyGenome } from '../shared/quant/genome.ts';
 import { AccountLeaseConflictError, AccountLeaseLostError } from './account-lease.ts';
@@ -70,6 +70,166 @@ import {
   parseChartSymbolsQuery,
   type ActiveChartAccountScope,
 } from './chart-data.ts';
+
+class StrategyMutationHttpError extends Error {
+  readonly status: 404 | 409;
+  readonly reasonCode: string;
+  readonly extra?: Record<string, unknown>;
+  constructor(
+    status: 404 | 409,
+    reasonCode: string,
+    message: string,
+    extra?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'StrategyMutationHttpError';
+    this.status = status;
+    this.reasonCode = reasonCode;
+    this.extra = extra;
+  }
+}
+
+function isEligibleMasterStrategyInstrument(
+  row:
+    | { code: string; tradingHalted?: boolean; liquidation?: boolean; group: string }
+    | undefined,
+): boolean {
+  return Boolean(
+    row &&
+      row.tradingHalted === false &&
+      row.liquidation === false &&
+      ['ST', 'EF'].includes(row.group),
+  );
+}
+
+/**
+ * 저장 전략의 환경·종목·규칙·오버레이 제약을 생성(`POST /api/strategies`)과 수정(`POST /api/strategies/update`)에서 동일 기준으로 검증한다.
+ */
+function validateStrategyEnvironmentAndCode(
+  state: State,
+  store: Store,
+  strategy: {
+    code: string;
+    environment: 'demo' | 'kis-paper';
+    rule?: Strategy['rule'];
+    overlay?: Strategy['overlay'];
+  },
+): void {
+  if (strategy.environment === 'demo') {
+    assertCloseOnly(strategy.rule, strategy.overlay);
+    if (
+      !codeSchema.safeParse(strategy.code).success ||
+      !state.instruments.some((s) => s.code === strategy.code)
+    ) {
+      throw new Error('지원하지 않는 종목입니다.');
+    }
+    return;
+  }
+  const masterData = store.masterData();
+  const master = masterData.instruments;
+  if (isPortfolioRule(strategy.rule)) {
+    if (
+      !portfolioCodes(strategy.rule).every((code) =>
+        isEligibleMasterStrategyInstrument(master.find((s) => s.code === code)),
+      )
+    ) {
+      throw new Error('지원하지 않는 종목입니다.');
+    }
+    return;
+  }
+  if (masterData.removed.some((r) => r.code === strategy.code)) {
+    throw new Error('지원하지 않는 종목입니다.');
+  }
+  const masterRow = master.find((s) => s.code === strategy.code);
+  if (masterRow) {
+    if (!isEligibleMasterStrategyInstrument(masterRow)) {
+      throw new Error('지원하지 않는 종목입니다.');
+    }
+    return;
+  }
+  if (master.length === 0) {
+    const isCore28 = (DEFAULT_SYNC_UNIVERSE_CODES as readonly string[]).includes(strategy.code);
+    if (!state.instruments.some((s) => s.code === strategy.code) && !isCore28) {
+      throw new Error('지원하지 않는 종목입니다.');
+    }
+    return;
+  }
+  if (!state.instruments.some((s) => s.code === strategy.code)) {
+    throw new Error('지원하지 않는 종목입니다.');
+  }
+}
+
+/**
+ * 대상 전략이 활성 `StrategyContract`, 전용 원장 `strategy_contract`, 또는 `trading-plans` 고정 계약에 연결되어 있는지 판정한다(Fail-Closed).
+ */
+function isStrategyBoundToFixedOrActiveContract(
+  strategyId: string,
+  store: Store,
+  activeContract?: StrategyContract,
+): boolean {
+  if (activeContract?.strategyId === strategyId) return true;
+
+  const boundRaw = store.strategyContract();
+  if (typeof boundRaw === 'string' && boundRaw.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(boundRaw) as { strategyId?: unknown };
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.strategyId !== 'string') {
+        return true;
+      }
+      if (parsed.strategyId === strategyId) return true;
+    } catch {
+      return true;
+    }
+  }
+
+  const plan = store.tradingPlan('strategy');
+  if (
+    plan?.draft?.fixed === true &&
+    plan.draft.terms.kind === 'strategy' &&
+    plan.draft.terms.strategyId === strategyId
+  ) {
+    return true;
+  }
+  if (
+    plan?.previous?.fixed === true &&
+    plan.previous.terms.kind === 'strategy' &&
+    plan.previous.terms.strategyId === strategyId
+  ) {
+    return true;
+  }
+
+  const pins = store.pinnedRuns().filter((p) => p.kind === 'strategy');
+  if (pins.length > 0 && store.path !== ':memory:') {
+    let runsRoot: string | null = null;
+    try {
+      runsRoot = join(dirname(realpathSync(store.path)), 'trading-runs');
+    } catch {
+      return true;
+    }
+    for (const pin of pins) {
+      if (plan?.draft?.id === pin.draftId || plan?.previous?.id === pin.draftId) continue;
+      const manifestPath = join(
+        runsRoot,
+        planStem('strategy', pin.draftId),
+        planStem('strategy', pin.runId) + '.json',
+      );
+      if (!existsSync(manifestPath)) continue;
+      try {
+        const bundle = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+          config?: { strategyId?: unknown };
+        };
+        if (!bundle || typeof bundle !== 'object' || typeof bundle.config?.strategyId !== 'string') {
+          return true;
+        }
+        if (bundle.config.strategyId === strategyId) return true;
+      } catch {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
 
 const KIS_FAILURE_KIND_LABELS: Record<KisFailure['kind'], string> = {
   missing: 'KIS 모의 설정 미주입',
@@ -1629,17 +1789,132 @@ export function makeServer(
             }
             case '/api/strategies': {
               const strategy = strategyInput.parse(input);
-              if (strategy.environment === 'demo') assertCloseOnly(strategy.rule, strategy.overlay);
-              if (isPortfolioRule(strategy.rule)) {
-                const master = store.masterData().instruments;
-                if (!portfolioCodes(strategy.rule).every(code => master.some(s => s.code === code && s.tradingHalted === false && s.liquidation === false && ['ST','EF'].includes(s.group)))) throw new Error('지원하지 않는 종목입니다.');
-              } else if (!state.instruments.some(s => s.code === strategy.code) &&
-                  !(strategy.environment === 'kis-paper' && store.masterData().instruments.some(s => s.code === strategy.code && s.tradingHalted === false && s.liquidation === false && ['ST','EF'].includes(s.group)))) throw new Error('지원하지 않는 종목입니다.');
+              validateStrategyEnvironmentAndCode(state, store, strategy);
               if (state.strategies.length >= 30) throw new Error('전략은 최대 30개까지 저장할 수 있습니다.');
               const id = randomUUID();
               state.strategies.push({ ...strategy, id, active: false, lastSignal: 'hold', lastTick: -1, revision: 1, run: 0, evaluations: [] });
               record(state, '전략 저장', strategy.name, 'info', { environment: strategy.environment, target: 'strategies' });
               return {id, revision:1};
+            }
+            case '/api/strategies/update': {
+              const parsed = strategyUpdateInput.parse(input);
+              const idx = state.strategies.findIndex(s => s.id === parsed.id);
+              if (idx < 0) {
+                throw new StrategyMutationHttpError(404, 'STRATEGY_NOT_FOUND', '전략을 찾지 못했습니다.');
+              }
+              const existing = state.strategies[idx]!;
+              const currentRevision = resolveStrategyRevision(existing);
+              if (parsed.expectedRevision !== currentRevision) {
+                throw new StrategyMutationHttpError(
+                  409,
+                  'REVISION_CONFLICT',
+                  `전략 리비전이 일치하지 않습니다(REVISION_CONFLICT: expected ${parsed.expectedRevision}, current ${currentRevision}). 최신 상태를 다시 확인하세요.`,
+                  { expectedRevision: parsed.expectedRevision, currentRevision },
+                );
+              }
+              if (existing.active) {
+                throw new StrategyMutationHttpError(
+                  409,
+                  'STRATEGY_ACTIVE',
+                  '실행 중인 전략은 수정할 수 없습니다. 먼저 전략을 정지하세요.',
+                );
+              }
+              if (isStrategyBoundToFixedOrActiveContract(existing.id, store, contract)) {
+                throw new StrategyMutationHttpError(
+                  409,
+                  'STRATEGY_CONTRACT_BOUND',
+                  '고정 또는 활성 전략 계약에 연결된 전략은 수정할 수 없습니다.',
+                );
+              }
+              const targetEnvironment: 'demo' | 'kis-paper' =
+                parsed.environment ?? existing.environment ?? 'demo';
+              validateStrategyEnvironmentAndCode(state, store, {
+                code: parsed.code,
+                environment: targetEnvironment,
+                rule: parsed.rule,
+                overlay: parsed.overlay,
+              });
+              const nextRevision = currentRevision + 1;
+              const hasOverlay =
+                !isPortfolioRule(parsed.rule) &&
+                Boolean(parsed.overlay?.chandelier || parsed.overlay?.volatilityParity);
+              const updated: Strategy = {
+                id: existing.id,
+                name: parsed.name,
+                code: parsed.code,
+                fast: parsed.fast,
+                slow: parsed.slow,
+                qty: parsed.qty,
+                environment: targetEnvironment,
+                ...(parsed.rule !== undefined ? { rule: parsed.rule } : {}),
+                ...(hasOverlay && parsed.overlay ? { overlay: parsed.overlay } : {}),
+                ...(parsed.evidence !== undefined ? { evidence: parsed.evidence } : {}),
+                active: false,
+                lastSignal: 'hold',
+                lastTick: -1,
+                revision: nextRevision,
+                run: existing.run ?? 0,
+                ...(existing.lastEvent &&
+                existing.code === parsed.code &&
+                (existing.environment ?? 'demo') === targetEnvironment
+                  ? { lastEvent: existing.lastEvent }
+                  : {}),
+                evaluations: existing.evaluations ?? [],
+              };
+              state.strategies[idx] = updated;
+              record(state, '전략 수정', `${updated.name} (rev.${nextRevision})`, 'info', {
+                environment: targetEnvironment,
+                target: 'strategies',
+              });
+              return {
+                ok: true,
+                id: updated.id,
+                revision: nextRevision,
+                strategy: updated,
+                message: '전략 변경 사항을 저장했습니다.',
+              };
+            }
+            case '/api/strategies/delete': {
+              const parsed = strategyDeleteInput.parse(input);
+              const idx = state.strategies.findIndex(s => s.id === parsed.id);
+              if (idx < 0) {
+                throw new StrategyMutationHttpError(404, 'STRATEGY_NOT_FOUND', '전략을 찾지 못했습니다.');
+              }
+              const existing = state.strategies[idx]!;
+              const currentRevision = resolveStrategyRevision(existing);
+              if (parsed.expectedRevision !== currentRevision) {
+                throw new StrategyMutationHttpError(
+                  409,
+                  'REVISION_CONFLICT',
+                  `전략 리비전이 일치하지 않습니다(REVISION_CONFLICT: expected ${parsed.expectedRevision}, current ${currentRevision}). 최신 상태를 다시 확인하세요.`,
+                  { expectedRevision: parsed.expectedRevision, currentRevision },
+                );
+              }
+              if (existing.active) {
+                throw new StrategyMutationHttpError(
+                  409,
+                  'STRATEGY_ACTIVE',
+                  '실행 중인 전략은 삭제할 수 없습니다. 먼저 전략을 정지하세요.',
+                );
+              }
+              if (isStrategyBoundToFixedOrActiveContract(existing.id, store, contract)) {
+                throw new StrategyMutationHttpError(
+                  409,
+                  'STRATEGY_CONTRACT_BOUND',
+                  '고정 또는 활성 전략 계약에 연결된 전략은 삭제할 수 없습니다.',
+                );
+              }
+              state.strategies.splice(idx, 1);
+              record(state, '전략 삭제', existing.name, 'info', {
+                environment: existing.environment ?? 'demo',
+                target: 'strategies',
+              });
+              return {
+                ok: true,
+                id: existing.id,
+                remainingCount: state.strategies.length,
+                message: '전략을 삭제했습니다.',
+              };
             }
             case '/api/strategies/toggle': {
               const strategy = state.strategies.find(s => s.id === idInput.parse(input).id);
@@ -1738,6 +2013,15 @@ export function makeServer(
       if (error instanceof AutopilotHttpError) {
         json(res, error.status, {
           code: error.reasonCode,
+          error: error.message,
+          ...(error.extra ?? {}),
+        });
+        return;
+      }
+      if (error instanceof StrategyMutationHttpError) {
+        json(res, error.status, {
+          code: error.reasonCode,
+          reasonCode: error.reasonCode,
           error: error.message,
           ...(error.extra ?? {}),
         });

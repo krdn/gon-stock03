@@ -1,0 +1,22 @@
+{
+  "id": "evt-pending-strategies-crud-sync-pdf",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-16",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "feature",
+  "status": "in_progress",
+  "affectedNodes": [
+    "api-http-gateway",
+    "data-market-sync-feeds",
+    "screen-strategy-studio"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "저장 전략 수정·삭제 API·UI와 KIS 코어 28종목·마스터 검색 확장, 일봉 코어 슬롯 보호, ETF PDF 재시도를 구현했습니다.",
+    "why": "전략 정리 경로가 없었고 비코어 전략 추가 시 코어 28종목 일봉이 밀리거나 KODEX 429·TIGER 전환으로 PDF 수집이 실패했기 때문입니다.",
+    "impact": "CAS·계약 잠금 전략 CRUD와 상태 배지 3종이 확립되고 코어 28종목·보유 일봉 보존과 ETF PDF 복원력이 확보됐습니다."
+  },
+  "before": "전략 생성만 가능하고 시드 8종만 선택됐으며 전략 종목이 코어 28종목을 밀어내고 KODEX 429·TIGER 드리프트가 즉시 실패했습니다.",
+  "after": "Fail-Closed 수정·삭제와 코어 28종목+KRX 마스터 검색이 지원되고 코어·보유 최우선 보존 및 백오프·재수집이 동작합니다."
+}

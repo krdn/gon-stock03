@@ -2745,7 +2745,7 @@ test(
         if (accept.includes('application/json')) {
           tigerJsonCallSeq += 1;
           const drifted =
-            tigerScenario === 'meta_drift_between_calls' && tigerJsonCallSeq >= 2;
+            tigerScenario === 'meta_drift_between_calls' && tigerJsonCallSeq % 2 === 0;
           res.writeHead(200, { 'Content-Type': 'application/json;charset=UTF-8' });
           res.end(
             JSON.stringify({
@@ -2803,6 +2803,7 @@ test(
         transport: createLoopbackMockTransport(r2Base),
         now: () => Date.parse('2026-12-09T18:00:00+09:00'),
         hostPacingMs: 0,
+        sleepFn: async () => {},
       });
 
       // [m4-1] 안정 상태 TIGER 수집 시 본문(HTML) 요청이 메타 응답의 확정 fixDate(20261208)로 고정 전송됨을 검증
@@ -3181,7 +3182,7 @@ test(
               rtnData: {
                 ksdFund: 'KR7102110004',
                 pdfBaseDate: '20261214',
-                fixDate: jsonSeq >= 2 ? '20261210' : '20261211',
+                fixDate: jsonSeq % 2 === 0 ? '20261210' : '20261211',
                 totCnt: 2,
                 paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
               },
@@ -3195,7 +3196,7 @@ test(
             JSON.stringify({
               rtnData: {
                 ksdFund: 'KR7102110004',
-                pdfBaseDate: jsonSeq >= 2 ? '20261215' : '20261214',
+                pdfBaseDate: jsonSeq % 2 === 0 ? '20261215' : '20261214',
                 fixDate: '20261211',
                 totCnt: 2,
                 paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
@@ -3206,7 +3207,7 @@ test(
         }
 
         if (scenario === 'drift_tot_cnt_on_confirm') {
-          const cnt = jsonSeq >= 2 ? 3 : 2;
+          const cnt = jsonSeq % 2 === 0 ? 3 : 2;
           return new Response(
             JSON.stringify({
               rtnData: {
@@ -3226,7 +3227,7 @@ test(
             JSON.stringify({
               rtnData: {
                 ksdFund: 'KR7102110004',
-                fixDate: jsonSeq >= 2 ? '20261214' : '20261211',
+                fixDate: jsonSeq % 2 === 0 ? '20261214' : '20261211',
                 totCnt: 2,
                 paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
               },
@@ -3256,7 +3257,7 @@ test(
             rtnData: {
               ksdFund: 'KR7102110004',
               pdfBaseDate: 'INVALID-DATE',
-              fixDate: jsonSeq >= 2 ? '20261214' : '20261211',
+              fixDate: jsonSeq % 2 === 0 ? '20261214' : '20261211',
               totCnt: 2,
               paginationInfo: { totalRecordCount: 2, totalPageCount: 1 },
             },
@@ -3282,6 +3283,7 @@ test(
       transport,
       now: () => Date.parse('2026-12-14T18:00:00+09:00'),
       hostPacingMs: 0,
+      sleepFn: async () => {},
     });
 
     // 1) 실제 TIGER 응답(pdfBaseDate=20261214, fixDate=20261211): asOfDate=20261214 채택, 2차 HTML 및 3차 확인 모두 20261214 고정 전송 → verified
@@ -3510,6 +3512,7 @@ test(
         store,
         now: () => Date.parse('2026-12-14T18:00:00+09:00'),
         hostPacingMs: 0,
+        sleepFn: async () => {},
         transport: async (input, init) => {
           const url = new URL(String(input));
           if (url.hostname === 'www.samsungfund.com') {
@@ -3530,8 +3533,9 @@ test(
         targetDate: '20261214',
       });
 
-      // 첫 KODEX 차단 감지 후 동일 호스트(091160)는 transport 호출 0회로 즉시 서킷브레이커 중단(재시도·우회 없음)
-      assert.equal(kodexFetchCalls, 1, `${tc.name}: KODEX transport 호출은 1회여야 함`);
+      // Cloudflare 챌린지(cf-mitigated / 본문)는 재시도 없이 1회 즉시 차단, 순수 HTTP 429는 지수 백오프 3회 재시도(총 4회) 후 동일 호스트(091160) 0회 서킷브레이커 중단
+      const expectedKodexCalls = tc.name === 'http_429' ? 4 : 1;
+      assert.equal(kodexFetchCalls, expectedKodexCalls, `${tc.name}: KODEX transport 호출은 ${expectedKodexCalls}회여야 함`);
       assert.equal(res.results[0].code, '069500');
       assert.equal(res.results[0].outcome, 'rejected');
       assert.equal(res.results[0].reasonCode, 'UPSTREAM_HTTP_ERROR');
@@ -3818,7 +3822,7 @@ test('463-424. [#463 M-1~M-4·N-1~N-3 + #424-4] JSD 무오탐·음성 대조·th
   let mode: 'plain500' | 'throw_once' | 'cf200' | 'retry429' | 'ok' = 'plain500';
   const okKodex = () => Response.json({ gijunYMD: '20261214', pdf: { list: [{ itmNo: '005930', secNm: '삼성전자', applyQ: 100, evalA: 99_500_000, ratio: 99.5 }, { itmNo: 'KRD010010001', secNm: '원화예금', applyQ: 0, evalA: 500_000, ratio: 0.5 }] } });
   const svc = new EtfPdfSyncService({
-    store, now: () => clockMs, hostPacingMs: 0,
+    store, now: () => clockMs, hostPacingMs: 0, sleepFn: async () => {},
     transport: async () => {
       kodexCalls += 1; activeInFlight += 1; maxInFlight = Math.max(maxInFlight, activeInFlight);
       await new Promise((r) => setTimeout(r, 4)); activeInFlight -= 1;

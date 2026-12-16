@@ -25,6 +25,32 @@
 .studio-card, .studio-rules { margin-bottom: 10px; }
 .studio-card-head, .studio-replay { justify-content: space-between; }
 .studio-card-badges { gap: 6px; }
+.studio-card-badges .badge.warning,
+.rule-env-badges .badge.warning { background: #fff0e7; color: #8c351e; font-weight: 600; }
+.studio-card.is-editing { border-color: var(--teal); box-shadow: 0 0 0 1px rgba(8, 113, 96, 0.2); }
+.studio-delete-confirm {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 8px 12px; margin-top: 10px; padding: 10px 12px; border-radius: 6px;
+  background: #fff5f5; border: 1px solid #ecc6c7; color: #7a2325; font-size: 12px;
+}
+.studio-delete-confirm-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.studio-master-search {
+  margin: -2px 0 10px; padding: 9px 11px; border-radius: 6px;
+  border: 1px solid #dce6e3; background: #f8fbfa; min-width: 0;
+}
+.studio-master-search .field { margin-bottom: 4px; }
+.studio-master-search-meta { margin: 2px 0 0; font-size: 11px; color: var(--muted); line-height: 1.45; }
+.studio-master-results {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; max-height: 132px; overflow-y: auto;
+}
+.studio-master-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 5px;
+  border: 1px solid #cfe0db; background: #fff; color: #1b343f; font-size: 11px; cursor: pointer;
+}
+.studio-master-chip:hover { background: #edf6f3; border-color: var(--teal); }
+.studio-master-chip.active { background: var(--teal); border-color: var(--teal); color: #fff; font-weight: 600; }
+.studio-edit-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.studio-edit-actions .button.wide { margin-top: 0; }
 .studio-terms { margin: 10px 0 4px; background: #f4f7f6; padding: 10px 12px; border-radius: 5px; font-size: 13px; gap: 6px 16px; }
 .studio-card .button-row { margin-top: 10px; }
 .studio-history { border-top: 1px solid var(--line); margin-top: 6px; }
