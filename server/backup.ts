@@ -31,6 +31,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readlinkSync,
   readSync,
   readdirSync,
   realpathSync,
@@ -135,11 +136,20 @@ export function resolveFixedProtectedLiveDirs(options: {
       rawCandidates.add(join(h, '.local', 'state', 'gon-stock03', 'backups'));
     }
   }
-  const xdgDataHome = options.env?.XDG_DATA_HOME?.trim();
-  if (xdgDataHome && isAbsolute(xdgDataHome)) {
-    const resolvedXdg = resolve(xdgDataHome);
-    rawCandidates.add(join(resolvedXdg, 'gon-stock03', 'data'));
-    rawCandidates.add(join(resolvedXdg, 'gon-stock03', 'paper-forward'));
+  const xdgDataHomeRaw = options.env?.XDG_DATA_HOME?.trim();
+  if (xdgDataHomeRaw) {
+    const expandedXdg =
+      xdgDataHomeRaw === '~' || xdgDataHomeRaw.startsWith('~/') || xdgDataHomeRaw.startsWith('~\\')
+        ? (() => {
+            const baseHome = envHome && isAbsolute(envHome) ? resolve(envHome) : resolve(homedir());
+            return xdgDataHomeRaw === '~' ? baseHome : join(baseHome, xdgDataHomeRaw.slice(2));
+          })()
+        : xdgDataHomeRaw;
+    if (isAbsolute(expandedXdg)) {
+      const resolvedXdg = resolve(expandedXdg);
+      rawCandidates.add(join(resolvedXdg, 'gon-stock03', 'data'));
+      rawCandidates.add(join(resolvedXdg, 'gon-stock03', 'paper-forward'));
+    }
   }
 
   const canonicals = new Set<string>();
@@ -389,24 +399,80 @@ function assertNoSymlinkSidecars(dbPath: string): void {
   }
 }
 
+const MAX_SYMLINK_RESOLVE_HOPS = 40;
+
+function safeLstatForCanonicalize(targetPath: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(targetPath, { throwIfNoEntry: false });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return undefined;
+    }
+    if (code === 'ELOOP') {
+      throw new SqliteBackupError(
+        'BACKUP_SYMLINK_FORBIDDEN',
+        `순환 심볼릭 링크 경로가 감지되어 즉시 중단했습니다: ${targetPath}`,
+      );
+    }
+    throw err;
+  }
+}
+
 /**
- * 파일·디렉터리가 아직 존재하지 않는 경우에도 존재하는 가장 깊은 조상의 `realpathSync`와 나머지 세그먼트를 결합해
+ * 파일·디렉터리가 아직 존재하지 않거나 끊어진 심볼릭 링크(dangling symlink · 조상 경로 심볼릭 링크 포함)를 거치는 경우에도
+ * `lstatSync`/`readlinkSync` 다단 추적과 존재하는 가장 깊은 조상의 `realpathSync`를 결합해
  * 심볼릭 링크 우회를 무력화한 정규 물리 경로를 계산한다.
+ * 순환 심볼릭 링크 또는 최대 추적 깊이(`MAX_SYMLINK_RESOLVE_HOPS`) 초과 시 즉시 `BACKUP_SYMLINK_FORBIDDEN`으로 거부한다.
  */
 export function resolveCanonicalPhysicalPath(rawPath: string): string {
-  const abs = resolve(rawPath);
-  if (existsSync(abs)) {
-    return realpathSync(abs);
+  let currentAbs = resolve(rawPath);
+  const visited = new Set<string>();
+
+  for (let hop = 0; hop <= MAX_SYMLINK_RESOLVE_HOPS; hop += 1) {
+    if (visited.has(currentAbs)) {
+      throw new SqliteBackupError(
+        'BACKUP_SYMLINK_FORBIDDEN',
+        `순환 심볼릭 링크 경로가 감지되어 즉시 중단했습니다: ${rawPath}`,
+      );
+    }
+    visited.add(currentAbs);
+
+    if (existsSync(currentAbs)) {
+      return realpathSync(currentAbs);
+    }
+
+    const parsed = parse(currentAbs);
+    const trailing: string[] = [];
+    let probe = currentAbs;
+    let probeStat = safeLstatForCanonicalize(probe);
+    while (probe !== parsed.root && !probeStat) {
+      trailing.unshift(basename(probe));
+      probe = dirname(probe);
+      probeStat = safeLstatForCanonicalize(probe);
+    }
+
+    if (probeStat?.isSymbolicLink()) {
+      if (existsSync(probe)) {
+        const baseReal = realpathSync(probe);
+        return trailing.length > 0 ? join(baseReal, ...trailing) : baseReal;
+      }
+      const parentDir = dirname(probe);
+      const parentReal = existsSync(parentDir) ? realpathSync(parentDir) : parentDir;
+      const linkTarget = readlinkSync(probe);
+      const resolvedTarget = resolve(parentReal, linkTarget);
+      currentAbs = trailing.length > 0 ? join(resolvedTarget, ...trailing) : resolvedTarget;
+      continue;
+    }
+
+    const baseReal = existsSync(probe) ? realpathSync(probe) : probe;
+    return trailing.length > 0 ? join(baseReal, ...trailing) : baseReal;
   }
-  const parsed = parse(abs);
-  const trailing: string[] = [];
-  let probe = abs;
-  while (probe !== parsed.root && !existsSync(probe)) {
-    trailing.unshift(basename(probe));
-    probe = dirname(probe);
-  }
-  const baseReal = existsSync(probe) ? realpathSync(probe) : probe;
-  return trailing.length > 0 ? join(baseReal, ...trailing) : baseReal;
+
+  throw new SqliteBackupError(
+    'BACKUP_SYMLINK_FORBIDDEN',
+    `심볼릭 링크 추적 깊이(${MAX_SYMLINK_RESOLVE_HOPS})를 초과해 즉시 중단했습니다: ${rawPath}`,
+  );
 }
 
 /**

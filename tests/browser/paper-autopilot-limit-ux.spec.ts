@@ -184,7 +184,7 @@ test('state.autopilot이 없으면 설정 화면과 /paper HUD에 자율매매 �
 test('/paper 상단 HUD 한도 병기·정책 설정 ↗·파이프라인 ③ 버튼·hashchange 자동 펼침 및 수동 토글 보존을 검증한다', async ({
   page,
 }, testInfo) => {
-  const autopilot = buildAutopilot({
+  let currentAutopilot = buildAutopilot({
     revision: 6,
     policy: {
       ...DEFAULT_PAPER_AUTOPILOT_POLICY,
@@ -202,7 +202,7 @@ test('/paper 상단 HUD 한도 병기·정책 설정 ↗·파이프라인 ③ �
       ledgerProtectiveExitSlotsRemaining: 996,
     },
   });
-  await mockAppRoutes(page, () => autopilot);
+  await mockAppRoutes(page, () => currentAutopilot);
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto('/paper');
@@ -265,12 +265,33 @@ test('/paper 상단 HUD 한도 병기·정책 설정 ↗·파이프라인 ③ �
   expect(stageBtnRect!.height).toBeGreaterThanOrEqual(44);
   expect(stageBtnRect!.width).toBeGreaterThanOrEqual(44);
 
-  // 모바일에서 수동 접힘 후 3초 `/api/state` 폴링 경과 시에도 닫힘 상태 유지 (#437 회귀 검증)
+  // 모바일에서 수동 접힘 후 3초 `/api/state` 폴링 응답이 React 상태·DOM·useEffect까지 실제 커밋된 뒤에도 닫힘 상태 유지 (#437 · #467 회귀 검증)
   await policyDetails.locator('summary').click();
   await expect(policyDetails).not.toHaveAttribute('open', '');
+  await expect(policyDetails.locator('summary')).toContainText('리비전 r6');
+
+  currentAutopilot = buildAutopilot({
+    ...currentAutopilot,
+    revision: 7,
+    policy: {
+      ...currentAutopilot.policy,
+      maxOrderAmount: 2_600_000,
+    },
+    effectiveLimits: {
+      ...currentAutopilot.effectiveLimits,
+      maxOrderAmount: 2_600_000,
+    },
+  });
+
   await page.waitForResponse(
     res => new URL(res.url()).pathname === '/api/state' && res.status() === 200,
     { timeout: 6_000 },
+  );
+  // 폴링 응답의 새 스냅샷(r6 -> r7, 2,600,000원)이 React 렌더 트리까지 커밋되고 passive useEffect가 플러시된 뒤 부정 단언 검증
+  await expect(policyDetails.locator('summary')).toContainText('리비전 r7', { timeout: 6_000 });
+  await expect(limitCard.getByTestId('paper-hud-autopilot-limit')).toContainText('자율 1회 2,600,000원');
+  await page.evaluate(
+    () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
   );
   await expect(policyDetails).not.toHaveAttribute('open', '');
   await page.screenshot({ path: testInfo.outputPath('paper-limit-ux-mobile.png'), fullPage: true });

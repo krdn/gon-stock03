@@ -1437,3 +1437,100 @@ test('settings flags inverted sellable > qty as unknown on screen and CSV instea
   const normalCsvRow = lines.find(line => line.includes('"005930"'))!;
   expect(normalCsvRow).toContain('"005930","정상종목","10","10","0"');
 });
+
+test('settings decomposes D+2 settlementCash and guards negative settlement deficit across UI, CSV, JSON, and Markdown (#467)', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copied?: string }).__copied = text;
+        },
+      },
+    });
+  });
+
+  const state = snapshot();
+  const now = new Date().toISOString();
+  state.status.observedAt = now;
+  state.status.lastSuccessAt = now;
+  state.connection.configured = true;
+  state.connection.injection = { phase: 'present', missing: [] };
+  state.connection.connected = true;
+  state.connection.authentication = { phase: 'ready', lastSuccessAt: now, validUntil: new Date(Date.now() + 3_600_000).toISOString(), retryAt: null, failure: null };
+  state.connection.status = { ...state.connection.status, phase: 'ready', complete: true, observedAt: now, lastSuccessAt: now, pages: 1 };
+  const samplePositions = [{ code: '069500', name: 'KODEX 200', qty: 15, sellable: 15, average: 78_000, price: 80_000 }];
+
+  // 1) 양수 D+2 정산예정금 분해 표시: D+0(1,200,000원), D+1(950,000원), D+2(800,000원)
+  state.connection.balance = { cash: 1_200_000, nextDayCash: 950_000, settlementCash: 800_000, totalEquity: 2_000_000, positions: samplePositions };
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.goto('/settings');
+
+  const balancePanel = page.locator('#settings-balance');
+  const cashDl = balancePanel.locator('dl.settings-cash');
+  const summaryDl = page.getByLabel('모의 계좌 평가 요약', { exact: true });
+  const allocation = page.getByLabel('자산 배분 및 총평가액 비교', { exact: true });
+  const holdingWeightDd = page.locator('.settings-holdings li').first().locator('dl > div', { hasText: '자산 비중' }).locator('dd');
+
+  await expect(balancePanel.locator('.notice.warning')).toHaveCount(0);
+  await expect(cashDl.locator('dt')).toHaveText('D+2 정산예정금');
+  await expect(cashDl.locator('dd')).not.toHaveClass(/\bdown\b/);
+  await expect(cashDl.locator('dd')).toContainText('800,000원');
+  await expect(cashDl.locator('dd')).toContainText('예수금(D+0) 1,200,000원 · D+1 950,000원 · 주문가용 800,000원');
+  await expect(summaryDl.locator('div', { hasText: '총 평가자산' }).locator('dd')).toContainText('2,000,000원');
+  await expect(summaryDl.locator('div', { hasText: '총 평가자산' }).locator('dd')).toContainText('D+2 정산+평가');
+  await expect(allocation.getByRole('img')).toHaveAttribute('aria-label', 'D+2 정산금 40.0%, 주식·ETF 60.0%');
+  await expect(holdingWeightDd).toHaveText('60.0%');
+
+  const posJsonDl = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const posJson = JSON.parse(await readFile((await (await posJsonDl).path())!, 'utf8'));
+  expect(posJson.balanceSummary).toMatchObject({ cash: 1_200_000, cashSource: 'settlement', settlementCash: 800_000, tradableCash: 800_000, computedTotalEquity: 2_000_000 });
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  expect(await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '')).toContain(
+    'D+2 정산예정금 800,000원 (예수금 D+0 1,200,000원 · 주문가용 800,000원)',
+  );
+
+  // 2) 음수 D+2 정산예정금(미수·정산 부족: -250,000원): 경고 배너, 주문가용 0원 클램프, 총자산 양수(950,000원)여도 비중 산출 보류
+  state.connection.balance = { cash: 300_000, nextDayCash: -100_000, settlementCash: -250_000, totalEquity: 950_000, positions: samplePositions };
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+
+  await expect(balancePanel.locator('.notice.warning')).toContainText(
+    'D+2 정산예정금 음수(-250,000원 · 미수·정산 부족) · 주문 가용 현금은 0원으로 제한되며 비중 산출을 보류합니다.',
+  );
+  await expect(cashDl.locator('dd')).toHaveClass(/\bdown\b/);
+  await expect(cashDl.locator('dd')).toContainText('-250,000원');
+  await expect(cashDl.locator('dd')).toContainText('예수금(D+0) 300,000원 · D+1 -100,000원 · 주문가용 0원');
+  await expect(summaryDl.locator('div', { hasText: '총 평가자산' }).locator('dd')).toContainText('950,000원');
+  await expect(allocation.getByRole('img')).toHaveCount(0);
+  await expect(allocation.locator('.settings-allocation-unavailable')).toHaveText('D+2 정산 부족(음수 현금)으로 비중 산출 불가');
+  await expect(holdingWeightDd).toHaveText('산출 불가');
+
+  const deficitCsvDl = page.waitForEvent('download');
+  await page.getByRole('button', { name: '보유종목 CSV 다운로드', exact: true }).click();
+  const deficitCsv = await readFile((await (await deficitCsvDl).path())!, 'utf8');
+  expect(deficitCsv.trim().split(/\r?\n/).find(line => line.includes('"069500"'))!).toMatch(/,"산출 불가"$/);
+
+  const deficitJsonDl = page.waitForEvent('download');
+  await page.getByRole('button', { name: '진단 JSON 다운로드', exact: true }).click();
+  const deficitJson = JSON.parse(await readFile((await (await deficitJsonDl).path())!, 'utf8'));
+  expect(deficitJson.balanceSummary).toMatchObject({ cash: 300_000, cashSource: 'settlement', settlementCash: -250_000, tradableCash: 0, computedTotalEquity: 950_000 });
+  await page.getByRole('button', { name: 'Markdown 요약 복사', exact: true }).click();
+  expect(await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '')).toContain(
+    'D+2 정산예정금 -250,000원 (예수금 D+0 300,000원 · 주문가용 0원)',
+  );
+
+  // 3) D+2 0원 경계(폴백 오판 없이 D+2 0원 유지) 및 D+2 미제공(dnca_fallback) 전환 복구
+  state.connection.balance = { cash: 400_000, settlementCash: 0, totalEquity: 1_200_000, positions: samplePositions };
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(balancePanel.locator('.notice.warning')).toHaveCount(0);
+  await expect(cashDl.locator('dt')).toHaveText('D+2 정산예정금');
+  await expect(cashDl.locator('dd')).toContainText('예수금(D+0) 400,000원 · 주문가용 0원');
+  await expect(allocation.getByRole('img')).toHaveAttribute('aria-label', 'D+2 정산금 0.0%, 주식·ETF 100.0%');
+
+  state.connection.balance = { cash: 500_000, totalEquity: 1_700_000, positions: samplePositions };
+  await page.getByRole('button', { name: '로컬 서버 상태 새로고침' }).click();
+  await expect(cashDl.locator('dt')).toHaveText('예수금');
+  await expect(cashDl.locator('dd')).toHaveText('500,000원');
+  await expect(summaryDl.locator('div', { hasText: '총 평가자산' }).locator('dd')).toContainText('예수금+평가');
+});
