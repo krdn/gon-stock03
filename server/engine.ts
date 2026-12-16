@@ -1,11 +1,36 @@
 import {isPortfolioRule,portfolioOnly} from '../shared/portfolio-rules.ts';
 import { breakoutEntry, assertCloseOnly, evaluateClose, warmup, type StrategyRule, type ExitOverlay, type RuleBar } from '../shared/strategy-rules.ts';
 import { randomUUID } from 'node:crypto';
-import { equity, type DemoOrderType, type Order, type State, type BacktestInput, type BacktestResult, type Event } from '../shared/model.ts';
+import { equity, type DemoOrderType, type Market, type Order, type State, type BacktestInput, type BacktestResult, type Event } from '../shared/model.ts';
 import type { DailyPrice } from '../shared/market-data.ts';
-import { calcDemoFee, calcKrStockTax, MAX_ORDER_QTY, type OrderInputPayload, type OrderReviseInput } from '../shared/contracts.ts';
+import { calcDemoFee, MAX_ORDER_QTY, type OrderInputPayload, type OrderReviseInput } from '../shared/contracts.ts';
+import { instrumentSeeds } from '../shared/fixtures.ts';
+import { KR_STOCK_SELL_TAX_RATE, calcSellTax } from '../shared/quant/friction.ts';
+import { ALPHA_2024_2026_CANDIDATE_SPECS } from '../shared/research/alpha-2024-2026-universe.ts';
+import { FROZEN_FULL_1X_110_ETF_CODES } from '../shared/research/alpha-forward-paper-types.ts';
 
 export const fee = calcDemoFee;
+
+/** 백테스트 순수 함수 경로에서 종목코드만으로 ETF 면세 여부를 판별하기 위한 확정 ETF 종목코드 집합. */
+const KNOWN_BACKTEST_ETF_CODES: ReadonlySet<string> = new Set([
+  ...instrumentSeeds.filter((i) => i.market === 'ETF').map((i) => i.code),
+  ...FROZEN_FULL_1X_110_ETF_CODES,
+  ...ALPHA_2024_2026_CANDIDATE_SPECS.map((s) => s.code),
+  '900008', '900009', '900010', '900103', '900104',
+]);
+
+/** 명시적 `isEtf`·`market === 'ETF'` 또는 확정 ETF 종목코드만 면세하며, 미분류 종목은 보수적으로 주식 과세(`false`)로 판정한다. */
+export function resolveBacktestIsEtf(opts: { code?: string | null; market?: Market | string | null; isEtf?: boolean }): boolean {
+  if (typeof opts.isEtf === 'boolean') return opts.isEtf;
+  if (opts.market === 'ETF') return true;
+  if (opts.market === 'KOSPI' || opts.market === 'KOSDAQ') return false;
+  return typeof opts.code === 'string' && opts.code.length > 0 ? KNOWN_BACKTEST_ETF_CODES.has(opts.code) : false;
+}
+
+function formatSingleBacktestTaxLabel(isEtf: boolean): string {
+  const pct = (KR_STOCK_SELL_TAX_RATE * 100).toFixed(2);
+  return isEtf ? `ETF 매도 증권거래세 면세(0% · 주식 ${pct}%)` : `주식 매도 증권거래세 ${pct}% 반영(ETF 면세)`;
+}
 
 /** 원장 내 정정 멱등 영수증 최대 보관 건수(메모리·SQLite 스냅샷 크기 상한). */
 export const MAX_DEMO_REVISE_RECEIPTS = 500;
@@ -161,7 +186,7 @@ export function placeOrder(state: State, input: OrderInputPayload, source = 'man
   if (state.orders.length >= 10000) throw new Error('데모 주문 보관 한도에 도달했습니다.');
   const nowIso = new Date().toISOString();
   if (effectiveOrderType === 'MARKET') {
-    const orderTax = input.side === 'sell' ? calcKrStockTax(amount, instrument.market) : 0;
+    const orderTax = input.side === 'sell' ? calcSellTax(amount, instrument.market === 'ETF') : 0;
     const nextCash = input.side === 'buy'
       ? state.cash - amount - orderFee
       : state.cash + amount - orderFee - orderTax;
@@ -426,7 +451,7 @@ export function advanceTick(state: State) {
       continue;
     }
     const amount = instrument.price * order.qty, cost = fee(amount);
-    const tax = order.side === 'sell' ? calcKrStockTax(amount, instrument.market) : 0;
+    const tax = order.side === 'sell' ? calcSellTax(amount, instrument.market === 'ETF') : 0;
     let position = state.positions.find(p => p.code === order.code);
     if (order.side === 'buy') {
       const nextCash = state.cash - amount - cost;
@@ -484,15 +509,17 @@ export function signal(prices: number[], fast: number, slow: number): 'buy' | 's
   const now = mean(prices, end, fast) - mean(prices, end, slow);
   return before <= 0 && now > 0 ? 'buy' : before >= 0 && now < 0 ? 'sell' : 'hold';
 }
-export function backtest(prices: number[], input: BacktestInput): BacktestResult {
-  const result = simulate(prices, prices, input);
-  return { ...result, source: `합성 ${prices.length}봉 · 다음 봉 종가 체결 가정 · 세금 미포함` };
+export function backtest(prices: number[], input: BacktestInput & { market?: Market | string | null; isEtf?: boolean }): BacktestResult {
+  const isEtf = resolveBacktestIsEtf(input);
+  const result = simulate(prices, prices, input, isEtf);
+  return { ...result, source: `합성 ${prices.length}봉 · 다음 봉 종가 체결 가정 · ${formatSingleBacktestTaxLabel(isEtf)}` };
 }
-export function backtestDaily(bars: DailyPrice[], input: BacktestInput): BacktestResult {
-  const result = simulate(bars.map(b => b.close), bars.map(b => b.open), input);
-  return { ...result, trades: result.trades.map(t => ({ ...t, date: bars[t.bar].date, signalDate: bars[t.bar - 1].date })), source: `KIS 저장 일봉 ${bars.length}봉 · 다음 봉 시가 체결 가정 · 세금 미포함` };
+export function backtestDaily(bars: DailyPrice[], input: BacktestInput & { market?: Market | string | null; isEtf?: boolean }): BacktestResult {
+  const isEtf = resolveBacktestIsEtf(input);
+  const result = simulate(bars.map(b => b.close), bars.map(b => b.open), input, isEtf);
+  return { ...result, trades: result.trades.map(t => ({ ...t, date: bars[t.bar].date, signalDate: bars[t.bar - 1].date })), source: `KIS 저장 일봉 ${bars.length}봉 · 다음 봉 시가 체결 가정 · ${formatSingleBacktestTaxLabel(isEtf)}` };
 }
-function simulate(prices: number[], executionPrices: number[], input: BacktestInput): BacktestResult {
+function simulate(prices: number[], executionPrices: number[], input: BacktestInput, isEtf: boolean): BacktestResult {
   if (prices.length <= input.slow + 1 || prices.some(p => !Number.isFinite(p) || p <= 0)) throw new Error('유효한 가격 표본이 부족합니다.');
   let cash = input.capital, qty = 0, fees = 0, slippageCost = 0, peak = input.capital, drawdown = 0;
   const values: number[] = [], trades: BacktestResult['trades'] = [];
@@ -507,7 +534,9 @@ function simulate(prices: number[], executionPrices: number[], input: BacktestIn
         trades.push({ bar: i, side: 'buy', price, qty: units, fee: cost });
       }
     } else if (direction === 'sell' && qty > 0) {
-      const cost = fee(qty * price, input.feeBps); cash += qty * price - cost; fees += cost; slippageCost += Math.abs(price - executionPrices[i]) * qty;
+      const amount = qty * price;
+      const cost = fee(amount, input.feeBps) + calcSellTax(amount, isEtf);
+      cash += amount - cost; fees += cost; slippageCost += Math.abs(price - executionPrices[i]) * qty;
       trades.push({ bar: i, side: 'sell', price, qty, fee: cost }); qty = 0;
     }
     const value = cash + qty * prices[i]; values.push(value); peak = Math.max(peak, value); drawdown = Math.max(drawdown, (peak - value) / peak * 100);
@@ -516,7 +545,7 @@ function simulate(prices: number[], executionPrices: number[], input: BacktestIn
   return { equity: values, trades, finalEquity, returnPct: (finalEquity / input.capital - 1) * 100, maxDrawdown: drawdown, fees, slippageCost, source: '' };
 }
 
-interface RuleSimulation { capital:number; feeBps:number; slippageBps:number; rule:StrategyRule; overlay?:ExitOverlay }
+interface RuleSimulation { code?:string; market?:Market | string | null; isEtf?:boolean; capital:number; feeBps:number; slippageBps:number; rule:StrategyRule; overlay?:ExitOverlay }
 function allocationWeight(prior: readonly RuleBar[], parity: NonNullable<ExitOverlay['volatilityParity']>) {
   const window = prior.slice(-parity.volLookback - 1);
   const returns = window.slice(1).map((b,i) => b.close / window[i].close - 1);
@@ -534,6 +563,9 @@ export function backtestRules(bars: RuleBar[], executions: number[], input: Rule
   if (environment === 'demo') assertCloseOnly(input.rule,input.overlay);
   const required = warmup(input.rule,input.overlay) + 1;
   if (bars.length < required) throw new Error(`판정과 다음 봉 체결에 최소 ${required}봉이 필요합니다.`);
+  const barCode = (bars[0] as { code?: string } | undefined)?.code;
+  const isEtf = resolveBacktestIsEtf({ code: input.code ?? barCode, market: input.market, isEtf: input.isEtf });
+  const taxLabel = formatSingleBacktestTaxLabel(isEtf);
   const benchPrice = executions[0] * (1 + input.slippageBps / 10000);
   const benchQty = unitsAt(input.capital,benchPrice,input.feeBps);
   const benchCash = input.capital - (benchQty * benchPrice + fee(benchQty * benchPrice,input.feeBps));
@@ -560,9 +592,10 @@ export function backtestRules(bars: RuleBar[], executions: number[], input: Rule
         units = Math.min(units,unitsAt(budget,price,input.feeBps));
       }
       if (units > 0) {
-        const cost = fee(units * price,input.feeBps);
-        if (side === 'buy') {cash -= units * price + cost; qty = units; entry = i; entryPrice = price;}
-        else {cash += units * price - cost; qty = 0;}
+        const amount = units * price;
+        const cost = fee(amount,input.feeBps) + (side === 'sell' ? calcSellTax(amount,isEtf) : 0);
+        if (side === 'buy') {cash -= amount + cost; qty = units; entry = i; entryPrice = price;}
+        else {cash += amount - cost; qty = 0;}
         trailStop = undefined;
         fees += cost; slippageCost += Math.abs(price-reference) * units;
         trades.push({bar:i,side,price,qty:units,fee:cost,...(environment === 'daily' && {date:bars[i].date,signalDate:bars[i-1].date}),reason});
@@ -575,6 +608,6 @@ export function backtestRules(bars: RuleBar[], executions: number[], input: Rule
   }
   const finalEquity = equity.at(-1)!;
   return {equity,trades,finalEquity,returnPct:(finalEquity/input.capital-1)*100,maxDrawdown,fees,slippageCost,
-    source:input.rule.kind === 'volatility_breakout' ? `KIS 저장 일봉 ${bars.length}봉 · 당일 목표가 매수·이후 시가 청산 가정 · 세금 미포함` : environment === 'daily' ? `KIS 저장 일봉 ${bars.length}봉 · 다음 봉 시가 체결 가정 · 세금 미포함` : `합성 ${bars.length}봉 · 다음 봉 종가 체결 가정 · 세금 미포함`,
+    source:input.rule.kind === 'volatility_breakout' ? `KIS 저장 일봉 ${bars.length}봉 · 당일 목표가 매수·이후 시가 청산 가정 · ${taxLabel}` : environment === 'daily' ? `KIS 저장 일봉 ${bars.length}봉 · 다음 봉 시가 체결 가정 · ${taxLabel}` : `합성 ${bars.length}봉 · 다음 봉 종가 체결 가정 · ${taxLabel}`,
     benchmark:{returnPct:(benchValue/input.capital-1)*100,maxDrawdown:benchDrawdown,finalEquity:benchValue}};
 }

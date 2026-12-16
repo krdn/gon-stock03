@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { marketDate } from './market-data.ts';
+import { krxTickSize } from './quant/friction.ts';
 
 const stockCodeSchema = z.string().regex(/^\d{6}$/);
 const etfComponentCodeSchema = z.string().regex(/^[0-9A-Z]{6}$/);
@@ -400,20 +401,9 @@ export const AUTOPILOT_WS_RETRY_BASE_MS = 5_000;
 export const AUTOPILOT_LIVE_WS_STALE_HOLDING_MS = 30_000;
 
 /**
- * 2023년 이후 통합 KRX 호가단위(코스피·코스닥 공통 주식 / 국내 상장 ETF)를 계산한다.
+ * 2023년 이후 통합 KRX 호가단위(코스피·코스닥 공통 주식 / 국내 상장 ETF) 단일 진실 원천(`shared/quant/friction.ts`) 재노출.
  */
-export function krxTickSize(price: number, kind: 'stock' | 'etf' = 'stock'): number {
-  if (kind === 'etf') {
-    return price < 2_000 ? 1 : 5;
-  }
-  if (price < 2_000) return 1;
-  if (price < 5_000) return 5;
-  if (price < 20_000) return 10;
-  if (price < 50_000) return 50;
-  if (price < 200_000) return 100;
-  if (price < 500_000) return 500;
-  return 1_000;
-}
+export { krxTickSize };
 
 /**
  * 기준 가격에서 KRX 호가단위 경계를 따라 `ticks` 틱만큼 상향 이동한 가격을 반환한다.

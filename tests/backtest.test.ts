@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../server/store.ts';
 import { KisClient } from '../server/kis.ts';
+import { calcSellTax } from '../shared/quant/friction.ts';
 import { dailyFixture } from './backtest-fixture.ts';
 import { startTestServer } from './test-server.ts';
 
@@ -30,8 +31,10 @@ test('stored daily experiment uses next open, exact costs/drawdown and no broker
     let cash = input.capital, qty = 0, fees = 0, slippage = 0, peak = input.capital, mdd = 0;
     bars.forEach((bar, i) => {
       for (const t of result.trades.filter((t: any) => t.bar === i)) {
-        const cost = Math.ceil(t.price * t.qty * input.feeBps / 10000); assert.equal(t.fee, cost);
-        cash += (t.side === 'buy' ? -1 : 1) * t.price * t.qty - cost; qty += (t.side === 'buy' ? 1 : -1) * t.qty; fees += cost;
+        const amount = t.price * t.qty;
+        const cost = Math.ceil(amount * input.feeBps / 10000) + (t.side === 'sell' ? calcSellTax(amount, false) : 0);
+        assert.equal(t.fee, cost);
+        cash += (t.side === 'buy' ? -1 : 1) * amount - cost; qty += (t.side === 'buy' ? 1 : -1) * t.qty; fees += cost;
         slippage += Math.abs(t.price - bar.open) * t.qty;
       }
       const value = cash + qty * bar.close; assert.equal(result.equity[i], value); peak = Math.max(peak, value); mdd = Math.max(mdd, (peak - value) / peak * 100);

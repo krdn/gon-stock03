@@ -173,7 +173,7 @@ test('orderInput validates LIMIT vs MARKET strictly and placeOrder executes MARK
   assert.throws(() => placeOrder(reservedState, { code: '005930', side: 'sell', qty: 2, orderType: 'MARKET', requestId: randomUUID() }), /보유/);
 });
 
-test('advanceTick charges sell tax only on non-ETF fills, never mutates past orders, and backtest stays tax-free', () => {
+test('advanceTick and backtest engines charge 0.20% sell tax on non-ETF fills, exempt ETFs, and never mutate past orders', () => {
   const state = initialState();
   state.risk.maxOrder = 10_000_000;
   // 과거 체결 주문(tax 미기록) 삽입 — 이후 틱에서 소급 변경되지 않아야 한다.
@@ -221,23 +221,31 @@ test('advanceTick charges sell tax only on non-ETF fills, never mutates past ord
   assert.equal(legacy.tax, undefined);
   assert.equal(legacy.fee, 11);
 
-  // 백테스트 엔진(backtest, backtestDaily, backtestRules)은 매도 거래세를 주입하지 않고 '세금 미포함'을 유지한다.
+  // 백테스트 엔진(backtest, backtestDaily, backtestRules)은 주식 매도 0.20% 증권거래세를 차감하고 ETF는 면세한다.
   const prices = [1000, 1000, 1000, 800, 700, 1500, 1600, 1800, 1700, 500, 400, 600];
   const bt = backtest(prices, { code: '005930', fast: 2, slow: 4, capital: 100_000, feeBps: 1.5, slippageBps: 0 });
-  assert.match(bt.source, /세금 미포함/);
+  assert.doesNotMatch(bt.source, /세금 미포함/);
+  assert.match(bt.source, /주식 매도 증권거래세 0\.20% 반영/);
   assert.ok(bt.trades.some(t => t.side === 'sell'));
   let expectedCash = 100_000;
   let heldQty = 0;
   for (const trade of bt.trades) {
+    const amount = trade.qty * trade.price;
     if (trade.side === 'buy') {
-      expectedCash -= trade.qty * trade.price + trade.fee;
+      assert.equal(trade.fee, calcDemoFee(amount, 1.5));
+      expectedCash -= amount + trade.fee;
       heldQty = trade.qty;
     } else {
-      expectedCash += trade.qty * trade.price - trade.fee;
+      assert.equal(trade.fee, calcDemoFee(amount, 1.5) + calcKrStockTax(amount, 'KOSPI'));
+      expectedCash += amount - trade.fee;
       heldQty = 0;
     }
   }
   assert.equal(bt.finalEquity, expectedCash + heldQty * prices.at(-1)!);
+
+  const btEtf = backtest(prices, { code: '069500', fast: 2, slow: 4, capital: 100_000, feeBps: 1.5, slippageBps: 0 });
+  assert.match(btEtf.source, /ETF 매도 증권거래세 면세/);
+  assert.ok(bt.finalEquity < btEtf.finalEquity);
 
   const dailyBars = prices.map((close, idx) => ({
     date: `202611${String(idx + 1).padStart(2, '0')}`,
@@ -248,16 +256,17 @@ test('advanceTick charges sell tax only on non-ETF fills, never mutates past ord
     volume: 1000,
   }));
   const btDaily = backtestDaily(dailyBars, { code: '005930', fast: 2, slow: 4, capital: 100_000, feeBps: 1.5, slippageBps: 0 });
-  assert.match(btDaily.source, /세금 미포함/);
+  assert.match(btDaily.source, /주식 매도 증권거래세 0\.20% 반영/);
   assert.equal(btDaily.finalEquity, bt.finalEquity);
 
   const btRule = backtestRules(
     dailyBars,
     prices,
-    { capital: 100_000, feeBps: 1.5, slippageBps: 0, rule: { kind: 'ma_crossover', maType: 'sma', fast: 2, slow: 4 } },
+    { code: '005930', capital: 100_000, feeBps: 1.5, slippageBps: 0, rule: { kind: 'ma_crossover', maType: 'sma', fast: 2, slow: 4 } },
     'demo',
   );
-  assert.match(btRule.source, /세금 미포함/);
+  assert.match(btRule.source, /주식 매도 증권거래세 0\.20% 반영/);
+  assert.equal(btRule.finalEquity, bt.finalEquity);
 });
 
 test('reviseOrder enforces 404, 409, and 400 risk/reservation branches atomically with otherPending isolation', () => {

@@ -299,7 +299,7 @@ test('세율·수수료 패리티: friction.ts calcSellTax/calcCommission과 con
   }
 });
 
-test('레거시 server/engine.ts backtestRules 패리티(세금0·호가미반올림) 일치 및 주식 0.20%/ETF 0% 보정 차이 검증', () => {
+test('레거시 server/engine.ts backtestRules · backtestPortfolio 매도 증권거래세(주식 0.20% · ETF 0%) SSOT 패리티 검증', () => {
   const synth = generateSyntheticBenchmarkUniverse({
     seed: 'legacy-engine-parity-v1',
     tradingDays: 320,
@@ -309,6 +309,8 @@ test('레거시 server/engine.ts backtestRules 패리티(세금0·호가미반�
   const etfAsset = synth.assets[7]; // isEtf: true
   const bars = stockAsset.bars;
   const opens = bars.map((b) => b.open);
+  const etfBars = etfAsset.bars;
+  const etfOpens = etfBars.map((b) => b.open);
   const capital = 10_000_000;
   const feeBps = 5;
   const slippageBps = 3;
@@ -336,25 +338,37 @@ test('레거시 server/engine.ts backtestRules 패리티(세금0·호가미반�
     },
   ];
 
+  const flatWithSellTaxFriction = {
+    commissionBps: feeBps, halfSpreadBps: slippageBps, etfHalfSpreadBps: slippageBps,
+    impactCoeff: 0, applyTickRounding: false, applySellTax: true, applyPriceLimits: false, maxAdvParticipation: 0,
+  } as const;
+
   for (const item of cases) {
-    const legacy = backtestRules([...bars], opens, { capital, feeBps, slippageBps, rule: item.rule, overlay: item.overlay }, 'daily');
+    // 1) 주식(isEtf=false): backtestRules가 B군 매도세 0.20%(applySellTax: true)와 완전 일치한다.
+    const legacy = backtestRules([...bars], opens, { code: stockAsset.code, capital, feeBps, slippageBps, rule: item.rule, overlay: item.overlay }, 'daily');
     const genome = fromLegacyStrategy({ code: stockAsset.code, rule: item.rule, overlay: item.overlay });
-    const quantParity = simulateStrategy(wrapSingleUniverse(stockAsset.code, bars, false), genome, {
-      initialCapital: capital,
-      parityMode: true,
-      parityFeeBps: feeBps,
-      paritySlippageBps: slippageBps,
+    const quantWithTax = simulateStrategy(wrapSingleUniverse(stockAsset.code, bars, false), genome, {
+      initialCapital: capital, friction: flatWithSellTaxFriction,
     });
 
-    assert.equal(quantParity.trades.length, legacy.trades.length, `${item.name}: 거래 건수 불일치`);
+    assert.equal(quantWithTax.trades.length, legacy.trades.length, `${item.name}: 거래 건수 불일치`);
     for (let i = 0; i < legacy.trades.length; i++) {
-      assert.equal(quantParity.trades[i].bar, legacy.trades[i].bar, `${item.name} #${i}: 체결 봉 불일치`);
-      assert.equal(quantParity.trades[i].side, legacy.trades[i].side, `${item.name} #${i}: 매매 방향 불일치`);
-      assert.equal(quantParity.trades[i].qty, legacy.trades[i].qty, `${item.name} #${i}: 수량 불일치`);
-      assert.ok(Math.abs(quantParity.trades[i].fillPrice - legacy.trades[i].price) < 1e-6, `${item.name} #${i}: 체결가 불일치`);
-      assert.equal(quantParity.trades[i].cost.commission, legacy.trades[i].fee, `${item.name} #${i}: 수수료 불일치`);
+      assert.equal(quantWithTax.trades[i].bar, legacy.trades[i].bar, `${item.name} #${i}: 체결 봉 불일치`);
+      assert.equal(quantWithTax.trades[i].side, legacy.trades[i].side, `${item.name} #${i}: 매매 방향 불일치`);
+      assert.equal(quantWithTax.trades[i].qty, legacy.trades[i].qty, `${item.name} #${i}: 수량 불일치`);
+      assert.ok(Math.abs(quantWithTax.trades[i].fillPrice - legacy.trades[i].price) < 1e-6, `${item.name} #${i}: 체결가 불일치`);
+      assert.equal(quantWithTax.trades[i].cost.commission + quantWithTax.trades[i].cost.tax, legacy.trades[i].fee, `${item.name} #${i}: 수수료+매도세 불일치`);
     }
-    assert.ok(Math.abs(quantParity.finalEquity - legacy.finalEquity) < 1e-4, `${item.name}: 최종 자본 불일치`);
+    assert.ok(Math.abs(quantWithTax.finalEquity - legacy.finalEquity) < 1e-4, `${item.name}: 최종 자본 불일치`);
+
+    // 2) ETF(isEtf=true): 매도세 면제(0%)이므로 parityMode(세금 0)와 완전 일치한다.
+    const legacyEtf = backtestRules([...etfBars], etfOpens, { code: etfAsset.code, capital, feeBps, slippageBps, rule: item.rule, overlay: item.overlay }, 'daily');
+    const etfItemGenome = fromLegacyStrategy({ code: etfAsset.code, rule: item.rule, overlay: item.overlay });
+    const quantEtfParity = simulateStrategy(wrapSingleUniverse(etfAsset.code, etfBars, true), etfItemGenome, {
+      initialCapital: capital, parityMode: true, parityFeeBps: feeBps, paritySlippageBps: slippageBps,
+    });
+    assert.equal(quantEtfParity.trades.length, legacyEtf.trades.length, `${item.name} (ETF): 거래 건수 불일치`);
+    assert.ok(Math.abs(quantEtfParity.finalEquity - legacyEtf.finalEquity) < 1e-4, `${item.name} (ETF): 최종 자본 불일치`);
   }
 
   // B군 시장 물리 활성화 시 주식 매도세(0.20%) vs ETF 면제(0%) 보정 차이 명시 검증
@@ -381,19 +395,21 @@ test('레거시 server/engine.ts backtestRules 패리티(세금0·호가미반�
   });
   assert.equal(etfBPhysics.totalTax, 0, 'ETF는 매도 증권거래세가 0원이어야 합니다.');
 
-  // DEMO 종가 체결(parityExecution: 'close') 패리티 검증
-  const demoLegacy = backtestRules([...bars], bars.map((b) => b.close), { capital, feeBps, slippageBps, rule: maRule }, 'demo');
-  const demoQuant = simulateStrategy(wrapSingleUniverse(stockAsset.code, bars, false), stockGenome, {
-    initialCapital: capital,
-    parityMode: true,
-    parityFeeBps: feeBps,
-    paritySlippageBps: slippageBps,
-    parityExecution: 'close',
+  // DEMO 종가 체결(parityExecution: 'close') 패리티 검증(ETF 면세 0% 패리티 + 주식 0.20% 매도세 차감)
+  const demoLegacyEtf = backtestRules([...etfBars], etfBars.map((b) => b.close), { code: etfAsset.code, capital, feeBps, slippageBps, rule: maRule }, 'demo');
+  const demoQuantEtf = simulateStrategy(wrapSingleUniverse(etfAsset.code, etfBars, true), etfGenome, {
+    initialCapital: capital, parityMode: true, parityFeeBps: feeBps, paritySlippageBps: slippageBps, parityExecution: 'close',
   });
-  assert.equal(demoQuant.trades.length, demoLegacy.trades.length);
-  assert.ok(Math.abs(demoQuant.finalEquity - demoLegacy.finalEquity) < 1e-4);
+  assert.equal(demoQuantEtf.trades.length, demoLegacyEtf.trades.length);
+  assert.ok(Math.abs(demoQuantEtf.finalEquity - demoLegacyEtf.finalEquity) < 1e-4);
 
-  // 다종목 자산배분 5종(server/portfolio-engine.ts backtestPortfolio) 패리티 + 양방향 프로젝션 검증
+  const demoLegacyStock = backtestRules([...bars], bars.map((b) => b.close), { code: stockAsset.code, capital, feeBps, slippageBps, rule: maRule }, 'demo');
+  const demoQuantStockTaxFree = simulateStrategy(wrapSingleUniverse(stockAsset.code, bars, false), stockGenome, {
+    initialCapital: capital, parityMode: true, parityFeeBps: feeBps, paritySlippageBps: slippageBps, parityExecution: 'close',
+  });
+  assert.ok(demoLegacyStock.finalEquity < demoQuantStockTaxFree.finalEquity);
+
+  // 다종목 자산배분 5종(server/portfolio-engine.ts backtestPortfolio) 주식 0.20% · ETF 0% 매도세 패리티 + 양방향 프로젝션 검증
   const pAssets = [synth.assets[0].code, synth.assets[1].code, synth.assets[7].code];
   const safeAsset = synth.assets[9].code;
   const portfolioRules: PortfolioRule[] = [
@@ -434,9 +450,7 @@ test('레거시 server/engine.ts backtestRules 패리티(세금0·호가미반�
     assert.equal(pProj.compatible, true, `${pRule.kind}: 레거시 역투영 호환`);
     const quantPort = simulateStrategy(synth, pGenome, {
       initialCapital: capital,
-      parityMode: true,
-      parityFeeBps: feeBps,
-      paritySlippageBps: slippageBps,
+      friction: flatWithSellTaxFriction,
     });
     assert.equal(quantPort.trades.length, legacyPort.trades.length, `${pRule.kind}: 다종목 거래 건수 패리티`);
     assert.ok(Math.abs(quantPort.finalEquity - legacyPort.finalEquity) < 1e-3, `${pRule.kind}: 다종목 최종 자본 패리티`);

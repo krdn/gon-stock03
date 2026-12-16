@@ -533,3 +533,85 @@ export function tsMomentumSeries(
   }
   return out;
 }
+
+// 단일 관측치(마지막 시점 스칼라) 지표 SSOT — shared/indicators.ts 호환 위임 래퍼
+
+/** 마지막 관측 시점의 단순 이동평균(SMA)을 반환한다. */
+export function sma(values: readonly number[], period: number): number {
+  if (period < 1 || !Number.isInteger(period) || values.length < period) return Number.NaN;
+  return smaSeries(values.slice(-period), period)[period - 1];
+}
+
+/** 마지막 관측 시점의 지수 이동평균(EMA)을 반환한다. */
+export const ema = (values: readonly number[], period: number): number =>
+  emaSeries(values, period).at(-1) ?? Number.NaN;
+
+/** 마지막 관측 시점의 와일더 평활(Wilder's Smoothing) 값을 반환한다. */
+export const wilder = (values: readonly number[], period: number): number =>
+  wilderSeries(values, period).at(-1) ?? Number.NaN;
+
+/** 마지막 period개 구간의 최댓값을 호출 스택 한계 없이 O(period)로 반환한다. */
+export function rollingHighest(values: readonly number[], period: number): number {
+  if (period < 1 || !Number.isInteger(period) || values.length < period) return Number.NaN;
+  let max = Number.NEGATIVE_INFINITY;
+  for (let i = values.length - period; i < values.length; i++) {
+    if (!Number.isFinite(values[i])) return Number.NaN;
+    if (values[i] > max) max = values[i];
+  }
+  return max;
+}
+
+/** 마지막 period개 구간의 최솟값을 호출 스택 한계 없이 O(period)로 반환한다. */
+export function rollingLowest(values: readonly number[], period: number): number {
+  if (period < 1 || !Number.isInteger(period) || values.length < period) return Number.NaN;
+  let min = Number.POSITIVE_INFINITY;
+  for (let i = values.length - period; i < values.length; i++) {
+    if (!Number.isFinite(values[i])) return Number.NaN;
+    if (values[i] < min) min = values[i];
+  }
+  return min;
+}
+
+/** 거래량 단순 이동평균 별칭. */
+export const averageVolume = sma;
+
+/** 마지막 관측 시점의 평균 진폭(ATR)을 반환한다. */
+export const atr = (bars: readonly HlcBar[], period: number): number =>
+  atrSeries(bars, period).at(-1) ?? Number.NaN;
+
+/** 마지막 관측 시점의 상대강도지수(RSI)를 반환한다. */
+export const rsi = (closes: readonly number[], period: number): number =>
+  rsiSeries(closes, period).at(-1) ?? Number.NaN;
+
+/** 마지막 관측 시점의 볼린저 밴드(중심·상단·하단)를 반환한다. */
+export function bollinger(closes: readonly number[], period: number, multiplier: number) {
+  if (period < 1 || !Number.isInteger(period) || closes.length < period) {
+    return { mid: Number.NaN, upper: Number.NaN, lower: Number.NaN };
+  }
+  const s = bollingerSeries(closes.slice(-period), period, multiplier);
+  return { mid: s.mid[period - 1], upper: s.upper[period - 1], lower: s.lower[period - 1] };
+}
+
+/** 마지막 관측 시점의 MACD 값과 직전·현재 히스토그램을 반환한다. */
+export function macd(closes: readonly number[], fast: number, slow: number, signal: number) {
+  const n = closes.length;
+  if (n === 0) return { value: Number.NaN, prevHist: Number.NaN, hist: Number.NaN };
+  const s = macdSeries(closes, fast, slow, signal);
+  return { value: s.line[n - 1], prevHist: n >= 2 ? s.hist[n - 2] : Number.NaN, hist: s.hist[n - 1] };
+}
+
+/** 마지막 관측 시점과 직전 시점의 +DI, -DI, ADX를 반환한다. */
+export function dmi(bars: readonly HlcBar[], period: number) {
+  const n = bars.length;
+  if (period < 1 || !Number.isInteger(period) || n < period) {
+    return { plusDI: 0, minusDI: 0, adx: Number.NaN, prev: { plusDI: 0, minusDI: 0, adx: Number.NaN } };
+  }
+  const s = adxDmiSeries(bars, period);
+  const hasPrev = n > period;
+  return {
+    plusDI: s.plusDI[n - 1],
+    minusDI: s.minusDI[n - 1],
+    adx: s.adx[n - 1],
+    prev: { plusDI: hasPrev ? s.plusDI[n - 2] : 0, minusDI: hasPrev ? s.minusDI[n - 2] : 0, adx: hasPrev ? s.adx[n - 2] : Number.NaN },
+  };
+}

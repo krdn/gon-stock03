@@ -1,8 +1,15 @@
 import type {PortfolioResult, PortfolioSnapshot} from '../shared/backtest.ts';
+import type {Market} from '../shared/model.ts';
 import {portfolioCodes, portfolioWarmup, targetWeights} from '../shared/portfolio-rules.ts';
-import {fee, unitsAt} from './engine.ts';
+import {KR_STOCK_SELL_TAX_RATE, calcSellTax} from '../shared/quant/friction.ts';
+import {fee, resolveBacktestIsEtf, unitsAt} from './engine.ts';
 
-export function backtestPortfolio(legs:Pick<PortfolioSnapshot['legs'][number],'code'|'bars'>[], input:PortfolioSnapshot['input']):PortfolioResult {
+type PortfolioLegInput = Pick<PortfolioSnapshot['legs'][number],'code'|'bars'> & {
+  market?: Market | string | null;
+  isEtf?: boolean;
+};
+
+export function backtestPortfolio(legs:PortfolioLegInput[], input:PortfolioSnapshot['input']):PortfolioResult {
   const {rule,capital,feeBps,slippageBps} = input;
   function affordableUnits(budget:number,price:number) {
     const candidate = unitsAt(budget,price,feeBps);
@@ -22,9 +29,16 @@ export function backtestPortfolio(legs:Pick<PortfolioSnapshot['legs'][number],'c
   const bars = legs[0].bars;
   const warmup = portfolioWarmup(rule);
   if (bars.length <= warmup) throw new Error(`판정과 다음 봉 체결에 최소 ${warmup+1}봉이 필요합니다.`);
-  const holdings = portfolioCodes(rule).map(code => ({
-    code, bars:legs.find(leg => leg.code === code)!.bars, qty:0, benchmarkQty:0,
-  }));
+  const holdings = portfolioCodes(rule).map(code => {
+    const leg = legs.find(item => item.code === code)!;
+    return {
+      code,
+      bars:leg.bars,
+      isEtf:resolveBacktestIsEtf(leg),
+      qty:0,
+      benchmarkQty:0,
+    };
+  });
   for (const asset of holdings) {
     for (const {date,open,high,low,close} of asset.bars) {
       if (![open,high,low,close].every(v=>Number.isFinite(v) && v>0) ||
@@ -57,7 +71,8 @@ export function backtestPortfolio(legs:Pick<PortfolioSnapshot['legs'][number],'c
           const diff = targets[index]-asset.qty;
           const qty = side === 'sell' ? -diff : Math.min(diff,affordableUnits(cash,price));
           if (qty <= 0) continue;
-          const amount = qty*price, cost = fee(amount,feeBps);
+          const amount = qty*price;
+          const cost = fee(amount,feeBps) + (side === 'sell' ? calcSellTax(amount,asset.isEtf) : 0);
           asset.qty += side === 'sell' ? -qty : qty;
           cash += side === 'sell' ? amount-cost : -(amount+cost);
           if (cash < 0) throw new Error('거래 비용을 충당할 현금이 부족합니다.');
@@ -79,6 +94,7 @@ export function backtestPortfolio(legs:Pick<PortfolioSnapshot['legs'][number],'c
     const finalEquity = curve[curve.length-1];
     return {returnPct:(finalEquity/capital-1)*100,maxDrawdown,finalEquity};
   }
+  const taxPct = (KR_STOCK_SELL_TAX_RATE * 100).toFixed(2);
   return {...summary(equity),equity,trades,rebalances,fees,slippageCost,benchmark:summary(benchmarkEquity),
-    source:'KIS 저장 일봉 · 다음 봉 시가 체결 가정 · 세금 미포함 · 벤치마크: 위험 자산 동일 비중 첫 시가 보유'};
+    source:`KIS 저장 일봉 · 다음 봉 시가 체결 가정 · 매도 증권거래세 반영(주식 ${taxPct}%·ETF 면세) · 벤치마크: 위험 자산 동일 비중 첫 시가 보유`};
 }
