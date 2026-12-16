@@ -310,6 +310,7 @@ function createMockAutopilotHarness(opts: MockKisEnvironmentOptions) {
     cash: 10_000_000,
     totalEquity: 10_000_000,
     settlementCash: undefined as number | undefined,
+    nextDayCash: undefined as number | undefined,
     positions: [] as Array<{
       pdno: string;
       prdt_name: string;
@@ -416,6 +417,9 @@ function createMockAutopilotHarness(opts: MockKisEnvironmentOptions) {
             tot_evlu_amt: String(mockState.totalEquity),
             ...(mockState.settlementCash !== undefined
               ? { prvs_rcdl_excc_amt: String(mockState.settlementCash) }
+              : {}),
+            ...(mockState.nextDayCash !== undefined
+              ? { nxdy_excc_amt: String(mockState.nextDayCash) }
               : {}),
           },
         ],
@@ -7492,5 +7496,347 @@ test('#459-B: baselineUnverified 3분기(장전 검증 false / 전일 완전 마
       realtime.stop(true);
       h.cleanup();
     }
+  }
+});
+
+test('#480: dailyClose.closingNextDayCash(음수/0/양수/누락 null·폴백 금지) · estimatedCostWon(계좌 전체 주문별 rn=1 합계·분할체결 중복 합산 방지·0건 0·불완전 null) · 구 행 역직렬화·롤백 투영·updateAutopilotDailyCloseSync 보존', async (t) => {
+  const { z } = await import('zod');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gon-issue480-daily-close-'));
+  const dbPath = join(tmpDir, 'workspace.sqlite');
+
+  const h = createMockAutopilotHarness({
+    t,
+    dbPath,
+    initialNow: Date.parse('2026-12-08T15:45:00+09:00'),
+    sessionDate: '2026-12-08',
+  });
+  seedMasterAndBars(
+    h.store,
+    [
+      { code: '015760', name: '한국전력', sector: '전력' },
+      { code: '005930', name: '삼성전자', sector: '반도체' },
+    ],
+    '20261207',
+  );
+  const paper = new PaperBroker(h.store, h.kis);
+  const realtime = new Realtime(
+    h.store,
+    paper,
+    {
+      approvalKey: SECRET_CANARIES.approvalKey,
+      htsId: SECRET_CANARIES.htsId,
+      session: { date: '2026-12-08', open: '09:00', close: '15:30', verified: true },
+    },
+    h.connect,
+    h.now,
+  );
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    const account = h.kis.accountFingerprint();
+
+    // (1) 2026-12-08: 체결 0건 + 음수 nextDayCash(-125,400) -> closingNextDayCash === -125_400 · estimatedCostWon === 0
+    h.setNow(Date.parse('2026-12-08T15:45:00+09:00'));
+    h.mockState.cash = 310_000;
+    h.mockState.totalEquity = 9_800_000;
+    h.mockState.settlementCash = -15_420;
+    h.mockState.nextDayCash = -125_400;
+    h.mockState.brokerOrders = [];
+
+    const dec8Close = await autopilot.runPostCloseIfDue('2026-12-08');
+    assert.ok(dec8Close);
+    assert.equal(dec8Close.closingNextDayCash, -125_400);
+    assert.equal(dec8Close.estimatedCostWon, 0);
+
+    // (2) 2026-12-09: nextDayCash === 0 + 분할체결 자율주문(40주 -> 89주, rn=2 중간행 존재) + 비자율 외부/수동 체결(10주) 동시 존재
+    //     -> claimedIds 한정이 아닌 계좌 전체 주문별 최신 누적 스냅샷(rn=1) 합계만 정확히 집계하고 중간 분할체결 행은 중복 합산하지 않아야 함
+    const day9Compact = '20261209';
+    const claimedReqId = '11111111-2222-4333-8444-555555555555';
+    h.store.savePaper({
+      requestId: claimedReqId,
+      code: '015760',
+      side: 'sell',
+      qty: 89,
+      price: 27_350,
+      createdAt: '2026-12-09T00:00:30.000Z',
+      tradeDate: day9Compact,
+      status: 'accepted',
+      brokerId: '0012345',
+      organization: '09125',
+      filled: 0,
+      remaining: 89,
+      message: '접수',
+      signalSource: 'autopilot',
+    });
+    h.store.reserveAutopilotClaim({
+      account,
+      day: '2026-12-09',
+      requestId: claimedReqId,
+      code: '015760',
+      side: 'sell',
+      intent: 'protective_exit',
+      reservedAmount: 0,
+      signalKey: 'exit-015760',
+      createdAt: '2026-12-09T00:00:30.000Z',
+    });
+
+    // 1차 부분체결(40주 / 1,098,000원) 관측으로 broker_executions 중간 행(rn=2) 생성
+    h.setNow(Date.parse('2026-12-09T09:05:00+09:00'));
+    h.mockState.cash = 7_459_030;
+    h.mockState.totalEquity = 9_896_805;
+    h.mockState.settlementCash = 9_896_805;
+    h.mockState.nextDayCash = 0;
+    h.mockState.brokerOrders = [
+      {
+        odno: '0012345',
+        ord_dt: day9Compact,
+        pdno: '015760',
+        prdt_name: '한국전력',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '89',
+        ord_unpr: '27350',
+        tot_ccld_qty: '40',
+        tot_ccld_amt: '1098000',
+        rmn_qty: '49',
+        cncl_yn: 'N',
+        ord_gno_brno: '09125',
+      },
+    ];
+    await paper.refresh(true);
+
+    // 2차 전량 체결(89주 / 2,443,000원 -> 수수료 367 + 거래세 4,886 = 5,253원) + 비자율(non-claimed) 삼성전자 매수 체결(10주 / 700,000원 -> 수수료 105 + 세금 0 = 105원)
+    h.mockState.brokerOrders = [
+      {
+        odno: '0012345',
+        ord_dt: day9Compact,
+        pdno: '015760',
+        prdt_name: '한국전력',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '89',
+        ord_unpr: '27350',
+        tot_ccld_qty: '89',
+        tot_ccld_amt: '2443000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '09125',
+      },
+      {
+        odno: '0098765',
+        ord_dt: day9Compact,
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '10',
+        ord_unpr: '70000',
+        tot_ccld_qty: '10',
+        tot_ccld_amt: '700000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '09125',
+      },
+    ];
+    // 당일 broker_executions 원시 행은 015760 2건(40주, 89주) + 005930 1건(10주) = 총 3건이어야 함
+    await paper.refresh(true);
+    const rawDay9Execs = h.store
+      .brokerExecutions(account)
+      .filter((e) => e.tradeDate === day9Compact);
+    assert.equal(rawDay9Execs.length, 3, '분할체결 원시 원장 행은 2+1=3건이어야 한다');
+
+    h.setNow(Date.parse('2026-12-09T15:45:00+09:00'));
+    const dec9Close = await autopilot.runPostCloseIfDue('2026-12-09');
+    assert.ok(dec9Close);
+    assert.equal(dec9Close.closingNextDayCash, 0);
+    // ordersCount는 기존대로 claimedIds(자율 주문 1건) 기준을 유지하되, estimatedCostWon은 계좌 전체 rn=1 합계(5,253 + 105 = 5,358원)여야 함
+    assert.equal(dec9Close.ordersCount, 1);
+    assert.equal(dec9Close.estimatedCostWon, 5_253 + 105);
+
+    // (3) 2026-12-10: 양수 nextDayCash(7,459,030) + filled > 0인데 tot_ccld_amt 누락(skipped_no_amount)으로 원장 미기록 불완전 행 1건 포함 -> estimatedCostWon === null
+    h.setNow(Date.parse('2026-12-10T15:45:00+09:00'));
+    h.mockState.cash = 7_459_030;
+    h.mockState.settlementCash = 9_896_805;
+    h.mockState.nextDayCash = 7_459_030;
+    h.mockState.brokerOrders = [
+      {
+        odno: '0055001',
+        ord_dt: '20261210',
+        pdno: '015760',
+        prdt_name: '한국전력',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '89',
+        ord_unpr: '27350',
+        tot_ccld_qty: '89',
+        tot_ccld_amt: '2443000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '09125',
+      },
+      {
+        odno: '0055002',
+        ord_dt: '20261210',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '5',
+        ord_unpr: '70000',
+        tot_ccld_qty: '5',
+        // tot_ccld_amt 누락 -> broker_executions 스냅샷 부재(불완전 행)
+        rmn_qty: '0',
+        cncl_yn: 'N',
+        ord_gno_brno: '09125',
+      },
+    ];
+    const dec10Close = await autopilot.runPostCloseIfDue('2026-12-10');
+    assert.ok(dec10Close);
+    assert.equal(dec10Close.closingNextDayCash, 7_459_030);
+    assert.equal(dec10Close.estimatedCostWon, null, '불완전 체결 행 1건이라도 존재 시 Fail-Closed null이어야 한다');
+
+    // (4) 2026-12-11: nextDayCash 누락(undefined) + quantityInconsistent 행 존재 -> closingNextDayCash === null(closingCash/closingSettlementCash 폴백 금지), estimatedCostWon === null
+    h.setNow(Date.parse('2026-12-11T15:45:00+09:00'));
+    h.mockState.cash = 9_932_278;
+    h.mockState.settlementCash = 9_946_930;
+    h.mockState.nextDayCash = undefined;
+    h.mockState.brokerOrders = [
+      {
+        odno: '0066001',
+        ord_dt: '20261211',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '4',
+        ord_unpr: '70000',
+        tot_ccld_qty: '2',
+        tot_ccld_amt: '140000',
+        rmn_qty: '3', // 2 + 3 > 4 -> quantityInconsistent === true
+        cncl_yn: 'N',
+        ord_gno_brno: '09125',
+      },
+    ];
+    const dec11Close = await autopilot.runPostCloseIfDue('2026-12-11');
+    assert.ok(dec11Close);
+    assert.equal(dec11Close.closingCash, 9_932_278);
+    assert.equal(dec11Close.closingSettlementCash, 9_946_930);
+    assert.equal(
+      dec11Close.closingNextDayCash,
+      null,
+      'nextDayCash 누락 시 closingCash/closingSettlementCash 폴백 없이 null이어야 한다',
+    );
+    assert.equal(dec11Close.estimatedCostWon, null, 'quantityInconsistent 포함 시 estimatedCostWon은 null이어야 한다');
+
+    // (5) updateAutopilotDailyCloseSync 재저장 시 closingNextDayCash · estimatedCostWon 무손실 보존 확인
+    const updatedDec9 = h.store.updateAutopilotDailyCloseSync({
+      account,
+      day: '2026-12-09',
+      syncTriggered: true,
+      syncStatus: 'succeeded',
+      syncRunId: 'run-480-dec9',
+      syncCompletedAt: '2026-12-09T06:50:00.000Z',
+      syncReasonCode: null,
+    });
+    assert.ok(updatedDec9);
+    assert.equal(updatedDec9.closingNextDayCash, 0);
+    assert.equal(updatedDec9.estimatedCostWon, 5_358);
+    assert.equal(h.store.autopilotDailyClose(account, '2026-12-09')?.estimatedCostWon, 5_358);
+
+    const updatedDec8 = h.store.updateAutopilotDailyCloseSync({
+      account,
+      day: '2026-12-08',
+      syncStatus: 'succeeded',
+      syncCompletedAt: '2026-12-08T06:50:00.000Z',
+    });
+    assert.ok(updatedDec8);
+    assert.equal(updatedDec8.closingNextDayCash, -125_400);
+    assert.equal(updatedDec8.estimatedCostWon, 0);
+
+    // (6) 구 행(closingNextDayCash · estimatedCostWon 미포함) 역직렬화 및 updateAutopilotDailyCloseSync 호환, 구 바이너리 strictObject 롤백 투영 호환
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      const legacyBody = {
+        day: '2026-12-07',
+        completedAt: '2026-12-07T06:45:00.000Z',
+        completeness: 'complete',
+        completenessNote: null,
+        baselineEquity: 10_000_000,
+        closingEquity: 10_050_000,
+        closingCash: 10_050_000,
+        closingSettlementCash: 10_050_000,
+        pnlAmount: 50_000,
+        pnlPct: 0.5,
+        ordersCount: 0,
+        filledBuyCount: 0,
+        filledSellCount: 0,
+        carriedPositions: [],
+        syncTriggered: false,
+        syncStatus: 'skipped',
+        journalId: null,
+      };
+      rawDb
+        .prepare('INSERT INTO autopilot_daily_close (account, day, body, created_at) VALUES (?, ?, ?, ?)')
+        .run(account, '2026-12-07', JSON.stringify(legacyBody), '2026-12-07T06:45:00.000Z');
+    } finally {
+      rawDb.close();
+    }
+
+    const loadedLegacy = h.store.autopilotDailyClose(account, '2026-12-07');
+    assert.ok(loadedLegacy);
+    assert.equal(loadedLegacy.closingNextDayCash, undefined);
+    assert.equal(loadedLegacy.estimatedCostWon, undefined);
+    const updatedLegacy = h.store.updateAutopilotDailyCloseSync({
+      account,
+      day: '2026-12-07',
+      syncStatus: 'succeeded',
+      syncCompletedAt: '2026-12-07T06:46:00.000Z',
+    });
+    assert.ok(updatedLegacy);
+    assert.equal(updatedLegacy.closingNextDayCash, undefined);
+    assert.equal(updatedLegacy.estimatedCostWon, undefined);
+
+    const pre480StrictDailyCloseSchema = z.strictObject(
+      Object.fromEntries(
+        Object.entries(paperAutopilotDailyCloseSchema.shape).filter(
+          ([k]) => k !== 'closingNextDayCash' && k !== 'estimatedCostWon',
+        ),
+      ) as Omit<
+        typeof paperAutopilotDailyCloseSchema.shape,
+        'closingNextDayCash' | 'estimatedCostWon'
+      >,
+    );
+    const verifyRawDb = new DatabaseSync(dbPath);
+    try {
+      const row = verifyRawDb
+        .prepare('SELECT body FROM autopilot_daily_close WHERE account = ? AND day = ?')
+        .get(account, '2026-12-09') as { body: string } | undefined;
+      assert.ok(row);
+      const parsedRaw = JSON.parse(row.body) as Record<string, unknown>;
+      assert.equal(parsedRaw.closingNextDayCash, 0);
+      assert.equal(parsedRaw.estimatedCostWon, 5_358);
+
+      const pre480AllowedKeys = new Set(Object.keys(pre480StrictDailyCloseSchema.shape));
+      const projectedForRollback = Object.fromEntries(
+        Object.entries(parsedRaw).filter(([k]) => pre480AllowedKeys.has(k)),
+      );
+      const rollbackParsed = pre480StrictDailyCloseSchema.safeParse(projectedForRollback);
+      assert.equal(
+        rollbackParsed.success,
+        true,
+        'closingNextDayCash·estimatedCostWon 포함 행도 구 바이너리 DAILY_CLOSE_ALLOWED_TOP_KEYS 투영 시 strictObject 파싱을 통과해야 한다',
+      );
+    } finally {
+      verifyRawDb.close();
+    }
+  } finally {
+    autopilot.close();
+    realtime.stop(true);
+    h.cleanup();
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

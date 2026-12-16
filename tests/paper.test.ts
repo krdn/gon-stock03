@@ -70,7 +70,7 @@ test('risk order snapshot requires complete REST evidence and is invalidated by 
     assert.equal(f.requests.length, 0);
     f.response.rows = [brokerRow({ ord_qty: '3', rmn_qty: '2', tot_ccld_qty: '1' })];
     await f.broker.refresh();
-    assert.deepEqual(f.broker.riskSnapshot().orders?.rows, [{ code: '005930', side: 'buy', price: 70000, remaining: 2, cancelled: false }]);
+    assert.deepEqual(f.broker.riskSnapshot().orders?.rows, [{ code: '005930', side: 'buy', price: 70000, remaining: 2, cancelled: false, qty: 3, filled: 1 }]);
     const requestCount = f.requests.length; f.broker.riskSnapshot(); assert.equal(f.requests.length, requestCount);
     f.response.before = async path => { if (path.endsWith('/inquire-daily-ccld')) throw new Error('fixture failure'); };
     await assert.rejects(f.broker.refresh(), /KIS 모의 서버 통신 실패/);

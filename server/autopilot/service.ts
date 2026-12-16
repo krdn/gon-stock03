@@ -53,6 +53,7 @@ import {
   computeOpenExternalSellQty,
   computeOpenLocalSellQty,
   mergeBrokerOrderSnapshots,
+  normalizeBrokerExecutionLookupKey,
   resolveLocalLinkedBrokerOrderMap,
   type AutopilotSignalCheckContext,
   type AutopilotSubmitContext,
@@ -64,7 +65,12 @@ import {
   AccountLeaseLostError,
   type AccountLeaseManager,
 } from '../account-lease.ts';
-import { isSqliteBusyError, type AutopilotRangeReconcileMeta, type Store } from '../store.ts';
+import {
+  isSqliteBusyError,
+  type AutopilotRangeReconcileMeta,
+  type BrokerExecutionRecord,
+  type Store,
+} from '../store.ts';
 import { record } from '../engine.ts';
 import type { P0AlertNotifier } from '../notifier.ts';
 import {
@@ -7801,6 +7807,19 @@ export class PaperAutopilot {
         balance?.settlementCash !== undefined && Number.isFinite(balance.settlementCash)
           ? balance.settlementCash
           : null;
+      // D+1 익일정산금(nxdy_excc_amt)도 음수·0·양수 유한 숫자를 원형 보존하고, 누락·비유한 시 closingCash/closingSettlementCash 폴백 없이 null로 기록한다(#480).
+      const closingNextDayCash =
+        balance?.nextDayCash !== undefined && Number.isFinite(balance.nextDayCash)
+          ? balance.nextDayCash
+          : null;
+      const todayAccountBrokerOrders = (
+        refreshed.autopilotBrokerOrders ?? refreshed.brokerOrders
+      ).filter((o) => o.date === dayCompact);
+      const latestDayExecutions = this.store.listLatestBrokerExecutionsByDay(account, dayCompact);
+      const estimatedCostWon = computeDailyCloseEstimatedCostWon(
+        todayAccountBrokerOrders,
+        latestDayExecutions,
+      );
       // snapshot().baselineUnverified 및 pre-open-auto-arm 계약과 동일하게 3분기(장전 검증 false / 전일 마감·장전 보고서 false / 미검증 sticky true)를 일치시킨다.
       const baselineUnverified =
         unverifiedSticky || (!preOpenVerified && this.resolveVerifiedOpeningBaseline(account, day) === null);
@@ -7951,6 +7970,8 @@ export class PaperAutopilot {
           closingEquity,
           closingCash,
           closingSettlementCash,
+          closingNextDayCash,
+          estimatedCostWon,
           pnlAmount,
           pnlPct,
           ordersCount: todayAutopilotOrders.length,
@@ -9173,4 +9194,66 @@ export async function evaluateStartupProtectiveResume(
   autopilot: PaperAutopilot,
 ): Promise<ProtectiveResumeEvaluation> {
   return autopilot.evaluateStartupProtectiveResumeInternal();
+}
+
+/**
+ * 장후 마감(`dailyClose.estimatedCostWon`)용 당일 계좌 전체 추정 거래비용(`수수료 + 거래세`, 원)을 Fail-Closed로 집계한다(`#480`).
+ * - 계좌 단위 정산 증분(`closingSettlementCash - closingNextDayCash`)과 범위를 일치시키기 위해 `claimedIds`가 아닌
+ *   당일 계좌 전체 브로커 주문(`todayBrokerOrders`)과 주문별 최신 누적 체결 원장(`latestExecutions`, `rn = 1`)을 대조한다.
+ * - 당일 체결 0건이면 `0`을 반환하고, 수량 손상(`quantityInconsistent`)이나 `cum_filled_qty === row.filled` 확정 원장이 없는
+ *   불완전·모순 행이 1건이라도 있으면 `null`을 반환한다.
+ */
+export function computeDailyCloseEstimatedCostWon(
+  todayBrokerOrders: readonly BrokerOrder[],
+  latestExecutions: readonly BrokerExecutionRecord[],
+): number | null {
+  const latestExecByKey = new Map<string, BrokerExecutionRecord>();
+  for (const exec of latestExecutions) {
+    latestExecByKey.set(
+      normalizeBrokerExecutionLookupKey(exec.organization, exec.brokerId),
+      exec,
+    );
+  }
+
+  const matchedExecKeys = new Set<string>();
+  let totalCostWon = 0;
+
+  for (const row of todayBrokerOrders) {
+    if (row.quantityInconsistent === true) {
+      return null;
+    }
+    if (!Number.isSafeInteger(row.filled) || row.filled < 0) {
+      return null;
+    }
+    const execKey = normalizeBrokerExecutionLookupKey(row.organization, row.brokerId);
+    const exec = latestExecByKey.get(execKey);
+    if (row.filled === 0) {
+      if (exec !== undefined) {
+        return null;
+      }
+      continue;
+    }
+    if (
+      exec === undefined ||
+      exec.cumFilledQty !== row.filled ||
+      exec.costSource !== 'estimated' ||
+      row.fillAmountProvidedZero === true ||
+      (row.fillAmount !== undefined && row.fillAmount !== exec.cumFilledAmtWon) ||
+      !Number.isSafeInteger(exec.cumEstimatedFeeWon) ||
+      exec.cumEstimatedFeeWon < 0 ||
+      !Number.isSafeInteger(exec.cumEstimatedTaxWon) ||
+      exec.cumEstimatedTaxWon < 0
+    ) {
+      return null;
+    }
+    if (!matchedExecKeys.has(execKey)) {
+      matchedExecKeys.add(execKey);
+      totalCostWon += exec.cumEstimatedFeeWon + exec.cumEstimatedTaxWon;
+    }
+  }
+
+  if (matchedExecKeys.size !== latestExecByKey.size) {
+    return null;
+  }
+  return matchedExecKeys.size === 0 ? 0 : totalCostWon;
 }

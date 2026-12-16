@@ -292,6 +292,10 @@ export const paperAutopilotDailyCloseSchema = z.strictObject({
   closingCash: z.number().nonnegative().nullable(),
   /** D+2 가수도정산금(`prvs_rcdl_excc_amt`, 미수·정산 차감 시 음수 가능 — nonnegative 금지). 누락 시 null, 구 행 호환 optional. */
   closingSettlementCash: z.number().nullable().optional(),
+  /** D+1 익일정산금(`nxdy_excc_amt`, 미수·정산 차감 시 음수 가능 — nonnegative 금지). 누락·비유한 시 폴백 없이 null, 구 행 호환 optional(`#480`). */
+  closingNextDayCash: z.number().nullable().optional(),
+  /** 당일 계좌 전체 체결 주문의 정규화 원장(`broker_executions`) 주문별 최신 누적 추정비용(`수수료 + 거래세`) 합계(원). 체결 0건이면 0, 불완전·모순 1건 이상 시 null(`#480`). */
+  estimatedCostWon: z.number().int().nonnegative().nullable().optional(),
   pnlAmount: z.number().nullable(),
   pnlPct: z.number().nullable(),
   ordersCount: z.int().nonnegative(),

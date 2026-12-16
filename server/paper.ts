@@ -33,6 +33,7 @@ import {
   DEFAULT_PAPER_MAX_QTY,
   MAX_ORDER_QTY,
   acknowledgeForeignOrdersInput,
+  averageFillPrice,
   clearExecutionBuyHaltInput,
   paperRecoveryInput,
   samePaperIntent,
@@ -46,6 +47,7 @@ import type {
   BrokerOrder,
   PaperEvidence,
   ConnectionState,
+  PaperRiskOrderRow,
   PaperRiskSnapshot,
   ExecutionBuyHaltSummary,
   ForeignOrderSummary,
@@ -81,6 +83,7 @@ import {
   Store,
   type AutopilotRangeReconcileMeta,
   type BrokerExecutionContradictionCode,
+  type BrokerExecutionRecord,
   type ForeignOrderRecord,
 } from './store.ts';
 import { halt, record } from './engine.ts';
@@ -209,6 +212,107 @@ const matches = (local: PaperOrder, row: BrokerOrder) => row.date === local.trad
 /** 브로커 주문 행의 정규화 복합키(`date:orgNo:brokerId`)를 생성한다. */
 export function brokerOrderCompositeKey(row: Pick<BrokerOrder, 'date' | 'organization' | 'brokerId'>): string {
   return `${row.date}:${normalizeId(row.organization ?? '')}:${normalizeId(row.brokerId)}`;
+}
+
+/**
+ * `broker_executions` 저장 규약(`normId`: 양끝 공백 및 숫자 앞 선행 0 제거)과 동일한 주문 조회 키(`normOrg:normBrokerId`)를 반환한다(`#480`).
+ */
+export function normalizeBrokerExecutionLookupKey(
+  organization: string | undefined,
+  brokerId: string,
+): string {
+  const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+  return `${normId(organization ?? '')}:${normId(brokerId)}`;
+}
+
+/**
+ * 당일 브로커 주문(`BrokerOrder`)과 최신 정규화 체결 원장(`BrokerExecutionRecord`)을 읽기 전용 조인하여
+ * `paperRisk.orders.rows`에 허용된 비민감 화이트리스트 필드만 투영한다(`#480`).
+ * - 객체 스프레드(`...row`, `...exec`)를 절대 사용하지 않아 `brokerId`·`originalBrokerId`·`organization`·`requestId`·`accountFingerprint` 유출을 원천 차단한다.
+ * - `quantityInconsistent === true`인 행은 7개 확장 필드를 모두 생략하며, `filled === 0`인 행은 체결금액·단가·비용 필드를 모두 생략한다.
+ * - `estimatedFeeWon`·`estimatedTaxWon`·`costSource = "estimated"`는 `!row.quantityInconsistent && row.filled > 0 && exec.cumFilledQty === row.filled && exec.costSource === "estimated"`를 모두 충족하고 모순·0원 유예가 없을 때만 세 필드를 함께 출력한다.
+ */
+export function projectPaperRiskOrderRow(
+  row: BrokerOrder,
+  exec: BrokerExecutionRecord | undefined,
+  options?: { contradictedOrZeroGrace?: boolean },
+): PaperRiskOrderRow {
+  const projected: PaperRiskOrderRow = {
+    code: row.code,
+    side: row.side,
+    price: row.price,
+    remaining: row.remaining,
+    cancelled: row.cancelled,
+  };
+  if (row.quantityInconsistent === true) {
+    return projected;
+  }
+  if (Number.isSafeInteger(row.qty) && row.qty > 0) {
+    projected.qty = row.qty;
+  }
+  if (Number.isSafeInteger(row.filled) && row.filled >= 0) {
+    projected.filled = row.filled;
+  }
+  if (!Number.isSafeInteger(row.filled) || row.filled <= 0) {
+    return projected;
+  }
+  const hasSameQtyConflict =
+    options?.contradictedOrZeroGrace === true ||
+    row.fillAmountProvidedZero === true ||
+    (exec !== undefined &&
+      exec.cumFilledQty === row.filled &&
+      row.fillAmount !== undefined &&
+      row.fillAmount !== exec.cumFilledAmtWon);
+  if (hasSameQtyConflict) {
+    return projected;
+  }
+  const matchedExec = exec !== undefined && exec.cumFilledQty === row.filled ? exec : undefined;
+  const resolvedFillAmount =
+    matchedExec !== undefined &&
+    Number.isSafeInteger(matchedExec.cumFilledAmtWon) &&
+    matchedExec.cumFilledAmtWon > 0
+      ? matchedExec.cumFilledAmtWon
+      : typeof row.fillAmount === 'number' &&
+          Number.isSafeInteger(row.fillAmount) &&
+          row.fillAmount > 0
+        ? row.fillAmount
+        : undefined;
+  if (resolvedFillAmount !== undefined) {
+    projected.fillAmount = resolvedFillAmount;
+  }
+
+  const execAvgPrice =
+    matchedExec !== undefined &&
+    typeof matchedExec.derivedAvgPrice === 'number' &&
+    Number.isFinite(matchedExec.derivedAvgPrice) &&
+    matchedExec.derivedAvgPrice > 0
+      ? matchedExec.derivedAvgPrice
+      : undefined;
+  const fallbackRowAvgPrice =
+    averageFillPrice(row) ??
+    (typeof row.avgFillPrice === 'number' &&
+    Number.isFinite(row.avgFillPrice) &&
+    row.avgFillPrice > 0
+      ? row.avgFillPrice
+      : undefined);
+  const resolvedAvgFillPrice = execAvgPrice ?? fallbackRowAvgPrice;
+  if (resolvedAvgFillPrice !== undefined) {
+    projected.avgFillPrice = resolvedAvgFillPrice;
+  }
+
+  if (
+    matchedExec !== undefined &&
+    matchedExec.costSource === 'estimated' &&
+    Number.isSafeInteger(matchedExec.cumEstimatedFeeWon) &&
+    matchedExec.cumEstimatedFeeWon >= 0 &&
+    Number.isSafeInteger(matchedExec.cumEstimatedTaxWon) &&
+    matchedExec.cumEstimatedTaxWon >= 0
+  ) {
+    projected.estimatedFeeWon = matchedExec.cumEstimatedFeeWon;
+    projected.estimatedTaxWon = matchedExec.cumEstimatedTaxWon;
+    projected.costSource = 'estimated';
+  }
+  return projected;
 }
 
 export type ForeignOrderAlertReason = 'new' | 'relocked' | 'promoted_from_pending';
@@ -1854,12 +1958,14 @@ export class PaperBroker {
       promotedFromPending: boolean;
     }> = [];
     const postCommitP0Alerts: P0AlertInput[] = [];
+    const blockedRiskRowExecKeys = new Set<string>();
     let postCommitExternalInconsistentSig: string | null | undefined = undefined;
     const hasSeenContradictionSig = (key: string, sig: string): boolean =>
       this.lastContradictionByRequest.get(key) === sig ||
       postCommitMemorySignatures.some((item) => item.key === key && item.signature === sig);
 
     this.store.runInImmediateTx(() => {
+      blockedRiskRowExecKeys.clear();
       const checks: { id: string; at: string }[] = [];
       const matchedBrokerKeys = new Set<string>();
       const brokerKeyOf = (r: BrokerOrder) =>
@@ -1870,6 +1976,11 @@ export class PaperBroker {
         targetRow: BrokerOrder,
         detail: string,
       ) => {
+        if (targetRow.date === day) {
+          blockedRiskRowExecKeys.add(
+            normalizeBrokerExecutionLookupKey(targetRow.organization, targetRow.brokerId),
+          );
+        }
         this.store.update((state) =>
           record(
             state,
@@ -1895,6 +2006,11 @@ export class PaperBroker {
         afterStatus: PaperOrder['status'];
       }) => {
         const { local: targetLocal, row: targetRow, reasonCode, detail, evidenceRows, observedAt: obsAt, afterStatus } = params;
+        if (targetRow.date === day) {
+          blockedRiskRowExecKeys.add(
+            normalizeBrokerExecutionLookupKey(targetRow.organization, targetRow.brokerId),
+          );
+        }
         const { newlyLocked } = this.store.latchExecutionContradictionBuyHaltInTx({
           accountFingerprint,
           reason: detail,
@@ -2001,6 +2117,13 @@ export class PaperBroker {
           const recordSettledContradiction = (
             precomputedInspect?: { contradicted: boolean; pendingZeroAmt: boolean; detail: string },
           ) => {
+            for (const candRow of byBrokerId) {
+              if (candRow.date === day) {
+                blockedRiskRowExecKeys.add(
+                  normalizeBrokerExecutionLookupKey(candRow.organization, candRow.brokerId),
+                );
+              }
+            }
             let newlyLocked = false;
             if (settledAttributedRow) {
               const inspectRes =
@@ -2692,13 +2815,26 @@ export class PaperBroker {
       this.notifier?.notifyP0(alertItem);
     }
 
+    const latestExecByKey = new Map<string, BrokerExecutionRecord>();
+    for (const exec of this.store.listLatestBrokerExecutionsByDay(accountFingerprint, day)) {
+      latestExecByKey.set(
+        normalizeBrokerExecutionLookupKey(exec.organization, exec.brokerId),
+        exec,
+      );
+    }
     const inconsistentBrokerOrders = orders
       .filter(o => o.quantityInconsistent === true)
       .map(({ brokerId, organization, code, side }) => ({ brokerId, organization, code, side }));
     this.riskOrders = {
       day,
       observedAt: new Date().toISOString(),
-      rows: orders.map(({ code, side, price, remaining, cancelled }) => ({ code, side, price, remaining, cancelled })),
+      rows: orders.map((o) => {
+        const execKey = normalizeBrokerExecutionLookupKey(o.organization, o.brokerId);
+        const blocked = blockedRiskRowExecKeys.has(execKey);
+        return projectPaperRiskOrderRow(o, blocked ? undefined : latestExecByKey.get(execKey), {
+          contradictedOrZeroGrace: blocked,
+        });
+      }),
       ...(inconsistentBrokerOrders.length > 0 ? { inconsistentBrokerOrders } : {}),
     };
     return {
