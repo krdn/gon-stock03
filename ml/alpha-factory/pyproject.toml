@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "alpha-factory"
+version = "0.1.0"
+description = "Isolated offline Python AI Alpha Engine v1 feature pipeline and labeling factory for gon-stock03"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "polars>=1.19.0",
+    "numpy>=2.0.0,<3.0.0",
+    "scipy>=1.14.0",
+    "scikit-learn>=1.5.0",
+    "lightgbm>=4.5.0",
+    "catboost>=1.2.7",
+    "optuna>=4.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/alpha_factory"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
