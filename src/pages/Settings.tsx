@@ -18,6 +18,9 @@ import './Settings.css';
 import { SettingsHelpPanel } from '../components/SettingsHelpPanel';
 import { Badge, Panel } from '../components/ui';
 import { useServerNow, useWorkbench } from '../context';
+import { copyToClipboard } from '../lib/clipboard';
+import { downloadLocalFile } from '../lib/download';
+import { REALTIME_PHASE_LABELS } from '../lib/realtime-phase-labels';
 import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
 import { won, type ConnectionFailure, type ConnectionState, type Event as WorkspaceEvent } from '../../shared/model';
 import { portfolioValue, resolveKisCashBreakdown } from '../../shared/portfolio';
@@ -78,15 +81,6 @@ const EVENT_ENV_LABELS: Record<'demo' | 'kis-paper' | 'shared' | 'unknown', stri
   shared: '공통 위험',
   unknown: '환경 미확인',
 };
-
-const REALTIME_PHASE_LABELS = {
-  stopped: '미연결',
-  connecting: '연결 중',
-  reconciling: 'REST 대조 필요',
-  ready: 'REST 대조 완료',
-  disconnected: '수신 중단',
-  error: '오류',
-} as const;
 
 const QUICK_NAV_LINKS = [
   ['#settings-hud', '건전성'],
@@ -264,19 +258,6 @@ function escapeCsvCell(raw: string): string {
 /** 소수점 평균 매입가 원형 보존용 비그룹 숫자 문자열 변환. */
 function formatDecimalExact(value: number): string {
   return value.toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 20 });
-}
-
-/** 브라우저 내부에서만 로컬 진단 파일을 내려받는다(서버 쓰기 호출 0건). */
-function downloadLocalFile(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** KIS REST 연결·인증(만료 우선)·미조회 상태를 모순 없이 단일 요약 문자열로 정규화한다. */
@@ -865,13 +846,10 @@ export function Settings() {
   }
 
   async function copyRunCommand() {
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-        throw new Error('clipboard unavailable');
-      }
-      await navigator.clipboard.writeText('npm run dev');
+    const copied = await copyToClipboard('npm run dev');
+    if (copied) {
       setGuideCopyFeedback('실행 명령(npm run dev)을 클립보드에 복사했습니다.');
-    } catch {
+    } else {
       setGuideCopyFeedback('클립보드 복사에 실패했습니다. 터미널에 npm run dev를 직접 입력하세요.');
     }
   }
@@ -1082,13 +1060,10 @@ export function Settings() {
       `- 최근 KIS 연결 이력: ${d.recentKisEventsCount === null ? '미확인' : `${d.recentKisEventsCount}건`}`,
       '- 보안 경계: 비밀값 0바이트 포함 (API 키·시크릿·계좌번호·토큰 제외)',
     ];
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-        throw new Error('clipboard unavailable');
-      }
-      await navigator.clipboard.writeText(lines.join('\n'));
+    const copied = await copyToClipboard(lines.join('\n'));
+    if (copied) {
       setDiagnosticFeedback('Markdown 진단 요약을 클립보드에 복사했습니다. 비밀값 0바이트.');
-    } catch {
+    } else {
       setDiagnosticFeedback('클립보드 복사에 실패했습니다. 브라우저 권한을 확인하거나 진단 JSON 다운로드를 이용하세요.');
     }
   }

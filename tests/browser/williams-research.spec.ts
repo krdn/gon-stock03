@@ -211,10 +211,7 @@ test('사이드바·백테스트 헤더 네비게이션과 저장 일봉 자동 
   await expect(navWilliams).toHaveClass(/\bactive\b/);
   await expect(navBacktest).not.toHaveClass(/\bactive\b/);
   await expect(page.getByRole('heading', { level: 1, name: '윌리엄스 돌파 리서치.' })).toBeVisible();
-  await expect(page.locator('.title-actions a.design-shortcut')).toHaveAttribute(
-    'href',
-    '/design?screen=backtest',
-  );
+  await expect(page.locator('.title-actions a.design-shortcut')).toHaveCount(0);
 
   await expect(page.getByLabel('저장된 수집 데이터 선택')).toHaveValue(fixture.run.id);
   const verdict = page.getByRole('status', { name: '수익성 종합 판정' });

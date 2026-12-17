@@ -7,6 +7,9 @@ import { RealtimeStatus } from '../components/RealtimeStatus';
 import { DataInventoryHelpPanel } from '../components/DataInventoryHelpPanel';
 import { Badge, Empty, Panel } from '../components/ui';
 import { useServerNow, useWorkbench } from '../context';
+import { copyToClipboardWithResult } from '../lib/clipboard';
+import { downloadLocalFile } from '../lib/download';
+import { REALTIME_PHASE_LABELS } from '../lib/realtime-phase-labels';
 import {
   addDays,
   marketDate,
@@ -48,15 +51,6 @@ const qualityLabels: Record<DailyRun['quality']['state'], string> = {
   passed: '입력 달력 대조 통과',
   failed: '입력 달력 불일치',
 };
-
-const REALTIME_PHASE_LABELS = {
-  stopped: '미연결',
-  connecting: '연결 중',
-  reconciling: 'REST 대조 필요',
-  ready: 'REST 대조 완료',
-  disconnected: '수신 중단',
-  error: '오류',
-} as const;
 
 type FetchPhase = 'idle' | 'ready' | 'error';
 type DailyQualityFilter = 'all' | 'passed' | 'failed' | 'unverified' | 'pending' | 'problem';
@@ -481,19 +475,6 @@ function escapeCsvCell(raw: string): string {
 function buildDateStamp(validServerNow: number | null): string {
   if (validServerNow === null) return 'undated';
   return new Date(validServerNow + KST_OFFSET_MS).toISOString().slice(0, 10);
-}
-
-/** 브라우저 내부에서만 로컬 백업 파일을 생성해 다운로드한다(서버 POST 호출 0건). */
-function downloadLocalFile(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /**
@@ -1315,16 +1296,14 @@ export function DataStatus() {
 
   async function copyToClipboard(key: string, text: string, successMessage: string) {
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
-    try {
-      if (!navigator.clipboard?.writeText) {
-        setCopiedKey(null);
-        setCopyFeedback('클립보드 접근이 제한된 환경입니다. 내용을 직접 선택해 복사하세요.');
-      } else {
-        await navigator.clipboard.writeText(text);
-        setCopiedKey(key);
-        setCopyFeedback(successMessage);
-      }
-    } catch {
+    const result = await copyToClipboardWithResult(text);
+    if (result.ok) {
+      setCopiedKey(key);
+      setCopyFeedback(successMessage);
+    } else if (result.reason === 'unavailable') {
+      setCopiedKey(null);
+      setCopyFeedback('클립보드 접근이 제한된 환경입니다. 내용을 직접 선택해 복사하세요.');
+    } else {
       setCopiedKey(null);
       setCopyFeedback('클립보드 복사를 완료하지 못했습니다. 내용을 직접 선택해 복사하세요.');
     }

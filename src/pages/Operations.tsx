@@ -6,6 +6,8 @@ import './Risk.css';
 import './Journal.css';
 import { BookOpen, Check, Copy, Download, Square } from 'lucide-react';
 import { useServerNow, useWorkbench } from '../context';
+import { copyToClipboardWithResult } from '../lib/clipboard';
+import { downloadLocalFile } from '../lib/download';
 import { buildRiskMorningFetchKey } from '../lib/risk-morning-key';
 import { formatPaperRiskBaselineSourceLabel } from '../components/paper-autopilot-helpers';
 import { Badge, Empty, Panel } from '../components/ui';
@@ -1123,19 +1125,6 @@ function calculateJournalStreak(records: JournalEntry[], todayIdx: number): numb
   return streak;
 }
 
-/** 브라우저 내부에서만 텍스트 파일을 생성해 다운로드한다(서버 POST 호출 0건). */
-function downloadJournalFile(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 export function Journal() {
   const { state, server, status, connection, act, refresh, available, busy } = useWorkbench();
   const serverNow = useServerNow();
@@ -1341,16 +1330,14 @@ export function Journal() {
 
   async function copyEntryText(entry: JournalEntry) {
     if (copyTimer.current) window.clearTimeout(copyTimer.current);
-    try {
-      if (!navigator.clipboard?.writeText) {
-        setCopiedId(null);
-        setCopyFeedback('클립보드 접근이 제한된 환경입니다. 본문을 직접 선택해 복사하세요.');
-      } else {
-        await navigator.clipboard.writeText(entry.text);
-        setCopiedId(entry.id);
-        setCopyFeedback(`${names.get(entry.code) ?? entry.code} 메모를 클립보드에 복사했습니다.`);
-      }
-    } catch {
+    const result = await copyToClipboardWithResult(entry.text);
+    if (result.ok) {
+      setCopiedId(entry.id);
+      setCopyFeedback(`${names.get(entry.code) ?? entry.code} 메모를 클립보드에 복사했습니다.`);
+    } else if (result.reason === 'unavailable') {
+      setCopiedId(null);
+      setCopyFeedback('클립보드 접근이 제한된 환경입니다. 본문을 직접 선택해 복사하세요.');
+    } else {
       setCopiedId(null);
       setCopyFeedback('클립보드 복사를 완료하지 못했습니다. 본문을 직접 선택해 복사하세요.');
     }
@@ -1386,7 +1373,7 @@ export function Journal() {
       lines.push(item.entry.text);
       lines.push('');
     }
-    downloadJournalFile(filename, lines.join('\n'), 'text/markdown;charset=utf-8');
+    downloadLocalFile(filename, lines.join('\n'), 'text/markdown;charset=utf-8');
     setExportFeedback(`Markdown 백업 파일(${entries.length}건)을 내려받았습니다.`);
   }
 
@@ -1411,7 +1398,7 @@ export function Journal() {
       ].map(escapeJournalCsvCell).join(',');
     });
     const csv = `\uFEFF${[header, ...rows].join('\r\n')}`;
-    downloadJournalFile(filename, csv, 'text/csv;charset=utf-8');
+    downloadLocalFile(filename, csv, 'text/csv;charset=utf-8');
     setExportFeedback(`CSV 백업 파일(${entries.length}건)을 내려받았습니다.`);
   }
 

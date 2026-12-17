@@ -2,6 +2,9 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { BookOpen, Check, Copy, Download, Layers, Search } from 'lucide-react';
 import { useServerNow, useWorkbench } from '../context';
+import { copyToClipboardWithResult } from '../lib/clipboard';
+import { downloadLocalFile } from '../lib/download';
+import { REALTIME_PHASE_COMPACT_LABELS } from '../lib/realtime-phase-labels';
 import { Empty, Panel } from '../components/ui';
 import { RealtimeStatus } from '../components/RealtimeStatus';
 import { AlertsHelpPanel } from '../components/AlertsHelpPanel';
@@ -100,15 +103,6 @@ const SEVERITY_RANK: Record<WorkspaceEvent['level'], number> = {
   warning: 2,
   info: 1,
 };
-
-const REALTIME_PHASE_LABELS = {
-  stopped: '미연결',
-  connecting: '연결 중',
-  reconciling: '대조 필요',
-  ready: '대조 완료',
-  disconnected: '수신 중단',
-  error: '오류',
-} as const;
 
 const alertsKstFormatter = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Seoul',
@@ -290,19 +284,6 @@ function escapeAlertsCsvCell(raw: string): string {
   return `"${guarded.replace(/"/g, '""')}"`;
 }
 
-/** 브라우저 내부에서만 로컬 백업 파일을 생성해 다운로드한다(서버 POST 호출 0건). */
-function downloadAlertsFile(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 /** 반복 안내 묶어보기용 그룹화 키를 생성한다(error/warning/requestId는 묶지 않는다). */
 function groupableInfoKey(event: WorkspaceEvent): string | null {
   if (event.level !== 'info' || event.requestId) return null;
@@ -451,7 +432,7 @@ export function Alerts() {
           : '실시간 주문 차단';
   const kisConnectionLabel = received ? formatKisConnectionLabel(connection, available, validServerNow) : '미확인';
 
-  const realtimePhase = received && realtime ? REALTIME_PHASE_LABELS[realtime.phase] : '상태 미확인';
+  const realtimePhase = received && realtime ? REALTIME_PHASE_COMPACT_LABELS[realtime.phase] : '상태 미확인';
   const urgent = realtime?.phase === 'error' || realtime?.phase === 'disconnected' || realtime?.phase === 'reconciling'
     || Boolean(realtime?.required && !realtimeOrdersAllowed);
 
@@ -766,16 +747,14 @@ export function Alerts() {
 
   async function copyToClipboard(key: string, text: string, successMessage: string) {
     if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
-    try {
-      if (!navigator.clipboard?.writeText) {
-        setCopiedKey(null);
-        setCopyFeedback('클립보드 접근이 제한된 환경입니다. 내용을 직접 선택해 복사하세요.');
-      } else {
-        await navigator.clipboard.writeText(text);
-        setCopiedKey(key);
-        setCopyFeedback(successMessage);
-      }
-    } catch {
+    const result = await copyToClipboardWithResult(text);
+    if (result.ok) {
+      setCopiedKey(key);
+      setCopyFeedback(successMessage);
+    } else if (result.reason === 'unavailable') {
+      setCopiedKey(null);
+      setCopyFeedback('클립보드 접근이 제한된 환경입니다. 내용을 직접 선택해 복사하세요.');
+    } else {
       setCopiedKey(null);
       setCopyFeedback('클립보드 복사를 완료하지 못했습니다. 내용을 직접 선택해 복사하세요.');
     }
@@ -810,7 +789,7 @@ export function Alerts() {
       safetyNotice: '읽음 처리는 긴급정지, 실시간 주문 차단, KIS 불명·전송중 주문을 해제하지 않습니다.',
       events: sortedEvents,
     };
-    downloadAlertsFile(filename, JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
+    downloadLocalFile(filename, JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
     setExportFeedback(`JSON 백업 파일(${sortedEvents.length}건)을 내려받았습니다.`);
   }
 
@@ -835,7 +814,7 @@ export function Alerts() {
       event.requestId ?? '',
     ].map(escapeAlertsCsvCell).join(','));
     const csv = `\uFEFF${[header, ...rows].join('\r\n')}`;
-    downloadAlertsFile(filename, csv, 'text/csv;charset=utf-8');
+    downloadLocalFile(filename, csv, 'text/csv;charset=utf-8');
     setExportFeedback(`CSV 백업 파일(${sortedEvents.length}건)을 내려받았습니다.`);
   }
 
@@ -1016,7 +995,7 @@ export function Alerts() {
             <strong className="alerts-hud-value">
               {!received
                 ? '미확인'
-                : `${kisConnectionLabel} · ${realtime ? REALTIME_PHASE_LABELS[realtime.phase] : '실시간 상태 미확인'}`}
+                : `${kisConnectionLabel} · ${realtime ? REALTIME_PHASE_COMPACT_LABELS[realtime.phase] : '실시간 상태 미확인'}`}
             </strong>
             <p className="alerts-hud-sub">
               {!received

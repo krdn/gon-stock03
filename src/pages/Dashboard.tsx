@@ -14,6 +14,8 @@ import {
 import { DashboardHelpPanel } from '../components/DashboardHelpPanel';
 import { Badge, Change, Chart, DataStatusLine, PageLink, Stat, confirmedAt, phaseLabels } from '../components/ui';
 import { useServerNow, useWorkbench } from '../context';
+import { copyToClipboard } from '../lib/clipboard';
+import { downloadLocalFile } from '../lib/download';
 import { usePageVisibility } from '../lib/usePageVisibility';
 import { won, type Instrument } from '../../shared/model';
 import {
@@ -49,19 +51,6 @@ import {
 } from './dashboard-helpers';
 import './dashboard-v2.css';
 import '../components/portfolio/portfolio-performance.css';
-
-/** 브라우저 내부에서만 로컬 진단 백업 파일을 내려받는다(서버 쓰기 호출 0건). */
-function downloadLocalFile(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 /**
  * 합성 시세 종목 목록 테이블 (타 화면/호환 re-export용 유지).
@@ -466,13 +455,10 @@ export function Dashboard() {
 
   async function handleCopyMarkdown() {
     const markdown = buildDashboardDiagnosticMarkdown(buildCurrentDiagnostic());
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-        throw new Error('clipboard unavailable');
-      }
-      await navigator.clipboard.writeText(markdown);
+    const copied = await copyToClipboard(markdown);
+    if (copied) {
       setBackupFeedback('진단 요약(Markdown)을 클립보드에 복사했습니다. 비밀값·계좌번호·주문번호 0바이트.');
-    } catch {
+    } else {
       setBackupFeedback('클립보드 복사에 실패했습니다. 브라우저 권한을 확인하거나 파일 저장을 이용하세요.');
     }
   }

@@ -8,6 +8,7 @@ import {
   type TradeRoundTrip,
 } from '../../../shared/performance';
 import { escapeCsvCell } from '../../pages/paper-helpers';
+import { downloadLocalFile } from '../../lib/download';
 import { Badge, Empty, Panel } from '../ui';
 
 export interface TradeRoundTripsPanelProps {
@@ -57,18 +58,6 @@ function compareNullableAsc(a: number | null, b: number | null): number {
   if (a === null) return 1;
   if (b === null) return -1;
   return a - b;
-}
-
-function triggerDownload(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /**
@@ -178,7 +167,7 @@ export function TradeRoundTripsPanel({
           .join(','),
       ),
     ];
-    triggerDownload(
+    downloadLocalFile(
       `gon-stock03-trades-${mode}.csv`,
       `\uFEFF${lines.join('\r\n')}`,
       'text/csv;charset=utf-8',
@@ -187,7 +176,7 @@ export function TradeRoundTripsPanel({
 
   function exportJson() {
     const payload = buildSafeTradeRoundTripsExportPayload(mode, summary, visibleRows);
-    triggerDownload(
+    downloadLocalFile(
       `gon-stock03-trades-${mode}.json`,
       JSON.stringify(payload, null, 2),
       'application/json;charset=utf-8',

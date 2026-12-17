@@ -185,13 +185,15 @@ test('모의 GET /api/state의 긴급정지·불명 주문·shadow·20만원 클
   await expect(blockers).toContainText('공통 1회 주문 한도(200,000원)가 자율 정책(1,000,000원)보다 낮습니다');
 });
 
-test('/guide 내부 바로가기 링크(/settings, /risk, /paper, /settings/trading, /strategies)와 화면 설계 링크가 정상 이동한다', async ({
+test('/guide 내부 바로가기 링크(/settings, /risk, /paper, /settings/trading, /strategies)와 /design 직접 라우트가 정상 이동한다', async ({
   page,
 }) => {
   await page.goto('/guide');
 
-  // 상단 '화면 설계' 링크가 깨진 ?screen=guide가 아니라 /design으로 안전 이동
-  await page.locator('.title-actions').getByRole('link', { name: '화면 설계' }).click();
+  // 전 화면 공통 상단바 '화면 설계' 단축 버튼은 제거되었고, /guide 링크·/design 직접 라우트는 정상 유지된다.
+  await expect(page.locator('.title-actions a.design-shortcut')).toHaveCount(0);
+  await expect(page.locator('.topbar a.guide-nav-link')).toHaveAttribute('href', '/guide');
+  await page.goto('/design');
   await expect(page).toHaveURL(/\/design$/);
   await expect(page.getByRole('heading', { name: '화면을 찾을 수 없습니다' })).toHaveCount(0);
 

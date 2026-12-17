@@ -32,6 +32,8 @@ import {
   type PaperOrderInput,
 } from '../../shared/contracts';
 import { useServerNow, useWorkbench } from '../context';
+import { copyToClipboard } from '../lib/clipboard';
+import { downloadLocalFile } from '../lib/download';
 import { Badge, Change, Chart, DataStatusLine, Empty, Panel, Stat } from '../components/ui';
 import { emptyStatus, freshness, QUOTE_REFRESH_MS } from '../../shared/status';
 import {
@@ -149,19 +151,6 @@ function rememberEntry(locationKey: string, key: string, input: SettingsInput) {
     { ...window.history.state, paperSettingsInput: { key, href: window.location.href, input } },
     '',
   );
-}
-
-/** 브라우저 내부에서만 로컬 진단 백업 파일을 내려받는다(서버 쓰기 호출 0건). */
-function downloadLocalFile(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** 1회 승인 지정가/시장가 계약 요약 문구를 반환한다. */
@@ -1015,13 +1004,10 @@ function PaperForm() {
 
   async function handleCopySummary() {
     const markdown = buildPaperDiagnosticMarkdown(buildCurrentDiagnostic());
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-        throw new Error('clipboard unavailable');
-      }
-      await navigator.clipboard.writeText(markdown);
+    const copied = await copyToClipboard(markdown);
+    if (copied) {
       setBackupFeedback('진단 요약(Markdown)을 클립보드에 복사했습니다. 비밀값·주문번호 0바이트.');
-    } catch {
+    } else {
       setBackupFeedback('클립보드 복사에 실패했습니다. 브라우저 권한을 확인하거나 JSON 내보내기를 이용하세요.');
     }
   }
