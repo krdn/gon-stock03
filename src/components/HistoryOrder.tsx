@@ -1,6 +1,7 @@
 import { Fragment, memo, useEffect, useRef, useState } from 'react';
 import { ChevronDown, Copy } from 'lucide-react';
 import { won } from '../../shared/model';
+import { copyToClipboard } from '../lib/clipboard';
 import { Badge } from './ui';
 import {
   PAPER_STATUS_LABELS,
@@ -31,10 +32,10 @@ export const HistoryOrder = memo(function HistoryOrder({
   }, [reveal]);
 
   async function copy(label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
+    const copied = await copyToClipboard(value);
+    if (copied) {
       setFeedback(`${label} 복사 완료`);
-    } catch {
+    } else {
       setFeedback(`${label} 복사 실패 · 값을 선택해 직접 복사하세요.`);
     }
   }

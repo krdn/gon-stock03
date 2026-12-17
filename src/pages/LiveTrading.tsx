@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, ArrowRight, RefreshCw, Star } from 'lucide-react';
 import { z } from 'zod';
 import { useServerNow, useWorkbench } from '../context';
+import { REALTIME_PHASE_PREFIXED_LABELS } from '../lib/realtime-phase-labels';
 import { Badge, Change, Chart, Empty } from '../components/ui';
 import { TradeInlineTooltip } from '../components/TradeInlineTooltip';
 import { DEFAULT_PAPER_MAX_QTY, kisIntradaySchema, kisOrderbookSchema } from '../../shared/contracts';
@@ -29,15 +30,6 @@ const marketSnapshot = z.object({
     .refine(bars => bars.every((bar, i) => i === 0 || bars[i - 1].date < bar.date)),
 });
 const dateLabel = (date: string) => `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)}`;
-
-const realtimePhaseLabels = {
-  stopped: '실시간 미연결',
-  connecting: '실시간 연결 중',
-  reconciling: 'REST 대조 필요',
-  ready: '실시간 정상',
-  disconnected: '실시간 수신 중단',
-  error: '실시간 오류',
-} as const;
 
 /** 실제 KIS 모의 시세 조회 및 종목 진단 화면 (`/trade` 기본 모드). */
 export function LiveTrading({ code, compactHelp = false }: { code: string; compactHelp?: boolean }) {
@@ -448,7 +440,7 @@ function LiveQuote({ code, validCode, compactHelp }: { code: string; validCode: 
         name: instrument?.name ?? kisPosition?.name,
       })
     : null;
-  const realtimeLabel = available && realtime ? realtimePhaseLabels[realtime.phase] : '실시간 미확인';
+  const realtimeLabel = available && realtime ? REALTIME_PHASE_PREFIXED_LABELS[realtime.phase] : '실시간 미확인';
   const kisStrategies = state.strategies.filter(s => (s.environment ?? 'demo') === 'kis-paper' && s.code === code);
   const activeKisStrategies = kisStrategies.filter(s => s.active).length;
   const journalCount = state.journal.filter(j => j.code === code).length;

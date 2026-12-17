@@ -410,14 +410,11 @@ test('mobile and tablet viewports keep /risk emergency stop shortcut visible and
       expect(riskBox, `${routePath} @ ${vp.width}px boundingBox`).not.toBeNull();
       expect(riskBox!.height, `${routePath} @ ${vp.width}px >=44px touch target`).toBeGreaterThanOrEqual(44);
 
-      // 개발자용 '화면 설계' 링크는 <=1000px에서 아이콘 중심 컴팩트 타깃으로 축소되되 접근성 이름은 유지한다.
-      const designShortcut = page.locator('.title-actions a.design-shortcut');
-      await expect(designShortcut).toBeVisible();
-      await expect(designShortcut).toHaveAccessibleName('화면 설계');
-      const designBox = await designShortcut.boundingBox();
-      expect(designBox).not.toBeNull();
-      expect(designBox!.width, `${routePath} @ ${vp.width}px compact design icon`).toBeLessThanOrEqual(52);
-      expect(designBox!.height).toBeGreaterThanOrEqual(44);
+      // 전 화면 공통 상단바의 '화면 설계' 단축 버튼은 제거되었고, 상단바 '/guide' 링크는 유지한다.
+      await expect(page.locator('.title-actions a.design-shortcut')).toHaveCount(0);
+      const guideLink = page.locator('.topbar a.guide-nav-link');
+      await expect(guideLink, `${routePath} @ ${vp.width}px /guide link`).toBeVisible();
+      await expect(guideLink).toHaveAttribute('href', '/guide');
 
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
@@ -433,19 +430,26 @@ test('mobile and tablet viewports keep /risk emergency stop shortcut visible and
   await expect(page).toHaveURL(/\/risk$/);
   await expect(page.getByRole('heading', { name: '위험관리.', exact: true })).toBeVisible();
 
-  // 데스크톱(1280x800) 회귀 검증: '화면 설계' 풀 라벨 및 '긴급정지 관리' 지름길이 모두 정상 노출된다.
+  // 데스크톱(1280x800) 회귀 검증: 상단바 '화면 설계' 단축 버튼·사이드바 GUIDE 배지는 제거되고, '/guide' 링크·'긴급정지 관리' 지름길 및 '/design' 직접 라우트는 유지된다.
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto('/dashboard');
-  const desktopDesign = page.locator('.title-actions a.design-shortcut');
+  await expect(page.locator('.title-actions a.design-shortcut')).toHaveCount(0);
+  const sidebarDesignLink = page.getByRole('navigation', { name: '주 메뉴' }).locator('a[href="/design"]');
+  await expect(sidebarDesignLink).toBeVisible();
+  await expect(sidebarDesignLink).toHaveText('설계실');
+  await expect(sidebarDesignLink.locator('.nav-new')).toHaveCount(0);
+  const desktopGuide = page.locator('.topbar a.guide-nav-link');
+  await expect(desktopGuide).toBeVisible();
+  await expect(desktopGuide).toHaveAttribute('href', '/guide');
   const desktopRisk = page.locator('.title-actions a.risk-shortcut');
-  await expect(desktopDesign).toBeVisible();
-  await expect(desktopDesign).toContainText('화면 설계');
-  const desktopDesignBox = await desktopDesign.boundingBox();
-  expect(desktopDesignBox).not.toBeNull();
-  expect(desktopDesignBox!.width).toBeGreaterThan(70);
   await expect(desktopRisk).toBeVisible();
   await expect(desktopRisk).toContainText('긴급정지 관리');
   await expect(desktopRisk).toHaveAttribute('href', '/risk');
+
+  // /design 직접 라우트 접근 유지 확인
+  await page.goto('/design');
+  await expect(page).toHaveURL(/\/design$/);
+  await expect(page.getByRole('heading', { name: '설계실.', exact: true })).toBeVisible();
 
   // halted: true 상태에서도 모바일(320x740 · 390x844) /risk 지름길('신규 주문 정지 중', danger)이 >=44px·오버플로 0px·클릭 가능으로 유지된다.
   const haltedState = snapshot();

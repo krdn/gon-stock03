@@ -1,4 +1,6 @@
 import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
+import { copyToClipboard } from '../lib/clipboard';
+import { downloadLocalFile } from '../lib/download';
 import {
   KRX_OPERATIONAL_YEARS,
   hasConfirmedKrxSession,
@@ -1239,28 +1241,8 @@ export function buildTradingDiagnosticMarkdown(
   ].join('\n');
 }
 
-/** 브라우저 내부에서만 로컬 진단 파일을 내려받는다(서버 쓰기 호출 0건). */
-export function downloadLocalFile(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
+/** 브라우저 내부에서만 로컬 진단 파일을 내려받는다 (공용 SSOT 재노출). */
+export { downloadLocalFile };
 
-/** 클립보드 복사를 안전하게 수행하고 성공 여부를 반환한다. */
-export async function copyTextSafely(text: string): Promise<boolean> {
-  try {
-    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
-      return false;
-    }
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
+/** 클립보드 복사를 안전하게 수행하고 성공 여부를 반환한다 (공용 SSOT 재노출). */
+export const copyTextSafely = copyToClipboard;

@@ -17,6 +17,8 @@ import {
 } from 'lucide-react';
 import { screens, sources } from '../specs';
 import { useServerNow, useWorkbench } from '../context';
+import { copyToClipboard } from '../lib/clipboard';
+import { downloadLocalFile } from '../lib/download';
 import { Badge, Panel } from '../components/ui';
 import { DesignHelpPanel } from '../components/DesignHelpPanel';
 import {
@@ -84,19 +86,6 @@ const ALL_API_ROWS: readonly ApiContractRow[] = screens.map(s => {
     safetyBoundaryLabel: meta?.safetyBoundaryLabel ?? '명시적 쓰기',
   };
 });
-
-/** 브라우저 메모리 Blob으로 텍스트 파일을 내려받는다(서버 요청 0건). */
-function triggerLocalDownload(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 export function Design() {
   const { state, status, connection, realtime, paperRisk, available } = useWorkbench();
@@ -223,22 +212,10 @@ export function Design() {
   const hasActiveApiFilter = Boolean(apiQuery.trim() || apiGroup !== 'all');
 
   async function handleCopyDiagnosticMarkdown() {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(diagnosticMarkdown);
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = diagnosticMarkdown;
-        textarea.setAttribute('readonly', 'true');
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        textarea.remove();
-      }
+    const copied = await copyToClipboard(diagnosticMarkdown, { fallbackExecCommand: true });
+    if (copied) {
       setBackupNotice('진단 요약(Markdown)을 클립보드에 복사했습니다. (비밀값·오류 원문 0바이트 제외)');
-    } catch {
+    } else {
       setBackupNotice('클립보드 복사가 제한되어 있습니다. 아래 저장 버튼으로 Markdown 파일을 내려받으세요.');
     }
   }
@@ -246,14 +223,14 @@ export function Design() {
   function handleDownloadJson() {
     const stamp = formatServerFileStamp(validServerNow);
     const filename = `gon-stock03-design-diagnostic-${stamp}.json`;
-    triggerLocalDownload(filename, JSON.stringify(diagnosticPayload, null, 2), 'application/json;charset=utf-8');
+    downloadLocalFile(filename, JSON.stringify(diagnosticPayload, null, 2), 'application/json;charset=utf-8');
     setBackupNotice(`진단 JSON을 저장했습니다 (${filename}).`);
   }
 
   function handleDownloadMarkdown() {
     const stamp = formatServerFileStamp(validServerNow);
     const filename = `gon-stock03-design-diagnostic-${stamp}.md`;
-    triggerLocalDownload(filename, diagnosticMarkdown, 'text/markdown;charset=utf-8');
+    downloadLocalFile(filename, diagnosticMarkdown, 'text/markdown;charset=utf-8');
     setBackupNotice(`진단 Markdown을 저장했습니다 (${filename}).`);
   }
 
@@ -798,8 +775,12 @@ export function Design() {
           </div>
         )}
         <p className="muted prose top-gap">
-          16번째 화면인 <Link className="text-link" to="/settings/trading">매매 설정(/settings/trading)</Link>은 연결·설정 하위
-          경로로 <code>GET /api/state</code> · <code>POST /api/risk</code> · <code>GET/POST /api/trading/settings</code>를 사용합니다.
+          현행 18개 라우트 중 추가 하위 경로인{' '}
+          <Link className="text-link" to="/settings/trading">매매 설정(/settings/trading)</Link>은 연결·설정 하위
+          경로로 <code>GET /api/state</code> · <code>POST /api/risk</code> · <code>GET/POST /api/trading/settings</code>를 사용합니다
+          (이외 확장 라우트:{' '}
+          <Link className="text-link" to="/backtest/williams">윌리엄스 돌파 리서치(/backtest/williams)</Link> ·{' '}
+          <Link className="text-link" to="/guide">사용 가이드(/guide)</Link>).
         </p>
       </Panel>
     </>}

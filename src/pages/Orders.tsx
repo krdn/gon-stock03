@@ -15,6 +15,7 @@ import {
 import { Link, useSearchParams } from 'react-router-dom';
 import { BookOpen, Download, History, Pencil, RefreshCw, SlidersHorizontal } from 'lucide-react';
 import { useServerNow, useWorkbench, type ActJsonOptions, type ActJsonResult, type DemoOrderFeedback } from '../context';
+import { downloadLocalFile } from '../lib/download';
 import { OrdersHelpPanel } from '../components/OrdersHelpPanel';
 import { HistoryOrder, paperStatus, type LedgerOrder } from '../components/HistoryOrder';
 import { RealtimeStatus } from '../components/RealtimeStatus';
@@ -136,20 +137,6 @@ function readPendingDemoOrder(): OrderInput | null {
   } catch {
     return null;
   }
-}
-
-/** 로컬 텍스트(CSV/JSON)를 네트워크 호출 없이 안전하게 파일로 다운로드한다. */
-function downloadTextFile(filename: string, content: string, mimeType: string) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /**
@@ -955,9 +942,9 @@ const DemoOrdersWorkspace = memo(function DemoOrdersWorkspace({
     };
     const filename = buildOrdersExportFilename('demo', now, format);
     if (format === 'csv') {
-      downloadTextFile(filename, buildDemoExportCsv(input), 'text/csv;charset=utf-8');
+      downloadLocalFile(filename, buildDemoExportCsv(input), 'text/csv;charset=utf-8');
     } else {
-      downloadTextFile(filename, JSON.stringify(buildDemoExportPayload(input), null, 2), 'application/json;charset=utf-8');
+      downloadLocalFile(filename, JSON.stringify(buildDemoExportPayload(input), null, 2), 'application/json;charset=utf-8');
     }
     setExportNotice(
       `${format.toUpperCase()} 내보내기 완료 (${filteredRows.length}건 · ${snapshotStateLabel} · ${filename})`,
@@ -2377,9 +2364,9 @@ const KisOrdersWorkspace = memo(function KisOrdersWorkspace({
     };
     const filename = buildOrdersExportFilename(mode, now, format);
     if (format === 'csv') {
-      downloadTextFile(filename, buildKisExportCsv(input), 'text/csv;charset=utf-8');
+      downloadLocalFile(filename, buildKisExportCsv(input), 'text/csv;charset=utf-8');
     } else {
-      downloadTextFile(filename, JSON.stringify(buildKisExportPayload(input), null, 2), 'application/json;charset=utf-8');
+      downloadLocalFile(filename, JSON.stringify(buildKisExportPayload(input), null, 2), 'application/json;charset=utf-8');
     }
     setExportNotice(
       `${format.toUpperCase()} 내보내기 완료 (${filteredRows.length}건 · ${snapshotStateLabel} · ${filename})`,

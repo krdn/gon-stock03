@@ -35,8 +35,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
     await expect(page.getByText('검색 결과가 없습니다', { exact: true })).toBeVisible();
     await expect(page.locator('.journal-source')).toContainText('검색 0건 / 전체 1건');
     await page.reload(); await expect(search).toHaveValue('일치하지 않는 내용');
-    await page.getByRole('link', { name: '화면 설계', exact: true }).click();
-    await expect(page).toHaveURL(/\/design\?screen=journal$/);
+    await page.getByRole('link', { name: '사용 가이드', exact: true }).click();
+    await expect(page).toHaveURL(/\/guide$/);
     await page.goBack(); await expect(page).toHaveURL(/\/journal$/);
     await expect(search).toHaveValue('일치하지 않는 내용');
     const clear = page.getByRole('button', { name: '검색 지우기' });

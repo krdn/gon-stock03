@@ -9,6 +9,7 @@ import { DEFAULT_PAPER_MAX_QTY } from '../../shared/contracts';
 import { won, type ConnectionState, type DataStatus, type PaperRiskSnapshot, type State } from '../../shared/model';
 import { AUTOPILOT_LEDGER_BUY_CAP, AUTOPILOT_LEDGER_HARD_CAP } from '../../shared/paper-autopilot';
 import type { RealtimeStatus } from '../../shared/realtime';
+import { REALTIME_PHASE_GUIDE_LABELS } from '../lib/realtime-phase-labels';
 
 /** `/guide` 실시간 배지 및 게이트 상태 시각 톤. */
 export type GuideTone = 'ok' | 'info' | 'warn' | 'danger' | 'neutral';
@@ -135,16 +136,6 @@ const KST_FORMATTER = new Intl.DateTimeFormat('sv-SE', {
   timeStyle: 'medium',
   hourCycle: 'h23',
 });
-
-/** 실시간 WebSocket 단계 한국어 라벨. */
-const REALTIME_PHASE_LABELS: Record<RealtimeStatus['phase'], string> = {
-  stopped: '미연결',
-  connecting: '연결 중',
-  reconciling: 'REST 대조 필요',
-  ready: '대조 완료',
-  disconnected: '연결 끊김',
-  error: '오류',
-};
 
 /** 5대 실행 주체 상호 배타(`409 MODE_CONFLICT`) 규칙 목록. */
 export const GUIDE_MUTUAL_EXCLUSION_MODES = [
@@ -1094,7 +1085,7 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
     blockers.push({
       id: 'realtime-blocked',
       severity: 'warn',
-      title: `실시간 대조 미완료로 신규 주문이 차단되어 있습니다 (${REALTIME_PHASE_LABELS[realtime.phase]})`,
+      title: `실시간 대조 미완료로 신규 주문이 차단되어 있습니다 (${REALTIME_PHASE_GUIDE_LABELS[realtime.phase]})`,
       reason: realtime.message || '실시간 WebSocket 수신 및 REST 대조가 완료되기 전까지 신규 주문이 차단됩니다.',
       field: `realtime.required = true, phase = "${realtime.phase}", ordersAllowed = ${String(realtime.ordersAllowed)}`,
       to: '/paper',
@@ -1373,8 +1364,8 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
         autopilot?.wsMode === 'defense_only_rest'
           ? '방어 전용 REST'
           : realtimeBlocked
-            ? `${REALTIME_PHASE_LABELS[realtimePhase]} · 차단`
-            : `${REALTIME_PHASE_LABELS[realtimePhase]}${realtime?.ordersAllowed ? ' · 허용' : ''}`,
+            ? `${REALTIME_PHASE_GUIDE_LABELS[realtimePhase]} · 차단`
+            : `${REALTIME_PHASE_GUIDE_LABELS[realtimePhase]}${realtime?.ordersAllowed ? ' · 허용' : ''}`,
       tone: realtimeTone,
       summary: realtime?.message ?? '실시간 미연결 · 자동 시작 없음',
       detail: '실시간 시작 후 연결 끊김·5초 초과 지연·REST 대조 미완료 시 신규 주문을 차단하고 자율 운용은 보호매도만 유지합니다.',
@@ -1480,7 +1471,7 @@ export function buildGuideLiveSummary(ctx: GuideLiveContext): GuideLiveSummary {
           : realtimeBlocked
             ? 'warn'
             : 'ok',
-      liveNote: `미해결 KIS 주문 ${unresolvedCount === null ? '미확인' : `${unresolvedCount}건`} · 실시간 ${REALTIME_PHASE_LABELS[realtimePhase]}`,
+      liveNote: `미해결 KIS 주문 ${unresolvedCount === null ? '미확인' : `${unresolvedCount}건`} · 실시간 ${REALTIME_PHASE_GUIDE_LABELS[realtimePhase]}`,
     },
     {
       stepNumber: 6,
