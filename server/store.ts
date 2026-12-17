@@ -404,6 +404,19 @@ export class Store {
     commitGeneration: number;
     state: State;
   } | null = null;
+  /**
+   * 당일(`todayCompact`) 신규 자율 매수 체결의 일시 잔고 미반영(Read-Skew) 관측 상태를 종목별로 추적한다(무DDL).
+   * - 1회차 일시 지연은 워터마크 보류로 허용하되, 연속 2회차 대조에서도 직전 회차 요구 수량 대비 잔고 부족이 해소되지 않으면
+   *   실손실·영구 불일치로 판정해 즉시 Fail-Closed `executionBuyHalt`로 승격한다.
+   */
+  private pendingBuyShortfallBySymbol = new Map<
+    string,
+    {
+      dayCompact: string;
+      requiredManagedQty: number;
+      sellFillsSnapshot: Record<string, number>;
+    }
+  >();
   private checkStrategyStartup(contract?: StrategyContract) {
     const has = (name: string) => this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
     const pinned = has('strategy_contract') && this.db.prepare('SELECT body FROM strategy_contract WHERE id=1').get()?.body;
@@ -2201,6 +2214,7 @@ export class Store {
   runInImmediateTx<T>(fn: () => T): T {
     if (this.db.isTransaction) {
       const priorPendingWrite = this.pendingTxWorkspaceWrite;
+      const priorPendingBuyShortfall = new Map(this.pendingBuyShortfallBySymbol);
       const sp = `sp_autopilot_${randomUUID().replaceAll('-', '')}`;
       this.db.exec(`SAVEPOINT ${sp}`);
       try {
@@ -2212,6 +2226,7 @@ export class Store {
         return out;
       } catch (error) {
         this.pendingTxWorkspaceWrite = priorPendingWrite;
+        this.pendingBuyShortfallBySymbol = priorPendingBuyShortfall;
         this.workspaceCache = null;
         this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
         this.db.exec(`RELEASE SAVEPOINT ${sp}`);
@@ -2219,6 +2234,7 @@ export class Store {
       }
     }
     this.pendingTxWorkspaceWrite = false;
+    const priorPendingBuyShortfall = new Map(this.pendingBuyShortfallBySymbol);
     this.db.exec('BEGIN IMMEDIATE');
     this.inManagedImmediateTx = true;
     try {
@@ -2231,6 +2247,7 @@ export class Store {
       return out;
     } catch (error) {
       this.pendingTxWorkspaceWrite = false;
+      this.pendingBuyShortfallBySymbol = priorPendingBuyShortfall;
       this.workspaceCache = null;
       this.db.exec('ROLLBACK');
       throw error;
@@ -2593,6 +2610,7 @@ export class Store {
     this.db
       .prepare('DELETE FROM autopilot_position_tracking WHERE account=? AND code=?')
       .run(account, code);
+    this.pendingBuyShortfallBySymbol.delete(`${account}:${code}`);
   }
   sealLiquidatedAutopilotSymbol(account: string, code: string, closedAt: string): void {
     if (this.db.isTransaction) {
@@ -2673,8 +2691,10 @@ export class Store {
       {
         qty: number;
         date: string;
+        claimRowId?: number;
       }
     >;
+    earliestBuyDate: string | null;
     unsealedBuyFilledTotal: number;
     sellsAfterUnsealedBuyTotal: number;
   } {
@@ -2834,6 +2854,7 @@ export class Store {
         "SELECT rowid, request_id, day, status, created_at FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND rowid>? ORDER BY rowid",
       )
       .all(account, code, minRowId) as Array<{
+      rowid?: unknown;
       request_id: string;
       day: string;
       status: string;
@@ -2858,6 +2879,7 @@ export class Store {
       {
         qty: number;
         date: string;
+        claimRowId?: number;
       }
     > = {};
     let unsealedBuyFilledTotal = 0;
@@ -2865,6 +2887,7 @@ export class Store {
 
     for (const claim of unsealedBuyClaims) {
       const reqId = String(claim.request_id);
+      const claimRowId = Math.max(0, Math.trunc(Number(claim.rowid ?? 0)));
       const localOrder = localByReq.get(reqId);
       let filled = localOrder?.filled ?? 0;
       if (localOrder?.brokerId) {
@@ -2886,6 +2909,7 @@ export class Store {
         apBuyDetails[reqId] = {
           qty: filled,
           date: bDate,
+          claimRowId,
         };
         if (earliestBuyDate === null || bDate < earliestBuyDate) {
           earliestBuyDate = bDate;
@@ -2910,6 +2934,7 @@ export class Store {
       buyDetails,
       apBuyFills,
       apBuyDetails,
+      earliestBuyDate,
       unsealedBuyFilledTotal,
       sellsAfterUnsealedBuyTotal,
     };
@@ -3247,14 +3272,23 @@ export class Store {
     account?: string;
     code?: string;
     legacyPriorUpdatedAt?: string;
+    todayCompact?: string;
     fillSnap: ReturnType<Store['computeSymbolOrderFillSnapshot']>;
-  }): { nextManagedQty: number; unclampedManagedQty: number; hasNewApBuy: boolean } {
+  }): {
+    nextManagedQty: number;
+    unclampedManagedQty: number;
+    expectedSettledManagedQty: number;
+    hasNewApBuy: boolean;
+    deltaNewBuy: number;
+    todayDeltaNewBuy: number;
+  } {
     const {
       heldQty,
       baseManagedQty,
       account,
       code,
       legacyPriorUpdatedAt,
+      todayCompact,
       fillSnap,
     } = params;
     const legacyBaseline =
@@ -3287,11 +3321,18 @@ export class Store {
     };
 
     let hasNewApBuy = false;
+    let deltaNewBuy = 0;
+    let todayDeltaNewBuy = 0;
     for (const [reqId, detail] of Object.entries(fillSnap.apBuyDetails)) {
-      const prev = Number(priorApBuyFills[reqId] ?? 0);
-      const delta = Math.max(0, detail.qty - (Number.isFinite(prev) ? prev : 0));
+      const rawPrev = Number(priorApBuyFills[reqId] ?? 0);
+      const prev = Number.isFinite(rawPrev) && rawPrev > 0 ? Math.trunc(rawPrev) : 0;
+      const delta = Math.max(0, detail.qty - prev);
       if (delta > 0) {
         hasNewApBuy = true;
+        deltaNewBuy += delta;
+        if (todayCompact !== undefined && detail.date === todayCompact) {
+          todayDeltaNewBuy += delta;
+        }
         ensureDayBucket(detail.date).apBuyQty += delta;
       }
     }
@@ -3303,14 +3344,653 @@ export class Store {
 
     const sortedDates = [...byDate.keys()].sort();
     let curManaged = safeBaseManaged;
+    let settledManaged = safeBaseManaged;
 
     for (const d of sortedDates) {
       const b = byDate.get(d)!;
       curManaged = Math.max(0, curManaged + b.apBuyQty - b.sellQty);
+      const settledApBuyForDay =
+        todayCompact !== undefined && d === todayCompact ? 0 : b.apBuyQty;
+      settledManaged = Math.max(0, settledManaged + settledApBuyForDay - b.sellQty);
     }
 
     const clamped = Math.max(0, Math.min(safeHeldQty, curManaged));
-    return { nextManagedQty: clamped, unclampedManagedQty: curManaged, hasNewApBuy };
+    return {
+      nextManagedQty: clamped,
+      unclampedManagedQty: curManaged,
+      expectedSettledManagedQty: settledManaged,
+      hasNewApBuy,
+      deltaNewBuy,
+      todayDeltaNewBuy,
+    };
+  }
+
+  /**
+   * 당해 회차 신규 자율 매수 증분(`deltaNewBuy`) 중 브로커 실보유 잔고(`heldQty - probationQty`) 미반영 부족분(`shortfall`)을
+   * 결정론적 최신 주문 우선(LIFO: `date DESC -> claimRowId DESC -> requestId DESC`)으로 보류하여
+   * 단조 비감소(`next[req] >= prior[req]`) 및 `detail.qty` 이하 불변식을 만족하는 `apBuyFills` 커서를 반환한다(`#489`).
+   */
+  private computeLifoHeldApBuyFills(params: {
+    priorApBuyFills: Readonly<Record<string, number>>;
+    apBuyDetails: ReturnType<Store['computeSymbolOrderFillSnapshot']>['apBuyDetails'];
+    unclampedManagedQty: number;
+    effectiveNextManagedQty: number;
+    deltaNewBuy: number;
+  }): { nextApBuyFills: Record<string, number>; shortfallHeldQty: number } {
+    const shortfall = Math.min(
+      Math.max(0, Math.trunc(params.deltaNewBuy)),
+      Math.max(0, Math.trunc(params.unclampedManagedQty) - Math.trunc(params.effectiveNextManagedQty)),
+    );
+    const nextApBuyFills: Record<string, number> = {};
+    for (const [reqId, rawVal] of Object.entries(params.priorApBuyFills)) {
+      const val = Number(rawVal);
+      if (Number.isFinite(val) && val > 0) {
+        nextApBuyFills[reqId] = Math.trunc(val);
+      }
+    }
+
+    const incCandidates: Array<{
+      reqId: string;
+      prior: number;
+      delta: number;
+      detailQty: number;
+      date: string;
+      claimRowId: number;
+    }> = [];
+    for (const [reqId, detail] of Object.entries(params.apBuyDetails)) {
+      const prior = nextApBuyFills[reqId] ?? 0;
+      const detailQty = Math.max(0, Math.trunc(detail.qty));
+      const delta = Math.max(0, detailQty - prior);
+      if (delta > 0) {
+        incCandidates.push({
+          reqId,
+          prior,
+          delta,
+          detailQty,
+          date: detail.date,
+          claimRowId: detail.claimRowId ?? 0,
+        });
+      }
+    }
+
+    // 최신 주문 우선(LIFO): date DESC -> claimRowId DESC -> requestId DESC
+    incCandidates.sort((a, b) => {
+      const dateCmp = b.date.localeCompare(a.date);
+      if (dateCmp !== 0) return dateCmp;
+      if (b.claimRowId !== a.claimRowId) return b.claimRowId - a.claimRowId;
+      return b.reqId.localeCompare(a.reqId);
+    });
+
+    let remainingHold = shortfall;
+    for (const item of incCandidates) {
+      const hold = remainingHold > 0 ? Math.min(item.delta, remainingHold) : 0;
+      remainingHold -= hold;
+      const nextCursor = Math.min(item.detailQty, Math.max(item.prior, item.prior + item.delta - hold));
+      if (nextCursor > 0) {
+        nextApBuyFills[item.reqId] = nextCursor;
+      } else {
+        delete nextApBuyFills[item.reqId];
+      }
+    }
+
+    return { nextApBuyFills, shortfallHeldQty: shortfall };
+  }
+
+  /**
+   * 현재 스냅샷의 `sellFills`를 기준으로 하되, 직전 `tracking.sellFills`에만 존재하던 과거·외부 매도 키가
+   * 조회 창 이동으로 유실되지 않도록 동일 주문 중복 없이 단조 병합한다(`#489`).
+   */
+  private mergeMonotonicSellFills(
+    sellDetails: ReturnType<Store['computeSymbolOrderFillSnapshot']>['sellDetails'],
+    currentSellFills: Readonly<Record<string, number>>,
+    priorSellFills: Readonly<Record<string, number>>,
+  ): Record<string, number> {
+    const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+    const coveredComposites = new Set<string>();
+    const coveredReqs = new Set<string>();
+    const coveredDateBrokers = new Set<string>();
+    for (const [k, d] of Object.entries(sellDetails)) {
+      if (k.startsWith('r:')) {
+        coveredReqs.add(k.slice(2));
+      }
+      if (d.orgNo !== null && d.brokerIdNorm !== null) {
+        coveredComposites.add(`${d.date}:${d.orgNo}:${d.brokerIdNorm}`);
+      }
+      if (d.brokerIdNorm !== null) {
+        coveredDateBrokers.add(`${d.date}:${d.brokerIdNorm}`);
+      }
+    }
+
+    const merged: Record<string, number> = {};
+    for (const [k, v] of Object.entries(currentSellFills)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        merged[k] = Math.trunc(v);
+      }
+    }
+    for (const [rawKey, rawVal] of Object.entries(priorSellFills)) {
+      const val = Math.trunc(Number(rawVal));
+      if (!Number.isFinite(val) || val <= 0) continue;
+      if (merged[rawKey] !== undefined) {
+        merged[rawKey] = Math.max(merged[rawKey]!, val);
+        continue;
+      }
+      if (rawKey.startsWith('r:') || rawKey.startsWith('req:')) {
+        const reqId = rawKey.startsWith('r:') ? rawKey.slice(2) : rawKey.slice(4);
+        if (coveredReqs.has(reqId)) {
+          const canonKey = `r:${reqId}`;
+          merged[canonKey] = Math.max(merged[canonKey] ?? 0, val);
+          continue;
+        }
+      } else if (rawKey.startsWith('brk:')) {
+        const parts = rawKey.slice(4).split('::');
+        if (parts.length === 3) {
+          const comp = `${parts[0]}:${normId(parts[1]!)}:${normId(parts[2]!)}`;
+          if (coveredComposites.has(comp)) continue;
+        }
+      } else if (rawKey.startsWith('b:')) {
+        const parts = rawKey.split(':');
+        if (parts.length === 4) {
+          const comp = `${parts[1]}:${normId(parts[2]!)}:${normId(parts[3]!)}`;
+          if (coveredComposites.has(comp)) continue;
+        } else if (parts.length === 3) {
+          const dbk = `${parts[1]}:${normId(parts[2]!)}`;
+          if (coveredDateBrokers.has(dbk)) continue;
+        }
+      }
+      merged[rawKey] = val;
+    }
+    return merged;
+  }
+
+  /**
+   * `resolveIncrementalFillMapDeltas`와 동일한 키 정규화(`r:`, `req:`, `b:날짜:조직:번호`, `brk:날짜::조직::번호`, 레거시 `b:날짜:번호`)로
+   * `sellDetails`와 `tracking.sellFills`의 중복 없는 최대치 합집합을 산출하고,
+   * `earliestBuyDate` 이후(동일일 포함) 매도 및 날짜 미식별 키를 Fail-Closed로 전액 합산한다(`#489 Guard iv`).
+   */
+  private computeNormalizedSellUnionSinceDate(params: {
+    code: string;
+    earliestBuyDate: string;
+    sellDetails: ReturnType<Store['computeSymbolOrderFillSnapshot']>['sellDetails'];
+    trackingSellFills: Readonly<Record<string, number>>;
+    localByReq: ReadonlyMap<string, PaperOrder>;
+  }): number {
+    const { code, earliestBuyDate, sellDetails, trackingSellFills, localByReq } = params;
+    const normId = (v: string) => v.trim().replace(/^0+(?=\d)/, '');
+    const reqByComposite = new Map<string, string>();
+    const unorgReqByDateBroker = new Map<string, string | null>();
+
+    for (const o of localByReq.values()) {
+      if (o.code !== code || o.side !== 'sell' || !o.brokerId || o.brokerId.trim().length === 0) {
+        continue;
+      }
+      const brkNorm = normId(o.brokerId);
+      const orgNorm = o.organization && o.organization.trim().length > 0 ? normId(o.organization) : null;
+      if (orgNorm !== null) {
+        const comp = `${o.tradeDate}:${orgNorm}:${brkNorm}`;
+        if (!reqByComposite.has(comp)) {
+          reqByComposite.set(comp, o.requestId);
+        }
+      } else {
+        const fb = `${o.tradeDate}:${brkNorm}`;
+        unorgReqByDateBroker.set(fb, unorgReqByDateBroker.has(fb) ? null : o.requestId);
+      }
+    }
+    for (const [k, d] of Object.entries(sellDetails)) {
+      if (k.startsWith('r:') && d.orgNo !== null && d.brokerIdNorm !== null) {
+        const comp = `${d.date}:${d.orgNo}:${d.brokerIdNorm}`;
+        if (!reqByComposite.has(comp)) {
+          reqByComposite.set(comp, k.slice(2));
+        }
+      }
+    }
+
+    const canonicalSells = new Map<
+      string,
+      { qty: number; date: string | null; dateBrokerKey: string | null }
+    >();
+    const upsertCanonical = (
+      canonKey: string,
+      qty: number,
+      date: string | null,
+      dateBrokerKey: string | null,
+    ) => {
+      const prev = canonicalSells.get(canonKey);
+      canonicalSells.set(canonKey, {
+        qty: Math.max(prev?.qty ?? 0, qty),
+        date: prev?.date ?? date,
+        dateBrokerKey: prev?.dateBrokerKey ?? dateBrokerKey,
+      });
+    };
+
+    for (const [key, detail] of Object.entries(sellDetails)) {
+      const validDate = /^\d{8}$/.test(detail.date) ? detail.date : null;
+      const dbk = validDate && detail.brokerIdNorm ? `${validDate}:${detail.brokerIdNorm}` : null;
+      if (key.startsWith('r:')) {
+        upsertCanonical(`req:${key.slice(2)}`, detail.qty, validDate, dbk);
+      } else {
+        const comp =
+          detail.orgNo !== null && detail.brokerIdNorm !== null
+            ? `${detail.date}:${detail.orgNo}:${detail.brokerIdNorm}`
+            : key;
+        const linkedReq = reqByComposite.get(comp);
+        upsertCanonical(linkedReq ? `req:${linkedReq}` : `comp:${comp}`, detail.qty, validDate, dbk);
+      }
+    }
+
+    const legacy3Part = new Map<string, { qty: number; date: string }>();
+    for (const [rawKey, rawVal] of Object.entries(trackingSellFills)) {
+      const val = Math.trunc(Number(rawVal));
+      if (!Number.isFinite(val) || val <= 0) continue;
+      if (rawKey.startsWith('r:') || rawKey.startsWith('req:')) {
+        const reqId = rawKey.startsWith('r:') ? rawKey.slice(2) : rawKey.slice(4);
+        const detail = sellDetails[`r:${reqId}`];
+        const localOrd = localByReq.get(reqId);
+        const rawDate = detail?.date ?? localOrd?.tradeDate ?? null;
+        const validDate = rawDate && /^\d{8}$/.test(rawDate) ? rawDate : null;
+        const brkNorm =
+          detail?.brokerIdNorm ??
+          (localOrd?.brokerId && localOrd.brokerId.trim().length > 0
+            ? normId(localOrd.brokerId)
+            : null);
+        const dbk = validDate && brkNorm ? `${validDate}:${brkNorm}` : null;
+        upsertCanonical(`req:${reqId}`, val, validDate, dbk);
+      } else if (rawKey.startsWith('brk:')) {
+        const parts = rawKey.slice(4).split('::');
+        if (parts.length === 3 && /^\d{8}$/.test(parts[0]!)) {
+          const date = parts[0]!;
+          const orgNorm = normId(parts[1]!);
+          const brkNorm = normId(parts[2]!);
+          const comp = `${date}:${orgNorm}:${brkNorm}`;
+          const linkedReq =
+            reqByComposite.get(comp) ??
+            (orgNorm === '' ? (unorgReqByDateBroker.get(`${date}:${brkNorm}`) ?? undefined) : undefined);
+          upsertCanonical(linkedReq ? `req:${linkedReq}` : `comp:${comp}`, val, date, `${date}:${brkNorm}`);
+        } else {
+          upsertCanonical(`unknown:${rawKey}`, val, null, null);
+        }
+      } else if (rawKey.startsWith('b:')) {
+        const parts = rawKey.split(':');
+        if (parts.length === 4 && /^\d{8}$/.test(parts[1]!)) {
+          const date = parts[1]!;
+          const orgNorm = normId(parts[2]!);
+          const brkNorm = normId(parts[3]!);
+          const comp = `${date}:${orgNorm}:${brkNorm}`;
+          const linkedReq =
+            reqByComposite.get(comp) ??
+            (orgNorm === '' ? (unorgReqByDateBroker.get(`${date}:${brkNorm}`) ?? undefined) : undefined);
+          upsertCanonical(linkedReq ? `req:${linkedReq}` : `comp:${comp}`, val, date, `${date}:${brkNorm}`);
+        } else if (parts.length === 3 && /^\d{8}$/.test(parts[1]!)) {
+          const date = parts[1]!;
+          const brkNorm = normId(parts[2]!);
+          const lk = `${date}:${brkNorm}`;
+          legacy3Part.set(lk, { qty: (legacy3Part.get(lk)?.qty ?? 0) + val, date });
+        } else {
+          upsertCanonical(`unknown:${rawKey}`, val, null, null);
+        }
+      } else {
+        // 날짜 미식별 키는 Fail-Closed로 전액 차감
+        upsertCanonical(`unknown:${rawKey}`, val, null, null);
+      }
+    }
+
+    if (legacy3Part.size > 0) {
+      const coveredByDateBroker = new Map<string, number>();
+      for (const entry of canonicalSells.values()) {
+        if (entry.dateBrokerKey) {
+          coveredByDateBroker.set(
+            entry.dateBrokerKey,
+            (coveredByDateBroker.get(entry.dateBrokerKey) ?? 0) + entry.qty,
+          );
+        }
+      }
+      for (const [lk, leg] of legacy3Part.entries()) {
+        const uncovered = Math.max(0, leg.qty - (coveredByDateBroker.get(lk) ?? 0));
+        if (uncovered > 0) {
+          upsertCanonical(`legacy:${lk}`, uncovered, leg.date, lk);
+        }
+      }
+    }
+
+    let allSellsSinceEarliestBuy = 0;
+    for (const entry of canonicalSells.values()) {
+      if (entry.date === null || entry.date >= earliestBuyDate) {
+        allSellsSinceEarliestBuy += entry.qty;
+      }
+    }
+    return allSellsSinceEarliestBuy;
+  }
+
+  /**
+   * 기존 Read-Skew로 고착된 활성 관리 포지션(`baseManagedQty > 0`)에 대해
+   * 5중+α 안전 가드(이력 무결성 · 조회 공백 0일 · 미해결/손상 주문 0건 · 매도 합집합 전액 차감 ·
+   * 브로커 실보유/probation 상한 · 매도 Read-Skew 보류 · 하향 재앵커링 우회 차단)를 전수 통과할 때만
+   * 입증 가능한 최소 자율 관리 수량 하한(`provenMinAutopilotQty`)을 반환한다(`#489`, 무DDL).
+   */
+  private computeProvenMinAutopilotFloorQty(params: {
+    account: string;
+    code: string;
+    safeHeldQty: number;
+    maxAutopilotClaimableQty: number;
+    baseManagedQty: number;
+    priorAccountQty?: number;
+    deltaNewBuy: number;
+    effectivePriorSellFills: Readonly<Record<string, number>>;
+    brokerOrders?: readonly BrokerOrder[];
+    rangeMeta?: AutopilotRangeReconcileMeta;
+    fillSnap: ReturnType<Store['computeSymbolOrderFillSnapshot']>;
+  }): number | null {
+    const {
+      account,
+      code,
+      safeHeldQty,
+      maxAutopilotClaimableQty,
+      baseManagedQty,
+      priorAccountQty,
+      deltaNewBuy,
+      effectivePriorSellFills,
+      brokerOrders,
+      rangeMeta,
+      fillSnap,
+    } = params;
+    const safeBaseManaged = Math.max(0, Math.floor(baseManagedQty));
+    // (a) 필수 입력 검증
+    if (safeBaseManaged <= 0 || brokerOrders === undefined || rangeMeta === undefined) {
+      return null;
+    }
+    // (b) Guard i: 이력 무결성
+    if (rangeMeta.rangeQueryFailed || rangeMeta.hasInconsistentHistoricalRows) {
+      return null;
+    }
+    // (d) Guard iii 전반부: 브로커 손상 행 및 활성 원장 미해결(unknown/sending) 주문 전수 차단
+    if (brokerOrders.some((o) => o.quantityInconsistent === true)) {
+      return null;
+    }
+    if (this.paperOrders().some((o) => o.status === 'unknown' || o.status === 'sending')) {
+      return null;
+    }
+
+    const closureRow = this.db
+      .prepare(
+        'SELECT closed_after_claim_rowid, closed_at FROM autopilot_position_closures WHERE account=? AND code=?',
+      )
+      .get(account, code) as { closed_after_claim_rowid?: unknown; closed_at?: unknown } | undefined;
+    const minRowId = Number(closureRow?.closed_after_claim_rowid ?? 0);
+    const closedAtIso =
+      typeof closureRow?.closed_at === 'string' && closureRow.closed_at.length > 0
+        ? closureRow.closed_at
+        : null;
+
+    const unsealedBuyClaims = this.db
+      .prepare(
+        "SELECT rowid, request_id, day, status, created_at FROM autopilot_claims WHERE account=? AND code=? AND side='buy' AND status!='rejected' AND rowid>? ORDER BY rowid",
+      )
+      .all(account, code, minRowId) as Array<{
+      rowid?: unknown;
+      request_id: string;
+      day: string;
+      status: string;
+      created_at: string;
+    }>;
+    if (unsealedBuyClaims.length === 0 || fillSnap.unsealedBuyFilledTotal <= 0) {
+      return null;
+    }
+
+    const localByReq = new Map<string, PaperOrder>();
+    for (const o of this.paperOrdersAll()) {
+      localByReq.set(o.requestId, o);
+    }
+
+    // (d) Guard iii 후반부: 해당 종목 미봉인 매수 claim의 sending/unknown·로컬주문 부재·비자율 출처 차단
+    for (const claim of unsealedBuyClaims) {
+      if (claim.status === 'sending' || claim.status === 'unknown') {
+        return null;
+      }
+      const localOrder = localByReq.get(String(claim.request_id));
+      if (!localOrder) {
+        return null;
+      }
+      if (localOrder.status === 'sending' || localOrder.status === 'unknown') {
+        return null;
+      }
+      if (
+        localOrder.strategy !== undefined ||
+        (localOrder.signalSource !== undefined && localOrder.signalSource !== 'autopilot')
+      ) {
+        return null;
+      }
+    }
+
+    // (c) Guard ii: 조회 공백 0일 검증
+    const earliestBuyDate = fillSnap.earliestBuyDate;
+    if (
+      earliestBuyDate === null ||
+      !/^\d{8}$/.test(earliestBuyDate) ||
+      earliestBuyDate < rangeMeta.coveredFromCompact
+    ) {
+      return null;
+    }
+
+    // (g) 매도 Read-Skew 보류: 비종결(open/partial) 매도 주문 존재 또는 잔고 감소 != 주문조회 신규 매도 체결 합 시 보류
+    for (const o of localByReq.values()) {
+      if (o.code !== code || o.side !== 'sell' || o.notSent) continue;
+      if (
+        !['filled', 'cancelled', 'rejected'].includes(o.status) ||
+        (o.remaining > 0 && o.status !== 'cancelled' && o.status !== 'rejected')
+      ) {
+        return null;
+      }
+    }
+    for (const bo of brokerOrders) {
+      if (bo.code !== code || bo.side !== 'sell') continue;
+      if (!bo.cancelled && (bo.remaining > 0 || bo.filled < bo.qty)) {
+        return null;
+      }
+    }
+
+    const owners = this.symbolPositionOwners(account, code);
+    const pos = this.autopilotPosition(account, code);
+    const ownerCursor = this.positionOwnerSyncCursor(account, code);
+    const priorHeldQty = owners.hasRows
+      ? owners.total
+      : Math.max(0, Math.floor(priorAccountQty ?? pos?.qty ?? safeHeldQty));
+
+    const baseSellForSkew: Record<string, number> = {};
+    for (const [k, v] of Object.entries(effectivePriorSellFills)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        baseSellForSkew[k] = Math.trunc(v);
+      }
+    }
+    if (ownerCursor !== null) {
+      for (const [k, v] of Object.entries(ownerCursor.sellFills)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+          baseSellForSkew[k] = Math.max(baseSellForSkew[k] ?? 0, Math.trunc(v));
+        }
+      }
+    }
+    const incBuyForSkew =
+      ownerCursor !== null
+        ? this.resolveIncrementalFillMapDeltas(fillSnap.buyDetails, ownerCursor.buyFills).reduce(
+            (sum, d) => sum + d.delta,
+            0,
+          )
+        : deltaNewBuy;
+    const incSellForSkew = this.resolveIncrementalFillMapDeltas(
+      fillSnap.sellDetails,
+      baseSellForSkew,
+    ).reduce((sum, d) => sum + d.delta, 0);
+    const effectiveBalanceDecrease = Math.max(0, priorHeldQty + incBuyForSkew - safeHeldQty);
+    if (effectiveBalanceDecrease !== incSellForSkew) {
+      return null;
+    }
+
+    // (h) 하향 재앵커링 우회 차단: earliestBuyDate 이후(현재 미봉인 생애주기 내) afterManagedQty < beforeManagedQty 이력 존재 시 차단
+    const isoToKstCompact = (iso?: string | null): string | null => {
+      if (!iso) return null;
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) return null;
+      return new Date(ms + 9 * 3_600_000).toISOString().slice(0, 10).replaceAll('-', '');
+    };
+    const reanchorAudits = this.paperAudit(`owner-reanchor:${account}:${code}`);
+    for (const audit of reanchorAudits) {
+      if (audit.action !== 'owner-reanchor' || !audit.ownerReanchor) continue;
+      if (audit.ownerReanchor.afterManagedQty >= audit.ownerReanchor.beforeManagedQty) {
+        continue;
+      }
+      const auditIso = audit.evidence?.observedAt ?? audit.at;
+      if (closedAtIso !== null) {
+        const auditMs = Date.parse(auditIso);
+        const closedMs = Date.parse(closedAtIso);
+        if (Number.isFinite(auditMs) && Number.isFinite(closedMs) && auditMs <= closedMs) {
+          continue;
+        }
+      }
+      const auditDateCompact =
+        audit.evidence?.tradeDate && /^\d{8}$/.test(audit.evidence.tradeDate)
+          ? audit.evidence.tradeDate
+          : isoToKstCompact(auditIso);
+      if (auditDateCompact === null || auditDateCompact >= earliestBuyDate) {
+        return null;
+      }
+    }
+
+    // (e) Guard iv: 정규화 매도 합집합 전액 차감
+    const allSellsSinceEarliestBuy = this.computeNormalizedSellUnionSinceDate({
+      code,
+      earliestBuyDate,
+      sellDetails: fillSnap.sellDetails,
+      trackingSellFills: effectivePriorSellFills,
+      localByReq,
+    });
+    const netAp = Math.max(0, fillSnap.unsealedBuyFilledTotal - allSellsSinceEarliestBuy);
+
+    // (f) Guard v: 브로커 실보유 및 probation 상한
+    return Math.min(maxAutopilotClaimableQty, netAp);
+  }
+
+  /**
+   * 비가동(`reconcileDisarmedAutopilotPositions`) 및 가동(`syncPositionsFromConnection`) 양쪽 경로가 공유하는
+   * 단일 Store 자율 관리 수량·워터마크 대조 헬퍼(`#489`).
+   * - `probation` 비침범 상한(`maxAutopilotClaimableQty = max(0, heldQty - probationQty)`) 적용
+   * - 당해 회차 신규 매수 Read-Skew 발생 시 결정론적 LIFO 워터마크 보류(`nextApBuyFills`)
+   * - `survivingManagedQty <= 0` 봉인 판정 이전에 5중+α 안전 가드 기반 무DDL 멱등 하한 복구 적용
+   */
+  resolveAutopilotManagedReconcile(params: {
+    account: string;
+    code: string;
+    heldQty: number;
+    probationQty?: number;
+    priorAccountQty?: number;
+    baseManagedQty: number;
+    priorSellFills?: Readonly<Record<string, number>>;
+    priorApBuyFills?: Readonly<Record<string, number>>;
+    legacyPriorUpdatedAt?: string;
+    todayCompact?: string;
+    brokerOrders?: readonly BrokerOrder[];
+    rangeMeta?: AutopilotRangeReconcileMeta;
+    fillSnap?: ReturnType<Store['computeSymbolOrderFillSnapshot']>;
+  }): {
+    nextManagedQty: number;
+    cappedComputedQty: number;
+    unclampedManagedQty: number;
+    maxAutopilotClaimableQty: number;
+    provenMinAutopilotQty: number | null;
+    floorRecovered: boolean;
+    hasNewApBuy: boolean;
+    deltaNewBuy: number;
+    shortfallHeldQty: number;
+    nextApBuyFills: Record<string, number>;
+    nextSellFills: Record<string, number>;
+  } {
+    const safeHeldQty = Math.max(0, Math.floor(params.heldQty));
+    const probationQty =
+      params.probationQty !== undefined
+        ? Math.max(0, Math.floor(params.probationQty))
+        : this.positionOwnerQty(params.account, params.code, 'probation');
+    const maxAutopilotClaimableQty = Math.max(0, safeHeldQty - probationQty);
+    const fillSnap =
+      params.fillSnap ??
+      this.computeSymbolOrderFillSnapshot(params.account, params.code, params.brokerOrders);
+
+    const legacyBaseline =
+      params.priorSellFills === undefined &&
+      params.priorApBuyFills === undefined &&
+      params.legacyPriorUpdatedAt !== undefined
+        ? this.resolveLegacyMigrationBaseline(
+            params.account,
+            params.code,
+            params.legacyPriorUpdatedAt,
+            fillSnap,
+          )
+        : null;
+    const effectivePriorSellFills = params.priorSellFills ?? legacyBaseline?.sellFills ?? {};
+    const effectivePriorApBuyFills = params.priorApBuyFills ?? legacyBaseline?.apBuyFills ?? {};
+
+    const {
+      nextManagedQty: computedManagedQty,
+      unclampedManagedQty,
+      hasNewApBuy,
+      deltaNewBuy,
+    } = this.computeNextAutopilotManagedQty({
+      heldQty: safeHeldQty,
+      priorAccountQty: params.priorAccountQty,
+      baseManagedQty: params.baseManagedQty,
+      priorSellFills: effectivePriorSellFills,
+      priorApBuyFills: effectivePriorApBuyFills,
+      account: params.account,
+      code: params.code,
+      todayCompact: params.todayCompact ?? params.rangeMeta?.todayCompact,
+      fillSnap,
+    });
+
+    const effectiveNextManagedQty = Math.min(unclampedManagedQty, maxAutopilotClaimableQty);
+    const cappedComputedQty = Math.min(computedManagedQty, maxAutopilotClaimableQty);
+
+    const { nextApBuyFills, shortfallHeldQty } = this.computeLifoHeldApBuyFills({
+      priorApBuyFills: effectivePriorApBuyFills,
+      apBuyDetails: fillSnap.apBuyDetails,
+      unclampedManagedQty,
+      effectiveNextManagedQty,
+      deltaNewBuy,
+    });
+
+    const provenMinAutopilotQty = this.computeProvenMinAutopilotFloorQty({
+      account: params.account,
+      code: params.code,
+      safeHeldQty,
+      maxAutopilotClaimableQty,
+      baseManagedQty: params.baseManagedQty,
+      priorAccountQty: params.priorAccountQty,
+      deltaNewBuy,
+      effectivePriorSellFills,
+      brokerOrders: params.brokerOrders,
+      rangeMeta: params.rangeMeta,
+      fillSnap,
+    });
+
+    const nextManagedQty =
+      provenMinAutopilotQty !== null
+        ? Math.max(cappedComputedQty, provenMinAutopilotQty)
+        : cappedComputedQty;
+    const floorRecovered = nextManagedQty > cappedComputedQty;
+    const nextSellFills = this.mergeMonotonicSellFills(
+      fillSnap.sellDetails,
+      fillSnap.sellFills,
+      effectivePriorSellFills,
+    );
+
+    return {
+      nextManagedQty,
+      cappedComputedQty,
+      unclampedManagedQty,
+      maxAutopilotClaimableQty,
+      provenMinAutopilotQty,
+      floorRecovered,
+      hasNewApBuy,
+      deltaNewBuy,
+      shortfallHeldQty,
+      nextApBuyFills,
+      nextSellFills,
+    };
   }
   /**
    * 개별 포지션의 마지막 검증 완료 체결 대조일(`YYYYMMDD`, KST)을 반환한다.
@@ -3339,6 +4019,10 @@ export class Store {
   /**
    * 이월·유지 중인 관리 포지션 및 손상 범위 조회로 동결된 추적 행(`autopilot_position_tracking`)의
    * 가장 이른 직전 관측일(`earliestRawCompact`)과 최대 조회 창(`maxLookbackDays`) 클램프 시작일(`queryFromCompact`)을 반환한다.
+   * - `Q3-b` 관찰 창 한계: `tracking` 행이 존재하는 포지션은 `lastVerifiedPositionObsDateCompact`에 의해 최초 진입일(`entryDay`)이 아닌
+   *   마지막 검증 완료 대조일(`tracking.updatedAt`)을 기준으로 `queryFromCompact`가 전진하며, 최대 `maxLookbackDays`(기본 14일)로 클램프된다.
+   *   따라서 당일 고착 후 익일 장전(`08:40`) 대조처럼 `coveredFromCompact <= earliestBuyDate`가 유지되는 구간에서만 무DDL 하한 복구(`Guard ii`)가
+   *   작동하며, `tracking.updatedAt`이 진입일 이후 거래일로 전진했거나 14일 초과 장기 보유 포지션은 조회 공백 Fail-Closed 원칙에 따라 자동 복구 비대상이다.
    */
   earliestManagedObservationPlan(
     account: string,
@@ -4689,10 +5373,12 @@ export class Store {
 
   /**
    * 프로덕션 `PaperBroker.refresh`에서 `dailyOrders` 조회 직후 최신 잔고 재확인(`balanceAfterOrders`)이 필요한
-   * 대상 종목 코드 집합을 반환한다(`N2` + `M5` + `R4-B cross-sale`).
-   * - 이번 대조에서 처음 시드될 미초기화 보유 종목, `owner_reanchor_pending = 1` 재앵커링 대기 종목,
-   *   또는 이전 미검증 시드(`seed_sell_allowance > 0`) 종목 중 당일/구간 매도 체결이 존재하는 종목만 포함하며,
-   *   이미 초기화된 기존 정상 보유 종목은 포함하지 않아 교차 종목 매도 시차 오잠금을 원천 차단한다.
+   * 대상 종목 코드 집합을 반환한다(`N2` + `M5` + `R4-B cross-sale` + `#489 매수 Read-Skew`).
+   * - 기존 분기: 이번 대조에서 처음 시드될 미초기화 보유 종목, `owner_reanchor_pending = 1` 재앵커링 대기 종목,
+   *   또는 이전 미검증 시드(`seed_sell_allowance > 0`) 종목 중 당일/구간 매도 체결이 존재하는 종목만 포함한다.
+   * - `#489` 독립 분기: 당일/구간 신규 자율 매수 증분(`deltaNewBuy > 0`)이 존재하고
+   *   `unclampedManagedQty + owners.probation > heldQty`인 매수 초과 종목(첫 진입 잔고 0주 포함)만 선택 추가하여,
+   *   이미 초기화된 타 정상 보유 종목의 교차 매도 시차 오잠금(`R4-B`) 격리를 100% 유지한다.
    */
   getPostOrderBalanceVerificationCodes(
     accountFingerprint: string,
@@ -4706,28 +5392,72 @@ export class Store {
       .get(accountFingerprint) as { owner_reanchor_pending?: unknown } | undefined;
     const isReanchorPending = Number(reanchorRow?.owner_reanchor_pending ?? 0) === 1;
 
+    const heldByCode = new Map<string, number>();
     const candidateCodes = new Set<string>();
     for (const p of heldPositions) {
       if (p.qty > 0 && /^\d{6}$/.test(p.code)) {
+        heldByCode.set(p.code, Math.max(0, Math.floor(p.qty)));
         candidateCodes.add(p.code);
       }
     }
     for (const r of this.positionOwners(accountFingerprint)) {
-      candidateCodes.add(r.code);
+      if (/^\d{6}$/.test(r.code)) {
+        candidateCodes.add(r.code);
+      }
+    }
+    const posByCode = new Map<string, PaperAutopilotPositionState>();
+    for (const pos of this.autopilotPositions(accountFingerprint)) {
+      if (/^\d{6}$/.test(pos.code)) {
+        posByCode.set(pos.code, pos);
+        candidateCodes.add(pos.code);
+      }
+    }
+    for (const bo of brokerOrders) {
+      if (bo.side === 'buy' && bo.filled > 0 && !bo.quantityInconsistent && /^\d{6}$/.test(bo.code)) {
+        candidateCodes.add(bo.code);
+      }
     }
 
     const targetCodes = new Set<string>();
     for (const code of candidateCodes) {
+      const heldQty = heldByCode.get(code) ?? 0;
       const owners = this.symbolPositionOwners(accountFingerprint, code);
       const cursor = this.positionOwnerSyncCursor(accountFingerprint, code);
+      const snap = this.computeSymbolOrderFillSnapshot(accountFingerprint, code, brokerOrders);
+
+      // 1) 기존 시드·재앵커링 매도 검증 분기 (타 종목 R4-B 격리 유지)
+      const inSeedCandidateSet = heldQty > 0 || owners.hasRows;
       const isFreshSeed = !owners.hasRows && cursor === null;
       const hasUnverifiedSeed = cursor !== null && cursor.seedSellAllowance > 0;
-      if (!isFreshSeed && !isReanchorPending && !hasUnverifiedSeed) {
-        continue;
+      if (inSeedCandidateSet && (isFreshSeed || isReanchorPending || hasUnverifiedSeed)) {
+        const totalSold = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
+        if (totalSold > 0) {
+          targetCodes.add(code);
+        }
       }
-      const snap = this.computeSymbolOrderFillSnapshot(accountFingerprint, code, brokerOrders);
-      const totalSold = Object.values(snap.sellFills).reduce((sum, v) => sum + v, 0);
-      if (totalSold > 0) {
+
+      // 2) #489 독립 분기: 신규 자율 매수 체결이 선행 잔고 스냅샷을 초과한 Read-Skew 종목만 선택 재조회
+      const pos = posByCode.get(code);
+      const tracking = this.autopilotPositionTracking(accountFingerprint, code);
+      const expectedPosManagedQty = pos
+        ? pos.managedByAutopilot
+          ? Math.max(0, Math.trunc(pos.managedQty ?? pos.qty))
+          : 0
+        : 0;
+      const baseManagedQty =
+        tracking && tracking.managedQty > 0 ? tracking.managedQty : expectedPosManagedQty;
+      const { unclampedManagedQty, deltaNewBuy } = this.computeNextAutopilotManagedQty({
+        heldQty,
+        priorAccountQty: pos?.qty ?? baseManagedQty,
+        baseManagedQty,
+        priorSellFills: tracking?.sellFills,
+        priorApBuyFills: tracking?.apBuyFills,
+        account: accountFingerprint,
+        code,
+        legacyPriorUpdatedAt: tracking ? undefined : pos?.updatedAt,
+        fillSnap: snap,
+      });
+      if (deltaNewBuy > 0 && unclampedManagedQty + owners.probation > heldQty) {
         targetCodes.add(code);
       }
     }
@@ -4816,10 +5546,6 @@ export class Store {
         heldByCode.set(p.code, Math.max(0, Math.floor(p.qty)));
       }
     }
-    const posByCode = new Map(this.autopilotPositions(accountFingerprint).map((p) => [p.code, p]));
-    const ownerCodes = new Set(this.positionOwners(accountFingerprint).map((r) => r.code));
-    const allCodes = new Set<string>([...heldByCode.keys(), ...posByCode.keys(), ...ownerCodes]);
-
     const isoToKstCompact = (iso?: string | null): string | null => {
       if (!iso) return null;
       const ms = Date.parse(iso);
@@ -4828,6 +5554,48 @@ export class Store {
     };
     const todayCompact = rangeMeta?.todayCompact ?? koreaDate();
     const coveredFromCompact = rangeMeta?.coveredFromCompact ?? todayCompact;
+
+    const posByCode = new Map(this.autopilotPositions(accountFingerprint).map((p) => [p.code, p]));
+    const ownerCodes = new Set(this.positionOwners(accountFingerprint).map((r) => r.code));
+    const allCodes = new Set<string>([...heldByCode.keys(), ...posByCode.keys(), ...ownerCodes]);
+    if (brokerOrders) {
+      for (const bo of brokerOrders) {
+        if (bo.side === 'buy' && bo.filled > 0 && !bo.quantityInconsistent && /^\d{6}$/.test(bo.code)) {
+          allCodes.add(bo.code);
+        }
+      }
+    }
+    const todayIso =
+      todayCompact.length === 8
+        ? `${todayCompact.slice(0, 4)}-${todayCompact.slice(4, 6)}-${todayCompact.slice(6, 8)}`
+        : todayCompact;
+    const unsealedTodayBuyClaimRows = this.db
+      .prepare(
+        `SELECT DISTINCT c.code AS code
+         FROM autopilot_claims c
+         LEFT JOIN autopilot_position_closures cl
+           ON cl.account = c.account AND cl.code = c.code
+         WHERE c.account = ?
+           AND c.side = 'buy'
+           AND c.status != 'rejected'
+           AND (c.day = ? OR REPLACE(c.day, '-', '') = ?)
+           AND c.rowid > COALESCE(cl.closed_after_claim_rowid, 0)`,
+      )
+      .all(accountFingerprint, todayIso, todayCompact) as Array<{ code: string }>;
+    for (const r of unsealedTodayBuyClaimRows) {
+      if (/^\d{6}$/.test(r.code)) {
+        allCodes.add(r.code);
+      }
+    }
+    const pendingShortfallPrefix = `${accountFingerprint}:`;
+    for (const key of this.pendingBuyShortfallBySymbol.keys()) {
+      if (key.startsWith(pendingShortfallPrefix)) {
+        const pendingCode = key.slice(pendingShortfallPrefix.length);
+        if (/^\d{6}$/.test(pendingCode)) {
+          allCodes.add(pendingCode);
+        }
+      }
+    }
 
     const issues: Array<{
       code: string;
@@ -4949,12 +5717,17 @@ export class Store {
         }
       }
 
-      // 불변식 #2-c (M1 R4 강화): 체결 차감 후 생존해야 할 autopilot 관리 수량 대비 브로커 실보유 부족
-      // (brokerHeldQty === 0 잔고 0에서 일부 매도 체결 증거만 있고 나머지 수량이 미설명 소실된 partial-loss 포함 전수 차단)
+      // 불변식 #2-c (M1 R4 강화 + #489 당일 신규 매수 Read-Skew 분리):
+      // 체결 차감 후 생존해야 할 기반영 autopilot 관리 수량 대비 브로커 실보유 부족을 Fail-Closed 차단하되,
+      // 오직 당일(`detail.date === todayCompact`) 신규 `apBuy` 증분(`todayDeltaNewBuy`) 범위 내 1회차 일시 지연만 허용하고
+      // 과거 거래일 매수·기반영 수량 소실 또는 연속 2회 이상 지속 불일치는 즉시 `executionBuyHalt`를 발동한다.
       const tracking = this.autopilotPositionTracking(accountFingerprint, code);
       const baseManagedQty =
         tracking && tracking.managedQty > 0 ? tracking.managedQty : expectedPosManagedQty;
       const fillSnap = this.computeSymbolOrderFillSnapshot(accountFingerprint, code, brokerOrders);
+      const pendingShortfallKey = `${accountFingerprint}:${code}`;
+      const prevPendingShortfall = this.pendingBuyShortfallBySymbol.get(pendingShortfallKey);
+      let pastDayUnabsorbedApBuyForOwnerSum = 0;
 
       if (baseManagedQty > 0) {
         const lastObsCompact = pos
@@ -4985,7 +5758,11 @@ export class Store {
             fillSnap.sellDetails,
             priorSellFillsForCheck,
           ).reduce((s, ev) => s + ev.qty, 0);
-          const { unclampedManagedQty } = this.computeNextAutopilotManagedQty({
+          const {
+            unclampedManagedQty,
+            expectedSettledManagedQty,
+            todayDeltaNewBuy,
+          } = this.computeNextAutopilotManagedQty({
             heldQty: brokerHeldQty,
             priorAccountQty: pos?.qty ?? baseManagedQty,
             baseManagedQty,
@@ -4994,38 +5771,143 @@ export class Store {
             account: accountFingerprint,
             code,
             legacyPriorUpdatedAt: tracking ? undefined : pos?.updatedAt,
+            todayCompact,
             fillSnap,
           });
-          if (
-            unclampedManagedQty > brokerHeldQty &&
-            (brokerHeldQty > 0 || autopilotArmed || incrementalSellQty > 0)
-          ) {
-            issues.push({
-              code,
-              reasonCode:
-                brokerHeldQty === 0
-                  ? 'POSITION_OWNER_SUM_EXCEEDS_HELD'
-                  : 'BROKER_HELD_BELOW_AUTOPILOT_MANAGED',
-              detail: `포지션 소유자 불변식 위반(${code}): 브로커 실보유(${brokerHeldQty}주) < autopilot 관리 수량(${unclampedManagedQty}주)`,
-            });
-            continue;
+          pastDayUnabsorbedApBuyForOwnerSum = Math.max(
+            0,
+            expectedSettledManagedQty - Math.max(0, owners.autopilot - incrementalSellQty),
+          );
+
+          const totalShortfallWithProbation =
+            unclampedManagedQty + owners.probation - brokerHeldQty;
+          const immediateSettledLoss =
+            expectedSettledManagedQty + owners.probation > brokerHeldQty ||
+            totalShortfallWithProbation > todayDeltaNewBuy;
+
+          let persistentTodayBuyLoss = false;
+          if (totalShortfallWithProbation <= 0) {
+            this.pendingBuyShortfallBySymbol.delete(pendingShortfallKey);
+          } else if (!immediateSettledLoss) {
+            if (prevPendingShortfall && prevPendingShortfall.dayCompact === todayCompact) {
+              const sellsSincePrev = this.resolveIncrementalSellEvents(
+                fillSnap.sellDetails,
+                prevPendingShortfall.sellFillsSnapshot,
+              ).reduce((s, ev) => s + ev.qty, 0);
+              const requiredFromPrev = Math.max(
+                0,
+                prevPendingShortfall.requiredManagedQty - sellsSincePrev,
+              );
+              if (requiredFromPrev + owners.probation > brokerHeldQty) {
+                persistentTodayBuyLoss = true;
+              } else {
+                this.pendingBuyShortfallBySymbol.set(pendingShortfallKey, {
+                  dayCompact: todayCompact,
+                  requiredManagedQty: unclampedManagedQty,
+                  sellFillsSnapshot: { ...fillSnap.sellFills },
+                });
+              }
+            } else {
+              this.pendingBuyShortfallBySymbol.set(pendingShortfallKey, {
+                dayCompact: todayCompact,
+                requiredManagedQty: unclampedManagedQty,
+                sellFillsSnapshot: { ...fillSnap.sellFills },
+              });
+            }
           }
-          if (
-            unclampedManagedQty + owners.probation > brokerHeldQty &&
-            (brokerHeldQty > 0 || owners.probation > 0)
-          ) {
-            issues.push({
-              code,
-              reasonCode: 'POSITION_OWNER_SUM_EXCEEDS_HELD',
-              detail: `포지션 소유자 합계 초과(${code}): autopilot(${unclampedManagedQty}주)+probation(${owners.probation}주) > 브로커 실보유(${brokerHeldQty}주)`,
-            });
-            continue;
+
+          if (immediateSettledLoss || persistentTodayBuyLoss) {
+            const effectiveViolatingManagedQty = immediateSettledLoss
+              ? Math.max(expectedSettledManagedQty, unclampedManagedQty - todayDeltaNewBuy)
+              : unclampedManagedQty;
+            if (
+              unclampedManagedQty > brokerHeldQty &&
+              effectiveViolatingManagedQty > brokerHeldQty &&
+              (brokerHeldQty > 0 || autopilotArmed || incrementalSellQty > 0)
+            ) {
+              issues.push({
+                code,
+                reasonCode:
+                  brokerHeldQty === 0
+                    ? 'POSITION_OWNER_SUM_EXCEEDS_HELD'
+                    : 'BROKER_HELD_BELOW_AUTOPILOT_MANAGED',
+                detail: `포지션 소유자 불변식 위반(${code}): 브로커 실보유(${brokerHeldQty}주) < autopilot 관리 수량(${effectiveViolatingManagedQty}주)`,
+              });
+              continue;
+            }
+            // #2-c 검사 1과 대칭인 Fail-Closed 방어 가드: 무장 해제 상태의 전량 외부 청산(held=0·probation=0·매도증분=0·!armed)만 예외로 두고,
+            // 무장 중(autopilotArmed)이거나 일부 매도 체결만 존재하는(incrementalSellQty > 0) 미설명 잔고 부족·소실은 누락 없이 차단한다.
+            if (
+              unclampedManagedQty + owners.probation > brokerHeldQty &&
+              (brokerHeldQty > 0 || owners.probation > 0 || autopilotArmed || incrementalSellQty > 0)
+            ) {
+              issues.push({
+                code,
+                reasonCode: 'POSITION_OWNER_SUM_EXCEEDS_HELD',
+                detail: `포지션 소유자 합계 초과(${code}): autopilot(${effectiveViolatingManagedQty}주)+probation(${owners.probation}주) > 브로커 실보유(${brokerHeldQty}주)`,
+              });
+              continue;
+            }
           }
+        }
+      } else {
+        // 첫 진입(baseManagedQty === 0, 잔고 0주 포함)에서 당일 신규 자율 매수가 연속 2회 이상 잔고에 전혀 반영되지 않는 지속 불일치 차단
+        let todayOnlyBuyQty = 0;
+        for (const detail of Object.values(fillSnap.apBuyDetails)) {
+          if (detail.date === todayCompact) {
+            todayOnlyBuyQty += detail.qty;
+          }
+        }
+        let todayOnlySellQty = 0;
+        for (const detail of Object.values(fillSnap.sellDetails)) {
+          if (detail.date === todayCompact) {
+            todayOnlySellQty += detail.qty;
+          }
+        }
+        const todayNetApQty = Math.max(0, todayOnlyBuyQty - todayOnlySellQty);
+        if (todayNetApQty + owners.probation <= brokerHeldQty) {
+          if (prevPendingShortfall) {
+            this.pendingBuyShortfallBySymbol.delete(pendingShortfallKey);
+          }
+        } else if (todayOnlyBuyQty > 0) {
+          if (prevPendingShortfall && prevPendingShortfall.dayCompact === todayCompact) {
+            const sellsSincePrev = this.resolveIncrementalSellEvents(
+              fillSnap.sellDetails,
+              prevPendingShortfall.sellFillsSnapshot,
+            ).reduce((s, ev) => s + ev.qty, 0);
+            const requiredFromPrev = Math.max(
+              0,
+              prevPendingShortfall.requiredManagedQty - sellsSincePrev,
+            );
+            if (
+              requiredFromPrev + owners.probation > brokerHeldQty &&
+              (brokerHeldQty > 0 || owners.probation > 0 || autopilotArmed || todayOnlySellQty > 0)
+            ) {
+              issues.push({
+                code,
+                reasonCode:
+                  brokerHeldQty === 0 || requiredFromPrev <= brokerHeldQty
+                    ? 'POSITION_OWNER_SUM_EXCEEDS_HELD'
+                    : 'BROKER_HELD_BELOW_AUTOPILOT_MANAGED',
+                detail:
+                  brokerHeldQty > 0 && requiredFromPrev > brokerHeldQty
+                    ? `포지션 소유자 불변식 위반(${code}): 브로커 실보유(${brokerHeldQty}주) < autopilot 관리 수량(${requiredFromPrev}주)`
+                    : `포지션 소유자 합계 초과(${code}): autopilot(${requiredFromPrev}주)+probation(${owners.probation}주) > 브로커 실보유(${brokerHeldQty}주)`,
+              });
+              continue;
+            }
+          }
+          this.pendingBuyShortfallBySymbol.set(pendingShortfallKey, {
+            dayCompact: todayCompact,
+            requiredManagedQty: todayNetApQty,
+            sellFillsSnapshot: { ...fillSnap.sellFills },
+          });
         }
       }
 
-      // 불변식 #2-d: 기반영 매도 커서 이후 미반영 매도만 차감한 뒤에도 SUM(owner.qty) > brokerHeldQty인 경우(brokerHeldQty === 0 부분 매도 소실 포함)
-      if (owners.total > brokerHeldQty) {
+      // 불변식 #2-d: 기반영 매도 커서 이후 미반영 매도만 차감한 뒤(과거 거래일 미흡수 자율 매수 포함, 당일 일시 매수 지연 제외)
+      // SUM(owner.qty) > brokerHeldQty인 경우(brokerHeldQty === 0 부분 매도 소실 포함)
+      if (owners.total + pastDayUnabsorbedApBuyForOwnerSum > brokerHeldQty) {
         const ownerDay = isoToKstCompact(owners.latestUpdatedAt);
         const coveredOk =
           ownerDay === null || (!rangeMeta?.rangeQueryFailed && ownerDay >= coveredFromCompact);
@@ -5046,7 +5928,8 @@ export class Store {
             fillSnap.sellDetails,
             appliedSellFills,
           ).reduce((s, ev) => s + ev.qty, 0);
-          const excess = owners.total - unappliedSells - brokerHeldQty;
+          const excess =
+            owners.total + pastDayUnabsorbedApBuyForOwnerSum - unappliedSells - brokerHeldQty;
           if (excess > 0 && (brokerHeldQty > 0 || autopilotArmed || unappliedSells > 0)) {
             if (
               ownerCursor !== null &&
@@ -5620,15 +6503,22 @@ export class Store {
           : pos.managedQty !== undefined
             ? pos.managedQty
             : pos.qty;
-        const { nextManagedQty: survivingManagedQty } = this.computeNextAutopilotManagedQty({
+        const {
+          nextManagedQty: survivingManagedQty,
+          nextApBuyFills,
+          nextSellFills,
+        } = this.resolveAutopilotManagedReconcile({
+          account,
+          code: pos.code,
           heldQty,
           priorAccountQty: pos.qty,
           baseManagedQty,
           priorSellFills: tracking?.sellFills,
           priorApBuyFills: tracking?.apBuyFills,
-          account,
-          code: pos.code,
           legacyPriorUpdatedAt: tracking ? undefined : pos.updatedAt,
+          todayCompact,
+          brokerOrders,
+          rangeMeta,
           fillSnap: snap,
         });
         if (survivingManagedQty <= 0) {
@@ -5662,8 +6552,8 @@ export class Store {
               account,
               pos.code,
               survivingManagedQty,
-              JSON.stringify(snap.sellFills),
-              JSON.stringify(snap.apBuyFills),
+              JSON.stringify(nextSellFills),
+              JSON.stringify(nextApBuyFills),
               nowIso,
             );
         }
@@ -6429,6 +7319,11 @@ export class Store {
     } | null;
   } {
     const existing = this.executionContradictionBuyHalt(params.accountFingerprint);
+    for (const k of this.pendingBuyShortfallBySymbol.keys()) {
+      if (k.startsWith(`${params.accountFingerprint}:`)) {
+        this.pendingBuyShortfallBySymbol.delete(k);
+      }
+    }
     this.db
       .prepare('DELETE FROM broker_execution_zero_amt_grace WHERE account_fingerprint = ?')
       .run(params.accountFingerprint);
@@ -6502,6 +7397,11 @@ export class Store {
         'UPDATE broker_execution_buy_halt SET owner_reanchor_pending = 0 WHERE account_fingerprint = ?',
       )
       .run(params.accountFingerprint);
+    for (const k of this.pendingBuyShortfallBySymbol.keys()) {
+      if (k.startsWith(`${params.accountFingerprint}:`)) {
+        this.pendingBuyShortfallBySymbol.delete(k);
+      }
+    }
 
     const heldByCode = new Map<string, number>();
     for (const p of params.heldPositions) {
