@@ -50,15 +50,22 @@ import {
   verifyRawExecutionEvidence,
 } from '../../shared/quant/friction.ts';
 import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-induction.ts';
-import type {
-  AssetSeries,
-  Bar,
-  DatasetKind,
-  ExecutionTradeRef,
-  RawExecutionEvidence,
-  RawExecutionCheckSample,
-  UniverseSeries,
+import {
+  BACKTEST_DATA_INTEGRITY_SOURCE_ID,
+  BROKER_EXECUTION_SOURCE_ID,
+  MIN_FORWARD_EXECUTION_SAMPLES,
+  type AssetSeries,
+  type BacktestDataIntegrityVerification,
+  type Bar,
+  type DatasetFamily,
+  type DatasetKind,
+  type ExecutionTradeRef,
+  type ForwardExecutionVerification,
+  type RawExecutionEvidence,
+  type RawExecutionCheckSample,
+  type UniverseSeries,
 } from '../../shared/quant/types.ts';
+import { readAlphaForwardPaperDashboardView } from '../../shared/research/alpha-forward-paper-view.ts';
 import {
   assertIsolatedResearchDbPath,
   checkVerifiedLedgerEligibility,
@@ -87,6 +94,8 @@ export interface ResearchDatasetSummary {
   id: ResearchDatasetId;
   label: string;
   datasetKind: DatasetKind;
+  /** 다중검정(DSR) 누적 시행 풀(`nCumulative`) 격리용 데이터셋 패밀리. */
+  datasetFamily: DatasetFamily;
   available: boolean;
   promotable: boolean;
   tradingDays: number;
@@ -585,6 +594,7 @@ export function loadSyntheticBenchmarkDataset(): LoadedResearchDataset {
     id: 'synthetic-regime-benchmark',
     label: '결정론 멀티레짐 합성 벤치마크 (10종목 × 1,000거래일)',
     datasetKind: 'synthetic_regime_benchmark',
+    datasetFamily: 'synthetic',
     available: true,
     promotable: false,
     tradingDays: universe.dates.length,
@@ -605,6 +615,7 @@ function buildEmptyObservedDataset(): LoadedResearchDataset {
       id: 'observed-daily-local',
       label: '로컬 관측 일봉 데이터셋 (읽기 전용)',
       datasetKind: 'observed_daily_raw',
+      datasetFamily: 'observed_daily',
       available: false,
       promotable: false,
       tradingDays: 0,
@@ -902,6 +913,7 @@ export function loadObservedDailyDataset(
           id: 'observed-daily-local',
           label: '로컬 관측 일봉 데이터셋 (읽기 전용)',
           datasetKind,
+          datasetFamily: 'observed_daily',
           available: true,
           promotable,
           tradingDays,
@@ -1234,11 +1246,23 @@ export interface DeriveRawExecutionOptions {
   asOf?: string;
   /** 조회할 원장 버전 번호 고정(선택; 미지정 시 최신 버전 사용). */
   ledgerVersion?: number;
+  /**
+   * 18:15 무주문 전진검증 원장(`alpha-forward-paper`) 디렉터리 경로(선택).
+   * 명시적으로 전달된 경우에만 읽기 전용으로 해시체인·정산 일수를 검사해 Stage 2 근거로 사용한다.
+   */
+  forwardPaperDir?: string;
 }
 
-/** 서버 원주가 실행 대조 통합 결과(증거 + 구조화 진단 + 원장 핀). */
+/** 서버 원주가 실행 대조 통합 결과(Stage 1/Stage 2 분리 증거 + 구조화 진단 + 원장 핀). */
 export interface DerivedRawExecutionBasis {
+  /** Stage 1 + Stage 2 브로커 1:1 실체결 대조까지 모두 통과한 증거(브로커 미매칭 시 null). */
   evidence: EnrichedRawExecutionEvidence | null;
+  /** Stage 1(이중 시세·기업행위 원장·B군 마찰 무결성) 통과 증거(Stage 1 실패 또는 손상 브로커 감지 시 null). */
+  backtestEvidence: EnrichedRawExecutionEvidence | null;
+  /** 1단계(Plane R/A 및 연구 후보 승격 조건): 백테스트 데이터 무결성 검증 결과. */
+  backtestDataIntegrity: BacktestDataIntegrityVerification;
+  /** 2단계(Plane P 실무장 직전 조건): 전진 실체결 대조(`alpha-forward-paper` 또는 KIS VTS `broker_executions` ≥ 10건) 결과. */
+  forwardExecutionVerification: ForwardExecutionVerification;
   rawExecutionDiagnostics: RawExecutionDiagnostics;
   corporateActionLedger: CorporateActionLedgerPin;
 }
@@ -1580,6 +1604,113 @@ function loadIsolatedCorporateActionSnapshot(
  *   `effectiveBasePrice`, `basePriceSource`를 증거 및 진단에 병기한다.
  * - `factor !== 1` 표본이 1건이라도 포함되면 이중 시리즈 시뮬레이터 도입 전까지 `UNIT_MIXED`로 즉시 Fail-Closed한다.
  */
+/**
+ * 18:15 무주문 전진검증 원장(`alpha-forward-paper`)의 해시체인 무결성과 정산 완료 거래일 수를 읽기 전용으로 점검한다.
+ * - `forwardPaperDir`가 명시되지 않으면 호스트 기본 경로를 임의로 열지 않고 미설정 상태를 반환한다.
+ * - Kill Switch 발동·해시 변조·미초기화 시 Stage 2 통과를 Fail-Closed 차단한다.
+ */
+function inspectForwardPaperVerification(forwardPaperDir?: string): {
+  chainValid: boolean;
+  settlementCount: number;
+  failure: string | null;
+} {
+  if (typeof forwardPaperDir !== 'string' || forwardPaperDir.trim().length === 0) {
+    return { chainValid: false, settlementCount: 0, failure: null };
+  }
+  try {
+    const view = readAlphaForwardPaperDashboardView(forwardPaperDir.trim());
+    if (!view.initialized) {
+      return {
+        chainValid: false,
+        settlementCount: 0,
+        failure: '18:15 무주문 전진검증 원장(alpha-forward-paper)이 아직 초기화되지 않았습니다.',
+      };
+    }
+    if (!view.integrity.chainValid || view.progress.lifecycleStatus === 'corrupt_unreadable') {
+      return {
+        chainValid: false,
+        settlementCount: 0,
+        failure: '18:15 무주문 전진검증 원장(alpha-forward-paper) 해시체인 무결성 검증에 실패했습니다.',
+      };
+    }
+    if (view.alerts.killSwitch.triggered) {
+      return {
+        chainValid: false,
+        settlementCount: 0,
+        failure: `18:15 무주문 전진검증 원장(alpha-forward-paper) Kill Switch가 발동되었습니다(${String(view.alerts.killSwitch.reason ?? 'unknown')}).`,
+      };
+    }
+    const settledDays =
+      typeof view.progress.settledTradingDays === 'number' &&
+      Number.isInteger(view.progress.settledTradingDays) &&
+      view.progress.settledTradingDays >= 0
+        ? view.progress.settledTradingDays
+        : 0;
+    return { chainValid: true, settlementCount: settledDays, failure: null };
+  } catch {
+    return {
+      chainValid: false,
+      settlementCount: 0,
+      failure: '18:15 무주문 전진검증 원장(alpha-forward-paper)을 읽기 전용으로 판독하지 못했습니다.',
+    };
+  }
+}
+
+/**
+ * `broker_executions` 테이블 행이 KIS VTS 실체결 원장(구형 테스트 스키마 또는 운영 `server/store.ts` 스키마)의
+ * 유효한 실체결 레코드인지 판별한다(Stage 2 전진 실체결 카운트 전용; `paper_orders.tax` 단독 행은 절대 허용하지 않음).
+ */
+function inspectVtsForwardBrokerRow(
+  raw: Record<string, unknown>,
+): 'valid' | 'corrupted' | 'ignored' {
+  const legacyOutcome = inspectBrokerExecutionRecord(raw);
+  if (legacyOutcome.status === 'valid') return 'valid';
+  if (legacyOutcome.status === 'corrupted_broker_exec') return 'corrupted';
+
+  // 운영 workspace.sqlite의 broker_executions 스키마(trade_date, broker_id, code, side, delta_filled_qty, derived_avg_price, delta_estimated_tax_won, observed_at)
+  const brokerId = toVerifiedBrokerIdentifier(raw.broker_id ?? raw.brokerId);
+  const tradeDate = raw.trade_date ?? raw.tradeDate;
+  const code = typeof raw.code === 'string' ? raw.code.trim().toUpperCase() : '';
+  const side = raw.side;
+  const deltaQty = raw.delta_filled_qty;
+  const derivedAvgPrice = raw.derived_avg_price;
+  const deltaTax = raw.delta_estimated_tax_won;
+  const observedAt = raw.observed_at;
+
+  if (
+    brokerId === null ||
+    typeof tradeDate !== 'string' ||
+    !/^\d{8}$/.test(tradeDate) ||
+    !/^\d{6}$/.test(code) ||
+    (side !== 'buy' && side !== 'sell')
+  ) {
+    return 'ignored';
+  }
+  if (
+    typeof deltaQty !== 'number' ||
+    !Number.isSafeInteger(deltaQty) ||
+    deltaQty <= 0 ||
+    typeof derivedAvgPrice !== 'number' ||
+    !Number.isFinite(derivedAvgPrice) ||
+    derivedAvgPrice <= 0
+  ) {
+    return 'corrupted';
+  }
+  if (
+    typeof deltaTax !== 'number' ||
+    !Number.isSafeInteger(deltaTax) ||
+    deltaTax < 0 ||
+    (side === 'buy' && deltaTax !== 0)
+  ) {
+    return 'corrupted';
+  }
+  const observedTime = toVerifiedExecutionKstYmd(observedAt);
+  if (observedTime === null) {
+    return 'ignored';
+  }
+  return 'valid';
+}
+
 export function deriveServerRawExecutionBasis(
   workspaceDbPath: string,
   universe: UniverseSeries,
@@ -1616,7 +1747,10 @@ export function deriveServerRawExecutionBasis(
       ? Math.min(MIN_RAW_EXECUTION_SAMPLES, evalTrades.length)
       : MIN_RAW_EXECUTION_SAMPLES;
 
+  const fpCheck = inspectForwardPaperVerification(options.forwardPaperDir);
+
   const reasonSet = new Set<Exclude<RawExecutionDiagnosticCode, 'VERIFIED_OK'>>();
+  const stage1ReasonSet = new Set<Exclude<RawExecutionDiagnosticCode, 'VERIFIED_OK'>>();
   const sampleFailures: RawExecutionSampleFailureEntry[] = [];
   const basePriceAuditMap = new Map<string, RawExecutionBasePriceAuditEntry>();
 
@@ -1624,8 +1758,12 @@ export function deriveServerRawExecutionBasis(
     tr: ExecutionTradeRef,
     reasonCode: Exclude<RawExecutionDiagnosticCode, 'VERIFIED_OK'>,
     detail: string,
+    affectsStage1 = reasonCode !== 'BROKER_EXECUTION_MISSING',
   ): void => {
     reasonSet.add(reasonCode);
+    if (affectsStage1) {
+      stage1ReasonSet.add(reasonCode);
+    }
     if (sampleFailures.length < 64) {
       sampleFailures.push({
         date: tr.date,
@@ -1638,13 +1776,135 @@ export function deriveServerRawExecutionBasis(
     }
   };
 
-  const buildFailedBasis = (checkedSamples = 0): DerivedRawExecutionBasis => {
+  const buildForwardVerification = (params: {
+    brokerMatchedCount: number;
+    brokerCorrupted: boolean;
+    extraFailure?: string | null;
+  }): ForwardExecutionVerification => {
+    const reqExec = MIN_FORWARD_EXECUTION_SAMPLES;
+    const effectiveBrokerCount = params.brokerCorrupted ? 0 : params.brokerMatchedCount;
+    const fpCount = fpCheck.chainValid ? fpCheck.settlementCount : 0;
+    const vtsPassed = !params.brokerCorrupted && effectiveBrokerCount >= reqExec;
+    const fpPassed = !params.brokerCorrupted && fpCheck.chainValid && fpCount >= reqExec;
+    const failures: string[] = [];
+    if (params.brokerCorrupted) {
+      failures.push('손상되거나 정합성 검증에 실패한 브로커 체결 증빙이 감지되어 Stage 2를 Fail-Closed 차단했습니다.');
+    }
+    if (params.extraFailure) {
+      failures.push(params.extraFailure);
+    }
+    if (fpCheck.failure) {
+      failures.push(fpCheck.failure);
+    }
+    if (vtsPassed) {
+      return {
+        passed: true,
+        source: 'kis_vts_broker_executions',
+        verifiedExecutions: effectiveBrokerCount,
+        requiredExecutions: reqExec,
+        brokerMatchedCount: effectiveBrokerCount,
+        forwardPaperSettlementCount: fpCount,
+        forwardPaperChainValid: fpCheck.chainValid,
+        failures: [],
+      };
+    }
+    if (fpPassed) {
+      return {
+        passed: true,
+        source: 'alpha_forward_paper',
+        verifiedExecutions: fpCount,
+        requiredExecutions: reqExec,
+        brokerMatchedCount: effectiveBrokerCount,
+        forwardPaperSettlementCount: fpCount,
+        forwardPaperChainValid: true,
+        failures: [],
+      };
+    }
+    const bestVerified = Math.max(effectiveBrokerCount, fpCount);
+    if (failures.length === 0) {
+      failures.push(
+        `Plane P 실무장 전 2단계 전진 실체결 대조(alpha-forward-paper 또는 KIS VTS broker_executions >= ${reqExec}건)가 미충족입니다(현재 ${bestVerified}건).`,
+      );
+    }
+    return {
+      passed: false,
+      source: 'none',
+      verifiedExecutions: bestVerified,
+      requiredExecutions: reqExec,
+      brokerMatchedCount: effectiveBrokerCount,
+      forwardPaperSettlementCount: fpCount,
+      forwardPaperChainValid: fpCheck.chainValid,
+      failures,
+    };
+  };
+
+  const buildFailedStage1Integrity = (checkedSamples = 0, extraFailures: string[] = []): BacktestDataIntegrityVerification => {
+    const orderedStage1 = DIAGNOSTIC_PRIORITY_ORDER.filter((c) => stage1ReasonSet.has(c));
+    const corporateActionErrorCodes: ReadonlySet<RawExecutionDiagnosticCode> = new Set([
+      'LEDGER_INTEGRITY_ERROR',
+      'LEDGER_MISSING',
+      'LEDGER_UNVERIFIED',
+      'COVERAGE_INCOMPLETE',
+      'EX_DATE_BASE_UNRESOLVED',
+      'FACTOR_MISMATCH',
+      'UNIT_MIXED',
+    ]);
+    const dualPriceErrorCodes: ReadonlySet<RawExecutionDiagnosticCode> = new Set([
+      'RAW_BAR_MISSING',
+      'FACTOR_MISMATCH',
+      'UNIT_MIXED',
+    ]);
+    const frictionErrorCodes: ReadonlySet<RawExecutionDiagnosticCode> = new Set([
+      'PRICE_BOUNDS_OR_TICK_VIOLATION',
+      'EX_DATE_BASE_UNRESOLVED',
+    ]);
+    const failures = [
+      ...orderedStage1.map((c) => `${c}: ${DIAGNOSTIC_SUMMARY_MESSAGES[c]}`),
+      ...extraFailures,
+    ];
+    return {
+      passed: false,
+      dualPriceIntegrityPassed:
+        checkedSamples >= requiredSamples &&
+        checkedSamples > 0 &&
+        !orderedStage1.some((c) => dualPriceErrorCodes.has(c)),
+      corporateActionVerified:
+        ledgerInspectable &&
+        !orderedStage1.some((c) => corporateActionErrorCodes.has(c)),
+      frictionAndShadowLedgerVerified:
+        checkedSamples >= requiredSamples &&
+        checkedSamples > 0 &&
+        !orderedStage1.some((c) => frictionErrorCodes.has(c)) &&
+        extraFailures.length === 0,
+      checkedSamples,
+      requiredSamples,
+      matchedEvalTradeCount: checkedSamples,
+      failures:
+        failures.length > 0
+          ? failures
+          : ['1단계 백테스트 데이터·기업행위·B군 마찰 무결성 검증 요건을 충족하지 못했습니다.'],
+    };
+  };
+
+  const buildFailedBasis = (
+    checkedSamples = 0,
+    opts: {
+      backtestEvidence?: EnrichedRawExecutionEvidence | null;
+      backtestDataIntegrity?: BacktestDataIntegrityVerification;
+      forwardExecutionVerification?: ForwardExecutionVerification;
+    } = {},
+  ): DerivedRawExecutionBasis => {
     const orderedReasons = DIAGNOSTIC_PRIORITY_ORDER.filter((c) => reasonSet.has(c));
     const primaryStatus: Exclude<RawExecutionDiagnosticCode, 'VERIFIED_OK'> =
       orderedReasons[0] ?? 'BROKER_EXECUTION_MISSING';
     const finalReasons = orderedReasons.length > 0 ? orderedReasons : [primaryStatus];
     return {
       evidence: null,
+      backtestEvidence: opts.backtestEvidence ?? null,
+      backtestDataIntegrity: opts.backtestDataIntegrity ?? buildFailedStage1Integrity(0),
+      forwardExecutionVerification:
+        opts.forwardExecutionVerification ??
+        buildForwardVerification({ brokerMatchedCount: 0, brokerCorrupted: false }),
       corporateActionLedger,
       rawExecutionDiagnostics: {
         status: primaryStatus,
@@ -1667,11 +1927,13 @@ export function deriveServerRawExecutionBasis(
   let ledgerInspectable = false;
   if (ledgerSnapshot.integrityError !== null) {
     reasonSet.add('LEDGER_INTEGRITY_ERROR');
+    stage1ReasonSet.add('LEDGER_INTEGRITY_ERROR');
     if (evalTrades.length > 0) {
-      recordSampleFailure(evalTrades[0]!, 'LEDGER_INTEGRITY_ERROR', ledgerSnapshot.integrityError);
+      recordSampleFailure(evalTrades[0]!, 'LEDGER_INTEGRITY_ERROR', ledgerSnapshot.integrityError, true);
     }
   } else if (ledgerVer === null || ledgerVer.status === 'rejected') {
     reasonSet.add('LEDGER_MISSING');
+    stage1ReasonSet.add('LEDGER_MISSING');
   } else {
     ledgerInspectable = true;
     const verifiedCheck =
@@ -1680,18 +1942,21 @@ export function deriveServerRawExecutionBasis(
         : { ok: false as const, reason: `원장 상태가 '${ledgerVer.status}'이므로 'verified' 요건을 충족하지 않았습니다.` };
     if (!verifiedCheck.ok) {
       reasonSet.add('LEDGER_UNVERIFIED');
+      stage1ReasonSet.add('LEDGER_UNVERIFIED');
       if (evalTrades.length > 0) {
-        recordSampleFailure(evalTrades[0]!, 'LEDGER_UNVERIFIED', verifiedCheck.reason);
+        recordSampleFailure(evalTrades[0]!, 'LEDGER_UNVERIFIED', verifiedCheck.reason, true);
       }
     }
   }
 
   if (universe.datasetKind !== 'observed_daily_adjusted') {
     reasonSet.add('RAW_BAR_MISSING');
+    stage1ReasonSet.add('RAW_BAR_MISSING');
     return buildFailedBasis(0);
   }
   if (evalTrades.length === 0 || resolvedAsOf === null) {
     reasonSet.add('BROKER_EXECUTION_MISSING');
+    stage1ReasonSet.add('RAW_BAR_MISSING');
     return buildFailedBasis(0);
   }
 
@@ -1767,6 +2032,7 @@ export function deriveServerRawExecutionBasis(
   const db = openReadOnlySqliteNoCreate(workspaceDbPath);
   if (!db) {
     reasonSet.add('RAW_BAR_MISSING');
+    stage1ReasonSet.add('RAW_BAR_MISSING');
     reasonSet.add('BROKER_EXECUTION_MISSING');
     return buildFailedBasis(0);
   }
@@ -1839,11 +2105,14 @@ export function deriveServerRawExecutionBasis(
 
     if (rawBarsByCode.size === 0) {
       reasonSet.add('RAW_BAR_MISSING');
+      stage1ReasonSet.add('RAW_BAR_MISSING');
     }
 
     // 2) 검증된 브로커 실체결 멀티셋 로드(운영 workspace.sqlite의 corporate_action_factors는 일절 조회하지 않음)
     const verifiedExecQueueByTradeKey = new Map<string, VerifiedBrokerExecutionRecord[]>();
     const corruptedExecTradeKeys = new Set<string>();
+    let verifiedVtsBrokerRowCount = 0;
+    let sawCorruptedVtsBrokerRow = false;
     const appendVerifiedExecutionRecord = (candidateObj: Record<string, unknown>) => {
       const outcome = inspectBrokerExecutionRecord(candidateObj);
       if (outcome.status === 'not_broker_exec') return;
@@ -1872,6 +2141,12 @@ export function deriveServerRawExecutionBasis(
         .all() as Array<Record<string, unknown>>;
       for (const r of bRows) {
         appendVerifiedExecutionRecord(r);
+        const vtsRowStatus = inspectVtsForwardBrokerRow(r);
+        if (vtsRowStatus === 'valid') {
+          verifiedVtsBrokerRowCount += 1;
+        } else if (vtsRowStatus === 'corrupted') {
+          sawCorruptedVtsBrokerRow = true;
+        }
       }
     }
 
@@ -1946,6 +2221,8 @@ export function deriveServerRawExecutionBasis(
 
     const targetSampleCap = Math.max(requiredSamples, Math.min(32, evalTrades.length));
     const samples: EnrichedRawExecutionCheckSample[] = [];
+    const backtestSamples: EnrichedRawExecutionCheckSample[] = [];
+    let brokerIntegrityCorrupted = sawCorruptedVtsBrokerRow;
 
     for (const tr of evalTrades) {
       const assetInfo = assetMap.get(tr.code);
@@ -2072,15 +2349,43 @@ export function deriveServerRawExecutionBasis(
         continue;
       }
 
+      // Stage 1(backtest_data_integrity): 원주가 시가·독립 조정계수·기준가 ±30%·호가단위·B군 매도세 정합 표본 축적
+      const barExpectedSellTax =
+        tr.side === 'sell' ? calcSellTax(barRawOpen * tr.qty, assetInfo.isEtf) : 0;
+      if (
+        Number.isFinite(expectedBarAdjustedOpen) &&
+        expectedBarAdjustedOpen > 0 &&
+        backtestSamples.length < targetSampleCap
+      ) {
+        backtestSamples.push({
+          date: tr.date,
+          code: tr.code,
+          side: tr.side,
+          isEtf: assetInfo.isEtf,
+          rawPrice: barRawOpen,
+          adjustedPrice: expectedBarAdjustedOpen,
+          adjustmentFactor: derivedFactor,
+          prevRawClose: effectiveBasePrice,
+          originalPrevRawClose,
+          effectiveBasePrice,
+          basePriceSource,
+          appliedExDateEventIds: basePriceRes.appliedEventIds,
+          qty: tr.qty,
+          reportedSellTax: barExpectedSellTax,
+        });
+      }
+
       // ②·③ 브로커 실체결가(fillPrice) 물리 정합성 및 실체결가 기준 매도세(reportedSellTax) 엄격 대조
       const tradeKey = JSON.stringify([tr.date, tr.code, tr.side, tr.qty]);
       const execQueue = verifiedExecQueueByTradeKey.get(tradeKey);
       if (!execQueue || execQueue.length === 0) {
         if (corruptedExecTradeKeys.has(tradeKey)) {
+          brokerIntegrityCorrupted = true;
           recordSampleFailure(
             tr,
             'BROKER_EXECUTION_MISSING',
             `종목(${tr.code}) ${tr.date}: 손상된 브로커 체결 증빙 레코드가 감지되었습니다.`,
+            true,
           );
         }
         continue;
@@ -2117,12 +2422,14 @@ export function deriveServerRawExecutionBasis(
       });
 
       if (matchIdx < 0) {
+        brokerIntegrityCorrupted = true;
         recordSampleFailure(
           tr,
           sawPriceOrTickViolation ? 'PRICE_BOUNDS_OR_TICK_VIOLATION' : 'BROKER_EXECUTION_MISSING',
           sawPriceOrTickViolation
             ? `종목(${tr.code}) ${tr.date}: 브로커 실체결가가 일중 고저·호가단위 또는 기준가(${effectiveBasePrice}) ±30% 제한을 위반했습니다.`
             : `종목(${tr.code}) ${tr.date}: 브로커 체결 레코드가 부재하거나 매도세 정합성을 위반했습니다.`,
+          true,
         );
         continue;
       }
@@ -2162,18 +2469,83 @@ export function deriveServerRawExecutionBasis(
       }
     }
 
+    // Stage 1(backtest_data_integrity) 독립 판정: raw+adjusted 이중 시세 · 검증된 기업행위 원장 · B군 마찰
+    let backtestEvidence: EnrichedRawExecutionEvidence | null = null;
+    let backtestDataIntegrity: BacktestDataIntegrityVerification;
+    if (
+      stage1ReasonSet.size === 0 &&
+      !brokerIntegrityCorrupted &&
+      ledgerVer !== null &&
+      backtestSamples.length >= requiredSamples &&
+      backtestSamples.length > 0
+    ) {
+      const candidateBacktestEvidence: EnrichedRawExecutionEvidence = {
+        samples: backtestSamples,
+        sourceId: BACKTEST_DATA_INTEGRITY_SOURCE_ID,
+        ledgerVersion: ledgerVer.version,
+        eventsSha256: ledgerVer.eventsSha256,
+        ruleVersion: ledgerVer.ruleVersion,
+        asOf: resolvedAsOf,
+        basePriceAdjustments: [...basePriceAuditMap.values()],
+      };
+      const btVerification = verifyRawExecutionEvidence(candidateBacktestEvidence, {
+        evalTradeCount: evalTrades.length,
+        evalTrades,
+      });
+      if (btVerification.passed) {
+        backtestEvidence = candidateBacktestEvidence;
+        backtestDataIntegrity = {
+          passed: true,
+          dualPriceIntegrityPassed: true,
+          corporateActionVerified: true,
+          frictionAndShadowLedgerVerified: true,
+          checkedSamples: btVerification.checkedSamples,
+          requiredSamples: btVerification.requiredSamples,
+          matchedEvalTradeCount: btVerification.matchedEvalTradeCount,
+          failures: [],
+        };
+      } else {
+        backtestDataIntegrity = buildFailedStage1Integrity(
+          btVerification.matchedEvalTradeCount,
+          btVerification.failures,
+        );
+      }
+    } else {
+      backtestDataIntegrity = buildFailedStage1Integrity(
+        backtestSamples.length,
+        brokerIntegrityCorrupted
+          ? ['손상된 브로커 실체결·매도세 증빙이 감지되어 Stage 1을 Fail-Closed 거부했습니다.']
+          : [],
+      );
+    }
+
+    // Stage 2(forward_execution_verification) 독립 판정: alpha-forward-paper 또는 KIS VTS broker_executions >= 10건
+    const brokerVerifiedCount = Math.max(samples.length, verifiedVtsBrokerRowCount);
+    const forwardExecutionVerification = buildForwardVerification({
+      brokerMatchedCount: brokerVerifiedCount,
+      brokerCorrupted: brokerIntegrityCorrupted,
+    });
+
     if (reasonSet.size > 0) {
-      return buildFailedBasis(samples.length);
+      return buildFailedBasis(samples.length, {
+        backtestEvidence,
+        backtestDataIntegrity,
+        forwardExecutionVerification,
+      });
     }
 
     if (samples.length < requiredSamples || samples.length === 0) {
       reasonSet.add('BROKER_EXECUTION_MISSING');
-      return buildFailedBasis(samples.length);
+      return buildFailedBasis(samples.length, {
+        backtestEvidence,
+        backtestDataIntegrity,
+        forwardExecutionVerification,
+      });
     }
 
     const candidateEvidence: EnrichedRawExecutionEvidence = {
       samples,
-      sourceId: 'isolated-research-ledger-and-broker-executions',
+      sourceId: BROKER_EXECUTION_SOURCE_ID,
       ledgerVersion: ledgerVer!.version,
       eventsSha256: ledgerVer!.eventsSha256,
       ruleVersion: ledgerVer!.ruleVersion,
@@ -2187,11 +2559,18 @@ export function deriveServerRawExecutionBasis(
     });
     if (!verification.passed) {
       reasonSet.add('BROKER_EXECUTION_MISSING');
-      return buildFailedBasis(samples.length);
+      return buildFailedBasis(samples.length, {
+        backtestEvidence,
+        backtestDataIntegrity,
+        forwardExecutionVerification,
+      });
     }
 
     return {
       evidence: candidateEvidence,
+      backtestEvidence: backtestEvidence ?? candidateEvidence,
+      backtestDataIntegrity,
+      forwardExecutionVerification,
       corporateActionLedger,
       rawExecutionDiagnostics: {
         status: 'VERIFIED_OK',

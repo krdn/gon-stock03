@@ -3643,15 +3643,22 @@ test('[3차 마감 M4] tax 컬럼/필드만 있는 paper_orders(브로커 체결
     assert.equal(done.run.state, 'completed');
     assert.equal(done.run.summary.status, 'ok');
 
+    // 3) Candidate 승격 심사 API: 2단계 검증 계약에 따라 Stage 1(이중 시세·기업행위 원장·B군 마찰) 통과 시
+    //    연구 후보(candidate) 등록은 교착되지 않으나, 브로커 체결 증빙 부재로 rawExecutionEvidence === null 및
+    //    Stage 2(forwardExecutionVerification.passed === false · armingEligible === false)로 Plane P 실무장은 차단 유지
     const candRes = await srv.post(`/api/research/runs/${runId}/candidates`, {
       genomeId: activeGenome.id,
     });
     assert.equal(candRes.status, 200);
     const cand = ((await candRes.json()) as any).candidate as Record<string, any>;
-    assert.equal(cand.eligible, false);
+    assert.equal(cand.eligible, true);
+    assert.equal(cand.recommendedStage, 'candidate');
+    assert.equal(cand.armingEligible, false);
+    assert.equal(cand.stage2RequiredForArming, true);
     assert.equal(cand.evidence.rawExecutionEvidence, null);
-    assert.equal(cand.primaryReason, 'MISSING_RAW_EXECUTION_BASIS');
-    assert.ok(cand.reasons.includes('MISSING_RAW_EXECUTION_BASIS'));
+    assert.equal(cand.evidence.rawExecutionDiagnostics.status, 'BROKER_EXECUTION_MISSING');
+    assert.equal(cand.evidence.backtestDataIntegrity.passed, true);
+    assert.equal(cand.evidence.forwardExecutionVerification.passed, false);
 
     // 4) 양성 대조: 브로커 체결 완료 상태 + 주문번호 + 체결번호 + 실체결가 + 실체결수량 + 실체결일시(KST 거래일 일치)가 모두 완비된 원천 레코드가 있을 때만 증거 인정
     const fullProofDb = new DatabaseSync(wsPath);
@@ -5556,14 +5563,20 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
     const done = await waitForRunTerminal(srv.get, runId, 30_000);
     assert.equal(done.run.state, 'completed');
 
-    // v1 시점 후보 C1 생성: 브로커 체결 부재이므로 eligible === false, 진단 === BROKER_EXECUTION_MISSING
+    // v1 시점 후보 C1 생성: 2단계 검증 계약에 따라 Stage 1(이중 시세·검증 원장 v1) 통과로 candidate 등록은 허용되되,
+    // 브로커 체결 부재로 rawExecutionEvidence === null · 진단 === BROKER_EXECUTION_MISSING · armingEligible === false(실무장 차단)
     const cand1Res = await srv.post(`/api/research/runs/${runId}/candidates`, {
       genomeId: activeGenome.id,
     });
     assert.equal(cand1Res.status, 200);
     const cand1 = ((await cand1Res.json()) as Record<string, any>).candidate as Record<string, any>;
-    assert.equal(cand1.eligible, false, '브로커 체결 부재 운영 상태에서 거짓 eligible: true는 0건이어야 합니다.');
-    assert.equal(cand1.primaryReason, 'MISSING_RAW_EXECUTION_BASIS');
+    assert.equal(cand1.eligible, true);
+    assert.equal(cand1.recommendedStage, 'candidate');
+    assert.equal(cand1.armingEligible, false, '브로커 체결 부재 운영 상태에서 거짓 armingEligible: true는 0건이어야 합니다.');
+    assert.equal(cand1.stage2RequiredForArming, true);
+    assert.equal(cand1.evidence.backtestDataIntegrity.passed, true);
+    assert.equal(cand1.evidence.forwardExecutionVerification.passed, false);
+    assert.equal(cand1.evidence.rawExecutionEvidence, null);
     assert.equal(cand1.evidence.corporateActionLedger.ledgerVersion, 1);
     assert.equal(cand1.evidence.corporateActionLedger.eventsSha256, shaV1);
     assert.equal(cand1.evidence.rawExecutionDiagnostics.status, 'BROKER_EXECUTION_MISSING');
@@ -5608,12 +5621,19 @@ test('[#333 PR A-1] 운영 workspace.sqlite 폴백 완전 차단 · ex_date 기�
     assert.notEqual(cand2.artifactHash, cand1Hash);
 
     // 이미 저장된 C1 산출물은 소급 재평가·덮어쓰기 없이 artifactHash와 v1 증거가 100% 보존됨을 검증
+    // (C1만 Stage 1 적격 candidate이며 Stage 2 미충족으로 armingEligible=false, v2 C2는 불합격 배제)
     const listCandRes = await srv.get('/api/research/candidates?eligible=true');
     assert.equal(listCandRes.status, 200);
-    assert.deepEqual(
-      ((await listCandRes.json()) as Record<string, any>).candidates,
-      [],
-      'eligible=true 후보는 0건이어야 합니다.',
+    const eligibleCands = ((await listCandRes.json()) as Record<string, any>).candidates as Array<
+      Record<string, any>
+    >;
+    assert.equal(eligibleCands.length, 1);
+    assert.equal(eligibleCands[0]?.id, cand1.id);
+    assert.equal(eligibleCands[0]?.armingEligible, false);
+    assert.equal(
+      eligibleCands.filter((c) => c.armingEligible === true).length,
+      0,
+      '브로커 전진 체결 부재 상태에서 실무장 적격(armingEligible=true) 후보는 0건이어야 합니다.',
     );
 
     const allCandRes = await srv.get('/api/research/candidates');

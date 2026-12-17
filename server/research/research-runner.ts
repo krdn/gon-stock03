@@ -474,7 +474,10 @@ export class ResearchRunner {
         );
       }
 
-      const otherRunPriorTrialsCount = this.store.countPriorTrialsExcludingRun(leased.id);
+      const otherRunPriorTrialsCount = this.store.countPriorTrialsExcludingRun(
+        leased.id,
+        leased.datasetFamily,
+      );
       const currentRunScoredTrialsCount = this.store
         .listTrialsForRun(leased.id)
         .filter((t) => t.status === 'scored').length;
@@ -680,12 +683,16 @@ export class ResearchRunner {
             handle.terminating = true;
             this.clearHandleTimers(handle);
             this.activeWorkers.delete(leased.id);
-            const nCum = Math.max(1, this.store.countCumulativeTrials());
+            const nCum = Math.max(1, this.store.countCumulativeTrials(leased.datasetFamily));
             this.store.completeRun({
               runId: leased.id,
               fencingToken: leased.fencingToken,
               datasetSha: msg.datasetSha,
-              summary: { ...msg.summary, nCumulative: nCum },
+              summary: {
+                ...msg.summary,
+                datasetFamily: leased.datasetFamily,
+                nCumulative: nCum,
+              },
               errorCode: 'INSUFFICIENT_DATA',
               diagnosticEvent: {
                 eventType: 'DIAGNOSTIC_INSUFFICIENT_DATA',
@@ -704,13 +711,17 @@ export class ResearchRunner {
             const actualNCum = Math.max(
               msg.summary.nBudget,
               msg.summary.nCumulative,
-              this.store.countCumulativeTrials(),
+              this.store.countCumulativeTrials(leased.datasetFamily),
             );
             this.store.completeRun({
               runId: leased.id,
               fencingToken: leased.fencingToken,
               datasetSha: msg.datasetSha,
-              summary: { ...msg.summary, nCumulative: actualNCum },
+              summary: {
+                ...msg.summary,
+                datasetFamily: leased.datasetFamily,
+                nCumulative: actualNCum,
+              },
             });
             activeWorker.unref();
             settleCompletion();

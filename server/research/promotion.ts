@@ -12,9 +12,11 @@ import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-inductio
 import { evaluateSimulation } from '../../shared/quant/metrics.ts';
 import {
   evaluatePromotionGuard,
+  resolveDatasetFamily,
   sliceUniverseByIndex,
 } from '../../shared/quant/splits.ts';
 import type {
+  BacktestDataIntegrityVerification,
   EvaluationResult,
   ExecutionTradeRef,
   PromotionGuardInput,
@@ -57,6 +59,7 @@ const ALLOWED_CREATE_CANDIDATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'dbWriteRetry',
   'expectedDbIdentity',
   'onPrepareDataset',
+  'forwardPaperDir',
   'signal',
 ]);
 
@@ -148,6 +151,8 @@ export interface CreateCandidateOptions {
   expectedDbIdentity?: DbFileIdentity | null;
   /** 테스트·관측용: 데이터셋 로드/슬라이스 준비 직전 콜백(admission 전 미호출 검증용). */
   onPrepareDataset?: () => void;
+  /** 18:15 무주문 전진검증 원장(`alpha-forward-paper`) 디렉터리 경로(선택, Stage 2 대조용). */
+  forwardPaperDir?: string;
   /** 서비스 종료 시 비동기 쓰기 재시도·커밋을 즉시 중단하기 위한 AbortSignal. */
   signal?: AbortSignal;
 }
@@ -251,8 +256,14 @@ export async function evaluateAndCreateCandidate(
   const permit = acquired.permit;
 
   const workspaceDbPath = options.getWorkspaceDbPath();
+  const datasetFamily =
+    run.datasetFamily ??
+    resolveDatasetFamily({
+      datasetId: run.datasetId,
+      datasetKind: run.datasetKind,
+    });
   const nBudget = Math.max(1, run.summary.nBudget);
-  const initialTotalTrials = options.store.countCumulativeTrials();
+  const initialTotalTrials = options.store.countCumulativeTrials(datasetFamily);
   const initialNCumulative = Math.max(nBudget, initialTotalTrials);
 
   let universe;
@@ -354,10 +365,25 @@ export async function evaluateAndCreateCandidate(
 
   const rawBasis = deriveServerRawExecutionBasis(workspaceDbPath, universe, evalTrades, {
     store: options.store,
+    ...(options.forwardPaperDir !== undefined ? { forwardPaperDir: options.forwardPaperDir } : {}),
   });
   const rawExecutionEvidence = rawBasis.evidence;
+  const backtestIntegrityEvidence = rawBasis.backtestEvidence;
   const rawExecutionDiagnostics = rawBasis.rawExecutionDiagnostics;
   const corporateActionLedger = rawBasis.corporateActionLedger;
+  const shadowLedgerVerified = devSim1x.invariantsVerified === true;
+  const effectiveBacktestIntegrity: BacktestDataIntegrityVerification = shadowLedgerVerified
+    ? rawBasis.backtestDataIntegrity
+    : {
+        ...rawBasis.backtestDataIntegrity,
+        passed: false,
+        frictionAndShadowLedgerVerified: false,
+        failures: [
+          ...rawBasis.backtestDataIntegrity.failures,
+          devSim1x.invariantViolationReason ??
+            '독립 Shadow 원장 불변식(invariantsVerified) 검증에 실패했습니다.',
+        ],
+      };
 
   const ruleComplexityCount = immutableGenome.risk.unconstrained
     ? 0
@@ -384,7 +410,10 @@ export async function evaluateAndCreateCandidate(
       tradingDays,
       trainDays,
       holdoutDays,
-      rawExecutionEvidence: rawExecutionEvidence ?? undefined,
+      rawExecutionEvidence: (rawExecutionEvidence ?? backtestIntegrityEvidence) ?? undefined,
+      backtestDataIntegrity: effectiveBacktestIntegrity,
+      forwardExecutionVerification: rawBasis.forwardExecutionVerification,
+      shadowLedgerVerified,
       evalTradeCount: evalTrades.length,
       evalTrades,
       initialPositions: {},
@@ -410,11 +439,13 @@ export async function evaluateAndCreateCandidate(
       );
     }
 
+    const trialsCumulativeByFamily = options.store.countCumulativeTrialsByFamily();
     const evidence: Record<string, unknown> = {
       runId: run.id,
       trialId: scoredTrial.trialId,
       datasetId: run.datasetId,
       datasetKind,
+      datasetFamily,
       datasetSha: expectedDatasetSha,
       evalTradesSha256,
       evalTradeCount: evalTrades.length,
@@ -423,14 +454,20 @@ export async function evaluateAndCreateCandidate(
       holdoutDays,
       nBudget: verdict.nBudget,
       nCumulative: verdict.nCumulative,
+      trialsCumulativeByFamily,
       dsrBudget: verdict.dsrBudget,
       dsrCumulative: verdict.dsrCumulative,
       oosPositiveFoldRatio: wfoReport.oosPositiveFoldRatio,
       stress2xExpectedReturnPct: stress2xTotalReturnPct,
       corporateActionLedger,
       rawExecutionEvidence,
+      backtestIntegrityEvidence,
       rawExecutionDiagnostics,
       rawExecutionVerification: verdict.rawExecutionVerification,
+      backtestDataIntegrity: verdict.backtestDataIntegrity,
+      forwardExecutionVerification: verdict.forwardExecutionVerification,
+      armingEligible: verdict.armingEligible,
+      stage2RequiredForArming: verdict.stage2RequiredForArming,
       legacyCompatibility: legacyProjection.compatible
         ? { compatible: true, kind: legacyProjection.kind, code: legacyProjection.code }
         : {
@@ -445,10 +482,15 @@ export async function evaluateAndCreateCandidate(
       runId: run.id,
       trialId: scoredTrial.trialId,
       genomeId: immutableGenome.id,
+      datasetFamily,
       datasetSha: expectedDatasetSha,
       evalTradesSha256,
       corporateActionLedger,
       rawExecutionDiagnostics,
+      backtestDataIntegrity: verdict.backtestDataIntegrity,
+      forwardExecutionVerification: verdict.forwardExecutionVerification,
+      armingEligible: verdict.armingEligible,
+      stage2RequiredForArming: verdict.stage2RequiredForArming,
       eligible: verdict.eligible,
       recommendedStage: verdict.recommendedStage,
       primaryReason: verdict.primaryReason,
@@ -464,6 +506,10 @@ export async function evaluateAndCreateCandidate(
       artifactHash,
       eligible: verdict.eligible,
       recommendedStage: verdict.recommendedStage,
+      armingEligible: verdict.armingEligible,
+      stage2RequiredForArming: verdict.stage2RequiredForArming,
+      backtestDataIntegrity: verdict.backtestDataIntegrity,
+      forwardExecutionVerification: verdict.forwardExecutionVerification,
       primaryReason: verdict.primaryReason,
       reasons: verdict.reasons,
       compatibleContractDto,
@@ -491,7 +537,7 @@ export async function evaluateAndCreateCandidate(
     // 2차 Fail-Closed 위험 정지 재검사 (DB 저장 직전)
     assertPromotionNotHalted(options.getRiskHalted);
 
-    const currentTotalTrials = options.store.countCumulativeTrials();
+    const currentTotalTrials = options.store.countCumulativeTrials(datasetFamily);
     lastObservedTrials = currentTotalTrials;
     const effectiveNCumulative = Math.max(nBudget, currentTotalTrials);
     const canReuseWorkerMetrics = effectiveNCumulative === initialNCumulative;
@@ -510,6 +556,7 @@ export async function evaluateAndCreateCandidate(
       candidate,
       nBudget,
       expectedEffectiveNCumulative: effectiveNCumulative,
+      datasetFamily,
       assertNotHalted: () => assertPromotionNotHalted(options.getRiskHalted),
       expectedIdentity: options.expectedDbIdentity,
       retry: options.dbWriteRetry,

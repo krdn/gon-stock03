@@ -14,20 +14,66 @@ import { MIN_RAW_EXECUTION_SAMPLES, verifyRawExecutionEvidence } from './frictio
 import { computeDeflatedSharpeRatio, computeDrawdownAndCvar } from './metrics.ts';
 import { genomeWarmup } from './signals.ts';
 import { simulateStrategy } from './simulator.ts';
-import type {
-  CpcvDiagnosticReport,
-  CpcvPathDetail,
-  ExecutionTradeRef,
-  FrictionConfig,
-  PromotionGuardInput,
-  PromotionRejectionCode,
-  PromotionVerdict,
-  StrategyGenomeV1,
-  UniverseSeries,
-  WalkForwardFold,
-  WalkForwardFoldResult,
-  WalkForwardReport,
+import {
+  BACKTEST_DATA_INTEGRITY_SOURCE_ID,
+  MIN_FORWARD_EXECUTION_SAMPLES,
+  type BacktestDataIntegrityVerification,
+  type CpcvDiagnosticReport,
+  type CpcvPathDetail,
+  type DatasetFamily,
+  type DatasetKind,
+  type ExecutionTradeRef,
+  type ForwardExecutionVerification,
+  type FrictionConfig,
+  type PromotionGuardInput,
+  type PromotionRejectionCode,
+  type PromotionStage,
+  type PromotionVerdict,
+  type StrategyGenomeV1,
+  type UniverseSeries,
+  type WalkForwardFold,
+  type WalkForwardFoldResult,
+  type WalkForwardReport,
 } from './types.ts';
+
+/**
+ * 데이터셋 식별자·등급(`datasetId`, `datasetKind`, `datasetFamily`)으로부터
+ * 다중검정 누적 시행 풀(`nCumulative`) 격리용 `DatasetFamily`를 결정론으로 분류한다.
+ * - `ai_alpha_warehouse` 명시 식별자(`ai-alpha-warehouse*`, `ai_alpha_warehouse*`, `alpha-warehouse`) 최우선
+ * - 관측 일봉(`observed_daily_adjusted`, `observed_daily_raw`, `observed-daily*`) → `'observed_daily'`
+ * - 그 외 합성 벤치마크·데모 픽스처 → `'synthetic'`
+ */
+export function resolveDatasetFamily(input: {
+  datasetId?: string | null;
+  datasetKind?: DatasetKind | string | null;
+  datasetFamily?: DatasetFamily | string | null;
+}): DatasetFamily {
+  if (
+    input.datasetFamily === 'synthetic' ||
+    input.datasetFamily === 'observed_daily' ||
+    input.datasetFamily === 'ai_alpha_warehouse'
+  ) {
+    return input.datasetFamily;
+  }
+  const id = typeof input.datasetId === 'string' ? input.datasetId.trim().toLowerCase() : '';
+  if (
+    id.startsWith('ai-alpha-warehouse') ||
+    id.startsWith('ai_alpha_warehouse') ||
+    id === 'alpha-warehouse'
+  ) {
+    return 'ai_alpha_warehouse';
+  }
+  const kind = typeof input.datasetKind === 'string' ? input.datasetKind.trim().toLowerCase() : '';
+  if (
+    kind === 'observed_daily_adjusted' ||
+    kind === 'observed_daily_raw' ||
+    id.startsWith('observed-daily') ||
+    id.startsWith('observed_daily')
+  ) {
+    return 'observed_daily';
+  }
+  return 'synthetic';
+}
 
 /** Expanding Purged Walk-Forward 구성 옵션. */
 export interface WalkForwardConfig {
@@ -764,7 +810,11 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
   const minTradeDays = resolveIntFloor(input.minTradeDays, DEFAULT_PROMO_MIN_TRADE_DAYS);
   const minExposure = resolveRatioFloor(input.minExposure, DEFAULT_PROMO_MIN_EXPOSURE);
 
-  // 7. evalTrades 원장 순서 재생(qty·initialPositions·독립 왕복 실재계산) + 자기신고 대조 + 원가격/KRX 물리 검증
+  // 7. 2단계 검증 계약(Stage 1: backtest_data_integrity, Stage 2: forward_execution_verification)
+  //    - Stage 1은 evalTrades 원장 순서 재생 + rawExecutionEvidence 실검증 + shadowLedgerVerified +
+  //      (제공 시) backtestDataIntegrity 전 항목의 논리곱(AND)으로 완전 Fail-Closed 판정한다.
+  //    - Stage 2는 alpha-forward-paper 또는 KIS VTS broker_executions >= 10건 실체결 대조 결과를
+  //      Fail-Closed로 검증해 Plane P 실무장 자격(armingEligible)과 권장 단계('candidate' vs 'paper_probation')를 분리한다.
   const rawExecutionVerification = verifyRawExecutionEvidence(input.rawExecutionEvidence, {
     evalTradeCount: input.evalTradeCount,
     evalTrades: input.evalTrades,
@@ -777,26 +827,200 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
   const recomputedRoundTrips = ledgerReplay.recomputedRoundTrips;
   const minMatchedSamples = Math.min(MIN_RAW_EXECUTION_SAMPLES, evalTotalTradeCount);
 
+  const stage1Failures: string[] = [];
+  if (!evalTradesUsable) {
+    stage1Failures.push('평가 체결 원장(evalTrades) 순서 재생 검증에 실패했습니다.');
+  }
+  if (!rawExecutionVerification.passed) {
+    stage1Failures.push(...rawExecutionVerification.failures);
+  }
   if (
-    !evalTradesUsable ||
-    !rawExecutionVerification.passed ||
     rawExecutionVerification.matchedEvalTradeCount < minMatchedSamples ||
-    rawExecutionVerification.matchedEvalTradeCount < 1 ||
-    input.rawExecutionCheckPassed === false
+    rawExecutionVerification.matchedEvalTradeCount < 1
   ) {
+    stage1Failures.push(
+      `실행일 원가격 대조 일치 표본 수(${rawExecutionVerification.matchedEvalTradeCount})가 최소 요구치(${Math.max(1, minMatchedSamples)}) 미만입니다.`,
+    );
+  }
+  if (input.rawExecutionCheckPassed === false) {
+    stage1Failures.push('rawExecutionCheckPassed가 명시적으로 false로 지정되었습니다.');
+  }
+  if (input.shadowLedgerVerified === false) {
+    stage1Failures.push('독립 Shadow 원장 불변식(shadowLedgerVerified) 검증에 실패했습니다.');
+  }
+
+  let evalLedgerConsistent = true;
+  if (evalTradesUsable) {
+    if (input.evalTradeCount !== undefined && input.evalTradeCount !== evalTotalTradeCount) {
+      evalLedgerConsistent = false;
+      stage1Failures.push(
+        `evalTradeCount(${input.evalTradeCount})가 evalTrades 길이(${evalTotalTradeCount})와 일치하지 않습니다.`,
+      );
+    }
+    if (roundTripsValid && recomputedRoundTrips !== input.independentRoundTrips) {
+      evalLedgerConsistent = false;
+      stage1Failures.push(
+        `독립 왕복 횟수 재계산(${recomputedRoundTrips})이 보고값(${input.independentRoundTrips})과 일치하지 않습니다.`,
+      );
+    }
+    if (tradeDaysValid && evalDistinctTradeDays < input.distinctTradeDays) {
+      evalLedgerConsistent = false;
+      stage1Failures.push(
+        `원장 거래일 수(${evalDistinctTradeDays})가 보고 거래일 수(${input.distinctTradeDays}) 미만입니다.`,
+      );
+    }
+  }
+
+  const providedStage1 = input.backtestDataIntegrity;
+  let providedStage1Ok = true;
+  if (providedStage1 !== undefined) {
+    const pDualOk = providedStage1.dualPriceIntegrityPassed === true;
+    const pCaOk = providedStage1.corporateActionVerified === true;
+    const pFrictionOk = providedStage1.frictionAndShadowLedgerVerified === true;
+    const pPassedOk = providedStage1.passed === true;
+    const pMatchedOk =
+      Number.isInteger(providedStage1.matchedEvalTradeCount) &&
+      providedStage1.matchedEvalTradeCount >= minMatchedSamples &&
+      providedStage1.matchedEvalTradeCount >= 1;
+    const pNoFailures = Array.isArray(providedStage1.failures) && providedStage1.failures.length === 0;
+    if (!pPassedOk || !pDualOk || !pCaOk || !pFrictionOk || !pMatchedOk || !pNoFailures) {
+      providedStage1Ok = false;
+      if (Array.isArray(providedStage1.failures) && providedStage1.failures.length > 0) {
+        stage1Failures.push(...providedStage1.failures);
+      } else {
+        stage1Failures.push('1단계 백테스트 데이터 무결성(backtestDataIntegrity) 요건을 충족하지 못했습니다.');
+      }
+    }
+  }
+
+  const stage1Passed =
+    evalTradesUsable &&
+    evalLedgerConsistent &&
+    rawExecutionVerification.passed &&
+    rawExecutionVerification.matchedEvalTradeCount >= minMatchedSamples &&
+    rawExecutionVerification.matchedEvalTradeCount >= 1 &&
+    input.rawExecutionCheckPassed !== false &&
+    input.shadowLedgerVerified !== false &&
+    providedStage1Ok;
+
+  const uniqueStage1Failures = Array.from(new Set(stage1Failures));
+  const backtestDataIntegrity: BacktestDataIntegrityVerification = {
+    passed: stage1Passed,
+    dualPriceIntegrityPassed:
+      providedStage1 !== undefined
+        ? providedStage1.dualPriceIntegrityPassed === true && rawExecutionVerification.passed
+        : rawExecutionVerification.passed,
+    corporateActionVerified:
+      providedStage1 !== undefined
+        ? providedStage1.corporateActionVerified === true && rawExecutionVerification.passed
+        : rawExecutionVerification.passed,
+    frictionAndShadowLedgerVerified:
+      input.shadowLedgerVerified !== false &&
+      evalTradesUsable &&
+      evalLedgerConsistent &&
+      rawExecutionVerification.passed &&
+      (providedStage1 === undefined || providedStage1.frictionAndShadowLedgerVerified === true),
+    checkedSamples:
+      providedStage1 !== undefined && Number.isInteger(providedStage1.checkedSamples)
+        ? Math.min(providedStage1.checkedSamples, rawExecutionVerification.checkedSamples)
+        : rawExecutionVerification.checkedSamples,
+    requiredSamples: rawExecutionVerification.requiredSamples,
+    matchedEvalTradeCount:
+      providedStage1 !== undefined && Number.isInteger(providedStage1.matchedEvalTradeCount)
+        ? Math.min(providedStage1.matchedEvalTradeCount, rawExecutionVerification.matchedEvalTradeCount)
+        : rawExecutionVerification.matchedEvalTradeCount,
+    failures: stage1Passed ? [] : uniqueStage1Failures,
+  };
+
+  if (!backtestDataIntegrity.passed) {
     pushReason('MISSING_RAW_EXECUTION_BASIS');
   }
 
-  if (evalTradesUsable) {
-    if (input.evalTradeCount !== undefined && input.evalTradeCount !== evalTotalTradeCount) {
-      pushReason('MISSING_RAW_EXECUTION_BASIS');
-    }
-    if (roundTripsValid && recomputedRoundTrips !== input.independentRoundTrips) {
-      pushReason('MISSING_RAW_EXECUTION_BASIS');
-    }
-    if (tradeDaysValid && evalDistinctTradeDays < input.distinctTradeDays) {
-      pushReason('MISSING_RAW_EXECUTION_BASIS');
-    }
+  // Stage 2(forward_execution_verification) 엄격 Fail-Closed 판정
+  let forwardExecutionVerification: ForwardExecutionVerification;
+  if (input.forwardExecutionVerification !== undefined) {
+    const fwd = input.forwardExecutionVerification;
+    const reqExec =
+      typeof fwd.requiredExecutions === 'number' &&
+      Number.isInteger(fwd.requiredExecutions) &&
+      fwd.requiredExecutions >= MIN_FORWARD_EXECUTION_SAMPLES
+        ? fwd.requiredExecutions
+        : MIN_FORWARD_EXECUTION_SAMPLES;
+    const verifiedExec =
+      typeof fwd.verifiedExecutions === 'number' &&
+      Number.isInteger(fwd.verifiedExecutions) &&
+      fwd.verifiedExecutions >= 0
+        ? fwd.verifiedExecutions
+        : 0;
+    const brokerMatchedCount =
+      typeof fwd.brokerMatchedCount === 'number' &&
+      Number.isInteger(fwd.brokerMatchedCount) &&
+      fwd.brokerMatchedCount >= 0
+        ? fwd.brokerMatchedCount
+        : 0;
+    const forwardPaperSettlementCount =
+      typeof fwd.forwardPaperSettlementCount === 'number' &&
+      Number.isInteger(fwd.forwardPaperSettlementCount) &&
+      fwd.forwardPaperSettlementCount >= 0
+        ? fwd.forwardPaperSettlementCount
+        : 0;
+    const forwardPaperChainValid = fwd.forwardPaperChainValid === true;
+    const fwdFailures = Array.isArray(fwd.failures)
+      ? fwd.failures.filter((f): f is string => typeof f === 'string' && f.length > 0)
+      : [];
+
+    const sourceValid =
+      (fwd.source === 'alpha_forward_paper' &&
+        forwardPaperChainValid &&
+        forwardPaperSettlementCount >= reqExec) ||
+      (fwd.source === 'kis_vts_broker_executions' && brokerMatchedCount >= reqExec);
+
+    const stage2Passed =
+      fwd.passed === true &&
+      sourceValid &&
+      verifiedExec >= reqExec &&
+      fwdFailures.length === 0;
+
+    forwardExecutionVerification = {
+      passed: stage2Passed,
+      source: stage2Passed ? fwd.source : fwd.source === 'alpha_forward_paper' || fwd.source === 'kis_vts_broker_executions' ? fwd.source : 'none',
+      verifiedExecutions: verifiedExec,
+      requiredExecutions: reqExec,
+      brokerMatchedCount,
+      forwardPaperSettlementCount,
+      forwardPaperChainValid,
+      failures: stage2Passed
+        ? []
+        : fwdFailures.length > 0
+          ? fwdFailures
+          : [
+              `Plane P 실무장 전 2단계 전진 실체결 대조(alpha-forward-paper 또는 KIS VTS broker_executions >= ${reqExec}건)가 필요합니다(현재 ${verifiedExec}건).`,
+            ],
+    };
+  } else {
+    // 하위 호환 기본 판정: 명시적 Stage 2 결과 미제공 시
+    // - backtest-only sourceId('isolated-research-ledger-and-raw-daily-bars')는 Stage 2 미충족으로 분리
+    // - 기존 단위 테스트 등 직접 rawExecutionEvidence를 전달한 호출은 실대조 통과 여부에 연동
+    const isBacktestOnlyEvidence =
+      input.rawExecutionEvidence?.sourceId === BACKTEST_DATA_INTEGRITY_SOURCE_ID;
+    const legacyBrokerPassed =
+      !isBacktestOnlyEvidence &&
+      stage1Passed &&
+      rawExecutionVerification.matchedEvalTradeCount >= minMatchedSamples;
+    forwardExecutionVerification = {
+      passed: legacyBrokerPassed,
+      source: legacyBrokerPassed ? 'kis_vts_broker_executions' : 'none',
+      verifiedExecutions: legacyBrokerPassed ? rawExecutionVerification.matchedEvalTradeCount : 0,
+      requiredExecutions: MIN_FORWARD_EXECUTION_SAMPLES,
+      brokerMatchedCount: legacyBrokerPassed ? rawExecutionVerification.matchedEvalTradeCount : 0,
+      forwardPaperSettlementCount: 0,
+      forwardPaperChainValid: false,
+      failures: legacyBrokerPassed
+        ? []
+        : [
+            `Plane P 실무장 전 2단계 전진 실체결 대조(alpha-forward-paper 또는 KIS VTS broker_executions >= ${MIN_FORWARD_EXECUTION_SAMPLES}건)가 필요합니다.`,
+          ],
+    };
   }
 
   // 8. 긴급정지(riskHalted !== false 모두 거부) 및 C군 Hard Gate
@@ -838,6 +1062,16 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
   }
 
   const eligible = reasons.length === 0;
+  const armingEligible =
+    eligible && backtestDataIntegrity.passed && forwardExecutionVerification.passed;
+  const stage2RequiredForArming = eligible && !forwardExecutionVerification.passed;
+  // 실거래 영구 잠금: 최상한은 'paper_probation'이며 Stage 2 미충족 적격 후보는 'candidate'로 분리 등록한다.
+  const recommendedStage: PromotionStage = !eligible
+    ? 'research'
+    : armingEligible
+      ? 'paper_probation'
+      : 'candidate';
+
   const safeNBudget =
     typeof input.nBudget === 'number' && Number.isInteger(input.nBudget) && input.nBudget >= 1
       ? input.nBudget
@@ -851,7 +1085,9 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
 
   return {
     eligible,
-    recommendedStage: eligible ? 'paper_probation' : 'research',
+    recommendedStage,
+    armingEligible,
+    stage2RequiredForArming,
     reasons,
     primaryReason: reasons[0] ?? null,
     nBudget: safeNBudget,
@@ -859,5 +1095,7 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
     dsrBudget: input.dsrBudget,
     dsrCumulative: input.dsrCumulative,
     rawExecutionVerification,
+    backtestDataIntegrity,
+    forwardExecutionVerification,
   };
 }

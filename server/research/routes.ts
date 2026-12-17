@@ -841,6 +841,7 @@ export function createResearchMount(
           sendJson(res, 200, {
             counts,
             nCumulative: counts.trialsCumulative,
+            nCumulativeByFamily: counts.trialsCumulativeByFamily,
             riskHalted: isRiskHaltedFailClosed(getRiskHalted),
             promotionStageCeiling: 'paper_probation',
             allowedStages: ALLOWED_PROMOTION_STAGES,
@@ -1027,6 +1028,9 @@ export function createResearchMount(
                 genomeId: body.genomeId,
                 computePool: svc.computePool,
                 dbWriteRetry: mergedOptions.dbWriteRetry,
+                ...(mergedOptions.forwardPaperDir !== undefined
+                  ? { forwardPaperDir: mergedOptions.forwardPaperDir }
+                  : {}),
                 signal: svc.shutdownSignal,
               }),
             );
@@ -1290,7 +1294,7 @@ export function createResearchMount(
             );
             const prefix = Math.max(0, holdoutStart - warmup - 1);
             const slice = sliceUniverseByIndex(synth, prefix, totalBars);
-            const nCum = Math.max(1, svc.store.countCumulativeTrials());
+            const nCum = Math.max(1, svc.store.countCumulativeTrials('synthetic'));
 
             submitted = svc.computePool.submitAblationWithPermit(permit, {
               genomeId: rec.genomeId,
