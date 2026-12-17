@@ -393,8 +393,12 @@ export const AUTOPILOT_MAX_REJECTS_PER_INTENT = 3;
 export const AUTOPILOT_DAILY_ATTEMPT_CAP = 40;
 export const AUTOPILOT_PROTECTIVE_EXIT_DAILY_CAP = AUTOPILOT_LEDGER_HARD_CAP - AUTOPILOT_LEDGER_BUY_CAP;
 export const AUTOPILOT_MIN_CASH_RESERVE_FLOOR_PCT = 15;
-/** 당일 유효 `approval_key`를 재사용할 수 있는 1차 일시 WS 단절(정각 세션 리셋 등) 시 빠른 재연결 대기(ms). */
+/** 당일 유효 `approval_key`를 재사용할 수 있는 1차 일시 WS 단절(정각 세션 리셋 등) 시 빠른 재연결 대기 하한·상한 및 조건부 양보 한도(ms/%). */
 export const AUTOPILOT_WS_INITIAL_RECONNECT_MS = 1_000;
+export const AUTOPILOT_WS_INITIAL_RECONNECT_MAX_MS = 2_500;
+export const AUTOPILOT_WS_INITIAL_YIELD_MAX_MS = 3_000;
+export const AUTOPILOT_WS_YIELD_QUOTE_FRESH_MS = 5_000;
+export const AUTOPILOT_WS_YIELD_STOP_BUFFER_PCT = 1.0;
 /** 2차 이상 연속 WS 실패 또는 접속키 재발급이 필요한 재연결의 지수 백오프 기본값(ms). */
 export const AUTOPILOT_WS_RETRY_BASE_MS = 5_000;
 /** `live_ws` 상태에서도 관리 보유 종목의 실시간 틱이 이 시간(ms) 이상 갱신되지 않으면 REST 손절 방어 폴링을 병행한다. */
