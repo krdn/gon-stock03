@@ -2792,3 +2792,605 @@ test('8. [#489 시나리오 8] ddlChanges = 0 및 workspaceSchemaHash 불변 검
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('9. [#489 R2 시나리오 9] held === 0 신규 종목 첫 진입(pos === undefined && !owners.hasRows)에서 1회차 일시 보류 후 2회차 지속 시 store.ts:5816-5870 분기에 도달해 POSITION_OWNER_SUM_EXCEEDS_HELD 및 Fail-Closed executionBuyHalt 승격 검증', async () => {
+  const h = createIssue489Harness({ initialNowMs: DAY2_INTRADAY_MS });
+  try {
+    const rangeMeta = {
+      todayCompact: DAY2_YMD,
+      coveredFromCompact: DAY1_YMD,
+      rangeQueryFailed: false,
+      hasInconsistentHistoricalRows: false,
+    };
+
+    // (1) 저수준 직접 검증: brokerOrders 유효 매수 체결 경로 + brokerOrders 생략 시 당일 미봉인 autopilot_claims 경로 모두 5816-5870 도달
+    seedAutopilotBuyClaimAndOrder({
+      store: h.store,
+      account: h.account,
+      requestId: 'syn-sc9-first-5930',
+      signalKey: `${h.account}:${DAY2_ISO}:005930:entry:sc9`,
+      code: '005930',
+      name: '삼성전자',
+      dayIso: DAY2_ISO,
+      tradeDate: DAY2_YMD,
+      createdAt: '2026-12-18T00:11:00.000Z',
+      qty: 20,
+      price: 70_000,
+      filled: 20,
+      status: 'filled',
+      brokerId: '980901',
+    });
+    seedAutopilotBuyClaimAndOrder({
+      store: h.store,
+      account: h.account,
+      requestId: 'syn-sc9-claimonly-091170',
+      signalKey: `${h.account}:${DAY2_ISO}:091170:entry:sc9`,
+      code: '091170',
+      name: 'KODEX 은행',
+      dayIso: DAY2_ISO,
+      tradeDate: DAY2_YMD,
+      createdAt: '2026-12-18T00:11:05.000Z',
+      qty: 10,
+      price: 13_500,
+      filled: 10,
+      status: 'filled',
+      brokerId: '980902',
+    });
+
+    assert.equal(h.store.autopilotPosition(h.account, '005930'), null);
+    assert.equal(h.store.symbolPositionOwners(h.account, '005930').hasRows, false);
+    assert.equal(h.store.autopilotPosition(h.account, '091170'), null);
+    assert.equal(h.store.symbolPositionOwners(h.account, '091170').hasRows, false);
+
+    const buyOrders5930: BrokerOrder[] = [
+      {
+        brokerId: '980901',
+        organization: '00001',
+        date: DAY2_YMD,
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 20,
+        price: 70_000,
+        filled: 20,
+        remaining: 0,
+        cancelled: false,
+      },
+    ];
+
+    // 1회차: 잔고 0주(heldPositions=[]) 일시 Read-Skew 보류 -> 모순 0건
+    const round1Issues = h.store.inspectPositionOwnerContradictionsInTx({
+      accountFingerprint: h.account,
+      heldPositions: [],
+      brokerOrders: buyOrders5930,
+      rangeMeta,
+      autopilotArmed: true,
+    });
+    assert.deepEqual(
+      round1Issues,
+      [],
+      '신규 첫 진입(held=0, pos=undefined, !owners.hasRows) 1회차 Read-Skew는 일시 보류되어야 한다',
+    );
+
+    // 2회차: 잔고 0주가 연속 2회 지속 -> 5816-5870 분기에 도달해 두 종목 모두 POSITION_OWNER_SUM_EXCEEDS_HELD 반환!
+    const round2Issues = h.store.inspectPositionOwnerContradictionsInTx({
+      accountFingerprint: h.account,
+      heldPositions: [],
+      brokerOrders: buyOrders5930,
+      rangeMeta,
+      autopilotArmed: true,
+    });
+    assert.equal(round2Issues.length, 2);
+    const issue5930 = round2Issues.find((i) => i.code === '005930');
+    assert.equal(issue5930?.reasonCode, 'POSITION_OWNER_SUM_EXCEEDS_HELD');
+    assert.match(
+      issue5930?.detail ?? '',
+      /포지션 소유자 합계 초과\(005930\): autopilot\(20주\)\+probation\(0주\) > 브로커 실보유\(0주\)/,
+    );
+    const issue091170 = round2Issues.find((i) => i.code === '091170');
+    assert.equal(issue091170?.reasonCode, 'POSITION_OWNER_SUM_EXCEEDS_HELD');
+    assert.match(
+      issue091170?.detail ?? '',
+      /포지션 소유자 합계 초과\(091170\): autopilot\(10주\)\+probation\(0주\) > 브로커 실보유\(0주\)/,
+    );
+
+    // 1회차 held=0 보류 후 2회차에 일부 잔고만 반영(0 < held=5 < required=20, 여전히 baseManagedQty=0)된 경우 5854행 BROKER_HELD_BELOW_AUTOPILOT_MANAGED 반환 검증
+    const round2PartialHeldIssues = h.store.inspectPositionOwnerContradictionsInTx({
+      accountFingerprint: h.account,
+      heldPositions: [
+        { code: '005930', qty: 5 },
+        { code: '091170', qty: 10 },
+      ],
+      brokerOrders: buyOrders5930,
+      rangeMeta,
+      autopilotArmed: true,
+    });
+    assert.equal(round2PartialHeldIssues.length, 1);
+    assert.equal(round2PartialHeldIssues[0]?.code, '005930');
+    assert.equal(round2PartialHeldIssues[0]?.reasonCode, 'BROKER_HELD_BELOW_AUTOPILOT_MANAGED');
+    assert.match(
+      round2PartialHeldIssues[0]?.detail ?? '',
+      /포지션 소유자 불변식 위반\(005930\): 브로커 실보유\(5주\) < autopilot 관리 수량\(20주\)/,
+    );
+
+    // (2) PaperAutopilot 무장 + PaperBroker.refresh(true) 통합 경로에서 2회차 executionBuyHalt 승격 검증
+    const hE2e = createIssue489Harness({ initialNowMs: DAY2_INTRADAY_MS });
+    seedSyntheticDailyBars(hE2e.store, ['000660'], DAY2_YMD);
+    seedVerifiedOpening(hE2e.store, hE2e.account, DAY2_ISO);
+    const rt = new Realtime(
+      hE2e.store,
+      hE2e.broker,
+      {
+        approvalKey: '',
+        htsId: 'syn-hts',
+        session: { date: DAY2_ISO, open: '09:00', close: '15:30', verified: true as const },
+      },
+      hE2e.connectWs,
+      hE2e.now,
+    );
+    const market = new MarketData(hE2e.store, hE2e.kis, fetch, () => false);
+    const sync = new MarketDataSync(hE2e.store, hE2e.kis, market, () => false);
+    const ap = new PaperAutopilot({
+      store: hE2e.store,
+      kis: hE2e.kis,
+      paper: hE2e.broker,
+      realtime: rt,
+      sync,
+      dedicatedRun: false,
+      now: hE2e.now,
+    });
+    try {
+      await ap.arm({ adoptExistingHoldings: [] });
+
+      seedAutopilotBuyClaimAndOrder({
+        store: hE2e.store,
+        account: hE2e.account,
+        requestId: 'syn-sc9-e2e-0660',
+        signalKey: `${hE2e.account}:${DAY2_ISO}:000660:entry:sc9e2e`,
+        code: '000660',
+        name: 'SK하이닉스',
+        dayIso: DAY2_ISO,
+        tradeDate: DAY2_YMD,
+        createdAt: '2026-12-18T00:12:00.000Z',
+        qty: 15,
+        price: 100_000,
+        filled: 15,
+        status: 'filled',
+        brokerId: '980903',
+      });
+      hE2e.state.positions = []; // 신규 첫 진입 체결 후 브로커 잔고 0주 지속!
+      hE2e.state.rows = [
+        {
+          odno: '980903',
+          ord_gno_brno: '00001',
+          ord_dt: DAY2_YMD,
+          ord_tmd: '091200',
+          pdno: '000660',
+          prdt_name: 'SK하이닉스',
+          sll_buy_dvsn_cd: '02',
+          ord_qty: '15',
+          ord_unpr: '100000',
+          ord_dvsn_cd: '00',
+          tot_ccld_qty: '15',
+          tot_ccld_amt: String(15 * 100_000),
+          rmn_qty: '0',
+          cncl_yn: 'N',
+        },
+      ];
+
+      assert.equal(hE2e.store.autopilotPosition(hE2e.account, '000660'), null);
+      assert.equal(hE2e.store.symbolPositionOwners(hE2e.account, '000660').hasRows, false);
+
+      // 1회차 refresh: 사후 잔고 재조회 후에도 0주이지만 1회차 일시 지연 보류(locked=false)
+      await hE2e.broker.refresh(true);
+      assert.equal(hE2e.broker.executionBuyHaltSnapshot().locked, false);
+      assert.equal(hE2e.store.autopilotPosition(hE2e.account, '000660'), null);
+      assert.equal(hE2e.store.symbolPositionOwners(hE2e.account, '000660').hasRows, false);
+
+      // 2회차 refresh: 여전히 잔고 0주가 지속되면 Fail-Closed executionBuyHalt 즉시 승격!
+      hE2e.setNow(DAY2_INTRADAY_MS + 10_000);
+      await hE2e.broker.refresh(true);
+      const haltSnap = hE2e.broker.executionBuyHaltSnapshot();
+      assert.equal(
+        haltSnap.locked,
+        true,
+        'held=0 신규 종목 첫 진입에서 2회 연속 잔고 0주 지속 시 Fail-Closed executionBuyHalt가 발동해야 한다',
+      );
+      assert.equal(haltSnap.brokerId, 'owner:000660');
+      assert.match(
+        haltSnap.reason ?? '',
+        /포지션 소유자 합계 초과\(000660\): autopilot\(15주\)\+probation\(0주\) > 브로커 실보유\(0주\)/,
+      );
+      const audits = hE2e.store.paperAudit(`owner:${hE2e.account}:000660`);
+      assert.equal(
+        audits.some((a) => a.action === 'reconcile_contradiction'),
+        true,
+        'reconcile_contradiction 감사 로그가 기록되어야 한다',
+      );
+    } finally {
+      ap.close();
+      rt.stop(true);
+      hE2e.store.close();
+    }
+  } finally {
+    h.store.close();
+  }
+});
+
+test('10. [#489 R2 시나리오 10] runInImmediateTx(최외곽 및 중첩 SAVEPOINT) 롤백 시 pendingBuyShortfallBySymbol 상태 원복 및 정상 해소·봉인·잠금해제 시 맵 정리 검증', () => {
+  const h = createIssue489Harness({ initialNowMs: DAY2_INTRADAY_MS });
+  try {
+    const rangeMeta = {
+      todayCompact: DAY2_YMD,
+      coveredFromCompact: DAY1_YMD,
+      rangeQueryFailed: false,
+      hasInconsistentHistoricalRows: false,
+    };
+    const pendingMap = () =>
+      (h.store as unknown as { pendingBuyShortfallBySymbol: Map<string, unknown> })
+        .pendingBuyShortfallBySymbol;
+
+    seedAutopilotBuyClaimAndOrder({
+      store: h.store,
+      account: h.account,
+      requestId: 'syn-sc10-5930',
+      signalKey: `${h.account}:${DAY2_ISO}:005930:entry:sc10`,
+      code: '005930',
+      name: '삼성전자',
+      dayIso: DAY2_ISO,
+      tradeDate: DAY2_YMD,
+      createdAt: '2026-12-18T00:11:00.000Z',
+      qty: 20,
+      price: 70_000,
+      filled: 20,
+      status: 'filled',
+      brokerId: '981001',
+    });
+    seedAutopilotBuyClaimAndOrder({
+      store: h.store,
+      account: h.account,
+      requestId: 'syn-sc10-0660',
+      signalKey: `${h.account}:${DAY2_ISO}:000660:entry:sc10`,
+      code: '000660',
+      name: 'SK하이닉스',
+      dayIso: DAY2_ISO,
+      tradeDate: DAY2_YMD,
+      createdAt: '2026-12-18T00:11:05.000Z',
+      qty: 12,
+      price: 100_000,
+      filled: 12,
+      status: 'filled',
+      brokerId: '981002',
+    });
+
+    const orders5930: BrokerOrder[] = [
+      {
+        brokerId: '981001',
+        organization: '00001',
+        date: DAY2_YMD,
+        code: '005930',
+        name: '삼성전자',
+        side: 'buy',
+        qty: 20,
+        price: 70_000,
+        filled: 20,
+        remaining: 0,
+        cancelled: false,
+      },
+    ];
+    const orders0660: BrokerOrder[] = [
+      {
+        brokerId: '981002',
+        organization: '00001',
+        date: DAY2_YMD,
+        code: '000660',
+        name: 'SK하이닉스',
+        side: 'buy',
+        qty: 12,
+        price: 100_000,
+        filled: 12,
+        remaining: 0,
+        cancelled: false,
+      },
+    ];
+
+    // (1) 최외곽 runInImmediateTx 롤백 시 1회차 pending 기록이 완전 원복되어야 함
+    assert.equal(pendingMap().size, 0);
+    assert.throws(
+      () =>
+        h.store.runInImmediateTx(() => {
+          const issues = h.store.inspectPositionOwnerContradictionsInTx({
+            accountFingerprint: h.account,
+            heldPositions: [],
+            brokerOrders: [...orders5930, ...orders0660],
+            rangeMeta,
+            autopilotArmed: true,
+          });
+          assert.equal(issues.length, 0);
+          assert.equal(pendingMap().size, 2);
+          throw new Error('simulated-outer-rollback');
+        }),
+      /simulated-outer-rollback/,
+    );
+    assert.equal(
+      pendingMap().size,
+      0,
+      '최외곽 runInImmediateTx 롤백 후 pendingBuyShortfallBySymbol 맵은 비어 있어야 한다',
+    );
+
+    // 롤백 이후 실제 첫 커밋 호출은 오탐 2회차 승격 없이 정상 1회차 보류로 동작해야 함
+    const committedRound1 = h.store.runInImmediateTx(() =>
+      h.store.inspectPositionOwnerContradictionsInTx({
+        accountFingerprint: h.account,
+        heldPositions: [{ code: '000660', qty: 12 }], // 000660은 정상 반영, 005930만 held=0 지연
+        brokerOrders: [...orders5930, ...orders0660],
+        rangeMeta,
+        autopilotArmed: true,
+      }),
+    );
+    assert.deepEqual(committedRound1, []);
+    assert.equal(pendingMap().has(`${h.account}:005930`), true);
+    assert.equal(pendingMap().has(`${h.account}:000660`), false);
+
+    // (2) 중첩 SAVEPOINT 롤백 시 기존 항목 삭제 및 신규 항목 추가가 모두 직전 상태로 원복되어야 함
+    h.store.runInImmediateTx(() => {
+      assert.throws(
+        () =>
+          h.store.runInImmediateTx(() => {
+            // 중첩 트랜잭션 안에서 005930 잔고 정상화(삭제 유발) + 000660 잔고 0주(신규 삽입 유발) 후 예외 발생!
+            const nestedIssues = h.store.inspectPositionOwnerContradictionsInTx({
+              accountFingerprint: h.account,
+              heldPositions: [{ code: '005930', qty: 20 }],
+              brokerOrders: [...orders5930, ...orders0660],
+              rangeMeta,
+              autopilotArmed: true,
+            });
+            assert.deepEqual(nestedIssues, []);
+            assert.equal(pendingMap().has(`${h.account}:005930`), false);
+            assert.equal(pendingMap().has(`${h.account}:000660`), true);
+            throw new Error('simulated-savepoint-rollback');
+          }),
+        /simulated-savepoint-rollback/,
+      );
+
+      // 중첩 SAVEPOINT 롤백 직후: 005930 pending은 복원되고 000660 pending은 제거되어야 함
+      assert.equal(pendingMap().has(`${h.account}:005930`), true);
+      assert.equal(pendingMap().has(`${h.account}:000660`), false);
+    });
+
+    // (3) 잔고 정상 반영(catch-up) 시 해당 종목 엔트리 맵 정리 검증
+    const catchUpIssues = h.store.runInImmediateTx(() =>
+      h.store.inspectPositionOwnerContradictionsInTx({
+        accountFingerprint: h.account,
+        heldPositions: [
+          { code: '005930', qty: 20 },
+          { code: '000660', qty: 12 },
+        ],
+        brokerOrders: [...orders5930, ...orders0660],
+        rangeMeta,
+        autopilotArmed: true,
+      }),
+    );
+    assert.deepEqual(catchUpIssues, []);
+    assert.equal(
+      pendingMap().size,
+      0,
+      '잔고가 체결 수량을 따라잡으면 pendingBuyShortfallBySymbol 엔트리가 정리되어야 한다',
+    );
+
+    // (4) 포지션 청산 봉인(sealLiquidatedAutopilotSymbol) 및 매수 잠금 수동 해제(clearExecutionBuyHalt) 시 맵 정리 검증
+    h.store.inspectPositionOwnerContradictionsInTx({
+      accountFingerprint: h.account,
+      heldPositions: [],
+      brokerOrders: [...orders5930, ...orders0660],
+      rangeMeta,
+      autopilotArmed: true,
+    });
+    assert.equal(pendingMap().size, 2);
+
+    h.store.sealLiquidatedAutopilotSymbol(h.account, '005930', '2026-12-18T00:15:00.000Z');
+    assert.equal(
+      pendingMap().has(`${h.account}:005930`),
+      false,
+      '청산 봉인 시 해당 종목의 pendingBuyShortfallBySymbol 엔트리가 즉시 제거되어야 한다',
+    );
+    assert.equal(pendingMap().has(`${h.account}:000660`), true);
+
+    h.store.runInImmediateTx(() => {
+      h.store.clearExecutionContradictionBuyHaltInTx({
+        accountFingerprint: h.account,
+        nowIso: '2026-12-18T00:15:10.000Z',
+      });
+    });
+    assert.equal(
+      pendingMap().size,
+      0,
+      'clearExecutionContradictionBuyHaltInTx 시 해당 계좌의 pendingBuyShortfallBySymbol 엔트리가 모두 정리되어야 한다',
+    );
+  } finally {
+    h.store.close();
+  }
+});
+
+test('11. [#489 R2 시나리오 11] brokerHeldQty > 0 구간에서 requiredFromPrev <= brokerHeldQty < requiredFromPrev + owners.probation 지속 시 2회차 POSITION_OWNER_SUM_EXCEEDS_HELD 및 executionBuyHalt 승격 검증', async () => {
+  const h = createIssue489Harness({ initialNowMs: DAY2_INTRADAY_MS });
+  seedSyntheticDailyBars(h.store, ['000660'], DAY2_YMD);
+  seedVerifiedOpening(h.store, h.account, DAY2_ISO);
+  const rt = new Realtime(
+    h.store,
+    h.broker,
+    {
+      approvalKey: '',
+      htsId: 'syn-hts',
+      session: { date: DAY2_ISO, open: '09:00', close: '15:30', verified: true as const },
+    },
+    h.connectWs,
+    h.now,
+  );
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const ap = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper: h.broker,
+    realtime: rt,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    // 기보유: autopilot 40주 + probation 20주 = 브로커 실보유 60주 (완전 정합 상태)
+    h.store.replaceAutopilotPositions(
+      h.account,
+      [
+        {
+          code: '000660',
+          name: 'SK하이닉스',
+          kind: 'stock',
+          qty: 60,
+          sellableQty: 60,
+          averagePrice: 100_000,
+          currentPrice: 100_000,
+          highestPrice: 100_000,
+          atrValue: 1_500,
+          stopLossPrice: 95_000,
+          chandelierStopPrice: null,
+          effectiveStopPrice: 95_000,
+          takeProfitPrice: 108_000,
+          distanceToStopPct: 5.0,
+          entryDay: DAY1_ISO,
+          carriedOver: true,
+          managedByAutopilot: true,
+          managedQty: 40,
+          updatedAt: '2026-12-18T00:05:00.000Z',
+        },
+      ],
+      {
+        trackingByCode: new Map([
+          ['000660', { managedQty: 40, sellFills: {}, apBuyFills: {} }],
+        ]),
+      },
+    );
+    h.store.setPositionOwnerQty(h.account, '000660', 'probation', 20, '2026-12-18T00:05:00.000Z');
+    h.store.setPositionOwnerQty(h.account, '000660', 'manual', 0, '2026-12-18T00:05:00.000Z');
+
+    h.state.positions = [
+      {
+        pdno: '000660',
+        prdt_name: 'SK하이닉스',
+        hldg_qty: '60',
+        ord_psbl_qty: '60',
+        pchs_avg_pric: '100000',
+        prpr: '100000',
+      },
+    ];
+    await ap.arm({ adoptExistingHoldings: ['000660'] });
+
+    // 당일 신규 자율 매수 +15주 체결 -> requiredManagedQty = 55 <= brokerHeldQty(60) < 55 + probation(20) = 75!
+    seedAutopilotBuyClaimAndOrder({
+      store: h.store,
+      account: h.account,
+      requestId: 'syn-sc11-0660',
+      signalKey: `${h.account}:${DAY2_ISO}:000660:scale_in:sc11`,
+      code: '000660',
+      name: 'SK하이닉스',
+      dayIso: DAY2_ISO,
+      tradeDate: DAY2_YMD,
+      createdAt: '2026-12-18T00:12:00.000Z',
+      qty: 15,
+      price: 100_000,
+      filled: 15,
+      status: 'filled',
+      brokerId: '981101',
+    });
+    const buyOrders: BrokerOrder[] = [
+      {
+        brokerId: '981101',
+        organization: '00001',
+        date: DAY2_YMD,
+        code: '000660',
+        name: 'SK하이닉스',
+        side: 'buy',
+        qty: 15,
+        price: 100_000,
+        filled: 15,
+        remaining: 0,
+        cancelled: false,
+      },
+    ];
+    h.state.rows = [
+      {
+        odno: '981101',
+        ord_gno_brno: '00001',
+        ord_dt: DAY2_YMD,
+        ord_tmd: '091200',
+        pdno: '000660',
+        prdt_name: 'SK하이닉스',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '15',
+        ord_unpr: '100000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '15',
+        tot_ccld_amt: String(15 * 100_000),
+        rmn_qty: '0',
+        cncl_yn: 'N',
+      },
+    ];
+
+    // 1회차 refresh: 당일 신규 매수 증분(+15주) 범위 내 Read-Skew이므로 잠금 없이 워터마크 보류(managedQty=40 유지)
+    await h.broker.refresh(true);
+    assert.equal(h.broker.executionBuyHaltSnapshot().locked, false);
+    assert.equal(h.store.autopilotPosition(h.account, '000660')?.managedQty, 40);
+    assert.equal(h.store.symbolPositionOwners(h.account, '000660').probation, 20);
+
+    // 2회차 직전 저수준 사유 코드 확인 및 refresh 통합 executionBuyHalt 승격 검증
+    const rangeMeta = {
+      todayCompact: DAY2_YMD,
+      coveredFromCompact: DAY1_YMD,
+      rangeQueryFailed: false,
+      hasInconsistentHistoricalRows: false,
+    };
+    const previewIssues = h.store.runInImmediateTx(() =>
+      h.store.inspectPositionOwnerContradictionsInTx({
+        accountFingerprint: h.account,
+        heldPositions: [{ code: '000660', qty: 60 }],
+        brokerOrders: buyOrders,
+        rangeMeta,
+        autopilotArmed: true,
+      }),
+    );
+    assert.equal(previewIssues.length, 1);
+    assert.equal(previewIssues[0]?.code, '000660');
+    assert.equal(previewIssues[0]?.reasonCode, 'POSITION_OWNER_SUM_EXCEEDS_HELD');
+    assert.match(
+      previewIssues[0]?.detail ?? '',
+      /포지션 소유자 합계 초과\(000660\): autopilot\(55주\)\+probation\(20주\) > 브로커 실보유\(60주\)/,
+    );
+
+    // 2회차 refresh에서도 여전히 잔고가 60주(< 55 + 20 = 75주)에 머물면 POSITION_OWNER_SUM_EXCEEDS_HELD로 executionBuyHalt 승격!
+    h.setNow(DAY2_INTRADAY_MS + 10_000);
+    await h.broker.refresh(true);
+    const haltSnap = h.broker.executionBuyHaltSnapshot();
+    assert.equal(
+      haltSnap.locked,
+      true,
+      'autopilot(55)+probation(20) > held(60) 불일치가 2회 연속 지속되면 POSITION_OWNER_SUM_EXCEEDS_HELD로 executionBuyHalt가 발동해야 한다',
+    );
+    assert.equal(haltSnap.brokerId, 'owner:000660');
+    assert.match(
+      haltSnap.reason ?? '',
+      /포지션 소유자 합계 초과\(000660\): autopilot\(55주\)\+probation\(20주\) > 브로커 실보유\(60주\)/,
+    );
+    const audits = h.store.paperAudit(`owner:${h.account}:000660`);
+    assert.equal(
+      audits.some((a) => a.action === 'reconcile_contradiction'),
+      true,
+      'POSITION_OWNER_SUM_EXCEEDS_HELD 2회차 승격 시 reconcile_contradiction 감사가 기록되어야 한다',
+    );
+  } finally {
+    ap.close();
+    rt.stop(true);
+    h.store.close();
+  }
+});

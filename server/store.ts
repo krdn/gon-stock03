@@ -415,7 +415,6 @@ export class Store {
       dayCompact: string;
       requiredManagedQty: number;
       sellFillsSnapshot: Record<string, number>;
-      strikes: number;
     }
   >();
   private checkStrategyStartup(contract?: StrategyContract) {
@@ -5547,10 +5546,6 @@ export class Store {
         heldByCode.set(p.code, Math.max(0, Math.floor(p.qty)));
       }
     }
-    const posByCode = new Map(this.autopilotPositions(accountFingerprint).map((p) => [p.code, p]));
-    const ownerCodes = new Set(this.positionOwners(accountFingerprint).map((r) => r.code));
-    const allCodes = new Set<string>([...heldByCode.keys(), ...posByCode.keys(), ...ownerCodes]);
-
     const isoToKstCompact = (iso?: string | null): string | null => {
       if (!iso) return null;
       const ms = Date.parse(iso);
@@ -5559,6 +5554,48 @@ export class Store {
     };
     const todayCompact = rangeMeta?.todayCompact ?? koreaDate();
     const coveredFromCompact = rangeMeta?.coveredFromCompact ?? todayCompact;
+
+    const posByCode = new Map(this.autopilotPositions(accountFingerprint).map((p) => [p.code, p]));
+    const ownerCodes = new Set(this.positionOwners(accountFingerprint).map((r) => r.code));
+    const allCodes = new Set<string>([...heldByCode.keys(), ...posByCode.keys(), ...ownerCodes]);
+    if (brokerOrders) {
+      for (const bo of brokerOrders) {
+        if (bo.side === 'buy' && bo.filled > 0 && !bo.quantityInconsistent && /^\d{6}$/.test(bo.code)) {
+          allCodes.add(bo.code);
+        }
+      }
+    }
+    const todayIso =
+      todayCompact.length === 8
+        ? `${todayCompact.slice(0, 4)}-${todayCompact.slice(4, 6)}-${todayCompact.slice(6, 8)}`
+        : todayCompact;
+    const unsealedTodayBuyClaimRows = this.db
+      .prepare(
+        `SELECT DISTINCT c.code AS code
+         FROM autopilot_claims c
+         LEFT JOIN autopilot_position_closures cl
+           ON cl.account = c.account AND cl.code = c.code
+         WHERE c.account = ?
+           AND c.side = 'buy'
+           AND c.status != 'rejected'
+           AND (c.day = ? OR REPLACE(c.day, '-', '') = ?)
+           AND c.rowid > COALESCE(cl.closed_after_claim_rowid, 0)`,
+      )
+      .all(accountFingerprint, todayIso, todayCompact) as Array<{ code: string }>;
+    for (const r of unsealedTodayBuyClaimRows) {
+      if (/^\d{6}$/.test(r.code)) {
+        allCodes.add(r.code);
+      }
+    }
+    const pendingShortfallPrefix = `${accountFingerprint}:`;
+    for (const key of this.pendingBuyShortfallBySymbol.keys()) {
+      if (key.startsWith(pendingShortfallPrefix)) {
+        const pendingCode = key.slice(pendingShortfallPrefix.length);
+        if (/^\d{6}$/.test(pendingCode)) {
+          allCodes.add(pendingCode);
+        }
+      }
+    }
 
     const issues: Array<{
       code: string;
@@ -5768,7 +5805,6 @@ export class Store {
                   dayCompact: todayCompact,
                   requiredManagedQty: unclampedManagedQty,
                   sellFillsSnapshot: { ...fillSnap.sellFills },
-                  strikes: 1,
                 });
               }
             } else {
@@ -5776,7 +5812,6 @@ export class Store {
                 dayCompact: todayCompact,
                 requiredManagedQty: unclampedManagedQty,
                 sellFillsSnapshot: { ...fillSnap.sellFills },
-                strikes: 1,
               });
             }
           }
@@ -5800,6 +5835,8 @@ export class Store {
               });
               continue;
             }
+            // #2-c 검사 1과 대칭인 Fail-Closed 방어 가드: 무장 해제 상태의 전량 외부 청산(held=0·probation=0·매도증분=0·!armed)만 예외로 두고,
+            // 무장 중(autopilotArmed)이거나 일부 매도 체결만 존재하는(incrementalSellQty > 0) 미설명 잔고 부족·소실은 누락 없이 차단한다.
             if (
               unclampedManagedQty + owners.probation > brokerHeldQty &&
               (brokerHeldQty > 0 || owners.probation > 0 || autopilotArmed || incrementalSellQty > 0)
@@ -5864,7 +5901,6 @@ export class Store {
             dayCompact: todayCompact,
             requiredManagedQty: todayNetApQty,
             sellFillsSnapshot: { ...fillSnap.sellFills },
-            strikes: 1,
           });
         }
       }
