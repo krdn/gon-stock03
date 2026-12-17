@@ -441,8 +441,9 @@ test(
       {
         candidateId: 'port-cand-1',
         genomeId: portfolioGenome.id,
-        stage: 'candidate',
+        stage: 'paper_probation',
         eligible: true,
+        armingEligible: true,
         artifactHash: 'e'.repeat(64),
         datasetSha: 'f'.repeat(64),
         genome: portfolioGenome,
@@ -4403,8 +4404,9 @@ test(
       return {
         candidateId: `studio-cand-${id}`,
         genomeId: genome.id,
-        stage: 'candidate',
+        stage: 'paper_probation',
         eligible: true,
+        armingEligible: true,
         artifactHash: 'a'.repeat(64),
         datasetSha: 'b'.repeat(64),
         genome,
@@ -4575,8 +4577,9 @@ test(
       {
         candidateId: 'studio-port-1',
         genomeId: portfolioGenome.id,
-        stage: 'candidate',
+        stage: 'paper_probation',
         eligible: true,
+        armingEligible: true,
         artifactHash: 'c'.repeat(64),
         datasetSha: 'd'.repeat(64),
         genome: portfolioGenome,

@@ -434,6 +434,132 @@ function json(res: ServerResponse, status: number, data: unknown, method?: strin
   });
   res.end(method === 'HEAD' ? undefined : JSON.stringify(data));
 }
+/**
+ * 격리 연구 DB(`research.sqlite`)에서 Plane P 자율 모의매매에 편입 가능한 승격 후보만 읽기 전용·Fail-Closed로 조회한다.
+ * - Stage 1만 통과한 `recommended_stage = 'candidate'` 또는 `armingEligible !== true` 후보는 `eligible = 1`이어도 절대 편입하지 않는다.
+ * - `recommended_stage = 'paper_probation'`이면서 `stage2RequiredForArming !== true`, `armingEligible !== false`,
+ *   `forwardExecutionVerification?.passed !== false`, `backtestDataIntegrity?.passed !== false`를 충족하는 후보만 통과한다.
+ */
+export function readPromotedStudioCandidatesFromResearchDb(
+  workspaceDbPath: string,
+  explicitResearchDbPath?: string,
+): PromotedStudioCandidateInput[] {
+  try {
+    let targetResearchPath: string | null = null;
+    if (explicitResearchDbPath !== undefined) {
+      if (explicitResearchDbPath === ':memory:') return [];
+      targetResearchPath = resolve(explicitResearchDbPath);
+    } else {
+      if (workspaceDbPath === ':memory:' || !existsSync(workspaceDbPath)) return [];
+      targetResearchPath = join(dirname(realpathSync(workspaceDbPath)), 'research.sqlite');
+    }
+    if (!targetResearchPath || !existsSync(targetResearchPath)) return [];
+    if (
+      workspaceDbPath !== ':memory:' &&
+      existsSync(workspaceDbPath) &&
+      realpathSync(targetResearchPath) === realpathSync(workspaceDbPath)
+    ) {
+      return [];
+    }
+    const roDb = new DatabaseSync(targetResearchPath, { open: true, readOnly: true });
+    try {
+      const rows = roDb
+        .prepare(
+          `SELECT c.id AS id,
+                  c.run_id AS run_id,
+                  c.genome_id AS genome_id,
+                  c.artifact_hash AS artifact_hash,
+                  c.eligible AS eligible,
+                  c.recommended_stage AS recommended_stage,
+                  c.evidence_json AS evidence_json,
+                  g.stage AS genome_stage,
+                  g.genome_json AS genome_json,
+                  r.dataset_sha AS run_dataset_sha
+           FROM research_candidates c
+           JOIN research_genomes g ON g.genome_id = c.genome_id
+           LEFT JOIN research_runs r ON r.id = c.run_id
+           WHERE c.eligible = 1
+             AND c.recommended_stage = 'paper_probation'
+           ORDER BY c.created_at DESC, c.rowid DESC
+           LIMIT 50`,
+        )
+        .all() as Array<Record<string, unknown>>;
+      const out: PromotedStudioCandidateInput[] = [];
+      for (const row of rows) {
+        const recStage = String(row.recommended_stage ?? '');
+        if (recStage !== 'paper_probation') continue;
+
+        let parsedEvidence: Record<string, unknown> | null = null;
+        if (typeof row.evidence_json === 'string' && row.evidence_json.trim().length > 0) {
+          try {
+            const rawEv = JSON.parse(row.evidence_json) as unknown;
+            if (!rawEv || typeof rawEv !== 'object' || Array.isArray(rawEv)) {
+              continue;
+            }
+            parsedEvidence = rawEv as Record<string, unknown>;
+          } catch {
+            // 손상된 evidence_json은 Fail-Closed로 오토파일럿 편입 차단
+            continue;
+          }
+        }
+
+        if (parsedEvidence !== null) {
+          if (parsedEvidence.stage2RequiredForArming === true) continue;
+          if ('armingEligible' in parsedEvidence && parsedEvidence.armingEligible !== true) {
+            continue;
+          }
+          if (
+            'forwardExecutionVerification' in parsedEvidence &&
+            parsedEvidence.forwardExecutionVerification !== undefined
+          ) {
+            const fwd = parsedEvidence.forwardExecutionVerification as { passed?: unknown } | null;
+            if (!fwd || typeof fwd !== 'object' || fwd.passed !== true) {
+              continue;
+            }
+          }
+          if (
+            'backtestDataIntegrity' in parsedEvidence &&
+            parsedEvidence.backtestDataIntegrity !== undefined
+          ) {
+            const bti = parsedEvidence.backtestDataIntegrity as { passed?: unknown } | null;
+            if (!bti || typeof bti !== 'object' || bti.passed !== true) {
+              continue;
+            }
+          }
+        }
+
+        const parsedGenome = validateStrategyGenome(JSON.parse(String(row.genome_json ?? '{}')));
+        if (!parsedGenome.ok) continue;
+        const evidenceDatasetSha =
+          parsedEvidence &&
+          typeof parsedEvidence.datasetSha === 'string' &&
+          parsedEvidence.datasetSha.length > 0
+            ? parsedEvidence.datasetSha
+            : null;
+        const datasetSha =
+          typeof row.run_dataset_sha === 'string' && row.run_dataset_sha.length > 0
+            ? row.run_dataset_sha
+            : evidenceDatasetSha;
+        out.push({
+          candidateId: String(row.id),
+          genomeId: String(row.genome_id),
+          stage: 'paper_probation',
+          eligible: Number(row.eligible) === 1,
+          armingEligible: true,
+          artifactHash: String(row.artifact_hash),
+          datasetSha,
+          genome: parsedGenome.genome,
+        });
+      }
+      return out;
+    } finally {
+      roDb.close();
+    }
+  } catch {
+    return [];
+  }
+}
+
 export function makeServer(
   store: Store,
   kis = KisClient.fromEnvironment(),
@@ -535,92 +661,8 @@ export function makeServer(
       );
     },
   );
-  const readPromotedStudioCandidates = (): PromotedStudioCandidateInput[] => {
-    try {
-      let targetResearchPath: string | null = null;
-      if (researchOptions?.researchDbPath !== undefined) {
-        if (researchOptions.researchDbPath === ':memory:') return [];
-        targetResearchPath = resolve(researchOptions.researchDbPath);
-      } else {
-        if (store.path === ':memory:' || !existsSync(store.path)) return [];
-        targetResearchPath = join(dirname(realpathSync(store.path)), 'research.sqlite');
-      }
-      if (!targetResearchPath || !existsSync(targetResearchPath)) return [];
-      if (
-        store.path !== ':memory:' &&
-        existsSync(store.path) &&
-        realpathSync(targetResearchPath) === realpathSync(store.path)
-      ) {
-        return [];
-      }
-      const roDb = new DatabaseSync(targetResearchPath, { open: true, readOnly: true });
-      try {
-        const rows = roDb
-          .prepare(
-            `SELECT c.id AS id,
-                    c.run_id AS run_id,
-                    c.genome_id AS genome_id,
-                    c.artifact_hash AS artifact_hash,
-                    c.eligible AS eligible,
-                    c.recommended_stage AS recommended_stage,
-                    c.evidence_json AS evidence_json,
-                    g.stage AS genome_stage,
-                    g.genome_json AS genome_json,
-                    r.dataset_sha AS run_dataset_sha
-             FROM research_candidates c
-             JOIN research_genomes g ON g.genome_id = c.genome_id
-             LEFT JOIN research_runs r ON r.id = c.run_id
-             WHERE c.eligible = 1
-             ORDER BY c.created_at DESC, c.rowid DESC
-             LIMIT 50`,
-          )
-          .all() as Array<Record<string, unknown>>;
-        const out: PromotedStudioCandidateInput[] = [];
-        for (const row of rows) {
-          const genomeStage = String(row.genome_stage ?? '');
-          const recStage = String(row.recommended_stage ?? '');
-          const effectiveStage =
-            genomeStage === 'paper_probation' || recStage === 'paper_probation'
-              ? 'paper_probation'
-              : genomeStage === 'candidate' || recStage === 'candidate'
-                ? 'candidate'
-                : null;
-          if (!effectiveStage) continue;
-          const parsedGenome = validateStrategyGenome(JSON.parse(String(row.genome_json ?? '{}')));
-          if (!parsedGenome.ok) continue;
-          let evidenceDatasetSha: string | null = null;
-          if (typeof row.evidence_json === 'string' && row.evidence_json.length > 0) {
-            try {
-              const ev = JSON.parse(row.evidence_json) as { datasetSha?: unknown };
-              if (typeof ev?.datasetSha === 'string' && ev.datasetSha.length > 0) {
-                evidenceDatasetSha = ev.datasetSha;
-              }
-            } catch {
-              /* ignore malformed optional evidence */
-            }
-          }
-          const datasetSha =
-            typeof row.run_dataset_sha === 'string' && row.run_dataset_sha.length > 0
-              ? row.run_dataset_sha
-              : evidenceDatasetSha;
-          out.push({
-            candidateId: String(row.id),
-            genomeId: String(row.genome_id),
-            stage: effectiveStage,
-            eligible: Number(row.eligible) === 1,
-            artifactHash: String(row.artifact_hash),
-            datasetSha,
-            genome: parsedGenome.genome,
-          });
-        }
-        return out;
-      } finally {
-        roDb.close();
-      }
-    } catch {
-      return [];
-    }
-  };
+  const readPromotedStudioCandidates = (): PromotedStudioCandidateInput[] =>
+    readPromotedStudioCandidatesFromResearchDb(store.path, researchOptions?.researchDbPath);
   const autopilot = new PaperAutopilot({
     store,
     kis,

@@ -33,6 +33,7 @@ import { genomeWarmup, isPortfolioSignal } from '../../shared/quant/signals.ts';
 import { simulateStrategy } from '../../shared/quant/simulator.ts';
 import {
   buildExpandingPurgedWalkForward,
+  resolveDatasetFamily,
   runCpcvDiagnostic,
   runWalkForwardEvaluation,
   sliceUniverseByIndex,
@@ -767,6 +768,11 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
         ? Math.floor(init.initialPriorTrials)
         : Math.max(0, Math.floor(init.priorRunTrialsCount));
 
+  const resolvedDatasetFamily = resolveDatasetFamily({
+    datasetId: init.datasetId,
+    datasetKind: universe?.datasetKind ?? init.datasetKind,
+  });
+
   if (!universe || universe.assets.length === 0 || tradingDays < MIN_RESEARCH_DAYS) {
     const boundRoot = universe
       ? bindGenomeCodesToUniverse(init.rootParentGenome, universe)
@@ -776,6 +782,7 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
       reasonCode: 'INSUFFICIENT_DATA',
       datasetId: init.datasetId,
       datasetKind: universe?.datasetKind ?? init.datasetKind,
+      datasetFamily: resolvedDatasetFamily,
       datasetSha,
       tradingDays,
       trainDays: 0,
@@ -1164,6 +1171,7 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     const trialEvidence: ResearchTrialEvidenceSnapshot = {
       datasetSha: datasetSha!,
       datasetKind: universe.datasetKind,
+      datasetFamily: resolvedDatasetFamily,
       tradingDays: totalBars,
       trainDays: holdoutStart,
       holdoutDays: holdoutBars,
@@ -1662,6 +1670,7 @@ async function runWorkerMain(init: WorkerInitData): Promise<void> {
     status: 'ok',
     datasetId: init.datasetId,
     datasetKind: universe.datasetKind,
+    datasetFamily: resolvedDatasetFamily,
     datasetSha: datasetSha!,
     tradingDays: totalBars,
     trainDays: holdoutStart,

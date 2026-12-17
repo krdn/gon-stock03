@@ -57,14 +57,18 @@ import {
   type CrossCheckSymbolInput,
 } from '../../shared/quant/corporate-actions.ts';
 import { computeGenomeId, validateStrategyGenome } from '../../shared/quant/genome.ts';
+import { resolveDatasetFamily } from '../../shared/quant/splits.ts';
 import type {
   AblationArmId,
   AblationArmResult,
   AblationReport,
+  BacktestDataIntegrityVerification,
   BootstrapCi,
   CpcvDiagnosticReport,
+  DatasetFamily,
   DatasetKind,
   EvaluationResult,
+  ForwardExecutionVerification,
   GuardrailEvidence,
   MetricVector6,
   PairedMetricDiffs,
@@ -980,6 +984,8 @@ export interface CreateRunRequest {
   requestHash: string;
   datasetId: ResearchDatasetId;
   datasetKind: DatasetKind;
+  /** 다중검정(DSR) 누적 시행 풀 격리용 데이터셋 패밀리(생략 시 datasetId/datasetKind로부터 자동 결정). */
+  datasetFamily?: DatasetFamily;
   datasetSha: string | null;
   seed: string;
   mode: ResearchRunMode;
@@ -988,6 +994,39 @@ export interface CreateRunRequest {
   lineageId: string;
   config: Record<string, unknown>;
 }
+
+/**
+ * `research_trials` 행의 `dataset_family`를 `LEFT JOIN main.research_runs` 및 `trial_evidence_json`과
+ * 단일 규칙으로 결정론 해석하는 SQL 식(이관 DB에서 구버전 프로세스가 NULL을 삽입해도 집계 일관성 보장).
+ */
+const RESOLVED_TRIAL_DATASET_FAMILY_SQL = `
+  CASE
+    WHEN t.dataset_family IN ('synthetic', 'observed_daily', 'ai_alpha_warehouse') THEN t.dataset_family
+    WHEN r.dataset_family IN ('synthetic', 'observed_daily', 'ai_alpha_warehouse') THEN r.dataset_family
+    WHEN lower(COALESCE(r.dataset_id, '')) LIKE 'ai-alpha-warehouse%'
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'ai_alpha_warehouse%'
+      OR lower(COALESCE(r.dataset_id, '')) = 'alpha-warehouse'
+      THEN 'ai_alpha_warehouse'
+    WHEN lower(COALESCE(r.dataset_kind, '')) IN ('observed_daily_adjusted', 'observed_daily_raw')
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'observed-daily%'
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'observed_daily%'
+      THEN 'observed_daily'
+    WHEN lower(COALESCE(r.dataset_kind, '')) IN ('synthetic_regime_benchmark', 'demo_sine_fixture')
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'synthetic-%'
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'synthetic_%'
+      THEN 'synthetic'
+    WHEN json_valid(t.trial_evidence_json)
+     AND lower(COALESCE(json_extract(t.trial_evidence_json, '$.datasetFamily'), '')) IN ('synthetic', 'observed_daily', 'ai_alpha_warehouse')
+      THEN lower(json_extract(t.trial_evidence_json, '$.datasetFamily'))
+    WHEN json_valid(t.trial_evidence_json)
+     AND lower(COALESCE(json_extract(t.trial_evidence_json, '$.datasetKind'), '')) IN ('observed_daily_adjusted', 'observed_daily_raw')
+      THEN 'observed_daily'
+    WHEN json_valid(t.trial_evidence_json)
+     AND lower(COALESCE(json_extract(t.trial_evidence_json, '$.datasetKind'), '')) IN ('synthetic_regime_benchmark', 'demo_sine_fixture')
+      THEN 'synthetic'
+    ELSE NULL
+  END
+`;
 
 function parseJsonOrNull<T>(raw: unknown): T | null {
   if (typeof raw !== 'string' || raw.length === 0) return null;
@@ -4780,6 +4819,7 @@ export class ResearchStore {
           fencing_token INTEGER NOT NULL DEFAULT 0,
           dataset_id TEXT NOT NULL,
           dataset_kind TEXT NOT NULL,
+          dataset_family TEXT NOT NULL DEFAULT 'synthetic' CHECK(dataset_family IN ('synthetic','observed_daily','ai_alpha_warehouse')),
           dataset_sha TEXT,
           seed TEXT NOT NULL,
           mode TEXT NOT NULL CHECK(mode IN ('evolution','guardrail_induction','ablation')),
@@ -4811,6 +4851,7 @@ export class ResearchStore {
           trial_id TEXT PRIMARY KEY,
           run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
           trial_key TEXT,
+          dataset_family TEXT NOT NULL DEFAULT 'synthetic' CHECK(dataset_family IN ('synthetic','observed_daily','ai_alpha_warehouse')),
           lineage_id TEXT NOT NULL,
           genome_id TEXT NOT NULL,
           parent_genome_id TEXT,
@@ -4949,13 +4990,55 @@ export class ResearchStore {
         }
       };
       ensureColumn('research_runs', 'checkpoint_json', 'TEXT');
+      ensureColumn('research_runs', 'dataset_family', 'TEXT');
       ensureColumn('research_trials', 'trial_key', 'TEXT');
+      ensureColumn('research_trials', 'dataset_family', 'TEXT');
       ensureColumn('research_trials', 'genome_json', 'TEXT');
       ensureColumn('research_trials', 'trial_evidence_json', 'TEXT');
+
+      // 기존 레코드의 dataset_family 멱등 백필(synthetic vs observed_daily vs ai_alpha_warehouse)
       this.db.exec(`
+        UPDATE main.research_runs
+        SET dataset_family = CASE
+          WHEN lower(COALESCE(dataset_id, '')) LIKE 'ai-alpha-warehouse%'
+            OR lower(COALESCE(dataset_id, '')) LIKE 'ai_alpha_warehouse%'
+            OR lower(COALESCE(dataset_id, '')) = 'alpha-warehouse'
+            THEN 'ai_alpha_warehouse'
+          WHEN lower(COALESCE(dataset_kind, '')) IN ('observed_daily_adjusted', 'observed_daily_raw')
+            OR lower(COALESCE(dataset_id, '')) LIKE 'observed-daily%'
+            OR lower(COALESCE(dataset_id, '')) LIKE 'observed_daily%'
+            THEN 'observed_daily'
+          ELSE 'synthetic'
+        END
+        WHERE dataset_family IS NULL
+           OR dataset_family NOT IN ('synthetic', 'observed_daily', 'ai_alpha_warehouse');
+
+        UPDATE main.research_trials
+        SET dataset_family = COALESCE(
+          (
+            SELECT r.dataset_family
+            FROM main.research_runs r
+            WHERE r.id = main.research_trials.run_id
+          ),
+          CASE
+            WHEN json_valid(trial_evidence_json)
+             AND lower(COALESCE(json_extract(trial_evidence_json, '$.datasetFamily'), '')) IN ('synthetic', 'observed_daily', 'ai_alpha_warehouse')
+              THEN lower(json_extract(trial_evidence_json, '$.datasetFamily'))
+            WHEN json_valid(trial_evidence_json)
+             AND lower(COALESCE(json_extract(trial_evidence_json, '$.datasetKind'), '')) IN ('observed_daily_adjusted', 'observed_daily_raw')
+              THEN 'observed_daily'
+            ELSE 'synthetic'
+          END
+        )
+        WHERE dataset_family IS NULL
+           OR dataset_family NOT IN ('synthetic', 'observed_daily', 'ai_alpha_warehouse');
+
         CREATE UNIQUE INDEX IF NOT EXISTS main.idx_research_trials_run_trial_key
         ON research_trials(run_id, trial_key)
         WHERE trial_key IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS main.idx_research_trials_dataset_family
+        ON research_trials(dataset_family);
       `);
     });
   }
@@ -5212,6 +5295,11 @@ export class ResearchStore {
       fencingToken: Number(row.fencing_token),
       datasetId: String(row.dataset_id) as ResearchDatasetId,
       datasetKind: String(row.dataset_kind) as DatasetKind,
+      datasetFamily: resolveDatasetFamily({
+        datasetFamily: typeof row.dataset_family === 'string' ? row.dataset_family : null,
+        datasetId: String(row.dataset_id),
+        datasetKind: String(row.dataset_kind),
+      }),
       datasetSha: row.dataset_sha === null ? null : String(row.dataset_sha),
       seed: String(row.seed),
       mode: String(row.mode) as ResearchRunMode,
@@ -5251,11 +5339,38 @@ export class ResearchStore {
   }
 
   private mapTrialRow(row: Record<string, unknown>): ResearchTrialRecord {
+    const trialEvidence = parseJsonOrNull<ResearchTrialEvidenceSnapshot>(row.trial_evidence_json);
+    const rawTrialFamily =
+      typeof row.dataset_family === 'string' && row.dataset_family.trim().length > 0
+        ? row.dataset_family
+        : (trialEvidence?.datasetFamily ?? null);
+    let datasetFamily: DatasetFamily;
+    if (rawTrialFamily !== null || trialEvidence?.datasetKind) {
+      datasetFamily = resolveDatasetFamily({
+        datasetFamily: rawTrialFamily,
+        datasetKind: trialEvidence?.datasetKind ?? null,
+      });
+    } else {
+      const parentRun = this.db
+        .prepare('SELECT dataset_id, dataset_kind, dataset_family FROM main.research_runs WHERE id = ?')
+        .get(String(row.run_id)) as
+        | { dataset_id?: unknown; dataset_kind?: unknown; dataset_family?: unknown }
+        | undefined;
+      datasetFamily = parentRun
+        ? resolveDatasetFamily({
+            datasetFamily:
+              typeof parentRun.dataset_family === 'string' ? parentRun.dataset_family : null,
+            datasetId: typeof parentRun.dataset_id === 'string' ? parentRun.dataset_id : null,
+            datasetKind: typeof parentRun.dataset_kind === 'string' ? parentRun.dataset_kind : null,
+          })
+        : 'synthetic';
+    }
     return {
       trialId: String(row.trial_id),
       runId: String(row.run_id),
       trialKey:
         row.trial_key === null || row.trial_key === undefined ? null : String(row.trial_key),
+      datasetFamily,
       lineageId: String(row.lineage_id),
       genomeId: String(row.genome_id),
       parentGenomeId: row.parent_genome_id === null ? null : String(row.parent_genome_id),
@@ -5269,7 +5384,7 @@ export class ResearchStore {
         row.hard_gates_passed === null ? null : Number(row.hard_gates_passed) === 1,
       gateFailures: parseJsonOrNull<string[]>(row.gate_failures_json) ?? [],
       genome: parseJsonOrNull<StrategyGenomeV1>(row.genome_json),
-      trialEvidence: parseJsonOrNull<ResearchTrialEvidenceSnapshot>(row.trial_evidence_json),
+      trialEvidence,
       createdAt: String(row.created_at),
     };
   }
@@ -5297,28 +5412,69 @@ export class ResearchStore {
   }
 
   private mapCandidateRow(row: Record<string, unknown>): ResearchCandidateRecord {
+    const eligible = Number(row.eligible) === 1;
+    const recommendedStage = String(row.recommended_stage) as PromotionStage;
+    const evidence = JSON.parse(String(row.evidence_json)) as Record<string, unknown>;
+    const backtestDataIntegrity =
+      evidence.backtestDataIntegrity && typeof evidence.backtestDataIntegrity === 'object'
+        ? (evidence.backtestDataIntegrity as BacktestDataIntegrityVerification)
+        : undefined;
+    const forwardExecutionVerification =
+      evidence.forwardExecutionVerification &&
+      typeof evidence.forwardExecutionVerification === 'object'
+        ? (evidence.forwardExecutionVerification as ForwardExecutionVerification)
+        : undefined;
+    const armingEligible =
+      typeof evidence.armingEligible === 'boolean'
+        ? evidence.armingEligible
+        : eligible && recommendedStage === 'paper_probation';
+    const stage2RequiredForArming =
+      typeof evidence.stage2RequiredForArming === 'boolean'
+        ? evidence.stage2RequiredForArming
+        : eligible && !armingEligible;
+
     return {
       id: String(row.id),
       runId: String(row.run_id),
       genomeId: String(row.genome_id),
       artifactHash: String(row.artifact_hash),
-      eligible: Number(row.eligible) === 1,
-      recommendedStage: String(row.recommended_stage) as PromotionStage,
+      eligible,
+      recommendedStage,
+      armingEligible,
+      stage2RequiredForArming,
+      ...(backtestDataIntegrity !== undefined ? { backtestDataIntegrity } : {}),
+      ...(forwardExecutionVerification !== undefined ? { forwardExecutionVerification } : {}),
       primaryReason:
         row.primary_reason === null ? null : (String(row.primary_reason) as PromotionRejectionCode),
       reasons: JSON.parse(String(row.reasons_json)) as PromotionRejectionCode[],
       compatibleContractDto: parseJsonOrNull<CompatibleContractDto>(
         row.compatible_contract_dto_json,
       ),
-      evidence: JSON.parse(String(row.evidence_json)) as Record<string, unknown>,
+      evidence,
       createdAt: String(row.created_at),
     };
   }
 
   /**
    * 실패·취소·등록 상태를 모두 포함한 누적 시행 횟수(`N_cumulative`)를 반환한다.
+   * - `datasetFamily`를 지정하면 해당 데이터셋 패밀리 풀 내부 시행만 집계한다(합성↔관측 오염 차단).
+   * - 이관 DB에서 `dataset_family`가 NULL인 레거시 삽입 행은 `research_runs` 조인으로 정확히 귀속시키고,
+   *   끝내 분류 불가한 고아 NULL 행은 Fail-Closed 보수 집계(`IS NULL` 포함)하여 과소 보정을 차단한다.
+   * - `datasetFamily`를 생략하면 전체 시행 합계를 반환한다(개요 통계·하위 호환용).
    */
-  countCumulativeTrials(): number {
+  countCumulativeTrials(datasetFamily?: DatasetFamily): number {
+    if (datasetFamily !== undefined) {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM main.research_trials t
+           LEFT JOIN main.research_runs r ON r.id = t.run_id
+           WHERE (${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) = ?
+              OR (${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) IS NULL`,
+        )
+        .get(datasetFamily) as { cnt: unknown };
+      return Number(row.cnt ?? 0);
+    }
     const row = this.db
       .prepare('SELECT COUNT(*) AS cnt FROM main.research_trials')
       .get() as { cnt: unknown };
@@ -5326,10 +5482,76 @@ export class ResearchStore {
   }
 
   /**
-   * 현재 라운드(`run_id != currentRunId`)를 제외한 타 라운드의 누적 시행 횟수를 반환한다.
-   * 구형 체크포인트 재개 폴백 시 현재 라운드의 기등록 시행을 중복 합산하지 않기 위해 사용한다.
+   * `dataset_family`별 독립 누적 시행 횟수 맵을 반환한다.
+   * - `countCumulativeTrials(family)`와 동일한 `RESOLVED_TRIAL_DATASET_FAMILY_SQL` 규칙을 공유하여
+   *   이관 DB의 NULL 행 처리까지 100% 일관된 값을 반환한다.
    */
-  countPriorTrialsExcludingRun(runId: string): number {
+  countCumulativeTrialsByFamily(): Record<DatasetFamily, number> {
+    const counts: Record<DatasetFamily, number> = {
+      synthetic: 0,
+      observed_daily: 0,
+      ai_alpha_warehouse: 0,
+    };
+    const rows = this.db
+      .prepare(
+        `SELECT (${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) AS resolved_family, COUNT(*) AS cnt
+         FROM main.research_trials t
+         LEFT JOIN main.research_runs r ON r.id = t.run_id
+         GROUP BY resolved_family`,
+      )
+      .all() as Array<{ resolved_family: unknown; cnt: unknown }>;
+    for (const r of rows) {
+      const cnt = Number(r.cnt ?? 0);
+      if (
+        r.resolved_family === 'synthetic' ||
+        r.resolved_family === 'observed_daily' ||
+        r.resolved_family === 'ai_alpha_warehouse'
+      ) {
+        counts[r.resolved_family] += cnt;
+      } else {
+        // 분류 불가 고아 NULL 행은 countCumulativeTrials(family)와 동일하게 전 풀에 보수 가산(Fail-Closed)
+        counts.synthetic += cnt;
+        counts.observed_daily += cnt;
+        counts.ai_alpha_warehouse += cnt;
+      }
+    }
+    return counts;
+  }
+
+  /**
+   * 현재 라운드(`run_id != currentRunId`)를 제외한 동일 `dataset_family` 내 타 라운드 누적 시행 횟수를 반환한다.
+   * 구형 체크포인트 재개 폴백 시 현재 라운드의 기등록 시행을 중복 합산하지 않고 타 패밀리 시행도 혼입하지 않는다.
+   */
+  countPriorTrialsExcludingRun(runId: string, datasetFamily?: DatasetFamily): number {
+    const resolvedFamily =
+      datasetFamily ??
+      (() => {
+        const runRow = this.db
+          .prepare('SELECT dataset_id, dataset_kind, dataset_family FROM main.research_runs WHERE id = ?')
+          .get(runId) as
+          | { dataset_id?: unknown; dataset_kind?: unknown; dataset_family?: unknown }
+          | undefined;
+        if (!runRow) return null;
+        return resolveDatasetFamily({
+          datasetFamily: typeof runRow.dataset_family === 'string' ? runRow.dataset_family : null,
+          datasetId: typeof runRow.dataset_id === 'string' ? runRow.dataset_id : null,
+          datasetKind: typeof runRow.dataset_kind === 'string' ? runRow.dataset_kind : null,
+        });
+      })();
+
+    if (resolvedFamily !== null) {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM main.research_trials t
+           LEFT JOIN main.research_runs r ON r.id = t.run_id
+           WHERE t.run_id != ?
+             AND ((${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) = ?
+               OR (${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) IS NULL)`,
+        )
+        .get(runId, resolvedFamily) as { cnt: unknown };
+      return Number(row.cnt ?? 0);
+    }
     const row = this.db
       .prepare('SELECT COUNT(*) AS cnt FROM main.research_trials WHERE run_id != ?')
       .get(runId) as { cnt: unknown };
@@ -5395,15 +5617,30 @@ export class ResearchStore {
         lineageId: req.lineageId,
       };
 
+      let resolvedDatasetFamily: DatasetFamily;
+      try {
+        resolvedDatasetFamily = resolveDatasetFamily({
+          datasetFamily: req.datasetFamily ?? null,
+          datasetId: req.datasetId,
+          datasetKind: req.datasetKind,
+        });
+      } catch (err) {
+        throw new ResearchHttpError(
+          400,
+          'DATASET_FAMILY_MISMATCH',
+          err instanceof Error ? err.message : '유효하지 않은 datasetFamily 조합입니다.',
+        );
+      }
+
       this.db
         .prepare(
           `INSERT INTO main.research_runs (
             id, idempotency_key, request_hash, state, revision,
             lease_owner, lease_expires_at, fencing_token,
-            dataset_id, dataset_kind, dataset_sha, seed, mode, budget_preset,
+            dataset_id, dataset_kind, dataset_family, dataset_sha, seed, mode, budget_preset,
             parent_genome_id, config_json, progress_json, summary_json, error_code,
             created_at, updated_at
-          ) VALUES (?, ?, ?, 'queued', 1, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, 'queued', 1, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
         )
         .run(
           id,
@@ -5411,6 +5648,7 @@ export class ResearchStore {
           req.requestHash,
           req.datasetId,
           req.datasetKind,
+          resolvedDatasetFamily,
           req.datasetSha,
           req.seed,
           req.mode,
@@ -5560,6 +5798,7 @@ export class ResearchStore {
         };
       }
       const run = this.mapRunRow(row);
+      const runDatasetFamily = run.datasetFamily;
       if (
         run.state !== 'running' ||
         run.leaseOwner !== this.instanceId ||
@@ -5568,7 +5807,7 @@ export class ResearchStore {
         return {
           allowed: false,
           trialId: null,
-          cumulativeTrials: this.countCumulativeTrials(),
+          cumulativeTrials: this.countCumulativeTrials(runDatasetFamily),
           runState: run.state,
           reusedScoredTrial: null,
         };
@@ -5610,7 +5849,8 @@ export class ResearchStore {
               allowed: true,
               trialId: existingTrial.trialId,
               cumulativeTrials:
-                existingTrial.trialEvidence?.nCumulative ?? this.countCumulativeTrials(),
+                existingTrial.trialEvidence?.nCumulative ??
+                this.countCumulativeTrials(runDatasetFamily),
               runState: 'running',
               reusedScoredTrial: existingTrial,
             };
@@ -5620,6 +5860,7 @@ export class ResearchStore {
             .prepare(
               `UPDATE main.research_trials
                SET status = 'registered',
+                   dataset_family = ?,
                    parent_genome_id = ?,
                    family = ?,
                    unconstrained = ?,
@@ -5627,6 +5868,7 @@ export class ResearchStore {
                WHERE trial_id = ? AND run_id = ?`,
             )
             .run(
+              runDatasetFamily,
               params.parentGenomeId,
               params.family,
               params.unconstrained ? 1 : 0,
@@ -5638,7 +5880,7 @@ export class ResearchStore {
           return {
             allowed: true,
             trialId: existingTrial.trialId,
-            cumulativeTrials: this.countCumulativeTrials(),
+            cumulativeTrials: this.countCumulativeTrials(runDatasetFamily),
             runState: 'running',
             reusedScoredTrial: null,
           };
@@ -5650,17 +5892,18 @@ export class ResearchStore {
       this.db
         .prepare(
           `INSERT INTO main.research_trials (
-            trial_id, run_id, trial_key, lineage_id, genome_id, parent_genome_id,
+            trial_id, run_id, trial_key, dataset_family, lineage_id, genome_id, parent_genome_id,
             family, unconstrained, status,
             train_score, holdout_score, metric_vector_json, hard_gates_passed, gate_failures_json,
             genome_json, trial_evidence_json,
             created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'registered', NULL, NULL, NULL, NULL, NULL, ?, NULL, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'registered', NULL, NULL, NULL, NULL, NULL, ?, NULL, ?)`,
         )
         .run(
           trialId,
           params.runId,
           normalizedTrialKey,
+          runDatasetFamily,
           params.lineageId,
           check.genome.id,
           params.parentGenomeId,
@@ -5678,13 +5921,14 @@ export class ResearchStore {
         )
         .run(expiresIso, nowIso, params.runId, this.instanceId, params.fencingToken);
 
-      const cumulativeTrials = this.countCumulativeTrials();
+      const cumulativeTrials = this.countCumulativeTrials(runDatasetFamily);
       this.appendEventInternal(
         params.runId,
         'TRIAL_REGISTERED',
         {
           trialId,
           trialKey: normalizedTrialKey,
+          datasetFamily: runDatasetFamily,
           iteration: params.iteration,
           genomeId: check.genome.id,
           parentGenomeId: params.parentGenomeId,
@@ -6322,6 +6566,7 @@ export class ResearchStore {
         reasonCode: 'USER_CANCELLED',
         datasetId: run.datasetId,
         datasetKind: run.datasetKind,
+        datasetFamily: run.datasetFamily,
         datasetSha: run.datasetSha,
         tradingDays: 0,
         trainDays: 0,
@@ -6333,7 +6578,7 @@ export class ResearchStore {
         championScore: run.progress.championScore,
         championHoldoutScore: null,
         nBudget: Math.max(1, run.progress.completedIterations),
-        nCumulative: Math.max(1, this.countCumulativeTrials()),
+        nCumulative: Math.max(1, this.countCumulativeTrials(run.datasetFamily)),
       };
 
       const cancelRes = this.db
@@ -7099,6 +7344,8 @@ export class ResearchStore {
     candidate: ResearchCandidateRecord;
     nBudget: number;
     expectedEffectiveNCumulative: number;
+    /** 대상 누적 시행 풀 격리용 데이터셋 패밀리(미지정 시 candidate.runId의 run.datasetFamily 자동 조회). */
+    datasetFamily?: DatasetFamily;
     assertNotHalted?: () => void;
     expectedIdentity?: DbFileIdentity | null;
     retry?: AsyncDbWriteRetryOptions;
@@ -7113,7 +7360,9 @@ export class ResearchStore {
       signal: params.signal,
       execute: () => {
         params.assertNotHalted?.();
-        const lockedTotalTrials = this.countCumulativeTrials();
+        const targetFamily =
+          params.datasetFamily ?? this.getRun(params.candidate.runId)?.datasetFamily;
+        const lockedTotalTrials = this.countCumulativeTrials(targetFamily);
         if (Math.max(params.nBudget, lockedTotalTrials) !== params.expectedEffectiveNCumulative) {
           return {
             commit: false,
@@ -7437,12 +7686,14 @@ export class ResearchStore {
     activeRuns: number;
     completedRuns: number;
     trialsCumulative: number;
+    trialsCumulativeByFamily: Record<DatasetFamily, number>;
     arenaSessions: number;
     candidates: number;
   } {
     this.reclaimExpiredAndOrphanRuns();
     const countQuery = (sql: string) =>
       Number((this.db.prepare(sql).get() as { cnt: unknown }).cnt ?? 0);
+    const trialsCumulativeByFamily = this.countCumulativeTrialsByFamily();
     return {
       genomes: countQuery('SELECT COUNT(*) AS cnt FROM main.research_genomes'),
       seeds: countQuery("SELECT COUNT(*) AS cnt FROM main.research_genomes WHERE lineage_id LIKE 'lin-seed-%'"),
@@ -7450,6 +7701,7 @@ export class ResearchStore {
       activeRuns: countQuery("SELECT COUNT(*) AS cnt FROM main.research_runs WHERE state IN ('queued','running')"),
       completedRuns: countQuery("SELECT COUNT(*) AS cnt FROM main.research_runs WHERE state = 'completed'"),
       trialsCumulative: countQuery('SELECT COUNT(*) AS cnt FROM main.research_trials'),
+      trialsCumulativeByFamily,
       arenaSessions: countQuery('SELECT COUNT(*) AS cnt FROM main.research_arena_sessions'),
       candidates: countQuery('SELECT COUNT(*) AS cnt FROM main.research_candidates'),
     };

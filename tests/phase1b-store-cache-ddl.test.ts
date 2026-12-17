@@ -4860,7 +4860,7 @@ test('#393-R2-m5 [DDL 검증기 수직 탭(\\u000B)·다중 문장·빈 VIEW·IN
       sandboxDb.exec(`
         CREATE TABLE research_runs (id TEXT, state TEXT, created_at TEXT);
         CREATE TABLE research_run_events (run_id TEXT, seq INT);
-        CREATE TABLE research_trials (run_id TEXT, trial_key TEXT, created_at TEXT);
+        CREATE TABLE research_trials (run_id TEXT, trial_key TEXT, dataset_family TEXT, created_at TEXT);
         CREATE TABLE research_genomes (lineage_id TEXT, created_at TEXT);
         CREATE TABLE research_candidates (run_id TEXT, created_at TEXT);
         CREATE TABLE corporate_action_ledger_versions (version INT);
