@@ -995,6 +995,39 @@ export interface CreateRunRequest {
   config: Record<string, unknown>;
 }
 
+/**
+ * `research_trials` 행의 `dataset_family`를 `LEFT JOIN main.research_runs` 및 `trial_evidence_json`과
+ * 단일 규칙으로 결정론 해석하는 SQL 식(이관 DB에서 구버전 프로세스가 NULL을 삽입해도 집계 일관성 보장).
+ */
+const RESOLVED_TRIAL_DATASET_FAMILY_SQL = `
+  CASE
+    WHEN t.dataset_family IN ('synthetic', 'observed_daily', 'ai_alpha_warehouse') THEN t.dataset_family
+    WHEN r.dataset_family IN ('synthetic', 'observed_daily', 'ai_alpha_warehouse') THEN r.dataset_family
+    WHEN lower(COALESCE(r.dataset_id, '')) LIKE 'ai-alpha-warehouse%'
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'ai_alpha_warehouse%'
+      OR lower(COALESCE(r.dataset_id, '')) = 'alpha-warehouse'
+      THEN 'ai_alpha_warehouse'
+    WHEN lower(COALESCE(r.dataset_kind, '')) IN ('observed_daily_adjusted', 'observed_daily_raw')
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'observed-daily%'
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'observed_daily%'
+      THEN 'observed_daily'
+    WHEN lower(COALESCE(r.dataset_kind, '')) IN ('synthetic_regime_benchmark', 'demo_sine_fixture')
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'synthetic-%'
+      OR lower(COALESCE(r.dataset_id, '')) LIKE 'synthetic_%'
+      THEN 'synthetic'
+    WHEN json_valid(t.trial_evidence_json)
+     AND lower(COALESCE(json_extract(t.trial_evidence_json, '$.datasetFamily'), '')) IN ('synthetic', 'observed_daily', 'ai_alpha_warehouse')
+      THEN lower(json_extract(t.trial_evidence_json, '$.datasetFamily'))
+    WHEN json_valid(t.trial_evidence_json)
+     AND lower(COALESCE(json_extract(t.trial_evidence_json, '$.datasetKind'), '')) IN ('observed_daily_adjusted', 'observed_daily_raw')
+      THEN 'observed_daily'
+    WHEN json_valid(t.trial_evidence_json)
+     AND lower(COALESCE(json_extract(t.trial_evidence_json, '$.datasetKind'), '')) IN ('synthetic_regime_benchmark', 'demo_sine_fixture')
+      THEN 'synthetic'
+    ELSE NULL
+  END
+`;
+
 function parseJsonOrNull<T>(raw: unknown): T | null {
   if (typeof raw !== 'string' || raw.length === 0) return null;
   return JSON.parse(raw) as T;
@@ -5307,18 +5340,37 @@ export class ResearchStore {
 
   private mapTrialRow(row: Record<string, unknown>): ResearchTrialRecord {
     const trialEvidence = parseJsonOrNull<ResearchTrialEvidenceSnapshot>(row.trial_evidence_json);
+    const rawTrialFamily =
+      typeof row.dataset_family === 'string' && row.dataset_family.trim().length > 0
+        ? row.dataset_family
+        : (trialEvidence?.datasetFamily ?? null);
+    let datasetFamily: DatasetFamily;
+    if (rawTrialFamily !== null || trialEvidence?.datasetKind) {
+      datasetFamily = resolveDatasetFamily({
+        datasetFamily: rawTrialFamily,
+        datasetKind: trialEvidence?.datasetKind ?? null,
+      });
+    } else {
+      const parentRun = this.db
+        .prepare('SELECT dataset_id, dataset_kind, dataset_family FROM main.research_runs WHERE id = ?')
+        .get(String(row.run_id)) as
+        | { dataset_id?: unknown; dataset_kind?: unknown; dataset_family?: unknown }
+        | undefined;
+      datasetFamily = parentRun
+        ? resolveDatasetFamily({
+            datasetFamily:
+              typeof parentRun.dataset_family === 'string' ? parentRun.dataset_family : null,
+            datasetId: typeof parentRun.dataset_id === 'string' ? parentRun.dataset_id : null,
+            datasetKind: typeof parentRun.dataset_kind === 'string' ? parentRun.dataset_kind : null,
+          })
+        : 'synthetic';
+    }
     return {
       trialId: String(row.trial_id),
       runId: String(row.run_id),
       trialKey:
         row.trial_key === null || row.trial_key === undefined ? null : String(row.trial_key),
-      datasetFamily: resolveDatasetFamily({
-        datasetFamily:
-          typeof row.dataset_family === 'string'
-            ? row.dataset_family
-            : (trialEvidence?.datasetFamily ?? null),
-        datasetKind: trialEvidence?.datasetKind ?? null,
-      }),
+      datasetFamily,
       lineageId: String(row.lineage_id),
       genomeId: String(row.genome_id),
       parentGenomeId: row.parent_genome_id === null ? null : String(row.parent_genome_id),
@@ -5406,12 +5458,20 @@ export class ResearchStore {
   /**
    * 실패·취소·등록 상태를 모두 포함한 누적 시행 횟수(`N_cumulative`)를 반환한다.
    * - `datasetFamily`를 지정하면 해당 데이터셋 패밀리 풀 내부 시행만 집계한다(합성↔관측 오염 차단).
+   * - 이관 DB에서 `dataset_family`가 NULL인 레거시 삽입 행은 `research_runs` 조인으로 정확히 귀속시키고,
+   *   끝내 분류 불가한 고아 NULL 행은 Fail-Closed 보수 집계(`IS NULL` 포함)하여 과소 보정을 차단한다.
    * - `datasetFamily`를 생략하면 전체 시행 합계를 반환한다(개요 통계·하위 호환용).
    */
   countCumulativeTrials(datasetFamily?: DatasetFamily): number {
     if (datasetFamily !== undefined) {
       const row = this.db
-        .prepare('SELECT COUNT(*) AS cnt FROM main.research_trials WHERE dataset_family = ?')
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM main.research_trials t
+           LEFT JOIN main.research_runs r ON r.id = t.run_id
+           WHERE (${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) = ?
+              OR (${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) IS NULL`,
+        )
         .get(datasetFamily) as { cnt: unknown };
       return Number(row.cnt ?? 0);
     }
@@ -5423,6 +5483,8 @@ export class ResearchStore {
 
   /**
    * `dataset_family`별 독립 누적 시행 횟수 맵을 반환한다.
+   * - `countCumulativeTrials(family)`와 동일한 `RESOLVED_TRIAL_DATASET_FAMILY_SQL` 규칙을 공유하여
+   *   이관 DB의 NULL 행 처리까지 100% 일관된 값을 반환한다.
    */
   countCumulativeTrialsByFamily(): Record<DatasetFamily, number> {
     const counts: Record<DatasetFamily, number> = {
@@ -5432,14 +5494,26 @@ export class ResearchStore {
     };
     const rows = this.db
       .prepare(
-        'SELECT dataset_family, COUNT(*) AS cnt FROM main.research_trials GROUP BY dataset_family',
+        `SELECT (${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) AS resolved_family, COUNT(*) AS cnt
+         FROM main.research_trials t
+         LEFT JOIN main.research_runs r ON r.id = t.run_id
+         GROUP BY resolved_family`,
       )
-      .all() as Array<{ dataset_family: unknown; cnt: unknown }>;
+      .all() as Array<{ resolved_family: unknown; cnt: unknown }>;
     for (const r of rows) {
-      const fam = resolveDatasetFamily({
-        datasetFamily: typeof r.dataset_family === 'string' ? r.dataset_family : null,
-      });
-      counts[fam] += Number(r.cnt ?? 0);
+      const cnt = Number(r.cnt ?? 0);
+      if (
+        r.resolved_family === 'synthetic' ||
+        r.resolved_family === 'observed_daily' ||
+        r.resolved_family === 'ai_alpha_warehouse'
+      ) {
+        counts[r.resolved_family] += cnt;
+      } else {
+        // 분류 불가 고아 NULL 행은 countCumulativeTrials(family)와 동일하게 전 풀에 보수 가산(Fail-Closed)
+        counts.synthetic += cnt;
+        counts.observed_daily += cnt;
+        counts.ai_alpha_warehouse += cnt;
+      }
     }
     return counts;
   }
@@ -5468,7 +5542,12 @@ export class ResearchStore {
     if (resolvedFamily !== null) {
       const row = this.db
         .prepare(
-          'SELECT COUNT(*) AS cnt FROM main.research_trials WHERE run_id != ? AND dataset_family = ?',
+          `SELECT COUNT(*) AS cnt
+           FROM main.research_trials t
+           LEFT JOIN main.research_runs r ON r.id = t.run_id
+           WHERE t.run_id != ?
+             AND ((${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) = ?
+               OR (${RESOLVED_TRIAL_DATASET_FAMILY_SQL}) IS NULL)`,
         )
         .get(runId, resolvedFamily) as { cnt: unknown };
       return Number(row.cnt ?? 0);
@@ -5538,11 +5617,20 @@ export class ResearchStore {
         lineageId: req.lineageId,
       };
 
-      const resolvedDatasetFamily = resolveDatasetFamily({
-        datasetFamily: req.datasetFamily ?? null,
-        datasetId: req.datasetId,
-        datasetKind: req.datasetKind,
-      });
+      let resolvedDatasetFamily: DatasetFamily;
+      try {
+        resolvedDatasetFamily = resolveDatasetFamily({
+          datasetFamily: req.datasetFamily ?? null,
+          datasetId: req.datasetId,
+          datasetKind: req.datasetKind,
+        });
+      } catch (err) {
+        throw new ResearchHttpError(
+          400,
+          'DATASET_FAMILY_MISMATCH',
+          err instanceof Error ? err.message : '유효하지 않은 datasetFamily 조합입니다.',
+        );
+      }
 
       this.db
         .prepare(

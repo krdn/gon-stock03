@@ -15,7 +15,7 @@ import { computeDeflatedSharpeRatio, computeDrawdownAndCvar } from './metrics.ts
 import { genomeWarmup } from './signals.ts';
 import { simulateStrategy } from './simulator.ts';
 import {
-  BACKTEST_DATA_INTEGRITY_SOURCE_ID,
+  DATASET_FAMILIES,
   MIN_FORWARD_EXECUTION_SAMPLES,
   type BacktestDataIntegrityVerification,
   type CpcvDiagnosticReport,
@@ -38,41 +38,108 @@ import {
 
 /**
  * 데이터셋 식별자·등급(`datasetId`, `datasetKind`, `datasetFamily`)으로부터
- * 다중검정 누적 시행 풀(`nCumulative`) 격리용 `DatasetFamily`를 결정론으로 분류한다.
- * - `ai_alpha_warehouse` 명시 식별자(`ai-alpha-warehouse*`, `ai_alpha_warehouse*`, `alpha-warehouse`) 최우선
- * - 관측 일봉(`observed_daily_adjusted`, `observed_daily_raw`, `observed-daily*`) → `'observed_daily'`
- * - 그 외 합성 벤치마크·데모 픽스처 → `'synthetic'`
+ * 다중검정 누적 시행 풀(`nCumulative`) 격리용 `DatasetFamily`를 결정론·Fail-Closed로 분류·교차검증한다.
+ * - 명시 `datasetFamily`가 허용 목록 외이거나 `datasetKind`/`datasetId`와 모순되면 즉시 예외를 던진다.
+ * - 알 수 없는 입력은 작은 격리 풀(`'synthetic'`)로 조용히 폴백하지 않고 Fail-Closed 예외를 던진다.
  */
 export function resolveDatasetFamily(input: {
   datasetId?: string | null;
   datasetKind?: DatasetKind | string | null;
   datasetFamily?: DatasetFamily | string | null;
 }): DatasetFamily {
-  if (
-    input.datasetFamily === 'synthetic' ||
-    input.datasetFamily === 'observed_daily' ||
-    input.datasetFamily === 'ai_alpha_warehouse'
-  ) {
-    return input.datasetFamily;
-  }
   const id = typeof input.datasetId === 'string' ? input.datasetId.trim().toLowerCase() : '';
-  if (
+  const kind = typeof input.datasetKind === 'string' ? input.datasetKind.trim().toLowerCase() : '';
+  const rawFamily =
+    typeof input.datasetFamily === 'string' && input.datasetFamily.trim().length > 0
+      ? input.datasetFamily.trim()
+      : null;
+
+  let explicitFamily: DatasetFamily | null = null;
+  if (rawFamily !== null) {
+    if (!(DATASET_FAMILIES as readonly string[]).includes(rawFamily)) {
+      throw new RangeError(
+        `INVALID_DATASET_FAMILY: 허용되지 않는 datasetFamily('${rawFamily}')입니다.`,
+      );
+    }
+    explicitFamily = rawFamily as DatasetFamily;
+  }
+
+  const isAiWarehouseId =
     id.startsWith('ai-alpha-warehouse') ||
     id.startsWith('ai_alpha_warehouse') ||
-    id === 'alpha-warehouse'
-  ) {
-    return 'ai_alpha_warehouse';
+    id === 'alpha-warehouse';
+  const isObservedId = id.startsWith('observed-daily') || id.startsWith('observed_daily');
+  const isSyntheticId =
+    id.startsWith('synthetic-') || id.startsWith('synthetic_') || id.startsWith('demo-');
+
+  const isObservedKind = kind === 'observed_daily_adjusted' || kind === 'observed_daily_raw';
+  const isSyntheticKind =
+    kind === 'synthetic_regime_benchmark' || kind === 'demo_sine_fixture';
+
+  if (kind.length > 0 && !isObservedKind && !isSyntheticKind) {
+    throw new RangeError(
+      `UNRECOGNIZED_DATASET_KIND: 알 수 없는 datasetKind('${input.datasetKind}')입니다.`,
+    );
   }
-  const kind = typeof input.datasetKind === 'string' ? input.datasetKind.trim().toLowerCase() : '';
-  if (
-    kind === 'observed_daily_adjusted' ||
-    kind === 'observed_daily_raw' ||
-    id.startsWith('observed-daily') ||
-    id.startsWith('observed_daily')
-  ) {
-    return 'observed_daily';
+
+  // datasetId와 datasetKind 간 모순 차단
+  if (isSyntheticKind && (isObservedId || isAiWarehouseId)) {
+    throw new RangeError(
+      `DATASET_FAMILY_MISMATCH: 합성 datasetKind('${kind}')와 관측/웨어하우스 datasetId('${id}')가 충돌합니다.`,
+    );
   }
-  return 'synthetic';
+  if (isObservedKind && isSyntheticId) {
+    throw new RangeError(
+      `DATASET_FAMILY_MISMATCH: 관측 datasetKind('${kind}')와 합성 datasetId('${id}')가 충돌합니다.`,
+    );
+  }
+
+  // datasetId / datasetKind로부터 기대 패밀리 도출
+  let inferredFamily: DatasetFamily | null = null;
+  if (isAiWarehouseId) {
+    inferredFamily = 'ai_alpha_warehouse';
+  } else if (isObservedId || isObservedKind) {
+    inferredFamily = 'observed_daily';
+  } else if (isSyntheticId || isSyntheticKind) {
+    inferredFamily = 'synthetic';
+  }
+
+  if (explicitFamily !== null) {
+    if (isSyntheticKind && explicitFamily !== 'synthetic') {
+      throw new RangeError(
+        `DATASET_FAMILY_MISMATCH: 합성 datasetKind('${kind}')에는 'synthetic' 패밀리만 허용됩니다(전달값='${explicitFamily}').`,
+      );
+    }
+    if (isObservedKind && explicitFamily === 'synthetic') {
+      throw new RangeError(
+        `DATASET_FAMILY_MISMATCH: 관측 datasetKind('${kind}')에 'synthetic' 패밀리를 지정할 수 없습니다.`,
+      );
+    }
+    if (isSyntheticId && explicitFamily !== 'synthetic') {
+      throw new RangeError(
+        `DATASET_FAMILY_MISMATCH: 합성 datasetId('${id}')에는 'synthetic' 패밀리만 허용됩니다(전달값='${explicitFamily}').`,
+      );
+    }
+    if (isObservedId && explicitFamily === 'synthetic') {
+      throw new RangeError(
+        `DATASET_FAMILY_MISMATCH: 관측 datasetId('${id}')에 'synthetic' 패밀리를 지정할 수 없습니다.`,
+      );
+    }
+    if (isAiWarehouseId && explicitFamily !== 'ai_alpha_warehouse') {
+      throw new RangeError(
+        `DATASET_FAMILY_MISMATCH: AI 웨어하우스 datasetId('${id}')에는 'ai_alpha_warehouse' 패밀리만 허용됩니다(전달값='${explicitFamily}').`,
+      );
+    }
+    return explicitFamily;
+  }
+
+  if (inferredFamily !== null) {
+    return inferredFamily;
+  }
+
+  throw new RangeError(
+    `UNRECOGNIZED_DATASET_FAMILY: datasetId('${id}')·datasetKind('${kind}')로부터 유효한 datasetFamily를 결정할 수 없습니다.`,
+  );
 }
 
 /** Expanding Purged Walk-Forward 구성 옵션. */
@@ -998,28 +1065,19 @@ export function evaluatePromotionGuard(input: PromotionGuardInput): PromotionVer
             ],
     };
   } else {
-    // 하위 호환 기본 판정: 명시적 Stage 2 결과 미제공 시
-    // - backtest-only sourceId('isolated-research-ledger-and-raw-daily-bars')는 Stage 2 미충족으로 분리
-    // - 기존 단위 테스트 등 직접 rawExecutionEvidence를 전달한 호출은 실대조 통과 여부에 연동
-    const isBacktestOnlyEvidence =
-      input.rawExecutionEvidence?.sourceId === BACKTEST_DATA_INTEGRITY_SOURCE_ID;
-    const legacyBrokerPassed =
-      !isBacktestOnlyEvidence &&
-      stage1Passed &&
-      rawExecutionVerification.matchedEvalTradeCount >= minMatchedSamples;
+    // Fail-Closed 기본 판정: 명시적 Stage 2(forwardExecutionVerification) 근거가 제공되지 않으면
+    // 실무장 자격(armingEligible)과 paper_probation 승격을 절대 허용하지 않는다.
     forwardExecutionVerification = {
-      passed: legacyBrokerPassed,
-      source: legacyBrokerPassed ? 'kis_vts_broker_executions' : 'none',
-      verifiedExecutions: legacyBrokerPassed ? rawExecutionVerification.matchedEvalTradeCount : 0,
+      passed: false,
+      source: 'none',
+      verifiedExecutions: 0,
       requiredExecutions: MIN_FORWARD_EXECUTION_SAMPLES,
-      brokerMatchedCount: legacyBrokerPassed ? rawExecutionVerification.matchedEvalTradeCount : 0,
+      brokerMatchedCount: 0,
       forwardPaperSettlementCount: 0,
       forwardPaperChainValid: false,
-      failures: legacyBrokerPassed
-        ? []
-        : [
-            `Plane P 실무장 전 2단계 전진 실체결 대조(alpha-forward-paper 또는 KIS VTS broker_executions >= ${MIN_FORWARD_EXECUTION_SAMPLES}건)가 필요합니다.`,
-          ],
+      failures: [
+        `Plane P 실무장 전 2단계 전진 실체결 대조(forwardExecutionVerification: alpha-forward-paper 또는 KIS VTS broker_executions >= ${MIN_FORWARD_EXECUTION_SAMPLES}건)가 명시적으로 검증되지 않았습니다.`,
+      ],
     };
   }
 
