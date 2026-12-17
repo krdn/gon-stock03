@@ -22,6 +22,23 @@ import { record, signal } from './engine.ts';
 import type { PaperOrder, Strategy, StrategyEvaluation } from '../shared/model.ts';
 import type { RealtimeStatus } from '../shared/realtime.ts';
 import { configuredPaperOrderInput, limitOrderInput, type PaperOrderInput, type OrderInput } from '../shared/contracts.ts';
+import {
+  MicrostructureAggregator,
+  parseH0stcnt0MicrostructureTick,
+  sharedMicrostructureAggregator,
+  type H0stcnt0TradeSide,
+  type MicrostructureDailySummary,
+  type OrderbookImbalanceSample,
+  type ParsedH0stcnt0MicrostructureTick,
+} from './microstructure-aggregator.ts';
+
+export {
+  parseH0stcnt0MicrostructureTick,
+  type H0stcnt0TradeSide,
+  type MicrostructureDailySummary,
+  type OrderbookImbalanceSample,
+  type ParsedH0stcnt0MicrostructureTick,
+};
 
 const DEFAULT_WS_URL = 'ws://ops.koreainvestment.com:31000/tryitout';
 const PRICE = 'H0STCNT0', NOTICE = 'H0STCNI9';
@@ -659,6 +676,8 @@ export class Realtime {
   private pendingPingAt: number | null = null;
   private required: boolean;
   private readonly wsUrl: string;
+  private microstructureAggregator: MicrostructureAggregator | null = sharedMicrostructureAggregator;
+  private microstructureTickObserver?: (tick: ParsedH0stcnt0MicrostructureTick) => void;
   constructor(private store: Store, private paper: PaperBroker, private config?: RealtimeConfig, private connect: SocketFactory = socketFactory, private now = Date.now, wsUrl = DEFAULT_WS_URL, private envNotice?: ExchangeNotice) {
     this.wsUrl = assertPaperKisWsEndpoint(wsUrl);
     this.required = store.realtimeRequired();
@@ -702,6 +721,48 @@ export class Realtime {
   }
   setAutopilotHooks(hooks?: AutopilotRealtimeHooks) {
     this.autopilotHooks = hooks;
+  }
+  /**
+   * 장중 `H0STCNT0` 체결 및 `FHKST01010200` 호가 미시구조 집계기를 설정한다 (`null` 지정 시 집계 비활성화).
+   */
+  setMicrostructureAggregator(aggregator: MicrostructureAggregator | null): void {
+    this.microstructureAggregator = aggregator;
+  }
+  /** 현재 연결된 미시구조 집계기 인스턴스를 반환한다. */
+  getMicrostructureAggregator(): MicrostructureAggregator | null {
+    return this.microstructureAggregator;
+  }
+  /** 파싱된 `H0STCNT0` 미시구조 체결 틱에 대한 비동기·예외 격리 관측 콜백을 등록한다. */
+  setMicrostructureTickObserver(
+    observer?: (tick: ParsedH0stcnt0MicrostructureTick) => void,
+  ): void {
+    this.microstructureTickObserver = observer;
+  }
+  /**
+   * `FHKST01010200` 10호가 스냅샷을 현재 미시구조 집계기에 안전하게 기록한다(예외 격리).
+   */
+  recordOrderbookMicrostructure(sample: OrderbookImbalanceSample, explicitDate?: string): void {
+    try {
+      this.microstructureAggregator?.recordOrderbook(sample, explicitDate);
+    } catch {
+      // 호가·주문 경로로 집계 예외 전파 금지
+    }
+  }
+  /** 현재 집계기에서 장후 미시구조 일일 요약 스냅샷을 조회한다. */
+  getDailyMicrostructureSummaries(date?: string): MicrostructureDailySummary[] {
+    try {
+      return this.microstructureAggregator?.getDailySummaries(date) ?? [];
+    } catch {
+      return [];
+    }
+  }
+  /** 현재 집계기에서 장후 미시구조 일일 요약 스냅샷을 수거하고 메모리를 비운다. */
+  drainDailyMicrostructureSummaries(date?: string): MicrostructureDailySummary[] {
+    try {
+      return this.microstructureAggregator?.drainDailySummaries(date) ?? [];
+    } catch {
+      return [];
+    }
   }
   /**
    * 개장 전(`pre_open_ready`) 및 가동 준비(`arming`) 단계부터 실시간 소켓 소유권을 `'autopilot'`으로 선점(예약)한다.
@@ -1439,6 +1500,7 @@ export class Realtime {
     const before=this.ticks.get(row[0]);
     if(before && (time<before.time || volume<before.volume || (volume===before.volume && row[35]!=='Y'))) return;
     this.ticks.set(row[0],{time,volume,price,stopped:row[35]==='Y'});
+    this.captureMicrostructureTick(row);
     if (this.owner === 'autopilot' && this.autopilotCodes.has(row[0])) {
       if (row[0] === this.state.code) {
         this.quoteTime = time;
@@ -1475,6 +1537,19 @@ export class Realtime {
       this.detach(); this.quoteTime = 0; this.state.phase = 'error'; this.state.message = '전략 평가 저장 실패 · 신규 주문 차단 · 서버 점검 필요';
       try { this.pauseStrategies(); } catch { /* The in-memory guard remains closed if storage is unavailable. */ }
     });
+  }
+  private captureMicrostructureTick(row: readonly string[]): void {
+    try {
+      if (!this.microstructureAggregator && !this.microstructureTickObserver) return;
+      const parsed = parseH0stcnt0MicrostructureTick(row);
+      if (!parsed) return;
+      if (this.microstructureAggregator) {
+        this.microstructureAggregator.recordTick(parsed, this.config?.session.open);
+      }
+      this.microstructureTickObserver?.(parsed);
+    } catch {
+      // 미시구조 파싱·집계·관측 콜백 오류는 라이브 WS·주문·자율매매 경로로 절대 전파하지 않는다.
+    }
   }
   private async reconcileInternal(): Promise<
     | { ok: true; refreshed: RealtimeRefreshResult }
