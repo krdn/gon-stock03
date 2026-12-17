@@ -18,3 +18,5 @@ test-results/
 *.sqlite-wal
 /graphify-out/
 .project-atlas/dist/
+ml/alpha-factory/.venv/
+ml/alpha-factory/.pytest_cache/
