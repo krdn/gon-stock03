@@ -1526,7 +1526,86 @@ export class AlphaWarehouseStore {
   }
 
   /**
-   * `pit_universe_membership` 테이블을 교체 재구축할 때 잔존 상폐 분기 행 등이 남지 않도록 기존 멤버십 행을 전체 교체한다(`M4`·`Minor 11`).
+   * 대상 종목 집합(`codes`) 및 분기 범위(`[startQuarter, endQuarter]`)에 한해 기존 멤버십 잔류 행(상폐 직후 분기 등)을
+   * 단일 트랜잭션 안에서 정리한 뒤 새 멤버십 행(`rows`)을 업서트한다(`R2 Major 1`).
+   * - 범위 밖 분기(`as_of_quarter < startQuarter` 또는 `as_of_quarter > endQuarter`)와 `codes`에 포함되지 않은 종목(예: 일봉 수집 실패 종목)의 기존 이력은 삭제하거나 덮어쓰지 않고 그대로 보존한다.
+   */
+  replaceScopedUniverseMembership(params: {
+    codes: readonly string[];
+    startQuarter: string;
+    endQuarter: string;
+    rows: readonly PitUniverseMembershipRow[];
+  }): number {
+    const startQ = params.startQuarter.trim().toUpperCase();
+    const endQ = params.endQuarter.trim().toUpperCase();
+    if (!QUARTER_RE.test(startQ)) {
+      throw new Error(`startQuarter 형식이 올바르지 않습니다('${params.startQuarter}').`);
+    }
+    if (!QUARTER_RE.test(endQ)) {
+      throw new Error(`endQuarter 형식이 올바르지 않습니다('${params.endQuarter}').`);
+    }
+    if (startQ > endQ) {
+      return 0;
+    }
+
+    const targetCodes = new Set<string>();
+    for (const rawCode of params.codes) {
+      targetCodes.add(normalizeSymbolCode(rawCode, 'universe.codes'));
+    }
+    if (targetCodes.size === 0 && params.rows.length === 0) {
+      return 0;
+    }
+
+    return this.runInTransaction(() => {
+      if (targetCodes.size > 0) {
+        const delStmt = this.db.prepare(`
+          DELETE FROM pit_universe_membership
+          WHERE code = ? AND as_of_quarter >= ? AND as_of_quarter <= ?
+        `);
+        for (const code of targetCodes) {
+          delStmt.run(code, startQ, endQ);
+        }
+      }
+
+      if (params.rows.length === 0) return 0;
+
+      const upsertStmt = this.db.prepare(`
+        INSERT INTO pit_universe_membership (
+          as_of_quarter, code, track, adv20_krw, market_cap, is_delisted
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(as_of_quarter, code) DO UPDATE SET
+          track = excluded.track,
+          adv20_krw = excluded.adv20_krw,
+          market_cap = excluded.market_cap,
+          is_delisted = excluded.is_delisted
+      `);
+      let count = 0;
+      for (const r of params.rows) {
+        const q = r.asOfQuarter.trim().toUpperCase();
+        if (!QUARTER_RE.test(q)) {
+          throw new Error(`asOfQuarter 형식이 올바르지 않습니다('${r.asOfQuarter}').`);
+        }
+        if (r.track !== 'krx_stock_s' && r.track !== 'krx_etf_e') {
+          throw new Error(`허용되지 않는 트랙입니다('${String(r.track)}').`);
+        }
+        const code = normalizeSymbolCode(r.code, 'universe.code');
+        upsertStmt.run(
+          q,
+          code,
+          r.track,
+          normalizeFiniteOrNull(r.adv20Krw),
+          normalizeFiniteOrNull(r.marketCap),
+          r.isDelisted ? 1 : 0,
+        );
+        count += 1;
+      }
+      return count;
+    });
+  }
+
+  /**
+   * `pit_universe_membership` 테이블 전체를 초기화·교체한다(전체 재구축 전용 유틸리티).
+   * - 부분 기간(`--from`) 수집이나 부분 실패 보존이 필요한 일반 수집 파이프라인에서는 `replaceScopedUniverseMembership`을 사용한다.
    */
   replaceAllUniverseMembership(rows: readonly PitUniverseMembershipRow[]): number {
     return this.runInTransaction(() => {

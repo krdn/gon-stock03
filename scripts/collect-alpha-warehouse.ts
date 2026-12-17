@@ -13,7 +13,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isKrxHistoricalTradingDay } from '../shared/krx-calendar.ts';
+import { isKrxHistoricalTradingDay, resolveConfirmedKrxHours } from '../shared/krx-calendar.ts';
 import { addDays, masterUrl, type Exchange } from '../shared/market-data.ts';
 import { KisClient, PAPER_KIS_REST_ORIGIN } from '../server/kis.ts';
 
@@ -30,6 +30,7 @@ import {
   buildUniverseSurvivorshipSummary,
   convertKisFlowRowsToPit,
   derivePitQuarterlyUniverseRows,
+  enumeratePitQuarters,
   extractVerifiedEtfGraphRows,
   mergeDualDailyBars,
   mergeInvestorFlowRows,
@@ -359,8 +360,11 @@ export function resolveLatestCompletedKrxTradingDate(
   if (cursor > nowDate) {
     cursor = nowDate;
   }
-  // 당일 정규장 마감·정산(15:40 KST) 이전이면 직전 달력일부터 탐색
-  if (cursor === nowDate && nowHms < '154000') {
+  // 당일 정규장 마감 시각(일반 15:30, 수능일 등 특별 개장일 16:30) + 10분 정산 버퍼 이전이면 직전 달력일부터 탐색
+  const closeHm = resolveConfirmedKrxHours(nowDate)?.close ?? '15:30';
+  const settleMins = Number(closeHm.slice(0, 2)) * 60 + Number(closeHm.slice(3, 5)) + 10;
+  const settleHms = `${String(Math.floor(settleMins / 60)).padStart(2, '0')}${String(settleMins % 60).padStart(2, '0')}00`;
+  if (cursor === nowDate && nowHms < settleHms) {
     cursor = addPitCalendarDays(cursor, -1);
   }
   for (let step = 0; step < 15; step += 1) {
@@ -1268,8 +1272,10 @@ export async function runAlphaWarehouseCollection(
 
     // 종목별 외인소진율 캐시 (bars 수집 시 확보된 일별 foreignRetentionRate를 flows 병합에 재사용)
     const foreignExhaustCache = new Map<string, Map<string, number>>();
-    // 유니버스 ADV20 산출용 일봉 메모리 맵
+    // 유니버스 ADV20 산출용 일봉 메모리 맵 및 일봉 확보 성공/실패 종목 추적(R2 Major 1)
     const barsForUniverse = new Map<string, PitDailyBarDualRow[]>();
+    const succeededBarCodes = new Set<string>();
+    const failedBarCodes = new Set<string>();
 
     // =========================================================================
     // 1. BARS (`pit_daily_bars_dual`) — M2: effectiveTradingToDate 클램프 강제
@@ -1318,6 +1324,7 @@ export async function runAlphaWarehouseCollection(
               : cov.maxDate >= latestExpectedTradingDate);
 
           if (resumeSatisfied) {
+            succeededBarCodes.add(sym.code);
             if (config.sources.includes('universe')) {
               barsForUniverse.set(
                 sym.code,
@@ -1351,6 +1358,14 @@ export async function runAlphaWarehouseCollection(
               })
             ).filter((b) => b.date <= effectiveTradingToDate);
             if (adjBars.length === 0) {
+              if (config.sources.includes('universe')) {
+                // 부분 기간(--from) 실행 시 warmupFromDate 이전에 상장폐지된 종목은 기존 저장 일봉으로 상폐 시점을 확인한다.
+                const priorBars = store.queryDailyBarsAsOf(sym.code, effectiveTradingToDate);
+                if (priorBars.length > 0) {
+                  barsForUniverse.set(sym.code, priorBars);
+                  succeededBarCodes.add(sym.code);
+                }
+              }
               runLogs.push({
                 runId,
                 sourceName: 'bars',
@@ -1403,6 +1418,7 @@ export async function runAlphaWarehouseCollection(
             });
 
             const written = store.upsertDailyBarsDual(dualRows);
+            succeededBarCodes.add(sym.code);
             if (config.sources.includes('universe')) {
               barsForUniverse.set(sym.code, dualRows);
             }
@@ -1419,6 +1435,7 @@ export async function runAlphaWarehouseCollection(
               finishedAt: nowIso(),
             });
           } catch (err) {
+            failedBarCodes.add(sym.code);
             runLogs.push({
               runId,
               sourceName: 'bars',
@@ -1467,6 +1484,7 @@ export async function runAlphaWarehouseCollection(
                 rawProvider: 'kis',
               });
               const written = store.upsertDailyBarsDual(dualRows);
+              succeededBarCodes.add(item.sym.code);
               if (config.sources.includes('universe')) {
                 barsForUniverse.set(item.sym.code, dualRows);
               }
@@ -1495,6 +1513,7 @@ export async function runAlphaWarehouseCollection(
                 rawProvider: 'naver',
               });
               const written = store.upsertDailyBarsDual(fallbackRows);
+              succeededBarCodes.add(item.sym.code);
               if (config.sources.includes('universe')) {
                 barsForUniverse.set(item.sym.code, fallbackRows);
               }
@@ -1520,66 +1539,106 @@ export async function runAlphaWarehouseCollection(
     }
 
     // =========================================================================
-    // 2. UNIVERSE (`pit_universe_membership`) — Point-in-Time 분기별 ADV20 및 생존편향 고지(M4)
+    // 2. UNIVERSE (`pit_universe_membership`) — Point-in-Time 분기별 ADV20·생존편향 고지(M4)·범위 한정 비파괴 정리(R2 Major 1)
     // =========================================================================
     if (config.sources.includes('universe')) {
       const startedAt = nowIso();
-      try {
-        const universeToDate =
-          effectiveTradingToDate >= config.fromDate ? effectiveTradingToDate : config.toDate;
-        if (barsForUniverse.size === 0) {
-          for (const sym of symbols) {
-            const existingBars = store.queryDailyBarsAsOf(sym.code, effectiveTradingToDate, {
-              fromDate: warmupFromDate,
-            });
-            if (existingBars.length > 0) {
-              barsForUniverse.set(sym.code, existingBars);
+      if (config.fromDate > effectiveTradingToDate) {
+        store.recordCollectionRun({
+          runId,
+          sourceName: 'universe',
+          code: null,
+          fromDate: config.fromDate,
+          toDate: effectiveTradingToDate,
+          status: 'skipped',
+          rowsWritten: 0,
+          reason: `clamped_to_completed_trading_day(effectiveTo=${effectiveTradingToDate} < from=${config.fromDate})`,
+          startedAt,
+          finishedAt: nowIso(),
+        });
+      } else {
+        try {
+          const universeToDate = effectiveTradingToDate;
+          if (!config.sources.includes('bars')) {
+            for (const sym of symbols) {
+              const existingBars = store.queryDailyBarsAsOf(sym.code, universeToDate, {
+                fromDate: warmupFromDate,
+              });
+              if (existingBars.length > 0) {
+                barsForUniverse.set(sym.code, existingBars);
+                succeededBarCodes.add(sym.code);
+              } else {
+                const fullHistoryBars = store.queryDailyBarsAsOf(sym.code, universeToDate);
+                if (fullHistoryBars.length > 0) {
+                  barsForUniverse.set(sym.code, fullHistoryBars);
+                  succeededBarCodes.add(sym.code);
+                }
+              }
             }
           }
+
+          // bars 수집에 실패한 종목(failedBarCodes)과 일봉 미확보 종목은 제외하여 기존 pit_universe_membership 이력을 보존한다.
+          const eligibleUniverseSymbols = symbols.filter(
+            (sym) => !failedBarCodes.has(sym.code) && succeededBarCodes.has(sym.code),
+          );
+          const quarters = enumeratePitQuarters(config.fromDate, universeToDate);
+          const universeRows =
+            quarters.length > 0 && eligibleUniverseSymbols.length > 0
+              ? derivePitQuarterlyUniverseRows({
+                  symbols: eligibleUniverseSymbols,
+                  barsByCode: barsForUniverse,
+                  fromDate: config.fromDate,
+                  toDate: universeToDate,
+                })
+              : [];
+          const written =
+            quarters.length > 0 && eligibleUniverseSymbols.length > 0
+              ? store.replaceScopedUniverseMembership({
+                  codes: eligibleUniverseSymbols.map((sym) => sym.code),
+                  startQuarter: quarters[0]!.quarter,
+                  endQuarter: quarters.at(-1)!.quarter,
+                  rows: universeRows,
+                })
+              : 0;
+          const survivorshipSummary = buildUniverseSurvivorshipSummary({
+            masterSourceLabel,
+            trackSCount,
+            trackECount,
+            delistedRestoredCount: delistedPlannedCount,
+          });
+          const universeStatus = failedBarCodes.size > 0 ? 'partial' : 'ok';
+          const universeReason =
+            failedBarCodes.size > 0
+              ? `master=${masterSourceLabel};survivorshipCaveat=true;failedBarsPreserved=${failedBarCodes.size}`
+              : `master=${masterSourceLabel};survivorshipCaveat=true`;
+          store.recordCollectionRun({
+            runId,
+            sourceName: 'universe',
+            code: null,
+            fromDate: config.fromDate,
+            toDate: universeToDate,
+            status: universeStatus,
+            rowsWritten: written,
+            reason: universeReason,
+            summaryJson: JSON.stringify(survivorshipSummary),
+            startedAt,
+            finishedAt: nowIso(),
+          });
+          log(`[universe] 분기별 PIT 멤버십 ${written}행 적재 완료 (status=${universeStatus})`);
+        } catch (err) {
+          store.recordCollectionRun({
+            runId,
+            sourceName: 'universe',
+            code: null,
+            fromDate: config.fromDate,
+            toDate: config.toDate,
+            status: 'failed',
+            rowsWritten: 0,
+            reason: safeRedact(err instanceof Error ? err.message : String(err)),
+            startedAt,
+            finishedAt: nowIso(),
+          });
         }
-        const universeRows = derivePitQuarterlyUniverseRows({
-          symbols,
-          barsByCode: barsForUniverse,
-          fromDate: config.fromDate,
-          toDate: universeToDate,
-        });
-        const written =
-          config.limit === null && config.tracks.length === 2
-            ? store.replaceAllUniverseMembership(universeRows)
-            : store.upsertUniverseMembership(universeRows);
-        const survivorshipSummary = buildUniverseSurvivorshipSummary({
-          masterSourceLabel,
-          trackSCount,
-          trackECount,
-          delistedRestoredCount: delistedPlannedCount,
-        });
-        store.recordCollectionRun({
-          runId,
-          sourceName: 'universe',
-          code: null,
-          fromDate: config.fromDate,
-          toDate: universeToDate,
-          status: 'ok',
-          rowsWritten: written,
-          reason: `master=${masterSourceLabel};survivorshipCaveat=true`,
-          summaryJson: JSON.stringify(survivorshipSummary),
-          startedAt,
-          finishedAt: nowIso(),
-        });
-        log(`[universe] 분기별 PIT 멤버십 ${written}행 적재 완료`);
-      } catch (err) {
-        store.recordCollectionRun({
-          runId,
-          sourceName: 'universe',
-          code: null,
-          fromDate: config.fromDate,
-          toDate: config.toDate,
-          status: 'failed',
-          rowsWritten: 0,
-          reason: safeRedact(err instanceof Error ? err.message : String(err)),
-          startedAt,
-          finishedAt: nowIso(),
-        });
       }
     }
 

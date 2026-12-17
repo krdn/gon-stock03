@@ -1728,3 +1728,308 @@ test('PR-0B2 [1R Audit Regression M2/M3/M4/Minor5/6/9/11]: 장중 toDate 클램�
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('PR-0B2 [R2 Audit Regression Major 1]: 부분 기간(--from) 이전 분기 보존 · bars 부분 실패 종목 멤버십 보존 및 partial 기록 · 성공 시 상폐 잔류 분기 정리', async () => {
+  // 경량 안전 보완 검증: 수능일(2026-11-19, 16:30 정규장 마감) + 10분 정산 버퍼(16:40 KST)
+  assert.equal(
+    resolveLatestCompletedKrxTradingDate('2026-11-19', '2026-11-19T16:35:00+09:00'),
+    '2026-11-18',
+    '수능일 16:30 마감 후 10분 정산 버퍼(16:40 KST) 이전에는 직전 거래일을 반환해야 한다',
+  );
+  assert.equal(
+    resolveLatestCompletedKrxTradingDate('2026-11-19', '2026-11-19T16:40:00+09:00'),
+    '2026-11-19',
+    '수능일 16:40 KST 정산 버퍼 도달 시 당일 거래일을 완료로 인정해야 한다',
+  );
+
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'gon-p0b2-r2-audit-'));
+  const dbPath = path.join(tmpDir, 'r2-audit-warehouse.sqlite');
+
+  try {
+    // 사전 시드:
+    // - 2021Q1 과거 분기 멤버십(005930, 091990, 000060): --from 2024-01-01 부분 기간 실행 시 절대 삭제되면 안 됨
+    // - 2024Q1 005930 기존 정상 멤버십: 1차 실행에서 005930 bars 실패 시 삭제/덮어쓰기 없이 보존되어야 함
+    // - 2024Q2 000060(2023-02-20 상폐) 및 2024Q3 091990(2024-01-11 상폐) 잘못된 상폐 직후 잔류 행: bars 성공 시 범위 내 정리되어야 함
+    const seedStore = new AlphaWarehouseStore(dbPath);
+    try {
+      seedStore.upsertDailyBarsDual([
+        {
+          code: '000060',
+          date: '2023-02-20',
+          rawO: 45000,
+          rawH: 46000,
+          rawL: 44500,
+          rawC: 45500,
+          rawV: 300000,
+          adjO: 45000,
+          adjH: 46000,
+          adjL: 44500,
+          adjC: 45500,
+          adjV: 300000,
+          adjFactor: 1,
+          halted: false,
+          source: 'naver_dual_raw_adj',
+        },
+      ]);
+      seedStore.upsertUniverseMembership([
+        {
+          asOfQuarter: '2021Q1',
+          code: '005930',
+          track: 'krx_stock_s',
+          adv20Krw: 111_000_000_000,
+          marketCap: null,
+          isDelisted: false,
+        },
+        {
+          asOfQuarter: '2021Q1',
+          code: '091990',
+          track: 'krx_stock_s',
+          adv20Krw: 55_000_000_000,
+          marketCap: null,
+          isDelisted: true,
+        },
+        {
+          asOfQuarter: '2021Q1',
+          code: '000060',
+          track: 'krx_stock_s',
+          adv20Krw: 22_000_000_000,
+          marketCap: null,
+          isDelisted: true,
+        },
+        {
+          asOfQuarter: '2024Q1',
+          code: '005930',
+          track: 'krx_stock_s',
+          adv20Krw: 999_000_000_000,
+          marketCap: null,
+          isDelisted: false,
+        },
+        {
+          asOfQuarter: '2024Q2',
+          code: '000060',
+          track: 'krx_stock_s',
+          adv20Krw: 10_000_000,
+          marketCap: null,
+          isDelisted: true,
+        },
+        {
+          asOfQuarter: '2024Q3',
+          code: '091990',
+          track: 'krx_stock_s',
+          adv20Krw: 20_000_000,
+          marketCap: null,
+          isDelisted: true,
+        },
+      ]);
+    } finally {
+      seedStore.close();
+    }
+
+    let failSamsungBars = true;
+    const r2Transport: typeof fetch = async (input) => {
+      const u = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+      );
+      if (u.pathname === '/api/data/master') {
+        return Response.json({
+          instruments: [
+            { code: '005930', name: '삼성전자', group: 'ST', kind: 'stock' },
+            { code: '000660', name: 'SK하이닉스', group: 'ST', kind: 'stock' },
+            { code: '069500', name: 'KODEX 200', group: 'EF', kind: 'etf' },
+          ],
+          removed: [],
+        });
+      }
+      if (u.hostname === 'api.stock.naver.com') {
+        const code = u.pathname.split('/')[4] ?? '';
+        if (failSamsungBars && code === '005930') {
+          return new Response('upstream_error', { status: 500 });
+        }
+        if (code === '000060') {
+          // 2023-02 상폐 종목은 2023-11~2024-12 조회 창에서 신규 봉 0건 반환
+          return Response.json([]);
+        }
+        if (code === '091990') {
+          // 2024-01-11 상폐 종목: 2024Q1에는 활성, 2024Q2 이후에는 상폐 완료
+          return Response.json([
+            {
+              localDate: '20231220',
+              openPrice: 75000,
+              highPrice: 76000,
+              lowPrice: 74000,
+              closePrice: 75500,
+              accumulatedTradingVolume: 400000,
+              foreignRetentionRate: 20.1,
+            },
+            {
+              localDate: '20240111',
+              openPrice: 76000,
+              highPrice: 77000,
+              lowPrice: 75000,
+              closePrice: 76500,
+              accumulatedTradingVolume: 350000,
+              foreignRetentionRate: 20.0,
+            },
+          ]);
+        }
+        return Response.json([
+          {
+            localDate: '20231220',
+            openPrice: 70000,
+            highPrice: 71000,
+            lowPrice: 69500,
+            closePrice: 70500,
+            accumulatedTradingVolume: 200000,
+            foreignRetentionRate: 30.0,
+          },
+          {
+            localDate: '20241217',
+            openPrice: 80000,
+            highPrice: 81000,
+            lowPrice: 79500,
+            closePrice: 80500,
+            accumulatedTradingVolume: 250000,
+            foreignRetentionRate: 31.0,
+          },
+        ]);
+      }
+      if (u.hostname === 'm.stock.naver.com') {
+        const parts = u.pathname.split('/');
+        const code = parts[3] ?? '';
+        const ep = parts[4] ?? '';
+        if (ep === 'price') {
+          if (code === '000060' || code === '091990') return Response.json([]);
+          return Response.json([
+            {
+              localTradedAt: '2024-12-17',
+              openPrice: '80,000',
+              highPrice: '81,000',
+              lowPrice: '79,500',
+              closePrice: '80,500',
+              accumulatedTradingVolume: 250000,
+            },
+            {
+              localTradedAt: '2023-12-20',
+              openPrice: '70,000',
+              highPrice: '71,000',
+              lowPrice: '69,500',
+              closePrice: '70,500',
+              accumulatedTradingVolume: 200000,
+            },
+          ]);
+        }
+      }
+      return new Response('offline', { status: 503 });
+    };
+
+    // (1) & (2) limit 미지정(limit=null) + --tracks S,E(tracks.length=2) + 부분 기간(--from 2024-01-01) + 005930 bars 1건 실패
+    const partialCfg = parseCollectAlphaWarehouseCliArgs(
+      [
+        '--db',
+        dbPath,
+        '--from',
+        '2024-01-01',
+        '--to',
+        '2024-12-31',
+        '--tracks',
+        'S,E',
+        '--sources',
+        'bars,universe',
+        '--concurrency',
+        '16',
+        '--delay-ms',
+        '0',
+      ],
+      {},
+      new Date('2026-12-18T18:00:00+09:00'),
+    );
+    assert.equal(partialCfg.limit, null);
+    assert.equal(partialCfg.tracks.length, 2);
+
+    const partialRes = await runAlphaWarehouseCollection({
+      config: partialCfg,
+      transport: r2Transport,
+      now: () => new Date('2026-12-18T18:00:00+09:00'),
+      log: () => {},
+      skipKisFlock: true,
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: null, extraSecrets: [] }),
+    });
+
+    const verifyPartial = new AlphaWarehouseStore({ dbPath, readOnly: true });
+    try {
+      // [단언 1] --from 2024-01-01 부분 기간 실행 시 이전 분기(2021Q1) 행들이 전체 삭제되지 않고 100% 보존됨
+      const q2021 = verifyPartial.queryUniverseAsOfQuarter('2021Q1');
+      assert.deepEqual(
+        q2021.map((r) => r.code),
+        ['000060', '005930', '091990'],
+        '--from 부분 기간 실행 시 이전 분기(2021Q1) 멤버십 이력이 삭제되어서는 안 된다',
+      );
+
+      // [단언 2] bars 수집이 실패한 005930의 기존 2024Q1 멤버십(adv20Krw=999_000_000_000)이 삭제/훼손 없이 보존되고,
+      //          universe 컬렉션 런 status가 'partial'로 정직하게 기록됨
+      const q2024Q1 = verifyPartial.queryUniverseAsOfQuarter('2024Q1');
+      const samsung2024Q1 = q2024Q1.find((r) => r.code === '005930');
+      assert.ok(samsung2024Q1, 'bars 실패 종목(005930)의 기존 2024Q1 멤버십 행이 보존되어야 한다');
+      assert.equal(samsung2024Q1.adv20Krw, 999_000_000_000);
+
+      const uniRunPartial = verifyPartial
+        .queryCollectionRuns({ runId: partialRes.runId, sourceName: 'universe' })
+        .at(0);
+      assert.equal(
+        uniRunPartial?.status,
+        'partial',
+        'bars 수집 실패 종목이 존재할 때 universe 런 status는 ok가 아닌 partial이어야 한다',
+      );
+      assert.ok(uniRunPartial?.reason?.includes('failedBarsPreserved=1'));
+    } finally {
+      verifyPartial.close();
+    }
+
+    // (3) 전 종목 bars 성공 실행: 대상 범위(2024Q1..2024Q4) 내 상폐 직후 잔류 분기 행만 정확히 정리되고 2021Q1은 계속 보존됨
+    failSamsungBars = false;
+    const okRes = await runAlphaWarehouseCollection({
+      config: partialCfg,
+      transport: r2Transport,
+      now: () => new Date('2026-12-18T18:05:00+09:00'),
+      log: () => {},
+      skipKisFlock: true,
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: null, extraSecrets: [] }),
+    });
+
+    const verifyOk = new AlphaWarehouseStore({ dbPath, readOnly: true });
+    try {
+      const uniRunOk = verifyOk
+        .queryCollectionRuns({ runId: okRes.runId, sourceName: 'universe' })
+        .at(0);
+      assert.equal(uniRunOk?.status, 'ok');
+
+      // 2024-01-11 상폐된 091990은 2024Q1에는 존재하고 잔류 시드였던 2024Q3에서는 제거됨
+      assert.ok(
+        verifyOk.queryUniverseAsOfQuarter('2024Q1').some((r) => r.code === '091990'),
+        '2024-01-11 상폐 종목(091990)은 2024Q1에 포함되어야 한다',
+      );
+      assert.equal(
+        verifyOk.queryUniverseAsOfQuarter('2024Q3').some((r) => r.code === '091990'),
+        false,
+        '범위 내 상폐 직후 잔류 분기(091990 2024Q3) 행은 정리되어야 한다',
+      );
+
+      // 2023-02-20 상폐된 000060의 잔류 시드였던 2024Q2 행도 정확히 제거됨
+      assert.equal(
+        verifyOk.queryUniverseAsOfQuarter('2024Q2').some((r) => r.code === '000060'),
+        false,
+        '범위 내 상폐 직후 잔류 분기(000060 2024Q2) 행은 정리되어야 한다',
+      );
+
+      // 범위 밖(2021Q1) 과거 이력 3건은 여전히 모두 보존됨
+      assert.deepEqual(
+        verifyOk.queryUniverseAsOfQuarter('2021Q1').map((r) => r.code),
+        ['000060', '005930', '091990'],
+      );
+    } finally {
+      verifyOk.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
