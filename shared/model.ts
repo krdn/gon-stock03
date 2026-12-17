@@ -159,7 +159,41 @@ export interface StateSnapshot extends State {
   autopilot?: import('./paper-autopilot.ts').PaperAutopilotSnapshot;
   performanceSummary?: KisPerformanceSummary;
 }
-export interface KisQuote { code: string; price: number; change: number; upper: number; lower: number; tickSize: number; stopped: boolean; receivedAt: string; volume?: number; sector?: string; liquidation?: boolean }
+export interface KisQuote {
+  code: string;
+  price: number;
+  change: number;
+  upper: number;
+  lower: number;
+  tickSize: number;
+  stopped: boolean;
+  receivedAt: string;
+  volume?: number;
+  sector?: string;
+  liquidation?: boolean;
+  /** `hts_avls`: HTS 시가총액 원문 수치 (**억 원** 단위, 1억 원 = 100,000,000원; 결측·비수치 시 `null`) */
+  marketCapEok?: number | null;
+  /** `per`: 주가수익비율 (배, 음수·소수 가능; 결측·비수치 시 `null`) */
+  per?: number | null;
+  /** `pbr`: 주가순자산비율 (배, 음수·소수 가능; 결측·비수치 시 `null`) */
+  pbr?: number | null;
+  /** `eps`: 주당순이익 (원, 음수·소수 가능; 결측·비수치 시 `null`) */
+  eps?: number | null;
+  /** `bps`: 주당순자산가치 (원, 음수·소수 가능; 결측·비수치 시 `null`) */
+  bps?: number | null;
+  /** `hts_frgn_ehrt`: HTS 외국인 한도 소진율 (%, 결측·비수치 시 `null`) */
+  foreignExhaustionPct?: number | null;
+  /** `frgn_ntby_qty`: 당일 외국인 순매수 수량 (주, 부호 정수; 결측·비수치 시 `null`) */
+  foreignNetBuyQty?: number | null;
+  /** `pgtr_ntby_qty`: 당일 프로그램매매 순매수 수량 (주, 부호 정수; 결측·비수치 시 `null`) */
+  programNetBuyQty?: number | null;
+  /** `w52_hgpr`: 52주 최고가 (원, 양수; 결측·0·비수치 시 `null`) */
+  w52High?: number | null;
+  /** `w52_lwpr`: 52주 최저가 (원, 양수; 결측·0·비수치 시 `null`) */
+  w52Low?: number | null;
+  /** `vol_tnrt`: 거래량 회전율 (%, 존재 시; 결측·비수치 시 `null`) */
+  volumeTurnoverPct?: number | null;
+}
 export interface KisBar { date: string; close: number }
 export interface KisOrderbookLevel { level: number; price: number; qty: number }
 export interface KisOrderbook { code: string; asks: KisOrderbookLevel[]; bids: KisOrderbookLevel[]; totalAskQty: number; totalBidQty: number; asprTime: string | null; observedAt: string; expectedPrice?: number }

@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { ConnectionState, ConnectionFailure, KisQuote, KisBar, KisOrderbook, KisOrderbookLevel, KisIntraday, KisIntradayBar, BrokerOrder, PaperOrder } from '../shared/model.ts';
 import { authenticationStatus, disconnectedConnection, freshness, QUOTE_REFRESH_MS } from '../shared/status.ts';
-import { dailyInput, INTRADAY_REFRESH_MS, MARKET_REFRESH_MS, marketDate, ORDERBOOK_REFRESH_MS, type DailyInput, type DailyPrice } from '../shared/market-data.ts';
+import { dailyInput, INTRADAY_REFRESH_MS, MARKET_REFRESH_MS, marketDate, masterCodeSchema, ORDERBOOK_REFRESH_MS, type DailyInput, type DailyPrice } from '../shared/market-data.ts';
 import { codeSchema } from '../shared/contracts.ts';
+import { sharedMicrostructureAggregator } from './microstructure-aggregator.ts';
 import { isoDay, resolveSessionNotice } from '../shared/krx-calendar.ts';
 import { exchangeNotice, krxHours, type ExchangeNotice } from '../shared/trading-policy.ts';
 import {
@@ -139,6 +140,115 @@ export function parseSignedOptionalAmount(raw: unknown): number | undefined {
   if (!/^-?\d+(\.\d+)?$/.test(trimmed)) return undefined;
   const value = Number(trimmed);
   return Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * KIS 시세·수급 응답의 부호 허용 실수 필드를 Fail-Safe 정규화한다(빈 문자열·누락·비수치 시 `null`).
+ * @param raw KIS 응답 원시 값
+ * @returns 유한 숫자(`-0`은 `0`으로 정규화) 또는 `null`
+ */
+export function parseKisNullableFloat(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return null;
+    return Object.is(raw, -0) ? 0 : raw;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^[+-]?\d+(\.\d+)?$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) return null;
+  return Object.is(value, -0) ? 0 : value;
+}
+
+function parseKisNullableNonNegativeFloat(raw: unknown): number | null {
+  const value = parseKisNullableFloat(raw);
+  return value !== null && value >= 0 ? value : null;
+}
+
+function parseKisNullablePositiveFloat(raw: unknown): number | null {
+  const value = parseKisNullableFloat(raw);
+  return value !== null && value > 0 ? value : null;
+}
+
+/**
+ * KIS 시세·수급 응답의 부호 허용 정수 수량 필드를 Fail-Safe 정규화한다(빈 문자열·누락·비정수 시 `null`).
+ * @param raw KIS 응답 원시 값
+ * @returns 안전 정수(`-0`은 `0`으로 정규화) 또는 `null`
+ */
+export function parseKisNullableSignedInt(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw)) return null;
+    return Object.is(raw, -0) ? 0 : raw;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value)) return null;
+  return Object.is(value, -0) ? 0 : value;
+}
+
+/** KIS 국내주식 종목별 투자자 일별 매매동향 읽기 전용 엔드포인트 및 TR ID (`FHKST01010900`). */
+export const INVESTOR_DAILY_FLOW_ENDPOINT = '/uapi/domestic-stock/v1/quotations/inquire-investor';
+export const INVESTOR_DAILY_FLOW_TR_ID = 'FHKST01010900';
+
+/**
+ * KIS `FHKST01010900` (`inquire-investor`, 종목별 투자자 일별 매매동향) 정규화 레코드.
+ * - 수량(`*NetBuyQty`)은 **주** 단위 부호 정수(`null` = 결측/비수치).
+ * - 거래대금(`*NetBuyAmount`)은 KIS `*_ntby_tr_pbmn` 원문 수치(공식 명세 기준 **백만 원** 단위, 무배율 보존).
+ */
+export interface KisInvestorDailyFlowRow {
+  /** 6자리 종목코드 (예: `'005930'`, `'00088K'`) */
+  code: string;
+  /** 영업일 ISO 포맷 (`YYYY-MM-DD`, KST) */
+  date: string;
+  /** KIS 원문 영업일 (`stck_bsop_date`, `YYYYMMDD`) */
+  bsopDate: string;
+  /** 당일 종가 (`stck_clpr`, 원; 존재 시) */
+  close: number | null;
+  /** 외국인 순매수 수량 (`frgn_ntby_qty`, 주) */
+  foreignNetBuyQty: number | null;
+  /** 기관계 순매수 수량 (`orgn_ntby_qty`, 주) */
+  instNetBuyQty: number | null;
+  /** 개인 순매수 수량 (`prsn_ntby_qty`, 주) */
+  retailNetBuyQty: number | null;
+  /** 외국인 순매수 거래대금 원문 (`frgn_ntby_tr_pbmn`, 백만 원 단위 원문) */
+  foreignNetBuyAmount: number | null;
+  /** 기관계 순매수 거래대금 원문 (`orgn_ntby_tr_pbmn`, 백만 원 단위 원문) */
+  instNetBuyAmount: number | null;
+  /** 개인 순매수 거래대금 원문 (`prsn_ntby_tr_pbmn`, 백만 원 단위 원문) */
+  retailNetBuyAmount: number | null;
+  /** 프로그램 순매수 수량 (`pgtr_ntby_qty`, 응답 포함 시, 주) */
+  programNetBuyQty: number | null;
+  /** 프로그램 순매수 거래대금 원문 (`pgtr_ntby_tr_pbmn`, 응답 포함 시) */
+  programNetBuyAmount: number | null;
+  /** 연기금 등 순매수 수량 (`pnsn_ntby_qty` / `ntmn_ntby_qty`, 응답 포함 시, 주) */
+  pensionNetBuyQty: number | null;
+  /** 연기금 등 순매수 거래대금 원문 (`pnsn_ntby_tr_pbmn` / `ntmn_ntby_tr_pbmn`, 응답 포함 시) */
+  pensionNetBuyAmount: number | null;
+}
+
+/**
+ * `FHKST01010900` 투자자별 일별 매매동향 조회 판별 결과 타입.
+ * KIS VTS 모의 서버에서 TR 제한·미지원·오류 또는 빈 스텁 응답을 반환할 경우,
+ * 후속 수집기(`collect-alpha-warehouse.ts`)가 KRX 공개 어댑터로 자동 폴백할 수 있도록 명시적 실패 판별치를 반환한다.
+ */
+export type KisInvestorDailyFlowsResult =
+  | {
+      ok: true;
+      rows: KisInvestorDailyFlowRow[];
+      source: 'kis';
+    }
+  | {
+      ok: false;
+      fallbackRecommended: true;
+      reason: string;
+      msgCd?: string;
+    };
+
+export interface KisInvestorDailyFlowsOptions {
+  signal?: AbortSignal;
+  marketDivCode?: 'J';
 }
 const signedOptionalAmount = z.unknown().transform(parseSignedOptionalAmount).optional();
 const brokerId = z.string().regex(/^\d{1,10}$/).refine(value => Number(value) > 0);
@@ -351,6 +461,8 @@ export interface KisClientOptions {
     message: string;
     openUntilMs: number;
   }) => void;
+  /** `FHKST01010200` 10호가 조회 성공 시 비동기 미시구조(OBI) 기록용 경량 관측 훅 (`null` 지정 시 비활성화). */
+  onOrderbookSnapshot?: ((snapshot: KisOrderbook) => void) | null;
   /** 테스트·운영용 프로세스 간 IPC 디렉터리 오버라이드(`GON_STOCK_KIS_IPC_DIR`과 동일). */
   ipcDir?: string;
   /** 프로세스 간 IPC 세부 설정(미지정 시 비테스트 환경 자동 활성화, `false`로 명시 비활성화 가능). */
@@ -819,6 +931,7 @@ export class KisClient {
   private readonly circuitBreakerThreshold: number;
   private readonly circuitBreakerCooldownMs: number;
   private circuitBreakerObserver?: KisClientOptions['onCircuitBreakerTrip'];
+  private orderbookObserver: ((snapshot: KisOrderbook) => void) | null;
   private readonly ipcInitOptions: Omit<KisIpcCoordinatorOptions, 'appKey' | 'onWarning'> | null;
   private ipcCoordinator: KisIpcCoordinator | null = null;
   private closed = false;
@@ -902,6 +1015,10 @@ export class KisClient {
         ? Math.floor(options.circuitBreakerCooldownMs)
         : 60_000;
     this.circuitBreakerObserver = options.onCircuitBreakerTrip;
+    this.orderbookObserver =
+      options.onOrderbookSnapshot === undefined
+        ? (snapshot) => sharedMicrostructureAggregator.recordOrderbook(snapshot)
+        : options.onOrderbookSnapshot;
 
     const ipcOpt = typeof options.ipc === 'object' && options.ipc !== null ? options.ipc : undefined;
     const explicitIpcEnabled =
@@ -1023,6 +1140,13 @@ export class KisClient {
   setCircuitBreakerObserver(observer: KisClientOptions['onCircuitBreakerTrip']): void {
     this.circuitBreakerObserver = observer;
   }
+  /** `FHKST01010200` 10호가 스냅샷 수신 시 OBI 집계 훅을 설정한다 (`null` 전달 시 비활성화). */
+  setOrderbookObserver(observer: ((snapshot: KisOrderbook) => void) | null | undefined): void {
+    this.orderbookObserver =
+      observer === undefined
+        ? (snapshot) => sharedMicrostructureAggregator.recordOrderbook(snapshot)
+        : observer;
+  }
   /** 현재 KIS 서킷브레이커가 오픈(활성) 상태인지 반환한다. */
   isCircuitBreakerActive(): boolean {
     return this.safeNowMs() < this.circuitOpenUntilMs;
@@ -1061,6 +1185,8 @@ export class KisClient {
     message: string;
   }): void {
     if (this.isShuttingDown()) return;
+    // VTS 미지원 가능성이 있는 연구용 수급 탐색 TR은 KRX 폴백으로 처리하며 브로커 서킷브레이커 카운트에서 제외한다.
+    if (info.endpoint === INVESTOR_DAILY_FLOW_ENDPOINT) return;
     if (info.kind !== 'upstream' && info.kind !== 'network' && info.kind !== 'permission') {
       return;
     }
@@ -2569,11 +2695,34 @@ export class KisClient {
   }
   private async loadQuote(code: string, requireIdentity: boolean, signal?: AbortSignal): Promise<KisQuote> {
     const { data } = await this.request('/uapi/domestic-stock/v1/quotations/inquire-price', 'FHKST01010100', { FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: code }, false, '', undefined, signal, 'P2');
-    const parsed = z.object({ rt_cd: z.unknown().optional(), output: z.object({ stck_prpr: amount, prdy_ctrt: z.string().regex(/^-?\d+(\.\d+)?$/).transform(Number).refine(Number.isFinite), stck_mxpr: amount, stck_llam: amount, aspr_unit: amount, temp_stop_yn: z.enum(['Y', 'N']), acml_vol: amount.refine(Number.isSafeInteger).optional(), bstp_kor_isnm: z.string().optional(), sltr_yn: z.enum(['Y', 'N']).optional(), stck_shrn_iscd: z.string().optional() }) }).safeParse(data);
+    const parsed = z.object({ rt_cd: z.unknown().optional(), output: z.object({ stck_prpr: amount, prdy_ctrt: z.string().regex(/^-?\d+(\.\d+)?$/).transform(Number).refine(Number.isFinite), stck_mxpr: amount, stck_llam: amount, aspr_unit: amount, temp_stop_yn: z.enum(['Y', 'N']), acml_vol: amount.refine(Number.isSafeInteger).optional(), bstp_kor_isnm: z.string().optional(), sltr_yn: z.enum(['Y', 'N']).optional(), stck_shrn_iscd: z.string().optional() }).passthrough() }).safeParse(data);
     if (!parsed.success || parsed.data.output.stck_prpr <= 0 || (parsed.data.output.stck_shrn_iscd !== undefined && parsed.data.output.stck_shrn_iscd !== code)) throw new Error('KIS 현재가 응답을 확인할 수 없습니다.');
-    const q = parsed.data.output;
+    const q = parsed.data.output as Record<string, unknown> & typeof parsed.data.output;
     if (requireIdentity && (parsed.data.rt_cd !== '0' || q.stck_shrn_iscd !== code)) throw new Error('KIS 시세의 성공 코드·응답 종목을 확인하세요.');
-    return { code, price: q.stck_prpr, change: q.prdy_ctrt, upper: q.stck_mxpr, lower: q.stck_llam, tickSize: q.aspr_unit, stopped: q.temp_stop_yn === 'Y', receivedAt: new Date(this.safeNowMs()).toISOString(), volume: q.acml_vol, sector: q.bstp_kor_isnm, liquidation: q.sltr_yn === undefined ? undefined : q.sltr_yn === 'Y' };
+    return {
+      code,
+      price: q.stck_prpr,
+      change: q.prdy_ctrt,
+      upper: q.stck_mxpr,
+      lower: q.stck_llam,
+      tickSize: q.aspr_unit,
+      stopped: q.temp_stop_yn === 'Y',
+      receivedAt: new Date(this.safeNowMs()).toISOString(),
+      volume: q.acml_vol,
+      sector: q.bstp_kor_isnm,
+      liquidation: q.sltr_yn === undefined ? undefined : q.sltr_yn === 'Y',
+      marketCapEok: parseKisNullableNonNegativeFloat(q.hts_avls),
+      per: parseKisNullableFloat(q.per),
+      pbr: parseKisNullableFloat(q.pbr),
+      eps: parseKisNullableFloat(q.eps),
+      bps: parseKisNullableFloat(q.bps),
+      foreignExhaustionPct: parseKisNullableNonNegativeFloat(q.hts_frgn_ehrt),
+      foreignNetBuyQty: parseKisNullableSignedInt(q.frgn_ntby_qty),
+      programNetBuyQty: parseKisNullableSignedInt(q.pgtr_ntby_qty),
+      w52High: parseKisNullablePositiveFloat(q.w52_hgpr),
+      w52Low: parseKisNullablePositiveFloat(q.w52_lwpr),
+      volumeTurnoverPct: parseKisNullableNonNegativeFloat(q.vol_tnrt),
+    };
   }
   /**
    * 종목 최근 수정 일봉을 조회한다 (15초 TTL 캐시 · 동시 요청 합류 · 최대 100종목 상한).
@@ -2670,7 +2819,7 @@ export class KisClient {
     const rawAntc = Array.isArray(parsed.data.output2) ? parsed.data.output2[0]?.antc_cnpr : parsed.data.output2?.antc_cnpr;
     const expectedPrice = rawAntc !== undefined && rawAntc > 0 ? rawAntc : undefined;
     const asprTime = out1.aspr_acpt_hour && out1.aspr_acpt_hour !== '' ? out1.aspr_acpt_hour : null;
-    return {
+    const snapshot: KisOrderbook = {
       code,
       asks,
       bids,
@@ -2680,6 +2829,12 @@ export class KisClient {
       observedAt: new Date(this.now()).toISOString(),
       ...(expectedPrice !== undefined ? { expectedPrice } : {}),
     };
+    try {
+      this.orderbookObserver?.(snapshot);
+    } catch {
+      // 미시구조 OBI 훅 예외는 호가 조회·주문 프리플라이트로 전파하지 않는다.
+    }
+    return snapshot;
   }
   private resolveNotice(day: string, explicit?: ExchangeNotice): ExchangeNotice | undefined {
     return resolveEffectiveExchangeNotice(day, {
@@ -2830,6 +2985,159 @@ export class KisClient {
     const total = [...weights.values()].reduce((v, w) => v + w, 0);
     if (total < 0.995 || total > 1.005) throw new Error('ETF 구성비 합계 확인 필요');
     return weights;
+  }
+  /**
+   * KIS 국내주식 종목별 투자자 일별 매매동향(`FHKST01010900`, `/quotations/inquire-investor`)을
+   * 수집 전용 `P3` 우선순위 레인 및 호스트 IPC 속도 제한 하에 읽기 전용으로 조회한다.
+   * - KIS VTS 모의 서버에서 TR 제한·미지원·오류 또는 빈 응답이 반환되면 예외 대신
+   *   `{ ok: false, fallbackRecommended: true, reason, msgCd? }`를 반환하여 KRX 공개 어댑터 자동 폴백을 지원한다.
+   * - 호출자의 명시적 `AbortSignal` 취소, 클라이언트 종료(`KisNotSent`), 잘못된 종목코드 형식은 즉시 예외를 던진다.
+   * @param code 6자리 KRX 종목코드 (`005930`, `00088K` 등)
+   * @param options 선택 `AbortSignal` 및 시장 구분 코드(기본 `'J'`)
+   */
+  async getInvestorDailyFlows(
+    code: string,
+    options?: KisInvestorDailyFlowsOptions,
+  ): Promise<KisInvestorDailyFlowsResult> {
+    if (this.isShuttingDown()) throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+    options?.signal?.throwIfAborted();
+    const validCode = masterCodeSchema.parse(code.trim());
+    let data: unknown;
+    try {
+      const response = await this.request(
+        INVESTOR_DAILY_FLOW_ENDPOINT,
+        INVESTOR_DAILY_FLOW_TR_ID,
+        {
+          FID_COND_MRKT_DIV_CODE: options?.marketDivCode ?? 'J',
+          FID_INPUT_ISCD: validCode,
+        },
+        false,
+        '',
+        undefined,
+        options?.signal,
+        'P3',
+      );
+      data = response.data;
+    } catch (error) {
+      if (options?.signal?.aborted || this.isShuttingDown()) {
+        throw error;
+      }
+      const msgCd =
+        error instanceof KisFailure && typeof error.code === 'string' && error.code.trim().length > 0
+          ? error.code.trim()
+          : undefined;
+      const reason =
+        error instanceof Error
+          ? this.redactSensitive(error.message)
+          : 'KIS 투자자별 매매동향 요청에 실패했습니다.';
+      return {
+        ok: false,
+        fallbackRecommended: true,
+        reason,
+        ...(msgCd !== undefined ? { msgCd } : {}),
+      };
+    }
+
+    if (!isPlainRecord(data)) {
+      return {
+        ok: false,
+        fallbackRecommended: true,
+        reason: 'KIS 투자자별 매매동향 응답이 JSON 객체가 아닙니다.',
+      };
+    }
+    const rawMsgCd =
+      typeof data.msg_cd === 'string' && /^[A-Za-z0-9_-]{1,30}$/.test(data.msg_cd.trim())
+        ? data.msg_cd.trim()
+        : undefined;
+    if ('rt_cd' in data && data.rt_cd !== '0') {
+      return {
+        ok: false,
+        fallbackRecommended: true,
+        reason: 'KIS 투자자별 매매동향 응답이 성공 코드(rt_cd=0)가 아닙니다.',
+        ...(rawMsgCd !== undefined ? { msgCd: rawMsgCd } : {}),
+      };
+    }
+    const rawList = Array.isArray(data.output)
+      ? data.output
+      : Array.isArray(data.output2)
+        ? data.output2
+        : null;
+    if (!rawList) {
+      return {
+        ok: false,
+        fallbackRecommended: true,
+        reason: 'KIS 투자자별 매매동향 응답(output) 배열 계약을 확인할 수 없습니다.',
+        ...(rawMsgCd !== undefined ? { msgCd: rawMsgCd } : {}),
+      };
+    }
+
+    const byDate = new Map<string, KisInvestorDailyFlowRow>();
+    for (const item of rawList) {
+      if (!isPlainRecord(item)) {
+        return {
+          ok: false,
+          fallbackRecommended: true,
+          reason: 'KIS 투자자별 매매동향 응답 행 형식이 올바르지 않습니다.',
+          ...(rawMsgCd !== undefined ? { msgCd: rawMsgCd } : {}),
+        };
+      }
+      const values = Object.values(item);
+      if (values.length === 0 || values.every((v) => v === '' || v === null || v === undefined)) {
+        continue;
+      }
+      const rawDate = typeof item.stck_bsop_date === 'string' ? item.stck_bsop_date.trim() : '';
+      if (rawDate === '') continue;
+      const parsedDate = marketDate.safeParse(rawDate);
+      if (!parsedDate.success) {
+        return {
+          ok: false,
+          fallbackRecommended: true,
+          reason: 'KIS 투자자별 매매동향 영업일(stck_bsop_date) 형식이 올바르지 않습니다.',
+          ...(rawMsgCd !== undefined ? { msgCd: rawMsgCd } : {}),
+        };
+      }
+      const bsopDate = parsedDate.data;
+      if (byDate.has(bsopDate)) continue;
+      const isoDateStr = `${bsopDate.slice(0, 4)}-${bsopDate.slice(4, 6)}-${bsopDate.slice(6, 8)}`;
+      byDate.set(bsopDate, {
+        code: validCode,
+        date: isoDateStr,
+        bsopDate,
+        close: parseKisNullablePositiveFloat(item.stck_clpr),
+        foreignNetBuyQty: parseKisNullableSignedInt(item.frgn_ntby_qty),
+        instNetBuyQty: parseKisNullableSignedInt(item.orgn_ntby_qty),
+        retailNetBuyQty: parseKisNullableSignedInt(item.prsn_ntby_qty),
+        foreignNetBuyAmount: parseKisNullableFloat(item.frgn_ntby_tr_pbmn),
+        instNetBuyAmount: parseKisNullableFloat(item.orgn_ntby_tr_pbmn),
+        retailNetBuyAmount: parseKisNullableFloat(item.prsn_ntby_tr_pbmn),
+        programNetBuyQty: parseKisNullableSignedInt(item.pgtr_ntby_qty),
+        programNetBuyAmount: parseKisNullableFloat(item.pgtr_ntby_tr_pbmn),
+        pensionNetBuyQty: parseKisNullableSignedInt(item.pnsn_ntby_qty ?? item.ntmn_ntby_qty),
+        pensionNetBuyAmount: parseKisNullableFloat(item.pnsn_ntby_tr_pbmn ?? item.ntmn_ntby_tr_pbmn),
+      });
+    }
+
+    const rows = [...byDate.values()].sort((a, b) => a.bsopDate.localeCompare(b.bsopDate));
+    if (rows.length === 0) {
+      return {
+        ok: false,
+        fallbackRecommended: true,
+        reason: 'KIS 투자자별 매매동향 유효 응답 행이 비어 있습니다(VTS 미지원 가능성).',
+        ...(rawMsgCd !== undefined ? { msgCd: rawMsgCd } : {}),
+      };
+    }
+    return {
+      ok: true,
+      rows,
+      source: 'kis',
+    };
+  }
+  /** `getInvestorDailyFlows`의 호환 별칭 (PR-0B2 수집 스크립트 연동용). */
+  async fetchInvestorDailyFlows(
+    code: string,
+    options?: KisInvestorDailyFlowsOptions,
+  ): Promise<KisInvestorDailyFlowsResult> {
+    return this.getInvestorDailyFlows(code, options);
   }
   async buyingPower(code: string, price: number, signal?: AbortSignal) {
     const { data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-psbl-order', 'VTTC8908R', { ...this.accountParams(), PDNO: code, ORD_UNPR: String(price), ORD_DVSN: '01', CMA_EVLU_AMT_ICLD_YN: 'N', OVRS_ICLD_YN: 'N' }, false, '', undefined, signal, 'P1');
@@ -3720,4 +4028,18 @@ export class KisClient {
     }
     throw new KisFailure('KIS 잔고 전체 페이지 조회를 마치지 못했습니다.', 'contract');
   }
+}
+
+/**
+ * `KisClient.getInvestorDailyFlows`를 호출하는 함수형 헬퍼 (후속 PR-0B2 수집기 연동용).
+ * @param client 초기화된 `KisClient` 인스턴스
+ * @param code 6자리 KRX 종목코드
+ * @param options 선택 `AbortSignal` 및 시장 구분 코드
+ */
+export async function fetchInvestorDailyFlows(
+  client: Pick<KisClient, 'getInvestorDailyFlows'>,
+  code: string,
+  options?: KisInvestorDailyFlowsOptions,
+): Promise<KisInvestorDailyFlowsResult> {
+  return client.getInvestorDailyFlows(code, options);
 }
