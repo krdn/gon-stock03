@@ -1872,10 +1872,11 @@ export class PaperBroker {
     const accountFingerprint = this.ledgerAccountFingerprint();
     const todayObservation = byDay.get(day)!;
 
-    // N2 + M5 + R4-B(cross-sale): 미초기화 첫 시드·재앵커링·미검증 시드 종목에 당일 매도 체결이 존재하는 경우,
-    // dailyOrders 조회 직후 최신 잔고(balanceAfterOrders)를 1회 재확인하되,
-    // 반드시 해당 시드 검증 대상 종목(seedVerificationCodes)에만 사후 잔고를 선택 적용하고
-    // 기존 정상 보유 종목(S_existing)은 첫 번째 dailyOrders와 시점 쌍이 일치하는 초기 connection.balance.positions를 그대로 유지한다.
+    // N2 + M5 + R4-B(cross-sale) + #489(매수 Read-Skew):
+    // 미초기화 첫 시드·재앵커링·미검증 시드 매도 종목 또는 신규 자율 매수 체결이 선행 잔고를 초과한 종목(첫 진입 0주 포함)만
+    // dailyOrders 조회 직후 최신 잔고(balanceAfterOrders)를 1회 재확인하여 해당 종목(postOrderVerificationCodes)에만 선택 적용하고,
+    // 기존 정상 보유 타 종목(S_existing)은 첫 번째 dailyOrders와 시점 쌍이 일치하는 초기 connection.balance.positions를 100% 그대로 유지한다.
+    // 재조회 실패·불완전 응답 시에는 초기 스냅샷을 유지한 채 워터마크 보류·모순 잠금(Fail-Closed) 방향으로 동작한다.
     let balanceVerifiedAfterOrders = false;
     let verifiedAfterOrdersCodes: Set<string> | undefined = undefined;
     let ownerReconcileConnection: ConnectionState = connection;
@@ -1885,12 +1886,12 @@ export class PaperBroker {
       connection.status.complete &&
       connection.status.phase === 'ready'
     ) {
-      const seedVerificationCodes = this.store.getPostOrderBalanceVerificationCodes(
+      const postOrderVerificationCodes = this.store.getPostOrderBalanceVerificationCodes(
         accountFingerprint,
         connection.balance.positions,
         autopilotBrokerOrders,
       );
-      if (seedVerificationCodes.size > 0) {
+      if (postOrderVerificationCodes.size > 0) {
         try {
           const postOrderConnection = await this.kis.balance(true);
           if (
@@ -1902,9 +1903,9 @@ export class PaperBroker {
               postOrderConnection.balance.positions.map((p) => [p.code, p]),
             );
             const mergedPositions = connection.balance.positions
-              .filter((p) => !seedVerificationCodes.has(p.code))
+              .filter((p) => !postOrderVerificationCodes.has(p.code))
               .concat(
-                [...seedVerificationCodes]
+                [...postOrderVerificationCodes]
                   .map((code) => postPosByCode.get(code))
                   .filter((p): p is NonNullable<typeof p> => p !== undefined),
               );
@@ -1916,7 +1917,7 @@ export class PaperBroker {
               },
             };
             balanceVerifiedAfterOrders = true;
-            verifiedAfterOrdersCodes = seedVerificationCodes;
+            verifiedAfterOrdersCodes = postOrderVerificationCodes;
           }
         } catch {
           balanceVerifiedAfterOrders = false;

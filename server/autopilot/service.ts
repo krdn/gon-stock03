@@ -2288,6 +2288,8 @@ export class PaperAutopilot {
       let managedByAutopilot = false;
       let nextManagedQty = 0;
       let freezeTrackingCheckpoint = false;
+      let nextTrackingSellFills: Record<string, number> = fillSnap.sellFills;
+      let nextTrackingApBuyFills: Record<string, number> = fillSnap.apBuyFills;
 
       if (prior !== undefined || (tracking !== null && tracking.managedQty > 0)) {
         const baseManagedQty =
@@ -2333,23 +2335,27 @@ export class PaperAutopilot {
           freezeTrackingCheckpoint = true;
           preserveFrozenTrackingCodes.add(row.code);
         } else {
-          const { nextManagedQty: computedManagedQty, hasNewApBuy } =
-            this.store.computeNextAutopilotManagedQty({
-              heldQty,
-              priorAccountQty: prior?.qty ?? baseManagedQty,
-              baseManagedQty,
-              priorSellFills: tracking?.sellFills,
-              priorApBuyFills: tracking?.apBuyFills,
-              account,
-              code: row.code,
-              legacyPriorUpdatedAt: tracking ? undefined : prior?.updatedAt,
-              fillSnap,
-            });
-          const cappedComputedQty = Math.min(computedManagedQty, maxAutopilotClaimableQty);
+          const reconciled = this.store.resolveAutopilotManagedReconcile({
+            account,
+            code: row.code,
+            heldQty,
+            probationQty,
+            priorAccountQty: prior?.qty ?? baseManagedQty,
+            baseManagedQty,
+            priorSellFills: tracking?.sellFills,
+            priorApBuyFills: tracking?.apBuyFills,
+            legacyPriorUpdatedAt: tracking ? undefined : prior?.updatedAt,
+            todayCompact: dayCompact,
+            brokerOrders: options?.brokerOrders,
+            rangeMeta: options?.rangeMeta,
+            fillSnap,
+          });
+          nextTrackingSellFills = reconciled.nextSellFills;
+          nextTrackingApBuyFills = reconciled.nextApBuyFills;
 
           if (baseManagedQty > 0) {
-            if (cappedComputedQty > 0) {
-              nextManagedQty = cappedComputedQty;
+            if (reconciled.nextManagedQty > 0) {
+              nextManagedQty = reconciled.nextManagedQty;
               managedByAutopilot = true;
             } else {
               this.store.sealLiquidatedAutopilotSymbol(account, row.code, nowIso);
@@ -2357,8 +2363,8 @@ export class PaperAutopilot {
               managedByAutopilot = false;
               nextManagedQty = 0;
             }
-          } else if (hasNewApBuy && cappedComputedQty > 0) {
-            nextManagedQty = cappedComputedQty;
+          } else if (reconciled.hasNewApBuy && reconciled.nextManagedQty > 0) {
+            nextManagedQty = reconciled.nextManagedQty;
             managedByAutopilot = true;
           } else {
             managedByAutopilot = false;
@@ -2366,33 +2372,42 @@ export class PaperAutopilot {
           }
         }
       } else {
-        const { nextManagedQty: unsealedManagedQty, hasNewApBuy: hasUnsealedApBuy } =
-          this.store.computeNextAutopilotManagedQty({
+        if (explicitlyAdopted) {
+          nextManagedQty = maxAutopilotClaimableQty;
+          managedByAutopilot = nextManagedQty > 0;
+        } else {
+          const reconciled = this.store.resolveAutopilotManagedReconcile({
+            account,
+            code: row.code,
             heldQty,
+            probationQty,
             priorAccountQty: 0,
             baseManagedQty: 0,
             priorSellFills: {},
             priorApBuyFills: {},
+            todayCompact: dayCompact,
+            brokerOrders: options?.brokerOrders,
+            rangeMeta: options?.rangeMeta,
             fillSnap,
           });
-        if (explicitlyAdopted) {
-          nextManagedQty = maxAutopilotClaimableQty;
-          managedByAutopilot = nextManagedQty > 0;
-        } else if (hasUnsealedApBuy && unsealedManagedQty > 0) {
-          // 실제 Autopilot 매수 체결(filled > 0)이 확인되고 동일일 Fail-Closed 차감 후에도 생존한 순수량만 관리 수량으로 인정
-          nextManagedQty = Math.min(maxAutopilotClaimableQty, unsealedManagedQty);
-          managedByAutopilot = nextManagedQty > 0;
-        } else {
-          managedByAutopilot = false;
-          nextManagedQty = 0;
+          nextTrackingSellFills = reconciled.nextSellFills;
+          nextTrackingApBuyFills = reconciled.nextApBuyFills;
+          if (reconciled.hasNewApBuy && reconciled.nextManagedQty > 0) {
+            // 실제 Autopilot 매수 체결(filled > 0)이 확인되고 동일일 Fail-Closed 차감 및 probation 상한 캡 후에도 생존한 순수량만 관리 수량으로 인정
+            nextManagedQty = reconciled.nextManagedQty;
+            managedByAutopilot = true;
+          } else {
+            managedByAutopilot = false;
+            nextManagedQty = 0;
+          }
         }
       }
 
       if (!freezeTrackingCheckpoint) {
         trackingByCode.set(row.code, {
           managedQty: managedByAutopilot ? nextManagedQty : 0,
-          sellFills: fillSnap.sellFills,
-          apBuyFills: fillSnap.apBuyFills,
+          sellFills: nextTrackingSellFills,
+          apBuyFills: nextTrackingApBuyFills,
         });
       }
 
