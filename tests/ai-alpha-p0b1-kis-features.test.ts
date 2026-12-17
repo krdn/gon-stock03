@@ -14,12 +14,14 @@ import {
   H0STCNT0_FIELD_COUNT,
   H0STCNT0_INDEX,
   MicrostructureAggregator,
+  checkKrxRegularOrderbookSession,
   computeKisOrderbookImbalance,
   computeOrderbookImbalance,
   drainDailySummaries,
   getDailySummaries,
   parseH0stcnt0MicrostructureTick,
   resetDailySummaries,
+  sharedMicrostructureAggregator,
 } from '../server/microstructure-aggregator.ts';
 import { PaperBroker } from '../server/paper.ts';
 import { Realtime, type AutopilotRealtimeTick, type SocketFactory } from '../server/realtime.ts';
@@ -90,11 +92,28 @@ function buildH0stcnt0Row(input: BuildH0stcnt0RowInput): string[] {
   row[H0STCNT0_INDEX.OPEN_PRICE] = input.openPrice !== undefined ? String(input.openPrice) : '0';
   row[H0STCNT0_INDEX.CNTG_VOL] = input.cntgVol !== undefined ? String(input.cntgVol) : '0';
   row[H0STCNT0_INDEX.ACML_VOL] = String(input.acmlVol);
-  row[H0STCNT0_INDEX.CTTR] = input.cttr !== undefined ? String(input.cttr) : '0';
+  row[H0STCNT0_INDEX.CTTR] = input.cttr !== undefined ? String(input.cttr) : '';
   row[H0STCNT0_INDEX.CCLD_DVSN] = input.ccldDvsn ?? '0';
   row[H0STCNT0_INDEX.BSOP_DATE] = input.date ?? '20261116';
   row[H0STCNT0_INDEX.TRHT_YN] = input.stopped ?? 'N';
   return row;
+}
+
+/** 미시구조 보조 필드가 미채움(빈 문자열) 상태인 H0STCNT0 테스트 픽스처를 명시적으로 생성한다(`m1`). */
+function buildUnpopulatedMicrostructureH0stcnt0Row(input: {
+  code?: string;
+  hour: string;
+  price: number;
+  acmlVol: number;
+  date?: string;
+}): string[] {
+  return buildH0stcnt0Row({
+    code: input.code,
+    hour: input.hour,
+    price: input.price,
+    acmlVol: input.acmlVol,
+    date: input.date,
+  });
 }
 
 function buildH0stcnt0Frame(rows: readonly (readonly string[])[]): string {
@@ -512,14 +531,22 @@ test('PR-0B1 [3-A]: H0STCNT0 47필드 파싱·10호가 OBI(0분모 포함)·장�
   assert.equal(parseH0stcnt0MicrostructureTick(buyRow.slice(0, 46)), null);
   assert.equal(parseH0stcnt0MicrostructureTick([...buyRow, 'extra']), null);
 
-  // 레거시 Array(47).fill('0') 픽스처는 cttr=null로 처리하여 평균 체결강도를 오염시키지 않음
-  const legacyZeroRow = buildH0stcnt0Row({
+  // m1: 미채움 명시 테스트 헬퍼는 cttr=null로, 실제 '0' 체결강도는 프로덕션 분기 왜곡 없이 0으로 정직 파싱
+  const unpopulatedRow = buildUnpopulatedMicrostructureH0stcnt0Row({
     code: '005930',
     hour: '100000',
     price: 70000,
     acmlVol: 10,
   });
-  assert.equal(parseH0stcnt0MicrostructureTick(legacyZeroRow)?.cttr, null);
+  assert.equal(parseH0stcnt0MicrostructureTick(unpopulatedRow)?.cttr, null);
+  const explicitZeroCttrRow = buildH0stcnt0Row({
+    code: '005930',
+    hour: '100005',
+    price: 70000,
+    acmlVol: 10,
+    cttr: '0',
+  });
+  assert.equal(parseH0stcnt0MicrostructureTick(explicitZeroCttrRow)?.cttr, 0);
 
   // 2) 10호가 OBI 계산 및 0분모 안전 처리 검증
   assert.equal(computeOrderbookImbalance(6000, 4000), 0.2);
@@ -589,7 +616,9 @@ test('PR-0B1 [3-A]: H0STCNT0 47필드 파싱·10호가 OBI(0분모 포함)·장�
     }),
   );
 
-  // 장마감 부근 유효 10호가 (bid=7000, ask=3000 -> obi=+0.4) 후 장외 빈 호가(0/0 -> obi=null, 직전 +0.4 보존)
+  // 장마감 부근 유효 10호가 (15:25 KST, bid=7000, ask=3000 -> obi=+0.4),
+  // 장중 빈 호가(15:26 KST, 0/0 -> obi=null, 직전 +0.4 보존),
+  // 정규장 종료 이후(15:31 KST·18:10 KST) 비영(non-zero) 잔류 호가는 Fail-Closed 세션 가드로 덮어쓰기 차단(m2)
   agg.recordOrderbook({
     code: '005930',
     totalBidQty: 7000,
@@ -600,7 +629,19 @@ test('PR-0B1 [3-A]: H0STCNT0 47필드 파싱·10호가 OBI(0분모 포함)·장�
     code: '005930',
     totalBidQty: 0,
     totalAskQty: 0,
-    observedAt: '2026-11-16T09:10:00.000Z', // 18:10 KST
+    observedAt: '2026-11-16T06:26:00.000Z', // 15:26 KST (장중 VI/빈 호가창)
+  });
+  agg.recordOrderbook({
+    code: '005930',
+    totalBidQty: 1000,
+    totalAskQty: 9000,
+    observedAt: '2026-11-16T06:31:00.000Z', // 15:31 KST (정규장 종료 직후 잔류 호가 -> 차단)
+  });
+  agg.recordOrderbook({
+    code: '005930',
+    totalBidQty: 1000,
+    totalAskQty: 9000,
+    observedAt: '2026-11-16T09:10:00.000Z', // 18:10 KST (시간외 종료 후 -> 차단)
   });
 
   // 두 번째 종목: 10:15 이후에만 체결 수신 -> open30Ret === null
@@ -697,11 +738,32 @@ test('PR-0B1 [3-A]: H0STCNT0 47필드 파싱·10호가 OBI(0분모 포함)·장�
 
   const ob1 = await obClient.orderbook('005930', true);
   assert.equal(computeKisOrderbookImbalance(ob1), 0.5);
+  // m2: 체결 틱이 0건인 상태에서는 기본 조회/수거 결과에서 필터링되며(tickCount > 0), includeZeroTick=true에서만 관측됨
+  assert.equal(getDailySummaries('2026-11-16').length, 0);
+  const zeroTickRows = getDailySummaries('2026-11-16', { includeZeroTick: true });
+  assert.equal(zeroTickRows.length, 1);
+  assert.equal(zeroTickRows[0]?.obiClose, 0.5);
+  assert.equal(zeroTickRows[0]?.tickCount, 0);
+
+  // 체결 틱 1건 적재 후에는 기본 getDailySummaries / drainDailySummaries(tickCount > 0)에서 정상 수거됨
+  sharedMicrostructureAggregator.recordRawH0stcnt0Row(
+    buildH0stcnt0Row({
+      code: '005930',
+      date: '20261116',
+      hour: '151955',
+      price: 70000,
+      cntgVol: 100,
+      acmlVol: 100,
+      cttr: '110.00',
+      ccldDvsn: '1',
+    }),
+  );
   const sharedRows = getDailySummaries('2026-11-16');
   assert.equal(sharedRows.length, 1);
   assert.equal(sharedRows[0]?.obiClose, 0.5);
+  assert.equal(sharedRows[0]?.tickCount, 1);
   assert.equal(drainDailySummaries('2026-11-16').length, 1);
-  assert.equal(getDailySummaries('2026-11-16').length, 0);
+  assert.equal(getDailySummaries('2026-11-16', { includeZeroTick: true }).length, 0);
 
   // 고의 예외 주입 시에도 orderbook() 호출은 절대 실패하지 않아야 한다.
   obClient.setOrderbookObserver(() => {
