@@ -278,26 +278,67 @@ export function evaluateArmBlocks(params: {
   return blocks;
 }
 
-/** `SignalBook` 기회 큐 후보의 서버 진입 조건 기준 4상태 판정 결과. */
+/** `SignalBook` 기회 큐 후보의 서버 진입 조건·보유 상태 기준 판정 결과. */
 export interface CandidateStatusBadge {
-  kind: 'vetoed' | 'low_score' | 'no_budget' | 'eligible';
+  kind: 'vetoed' | 'low_score' | 'entered_intraday' | 'held_excluded' | 'no_budget' | 'eligible';
   label: string;
   tone: CockpitTone;
+  /** 점수 미달·장중 진입 완료·보유 중 제외·예산 미배정 상태의 고정 사유 안내 문구. */
+  reason?: string;
 }
 
 /**
  * 후보 종목의 상태를 서버 실제 진입 조건(`!vetoed && votes.totalScore >= 1 && allocatedBudget > 0`)과
- * 100% 일치시켜 4상태(`거부됨` / `점수 미달` / `예산 미배정` / `진입 후보`)로 분류한다.
+ * 실시간 보유·장중 체결 상태(`liveHolding`)에 맞춰 분류한다.
+ *
+ * - `vetoed`: `거부됨` (`danger`)
+ * - `votes.totalScore < 1`: `점수 미달` (`neutral`)
+ * - `allocatedBudget <= 0`:
+ *   - `liveHolding?.boughtIntraday === true`: `장중 진입 완료` (`ok`)
+ *   - `liveHolding?.isHeld === true`: `보유 중 제외` (`neutral`)
+ *   - 그 외: `예산 미배정` (`warn`)
+ * - 그 외: `진입 후보` (`ok`)
  */
-export function classifyCandidateStatus(cand: PaperAutopilotCandidate): CandidateStatusBadge {
+export function classifyCandidateStatus(
+  cand: Pick<PaperAutopilotCandidate, 'vetoed' | 'allocatedBudget'> & {
+    votes: Pick<PaperAutopilotCandidate['votes'], 'totalScore'>;
+  },
+  liveHolding?: Pick<CandidateLiveHoldingView, 'isHeld' | 'boughtIntraday'> | null,
+): CandidateStatusBadge {
   if (cand.vetoed) {
     return { kind: 'vetoed', label: '거부됨', tone: 'danger' };
   }
   if (cand.votes.totalScore < 1) {
-    return { kind: 'low_score', label: '점수 미달', tone: 'neutral' };
+    return {
+      kind: 'low_score',
+      label: '점수 미달',
+      tone: 'neutral',
+      reason: '합산 점수 1점 미만 관망',
+    };
   }
   if (cand.allocatedBudget <= 0) {
-    return { kind: 'no_budget', label: '예산 미배정', tone: 'warn' };
+    if (liveHolding?.boughtIntraday === true) {
+      return {
+        kind: 'entered_intraday',
+        label: '장중 진입 완료',
+        tone: 'ok',
+        reason: '당일 매수 체결 완료로 잔여 배정 회수',
+      };
+    }
+    if (liveHolding?.isHeld === true) {
+      return {
+        kind: 'held_excluded',
+        label: '보유 중 제외',
+        tone: 'neutral',
+        reason: '이미 보유 중으로 신규 매수 배정 제외',
+      };
+    }
+    return {
+      kind: 'no_budget',
+      label: '예산 미배정',
+      tone: 'warn',
+      reason: '종목·동시보유 한도 또는 예산 여력 소진',
+    };
   }
   return { kind: 'eligible', label: '진입 후보', tone: 'ok' };
 }

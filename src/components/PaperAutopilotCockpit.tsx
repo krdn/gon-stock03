@@ -1416,8 +1416,8 @@ export function PaperAutopilotCockpit({
                     </thead>
                     <tbody>
                       {candidates.map(cand => {
-                        const statusBadge = classifyCandidateStatus(cand);
                         const liveHolding = resolveCandidateLiveHolding(cand, positionByCode);
+                        const statusBadge = classifyCandidateStatus(cand, liveHolding);
                         const voteItems = [
                           { label: '추세', ...formatVoteChip(cand.votes.trend) },
                           { label: '스퀴즈', ...formatVoteChip(cand.votes.squeeze) },
@@ -1538,10 +1538,8 @@ export function PaperAutopilotCockpit({
                                       <li key={reason}>{reason}</li>
                                     ))}
                                   </ul>
-                                ) : statusBadge.kind === 'low_score' ? (
-                                  <span className="ap-price-sub">합산 점수 1점 미만 관망</span>
-                                ) : statusBadge.kind === 'no_budget' ? (
-                                  <span className="ap-price-sub">종목·동시보유 한도 또는 예산 여력 소진</span>
+                                ) : statusBadge.reason ? (
+                                  <span className="ap-price-sub">{statusBadge.reason}</span>
                                 ) : cand.reasons.length > 0 ? (
                                   <ul className="ap-reason-list">
                                     {cand.reasons.map(reason => (

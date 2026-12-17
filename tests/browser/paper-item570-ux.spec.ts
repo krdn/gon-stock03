@@ -523,3 +523,193 @@ test('item:570 /paper 자율 모의매매 포지션·당일 체결·REST stale·
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
 });
+
+test('item:717 SignalBook 기회 큐가 장중 진입 완료·보유 중 제외·예산 미배정과 기존 3상태를 구분 표시한다', async ({
+  page,
+}) => {
+  await page.clock.install({ time: new Date(NOW_ISO) });
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', msg => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  const baseState = buildItem569State();
+  const baseAutopilot = baseState.autopilot!;
+  const baseCand = baseAutopilot.signalBook!.candidates[0];
+  const basePos = baseAutopilot.positions[0];
+
+  const stateWithSixStatuses: StateSnapshot = {
+    ...baseState,
+    autopilot: paperAutopilotSnapshotSchema.parse({
+      ...baseAutopilot,
+      signalBook: {
+        ...baseAutopilot.signalBook!,
+        candidates: [
+          {
+            ...baseCand,
+            code: '207940',
+            name: '삼성바이오로직스',
+            heldQty: 0,
+            votes: { trend: 1, squeeze: 1, meanReversion: 0, breakout: 1, studio: 1, totalScore: 4 },
+            vetoed: false,
+            vetoReasons: [],
+            allocatedBudget: 0,
+            exposureRoom: 0,
+            reasons: ['20일 돌파 상방 추세'],
+          },
+          {
+            ...baseCand,
+            code: '005930',
+            name: '삼성전자',
+            heldQty: 5,
+            votes: { trend: 1, squeeze: 0, meanReversion: 0, breakout: 1, studio: 0, totalScore: 2 },
+            vetoed: false,
+            vetoReasons: [],
+            allocatedBudget: 0,
+            exposureRoom: 0,
+            sources: ['holding'],
+            reasons: ['기존 보유 추세 유지'],
+          },
+          {
+            ...baseCand,
+            code: '035720',
+            name: '카카오',
+            heldQty: 0,
+            votes: { trend: 1, squeeze: 1, meanReversion: 0, breakout: 0, studio: 0, totalScore: 2 },
+            vetoed: false,
+            vetoReasons: [],
+            allocatedBudget: 0,
+            exposureRoom: 0,
+            sources: ['liquidity'],
+            reasons: [],
+          },
+          {
+            ...baseCand,
+            code: '000660',
+            name: 'SK하이닉스',
+            heldQty: 0,
+            votes: { trend: -1, squeeze: 0, meanReversion: 0, breakout: 0, studio: 0, totalScore: -1 },
+            vetoed: true,
+            vetoReasons: ['스프레드 상한(50bps) 초과 우려'],
+            allocatedBudget: 0,
+            exposureRoom: 2_500_000,
+            sources: ['watchlist'],
+            reasons: [],
+          },
+          {
+            ...baseCand,
+            code: '035420',
+            name: 'NAVER',
+            heldQty: 0,
+            votes: { trend: 0, squeeze: 0, meanReversion: 0, breakout: 0, studio: 0, totalScore: 0 },
+            vetoed: false,
+            vetoReasons: [],
+            allocatedBudget: 0,
+            exposureRoom: 2_500_000,
+            sources: ['watchlist'],
+            reasons: [],
+          },
+          {
+            ...baseCand,
+            code: '051910',
+            name: 'LG화학',
+            heldQty: 0,
+            votes: { trend: 1, squeeze: 1, meanReversion: 0, breakout: 1, studio: 0, totalScore: 3 },
+            vetoed: false,
+            vetoReasons: [],
+            allocatedBudget: 1_000_000,
+            exposureRoom: 2_500_000,
+            sources: ['morning'],
+            reasons: ['상방 추세 진입 후보'],
+          },
+        ],
+      },
+      positions: [
+        {
+          ...basePos,
+          code: '207940',
+          name: '삼성바이오로직스',
+          qty: 1,
+          sellableQty: 1,
+          carriedOver: false,
+        },
+        {
+          ...basePos,
+          code: '005930',
+          name: '삼성전자',
+          qty: 5,
+          sellableQty: 5,
+          carriedOver: true,
+        },
+      ],
+    }),
+  };
+
+  await page.route('**/api/state', route => route.fulfill({ json: stateWithSixStatuses }));
+  await page.route('**/api/kis/ledger', route => route.fulfill({ json: { orders: [] } }));
+  await page.route('**/api/chart/symbol**', route => {
+    const code = new URL(route.request().url()).searchParams.get('code') ?? '207940';
+    return route.fulfill({
+      json: {
+        code,
+        name: code,
+        source: 'none',
+        adjustment: 'raw',
+        asOfDate: null,
+        barScope: 'none',
+        includesSessionDate: false,
+        signalBookAligned: false,
+        barCount: 0,
+        truncated: false,
+        unadjustedSplitWarning: false,
+        reason: 'not_collected',
+        bars: [],
+        fills: [],
+      },
+    });
+  });
+
+  await page.goto('/paper');
+  const candPanel = page.locator('#paper-autopilot').getByRole('tabpanel', { name: /포착된 기회 큐/ });
+
+  // 1) 당일 장중 매수 완료 + allocatedBudget: 0 → 장중 진입 완료 (tone-ok)
+  const intradayCell = candPanel.locator('tbody tr[data-symbol-code="207940"] td[data-label="판정 · 사유"]');
+  await expect(intradayCell.locator('.ap-pill')).toHaveText('장중 진입 완료');
+  await expect(intradayCell.locator('.ap-pill')).toHaveClass(/tone-ok/);
+  await expect(intradayCell).toContainText('당일 매수 체결 완료로 잔여 배정 회수');
+  await expect(intradayCell).not.toContainText('예산 미배정');
+
+  // 2) 이월 보유 중 + allocatedBudget: 0 → 보유 중 제외 (tone-neutral)
+  const carriedCell = candPanel.locator('tbody tr[data-symbol-code="005930"] td[data-label="판정 · 사유"]');
+  await expect(carriedCell.locator('.ap-pill')).toHaveText('보유 중 제외');
+  await expect(carriedCell.locator('.ap-pill')).toHaveClass(/tone-neutral/);
+  await expect(carriedCell).toContainText('이미 보유 중으로 신규 매수 배정 제외');
+  await expect(carriedCell).not.toContainText('예산 미배정');
+
+  // 3) 미보유 + allocatedBudget: 0 → 기존 예산 미배정 (tone-warn)
+  const noBudgetCell = candPanel.locator('tbody tr[data-symbol-code="035720"] td[data-label="판정 · 사유"]');
+  await expect(noBudgetCell.locator('.ap-pill')).toHaveText('예산 미배정');
+  await expect(noBudgetCell.locator('.ap-pill')).toHaveClass(/tone-warn/);
+  await expect(noBudgetCell).toContainText('종목·동시보유 한도 또는 예산 여력 소진');
+
+  // 4) vetoed / low_score / eligible 기존 동작 불변
+  const vetoedCell = candPanel.locator('tbody tr[data-symbol-code="000660"] td[data-label="판정 · 사유"]');
+  await expect(vetoedCell.locator('.ap-pill')).toHaveText('거부됨');
+  await expect(vetoedCell.locator('.ap-pill')).toHaveClass(/tone-danger/);
+  await expect(vetoedCell).toContainText('스프레드 상한(50bps) 초과 우려');
+
+  const lowScoreCell = candPanel.locator('tbody tr[data-symbol-code="035420"] td[data-label="판정 · 사유"]');
+  await expect(lowScoreCell.locator('.ap-pill')).toHaveText('점수 미달');
+  await expect(lowScoreCell.locator('.ap-pill')).toHaveClass(/tone-neutral/);
+  await expect(lowScoreCell).toContainText('합산 점수 1점 미만 관망');
+
+  const eligibleCell = candPanel.locator('tbody tr[data-symbol-code="051910"] td[data-label="판정 · 사유"]');
+  await expect(eligibleCell.locator('.ap-pill')).toHaveText('진입 후보');
+  await expect(eligibleCell.locator('.ap-pill')).toHaveClass(/tone-ok/);
+  await expect(eligibleCell).toContainText('상방 추세 진입 후보');
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
