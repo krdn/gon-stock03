@@ -1527,8 +1527,9 @@ export class AlphaWarehouseStore {
 
   /**
    * 대상 종목 집합(`codes`) 및 분기 범위(`[startQuarter, endQuarter]`)에 한해 기존 멤버십 잔류 행(상폐 직후 분기 등)을
-   * 단일 트랜잭션 안에서 정리한 뒤 새 멤버십 행(`rows`)을 업서트한다(`R2 Major 1`).
+   * 단일 트랜잭션 안에서 정리한 뒤 새 멤버십 행(`rows`)을 업서트한다(`R2 Major 1` · `R3 Minor 3`).
    * - 범위 밖 분기(`as_of_quarter < startQuarter` 또는 `as_of_quarter > endQuarter`)와 `codes`에 포함되지 않은 종목(예: 일봉 수집 실패 종목)의 기존 이력은 삭제하거나 덮어쓰지 않고 그대로 보존한다.
+   * - `rows`에 `codes` 또는 `[startQuarter, endQuarter]` 범위를 벗어나는 행이 포함되면 Fail-Closed 예외를 던진다.
    */
   replaceScopedUniverseMembership(params: {
     codes: readonly string[];
@@ -1544,15 +1545,50 @@ export class AlphaWarehouseStore {
     if (!QUARTER_RE.test(endQ)) {
       throw new Error(`endQuarter 형식이 올바르지 않습니다('${params.endQuarter}').`);
     }
-    if (startQ > endQ) {
-      return 0;
-    }
 
     const targetCodes = new Set<string>();
     for (const rawCode of params.codes) {
       targetCodes.add(normalizeSymbolCode(rawCode, 'universe.codes'));
     }
-    if (targetCodes.size === 0 && params.rows.length === 0) {
+
+    const normalizedRows: Array<{
+      q: string;
+      code: string;
+      track: AlphaWarehouseTrack;
+      adv20Krw: number | null;
+      marketCap: number | null;
+      isDelisted: number;
+    }> = [];
+    for (const r of params.rows) {
+      const q = r.asOfQuarter.trim().toUpperCase();
+      if (!QUARTER_RE.test(q)) {
+        throw new Error(`asOfQuarter 형식이 올바르지 않습니다('${r.asOfQuarter}').`);
+      }
+      if (q < startQ || q > endQ) {
+        throw new Error(
+          `replaceScopedUniverseMembership 범위 밖 분기 행이 전달되었습니다('${q}' not in [${startQ}, ${endQ}]).`,
+        );
+      }
+      if (r.track !== 'krx_stock_s' && r.track !== 'krx_etf_e') {
+        throw new Error(`허용되지 않는 트랙입니다('${String(r.track)}').`);
+      }
+      const code = normalizeSymbolCode(r.code, 'universe.code');
+      if (!targetCodes.has(code)) {
+        throw new Error(
+          `replaceScopedUniverseMembership 대상 codes 밖의 종목 행이 전달되었습니다('${code}').`,
+        );
+      }
+      normalizedRows.push({
+        q,
+        code,
+        track: r.track,
+        adv20Krw: normalizeFiniteOrNull(r.adv20Krw),
+        marketCap: normalizeFiniteOrNull(r.marketCap),
+        isDelisted: r.isDelisted ? 1 : 0,
+      });
+    }
+
+    if (startQ > endQ || (targetCodes.size === 0 && normalizedRows.length === 0)) {
       return 0;
     }
 
@@ -1567,7 +1603,7 @@ export class AlphaWarehouseStore {
         }
       }
 
-      if (params.rows.length === 0) return 0;
+      if (normalizedRows.length === 0) return 0;
 
       const upsertStmt = this.db.prepare(`
         INSERT INTO pit_universe_membership (
@@ -1580,7 +1616,29 @@ export class AlphaWarehouseStore {
           is_delisted = excluded.is_delisted
       `);
       let count = 0;
-      for (const r of params.rows) {
+      for (const nr of normalizedRows) {
+        upsertStmt.run(nr.q, nr.code, nr.track, nr.adv20Krw, nr.marketCap, nr.isDelisted);
+        count += 1;
+      }
+      return count;
+    });
+  }
+
+  /**
+   * `pit_universe_membership`에 아직 존재하지 않는 `(as_of_quarter, code)` 행만 비파괴 삽입한다(`ON CONFLICT DO NOTHING`).
+   * - 분기 중간 `--from` 실행 시 직전 20거래일 창이 불완전하면 기존 정상 `adv20_krw` 행을 덮어쓰지 않고 보존하기 위해 사용한다(`R3 Major 1`).
+   */
+  insertUniverseMembershipIfAbsent(rows: readonly PitUniverseMembershipRow[]): number {
+    if (rows.length === 0) return 0;
+    return this.runInTransaction(() => {
+      const stmt = this.db.prepare(`
+        INSERT INTO pit_universe_membership (
+          as_of_quarter, code, track, adv20_krw, market_cap, is_delisted
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(as_of_quarter, code) DO NOTHING
+      `);
+      let inserted = 0;
+      for (const r of rows) {
         const q = r.asOfQuarter.trim().toUpperCase();
         if (!QUARTER_RE.test(q)) {
           throw new Error(`asOfQuarter 형식이 올바르지 않습니다('${r.asOfQuarter}').`);
@@ -1589,7 +1647,7 @@ export class AlphaWarehouseStore {
           throw new Error(`허용되지 않는 트랙입니다('${String(r.track)}').`);
         }
         const code = normalizeSymbolCode(r.code, 'universe.code');
-        upsertStmt.run(
+        const info = stmt.run(
           q,
           code,
           r.track,
@@ -1597,9 +1655,9 @@ export class AlphaWarehouseStore {
           normalizeFiniteOrNull(r.marketCap),
           r.isDelisted ? 1 : 0,
         );
-        count += 1;
+        inserted += Number(info.changes ?? 0);
       }
-      return count;
+      return inserted;
     });
   }
 

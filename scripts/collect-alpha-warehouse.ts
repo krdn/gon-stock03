@@ -1559,10 +1559,19 @@ export async function runAlphaWarehouseCollection(
       } else {
         try {
           const universeToDate = effectiveTradingToDate;
+          const quarters = enumeratePitQuarters(config.fromDate, universeToDate);
+          // R3 Major 1 (조치 1): 분기 중간 --from 실행 시에도 첫 분기 시작일(quarters[0].startDate) 직전 20거래일(달력일 60일, 설·추석 연휴 포함)을 DB에서 항상 보충 로드
+          const firstQuarterLookbackFrom =
+            quarters.length > 0
+              ? addPitCalendarDays(quarters[0]!.startDate, -60)
+              : warmupFromDate;
+          const universeBarsFromDate =
+            warmupFromDate <= firstQuarterLookbackFrom ? warmupFromDate : firstQuarterLookbackFrom;
+
           if (!config.sources.includes('bars')) {
             for (const sym of symbols) {
               const existingBars = store.queryDailyBarsAsOf(sym.code, universeToDate, {
-                fromDate: warmupFromDate,
+                fromDate: universeBarsFromDate,
               });
               if (existingBars.length > 0) {
                 barsForUniverse.set(sym.code, existingBars);
@@ -1581,25 +1590,106 @@ export async function runAlphaWarehouseCollection(
           const eligibleUniverseSymbols = symbols.filter(
             (sym) => !failedBarCodes.has(sym.code) && succeededBarCodes.has(sym.code),
           );
-          const quarters = enumeratePitQuarters(config.fromDate, universeToDate);
-          const universeRows =
-            quarters.length > 0 && eligibleUniverseSymbols.length > 0
-              ? derivePitQuarterlyUniverseRows({
-                  symbols: eligibleUniverseSymbols,
-                  barsByCode: barsForUniverse,
-                  fromDate: config.fromDate,
-                  toDate: universeToDate,
-                })
-              : [];
-          const written =
-            quarters.length > 0 && eligibleUniverseSymbols.length > 0
-              ? store.replaceScopedUniverseMembership({
-                  codes: eligibleUniverseSymbols.map((sym) => sym.code),
-                  startQuarter: quarters[0]!.quarter,
-                  endQuarter: quarters.at(-1)!.quarter,
-                  rows: universeRows,
-                })
-              : 0;
+
+          // bars 소스와 함께 실행된 경우에도 첫 분기 시작일 - 60일까지 DB 기존 저장 일봉을 보충 병합한다(R3 Major 1).
+          if (config.sources.includes('bars')) {
+            for (const sym of eligibleUniverseSymbols) {
+              const currentBars = barsForUniverse.get(sym.code) ?? [];
+              const dbBars = store.queryDailyBarsAsOf(sym.code, universeToDate, {
+                fromDate: universeBarsFromDate,
+              });
+              if (dbBars.length > 0) {
+                const mergedByDate = new Map<string, PitDailyBarDualRow>();
+                for (const b of dbBars) mergedByDate.set(b.date, b);
+                for (const b of currentBars) mergedByDate.set(b.date, b);
+                barsForUniverse.set(
+                  sym.code,
+                  [...mergedByDate.values()].sort((a, b) => a.date.localeCompare(b.date)),
+                );
+              } else if (currentBars.length === 0) {
+                const fullHistoryBars = store.queryDailyBarsAsOf(sym.code, universeToDate);
+                if (fullHistoryBars.length > 0) {
+                  barsForUniverse.set(sym.code, fullHistoryBars);
+                }
+              }
+            }
+          }
+
+          let written = 0;
+          if (quarters.length > 0 && eligibleUniverseSymbols.length > 0) {
+            const firstQuarter = quarters[0]!;
+            const lastQuarter = quarters.at(-1)!;
+            const isMidQuarterStart = config.fromDate > firstQuarter.startDate;
+
+            const fullScopeSymbols: PlannedUniverseSymbol[] = [];
+            const protectedFirstQuarterSymbols: PlannedUniverseSymbol[] = [];
+
+            // R3 Major 1 (조치 2): 분기 중간 --from(fromDate > firstQuarter.startDate) 실행 시 첫 분기 직전 유효 일봉이
+            // 20거래일 미만이면 첫 분기 기존 정상 adv20_krw 행을 삭제·덮어쓰기 대상에서 제외한다(이중 안전장치).
+            for (const sym of eligibleUniverseSymbols) {
+              if (!isMidQuarterStart) {
+                fullScopeSymbols.push(sym);
+                continue;
+              }
+              const symBars = barsForUniverse.get(sym.code) ?? [];
+              const activeBars = symBars.filter((b) => !b.halted && b.adjV > 0 && b.adjC > 0);
+              const lastActiveBarDate = activeBars.at(-1)?.date ?? symBars.at(-1)?.date ?? null;
+              const alreadyDelistedBeforeFirstQ =
+                sym.isDelisted &&
+                lastActiveBarDate !== null &&
+                lastActiveBarDate < firstQuarter.startDate;
+              const priorActiveCount = activeBars.filter(
+                (b) => b.date < firstQuarter.startDate,
+              ).length;
+
+              if (!alreadyDelistedBeforeFirstQ && priorActiveCount < 20) {
+                protectedFirstQuarterSymbols.push(sym);
+              } else {
+                fullScopeSymbols.push(sym);
+              }
+            }
+
+            if (fullScopeSymbols.length > 0) {
+              const fullRows = derivePitQuarterlyUniverseRows({
+                symbols: fullScopeSymbols,
+                barsByCode: barsForUniverse,
+                fromDate: config.fromDate,
+                toDate: universeToDate,
+              });
+              written += store.replaceScopedUniverseMembership({
+                codes: fullScopeSymbols.map((sym) => sym.code),
+                startQuarter: firstQuarter.quarter,
+                endQuarter: lastQuarter.quarter,
+                rows: fullRows,
+              });
+            }
+
+            if (protectedFirstQuarterSymbols.length > 0) {
+              const candidateRows = derivePitQuarterlyUniverseRows({
+                symbols: protectedFirstQuarterSymbols,
+                barsByCode: barsForUniverse,
+                fromDate: config.fromDate,
+                toDate: universeToDate,
+              });
+              const firstQuarterFallbackRows = candidateRows.filter(
+                (r) => r.asOfQuarter === firstQuarter.quarter,
+              );
+              // 기존 DB에 해당 분기 행이 이미 존재하면 보존(ON CONFLICT DO NOTHING)하고, 없을 때만 비파괴 삽입한다.
+              written += store.insertUniverseMembershipIfAbsent(firstQuarterFallbackRows);
+
+              if (quarters.length >= 2) {
+                const subsequentRows = candidateRows.filter(
+                  (r) => r.asOfQuarter >= quarters[1]!.quarter,
+                );
+                written += store.replaceScopedUniverseMembership({
+                  codes: protectedFirstQuarterSymbols.map((sym) => sym.code),
+                  startQuarter: quarters[1]!.quarter,
+                  endQuarter: lastQuarter.quarter,
+                  rows: subsequentRows,
+                });
+              }
+            }
+          }
           const survivorshipSummary = buildUniverseSurvivorshipSummary({
             masterSourceLabel,
             trackSCount,

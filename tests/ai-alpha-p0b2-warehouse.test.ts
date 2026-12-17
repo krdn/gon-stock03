@@ -2033,3 +2033,285 @@ test('PR-0B2 [R2 Audit Regression Major 1]: 부분 기간(--from) 이전 분기 
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('PR-0B2 [R3 Audit Regression Major 1 & Minor 3]: 분기 중간 --from 실행 시 첫 분기 직전 20거래일 DB 보충·미달 시 기존 adv20_krw 보호·replaceScoped 범위 밖 행 거부', async () => {
+  // 1) Minor 3 단위 검증: replaceScopedUniverseMembership에 지정 codes 또는 [startQuarter, endQuarter] 범위 밖 행 전달 시 Fail-Closed 예외 거부
+  const scopedGuardStore = new AlphaWarehouseStore(':memory:');
+  try {
+    scopedGuardStore.upsertUniverseMembership([
+      {
+        asOfQuarter: '2024Q1',
+        code: '005930',
+        track: 'krx_stock_s',
+        adv20Krw: 500_000_000_000,
+        marketCap: null,
+        isDelisted: false,
+      },
+    ]);
+
+    // 범위 밖 분기(2023Q4 < 2024Q1) 전달 -> 예외 발생 및 기존 2024Q1 행 무손상
+    assert.throws(
+      () =>
+        scopedGuardStore.replaceScopedUniverseMembership({
+          codes: ['005930'],
+          startQuarter: '2024Q1',
+          endQuarter: '2024Q4',
+          rows: [
+            {
+              asOfQuarter: '2023Q4',
+              code: '005930',
+              track: 'krx_stock_s',
+              adv20Krw: 100,
+              marketCap: null,
+              isDelisted: false,
+            },
+          ],
+        }),
+      /범위 밖 분기 행/,
+    );
+
+    // 대상 codes 밖의 종목(000660) 전달 -> 예외 발생 및 기존 2024Q1 행 무손상
+    assert.throws(
+      () =>
+        scopedGuardStore.replaceScopedUniverseMembership({
+          codes: ['005930'],
+          startQuarter: '2024Q1',
+          endQuarter: '2024Q4',
+          rows: [
+            {
+              asOfQuarter: '2024Q1',
+              code: '000660',
+              track: 'krx_stock_s',
+              adv20Krw: 100,
+              marketCap: null,
+              isDelisted: false,
+            },
+          ],
+        }),
+      /대상 codes 밖의 종목 행/,
+    );
+
+    const intact = scopedGuardStore.queryUniverseAsOfQuarter('2024Q1');
+    assert.equal(intact.length, 1);
+    assert.equal(intact[0]?.adv20Krw, 500_000_000_000);
+  } finally {
+    scopedGuardStore.close();
+  }
+
+  // 2) R3 Major 1 통합 검증: 분기 중간 --from 2026-12-01 --sources bars,universe 실행
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'gon-p0b2-r3-audit-'));
+  const dbPath = path.join(tmpDir, 'r3-audit-warehouse.sqlite');
+
+  try {
+    // 2026Q4 시작일(2026-10-01) 직전 60달력일 내(2026-08-17 ~ 2026-09-29) 평일 22거래일 생성
+    const preQ4Dates: string[] = [];
+    for (
+      let ms = Date.parse('2026-08-17T00:00:00Z');
+      ms <= Date.parse('2026-09-29T00:00:00Z') && preQ4Dates.length < 22;
+      ms += 86_400_000
+    ) {
+      const d = new Date(ms);
+      const wd = d.getUTCDay();
+      if (wd >= 1 && wd <= 5) {
+        preQ4Dates.push(d.toISOString().slice(0, 10));
+      }
+    }
+    assert.equal(preQ4Dates.length, 22);
+
+    const seedStore = new AlphaWarehouseStore(dbPath);
+    try {
+      // 005930: DB에 2026-10-01 이전 22거래일 일봉이 이미 저장되어 있음(일별 거래대금 = 100,000 * 1,000,000 = 100_000_000_000)
+      seedStore.upsertDailyBarsDual(
+        preQ4Dates.map((date) => ({
+          code: '005930',
+          date,
+          rawO: 100_000,
+          rawH: 101_000,
+          rawL: 99_000,
+          rawC: 100_000,
+          rawV: 1_000_000,
+          adjO: 100_000,
+          adjH: 101_000,
+          adjL: 99_000,
+          adjC: 100_000,
+          adjV: 1_000_000,
+          adjFactor: 1,
+          halted: false,
+          source: 'naver_dual_raw_adj',
+        })),
+      );
+
+      // 000660: DB에 2026-10-01 이전 일봉이 3건(< 20거래일)만 남아 있어 불완전한 상태(절단 평균 시 10_000_000_000이 되어버림)
+      seedStore.upsertDailyBarsDual(
+        preQ4Dates.slice(-3).map((date) => ({
+          code: '000660',
+          date,
+          rawO: 50_000,
+          rawH: 50_000,
+          rawL: 50_000,
+          rawC: 50_000,
+          rawV: 200_000,
+          adjO: 50_000,
+          adjH: 50_000,
+          adjL: 50_000,
+          adjC: 50_000,
+          adjV: 200_000,
+          adjFactor: 1,
+          halted: false,
+          source: 'naver_dual_raw_adj',
+        })),
+      );
+
+      // 기존 pit_universe_membership 2026Q4 시드:
+      // - 005930: 과거 임시값(77_000_000_000) -> DB 22거래일 보충으로 정확한 100_000_000_000으로 재계산되어야 함
+      // - 000660: 기존 정상값(88_800_000_000) -> 직전 일봉 3건(<20)이므로 NULL이나 절단 평균(10_000_000_000)으로 덮어쓰이지 않고 보존되어야 함
+      // (035420은 기존 2026Q4 행이 없으므로 비파괴 신규 삽입되어야 함)
+      seedStore.upsertUniverseMembership([
+        {
+          asOfQuarter: '2026Q4',
+          code: '005930',
+          track: 'krx_stock_s',
+          adv20Krw: 77_000_000_000,
+          marketCap: null,
+          isDelisted: false,
+        },
+        {
+          asOfQuarter: '2026Q4',
+          code: '000660',
+          track: 'krx_stock_s',
+          adv20Krw: 88_800_000_000,
+          marketCap: null,
+          isDelisted: false,
+        },
+      ]);
+    } finally {
+      seedStore.close();
+    }
+
+    // 네트워크는 --from 2026-12-01의 50일 워밍업(2026-10-12) 이후 봉(2026-10-15, 2026-12-17)만 반환 (2026-10-01 이전 봉 미반환)
+    const midQuarterTransport: typeof fetch = async (input) => {
+      const u = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+      );
+      if (u.pathname === '/api/data/master') {
+        return Response.json({
+          instruments: [
+            { code: '005930', name: '삼성전자', group: 'ST', kind: 'stock' },
+            { code: '000660', name: 'SK하이닉스', group: 'ST', kind: 'stock' },
+            { code: '035420', name: 'NAVER', group: 'ST', kind: 'stock' },
+          ],
+          removed: [],
+        });
+      }
+      if (u.hostname === 'api.stock.naver.com') {
+        return Response.json([
+          {
+            localDate: '20261015',
+            openPrice: 120_000,
+            highPrice: 121_000,
+            lowPrice: 119_000,
+            closePrice: 120_000,
+            accumulatedTradingVolume: 1_500_000,
+            foreignRetentionRate: 40.0,
+          },
+          {
+            localDate: '20261217',
+            openPrice: 130_000,
+            highPrice: 131_000,
+            lowPrice: 129_000,
+            closePrice: 130_000,
+            accumulatedTradingVolume: 1_600_000,
+            foreignRetentionRate: 41.0,
+          },
+        ]);
+      }
+      if (u.hostname === 'm.stock.naver.com') {
+        const ep = u.pathname.split('/')[4] ?? '';
+        if (ep === 'price') {
+          return Response.json([
+            {
+              localTradedAt: '2026-12-17',
+              openPrice: '130,000',
+              highPrice: '131,000',
+              lowPrice: '129,000',
+              closePrice: '130,000',
+              accumulatedTradingVolume: 1_600_000,
+            },
+            {
+              localTradedAt: '2026-10-15',
+              openPrice: '120,000',
+              highPrice: '121,000',
+              lowPrice: '119,000',
+              closePrice: '120,000',
+              accumulatedTradingVolume: 1_500_000,
+            },
+          ]);
+        }
+      }
+      return new Response('offline', { status: 503 });
+    };
+
+    const midCfg = parseCollectAlphaWarehouseCliArgs(
+      [
+        '--db',
+        dbPath,
+        '--from',
+        '2026-12-01',
+        '--to',
+        '2026-12-17',
+        '--tracks',
+        'S',
+        '--limit',
+        '40',
+        '--sources',
+        'bars,universe',
+        '--concurrency',
+        '8',
+        '--delay-ms',
+        '0',
+      ],
+      {},
+      new Date('2026-12-17T18:00:00+09:00'),
+    );
+
+    await runAlphaWarehouseCollection({
+      config: midCfg,
+      transport: midQuarterTransport,
+      now: () => new Date('2026-12-17T18:00:00+09:00'),
+      log: () => {},
+      skipKisFlock: true,
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: null, extraSecrets: [] }),
+    });
+
+    const verifyMid = new AlphaWarehouseStore({ dbPath, readOnly: true });
+    try {
+      const q4Rows = verifyMid.queryUniverseAsOfQuarter('2026Q4');
+      const samsungQ4 = q4Rows.find((r) => r.code === '005930');
+      const hynixQ4 = q4Rows.find((r) => r.code === '000660');
+      const naverQ4 = q4Rows.find((r) => r.code === '035420');
+
+      // 005930: 첫 분기 시작일(2026-10-01) - 60일 DB 일봉 보충으로 NULL이 아닌 정확한 20거래일 평균(100_000_000_000) 산출
+      assert.ok(samsungQ4);
+      assert.equal(
+        samsungQ4.adv20Krw,
+        100_000_000_000,
+        '분기 중간 --from 실행 시에도 DB 저장 일봉(quarterStart - 60일)을 보충 로드해 정확한 20거래일 ADV20을 산출해야 한다',
+      );
+
+      // 000660: 과거 DB 일봉이 20거래일 미만(3건)일 때 기존 정상 adv20_krw(88_800_000_000)가 NULL이나 절단 평균으로 덮어쓰이지 않고 보존됨
+      assert.ok(hynixQ4);
+      assert.equal(
+        hynixQ4.adv20Krw,
+        88_800_000_000,
+        '과거 DB 일봉이 20거래일 미만인 분기 중간 실행 시 기존 정상 adv20_krw가 덮어쓰이지 않고 보존되어야 한다',
+      );
+
+      // 035420: 기존 DB에 2026Q4 행이 없던 종목은 비파괴로 신규 삽입됨
+      assert.ok(naverQ4, '기존 DB에 해당 분기 행이 없던 종목은 비파괴로 신규 삽입되어야 한다');
+    } finally {
+      verifyMid.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
