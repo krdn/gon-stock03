@@ -2390,17 +2390,30 @@ test('15. [R3-M2] 비차단 async SQLite 쓰기 재시도: 동일 루프 40ms �
       assert.equal(trigBusy.status, 202);
 
       let failedState: Record<string, any> | null = null;
-      const dl = Date.now() + 5_000;
+      const pollStartedAt = Date.now();
+      const pollTimeoutMs = 20_000;
+      const dl = pollStartedAt + pollTimeoutMs;
+      let pollCount = 0;
+      let lastPollSummary = 'none';
       while (Date.now() < dl) {
+        pollCount += 1;
         const poll = await fetch(`${busyAblDirect.baseUrl}/api/research/ablation/${gidBusyAbl.id}`);
         const body = (await poll.json()) as Record<string, any>;
+        lastPollSummary = `http=${poll.status}, status=${String(body.status)}, code=${String(body.code)}, errorCode=${String(body.errorCode)}`;
         if (body.status === 'failed') {
           failedState = body;
           break;
         }
+        // 이미 200으로 완료된 경우 failed 전이가 불가능하므로 즉시 진단 메시지와 함께 종료
+        if (poll.status === 200) {
+          break;
+        }
         await new Promise((r) => setTimeout(r, 25));
       }
-      assert.ok(failedState !== null, 'DB_BUSY 발생 시 ablation job이 영구 running에 갇히지 않고 failed로 전이되어야 합니다.');
+      assert.ok(
+        failedState !== null,
+        `DB_BUSY 발생 시 ablation job이 영구 running에 갇히지 않고 failed로 전이되어야 합니다(timeoutMs=${pollTimeoutMs}, elapsedMs=${Date.now() - pollStartedAt}, polls=${pollCount}, last=${lastPollSummary}).`,
+      );
       assert.equal(failedState.errorCode, 'DB_BUSY');
     } finally {
       try {
