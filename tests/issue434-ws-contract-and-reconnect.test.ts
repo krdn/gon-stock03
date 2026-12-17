@@ -228,6 +228,7 @@ function createIssue434Harness(opts: {
   initialNowMs: number;
   sessionDate?: string;
   fakeAllTimers?: boolean;
+  random?: () => number;
 }) {
   let nowMs = opts.initialNowMs;
   opts.t.mock.timers.reset();
@@ -468,6 +469,7 @@ function createIssue434Harness(opts: {
     sync,
     dedicatedRun: false,
     now: readNow,
+    random: opts.random ?? (() => 0),
     notifier,
   });
 
@@ -1171,11 +1173,26 @@ test('#434-4: [15:00:01 KST 정각 단절 재현] Priority 2 일반 청산(take_
       }
     };
 
-    // 백오프 직전(500ms)에 수퍼바이저 틱 시작 → runDefensePollOnce 내부 paper.refresh(/inquire-balance)에서 대기(supervisorRunning=true)
+    // 백오프 직전(500ms): 직전 시세가 신선(<=5s)하면 #491 1차 양보로 방어 폴링을 생략하며,
+    // 시세가 노후(>5s)하면 즉시 runDefensePollOnce 내부 paper.refresh(/inquire-balance)에 진입(supervisorRunning=true)해 pendingReconnect를 검증한다.
     h.advanceMs(500);
+    await h.autopilot.runSupervisorTick();
+    await flushMicrotasks(10);
+    assert.equal(interceptDefenseBalance, true, '#491: 신선 보유 시세(500ms)에서는 1차 재연결에 양보해야 한다');
+
+    const heldBeforePending = h.store.autopilotPosition(accountFp, '000660')!;
+    h.store.saveAutopilotPosition(
+      accountFp,
+      {
+        ...heldBeforePending,
+        lastPriceObservedAt: new Date(h.now() - 6_000).toISOString(),
+        lastWsExchangeAtMs: h.now() - 6_000,
+      },
+      { syncOwners: false, bumpPriceObsSeq: false },
+    );
     const inFlightTick = h.autopilot.runSupervisorTick();
     await flushMicrotasks(10);
-    assert.equal(interceptDefenseBalance, false, 'runDefensePollOnce가 실행 중이어야 한다');
+    assert.equal(interceptDefenseBalance, false, '노후 시세 전환 시 runDefensePollOnce가 실행 중이어야 한다');
 
     // 남은 500ms 경과(총 1,000ms) → supervisorRunning=true 상태에서 wsReconnectTimer 발화 → pendingReconnect 예약
     h.advanceMs(500);
@@ -2205,7 +2222,7 @@ test('#460-2: [heldCount=0 · 활성 미체결 > 0건] 1차 1초 창에서는 �
     }
   }
 
-  // (3) #434-4 비회귀: heldCount > 0이면 미체결 주문이 0건이어도 1차 1초 창 내부(+500ms)에서 즉시 runDefensePollOnce 실행
+  // (3) #434-4 / #491 정렬: heldCount > 0이고 보유 종목 시세가 노후(> 5,000ms)하면 미체결 주문이 0건이고 1차 창 내부(+500ms)여도 즉시 runDefensePollOnce 실행
   {
     const h = createIssue434Harness({
       t,
@@ -2254,7 +2271,7 @@ test('#460-2: [heldCount=0 · 활성 미체결 > 0건] 1차 1초 창에서는 �
       assert.equal(
         h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
         balanceBeforeHeldPoll + 1,
-        'heldCount > 0일 때는 미체결 주문이 0건이고 1초 창 내부여도 기존 방어 폴링 불변식이 100% 유지되어야 한다',
+        'heldCount > 0이고 직전 시세가 노후(>5s)할 때는 1차 창 내부여도 방어 폴링이 즉시 실행되어야 한다',
       );
     } finally {
       await h.cleanup();

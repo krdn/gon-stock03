@@ -541,7 +541,7 @@ export async function planAutopilotBuyOrder(
         requestId: randomUUID(),
       },
       valuationPrice,
-      ...(orderbook.expectedPrice === undefined
+      ...(check.ask1.price > check.bid1.price && check.ask1.qty > 0 && check.bid1.qty > 0
         ? { bestAsk1: check.ask1.price, bestMidPrice: (check.ask1.price + check.bid1.price) / 2 }
         : {}),
       tranche: false,
@@ -634,7 +634,7 @@ export async function planAutopilotBuyOrder(
       requestId: randomUUID(),
     },
     valuationPrice: finalPrice,
-    ...(orderbook.expectedPrice === undefined
+    ...(check.ask1.price > check.bid1.price && check.ask1.qty > 0 && check.bid1.qty > 0
       ? { bestAsk1: check.ask1.price, bestMidPrice: (check.ask1.price + check.bid1.price) / 2 }
       : {}),
     tranche: false,
@@ -696,10 +696,9 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
     const rawBid1 = orderbook?.bids[0];
     const rawAsk1 = orderbook?.asks[0];
     const bookAgeMs = orderbook ? nowMs - Date.parse(orderbook.observedAt) : Infinity;
-    const validProtectiveBid1 =
+    const hasUncrossedTopOfBook =
       orderbook !== undefined &&
       orderbook.code === code &&
-      orderbook.expectedPrice === undefined &&
       Number.isFinite(bookAgeMs) &&
       bookAgeMs >= -500 &&
       bookAgeMs <= MAX_ORDERBOOK_AGE_MS &&
@@ -709,20 +708,18 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       rawBid1.price >= quote.lower &&
       rawBid1.price <= quote.upper &&
       Number.isSafeInteger(rawBid1.qty) &&
-      rawBid1.qty > 0
-        ? rawBid1.price
-        : undefined;
-    const validProtectiveMidPrice =
-      validProtectiveBid1 !== undefined &&
+      rawBid1.qty > 0 &&
       rawAsk1 !== undefined &&
       rawAsk1.level === 1 &&
       Number.isSafeInteger(rawAsk1.price) &&
-      rawAsk1.price >= validProtectiveBid1 &&
+      rawAsk1.price > rawBid1.price &&
       rawAsk1.price <= quote.upper &&
       Number.isSafeInteger(rawAsk1.qty) &&
-      rawAsk1.qty > 0
-        ? (rawAsk1.price + validProtectiveBid1) / 2
-        : undefined;
+      rawAsk1.qty > 0;
+    const validProtectiveBid1 = hasUncrossedTopOfBook ? rawBid1.price : undefined;
+    const validProtectiveMidPrice = hasUncrossedTopOfBook
+      ? (rawAsk1.price + rawBid1.price) / 2
+      : undefined;
 
     const valuationPrice = quote.upper;
     if (valuationPrice <= effectiveMaxOrder) {
@@ -833,7 +830,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       requestId: randomUUID(),
     },
     valuationPrice: limitPrice,
-    ...(orderbook.expectedPrice === undefined
+    ...(check.ask1.price > check.bid1.price && check.ask1.qty > 0 && check.bid1.qty > 0
       ? { bestBid1: check.bid1.price, bestMidPrice: (check.ask1.price + check.bid1.price) / 2 }
       : {}),
     tranche,

@@ -4384,9 +4384,24 @@ export class PaperBroker {
         decisionDayIso,
         this.effectiveNoticeFor(decisionDayIso, autopilot?.exchangeNotice),
       );
-      let isAuctionWindow = Boolean(
-        freshAutopilotBook?.expectedPrice !== undefined && freshAutopilotBook.expectedPrice > 0,
-      );
+      const cachedOrFetchedBook =
+        freshAutopilotBook ?? this.kis.peekFreshOrderbook(input.code, MAX_ORDERBOOK_AGE_MS);
+      const topAsk = cachedOrFetchedBook?.asks[0];
+      const topBid = cachedOrFetchedBook?.bids[0];
+      const isCrossedOrLockedBook =
+        cachedOrFetchedBook !== undefined &&
+        cachedOrFetchedBook.code === input.code &&
+        topAsk !== undefined &&
+        topBid !== undefined &&
+        Number.isFinite(topAsk.price) &&
+        Number.isFinite(topBid.price) &&
+        topAsk.price > 0 &&
+        topBid.price > 0 &&
+        topBid.price >= topAsk.price;
+      let isAuctionWindow =
+        autopilot?.isRealtimeHalted?.() === true ||
+        Boolean(quote.stopped) ||
+        isCrossedOrLockedBook;
       let isOutsideContinuousSession = !confirmedDecisionHours;
       if (confirmedDecisionHours) {
         const openMs = Date.parse(`${decisionDayIso}T${confirmedDecisionHours.open}:00+09:00`);
@@ -4416,8 +4431,22 @@ export class PaperBroker {
       } else if (isOutsideContinuousSession) {
         decisionQuoteUnavailableReason = 'PRE_OPEN_OR_AUCTION';
       } else if (autopilot) {
-        const cachedOrFetchedBook =
-          freshAutopilotBook ?? this.kis.peekFreshOrderbook(input.code, MAX_ORDERBOOK_AGE_MS);
+        const hasValidUncrossedTopOfBook =
+          cachedOrFetchedBook !== undefined &&
+          cachedOrFetchedBook.code === input.code &&
+          topAsk !== undefined &&
+          topAsk.level === 1 &&
+          Number.isSafeInteger(topAsk.qty) &&
+          topAsk.qty > 0 &&
+          Number.isSafeInteger(topAsk.price) &&
+          topAsk.price > 0 &&
+          topBid !== undefined &&
+          topBid.level === 1 &&
+          Number.isSafeInteger(topBid.qty) &&
+          topBid.qty > 0 &&
+          Number.isSafeInteger(topBid.price) &&
+          topBid.price > 0 &&
+          topAsk.price > topBid.price;
         const resolveAutopilotMidPrice = (): number | undefined => {
           if (
             autopilot.bestMidPrice !== undefined &&
@@ -4426,20 +4455,8 @@ export class PaperBroker {
           ) {
             return autopilot.bestMidPrice;
           }
-          if (
-            cachedOrFetchedBook !== undefined &&
-            cachedOrFetchedBook.expectedPrice === undefined &&
-            cachedOrFetchedBook.asks[0]?.level === 1 &&
-            cachedOrFetchedBook.asks[0].qty > 0 &&
-            Number.isSafeInteger(cachedOrFetchedBook.asks[0].price) &&
-            cachedOrFetchedBook.asks[0].price > 0 &&
-            cachedOrFetchedBook.bids[0]?.level === 1 &&
-            cachedOrFetchedBook.bids[0].qty > 0 &&
-            Number.isSafeInteger(cachedOrFetchedBook.bids[0].price) &&
-            cachedOrFetchedBook.bids[0].price > 0 &&
-            cachedOrFetchedBook.asks[0].price >= cachedOrFetchedBook.bids[0].price
-          ) {
-            return (cachedOrFetchedBook.asks[0].price + cachedOrFetchedBook.bids[0].price) / 2;
+          if (hasValidUncrossedTopOfBook) {
+            return (topAsk.price + topBid.price) / 2;
           }
           return undefined;
         };
@@ -4450,13 +4467,8 @@ export class PaperBroker {
             Number.isSafeInteger(autopilot.bestAsk1) &&
             autopilot.bestAsk1 > 0
               ? autopilot.bestAsk1
-              : cachedOrFetchedBook !== undefined &&
-                  cachedOrFetchedBook.expectedPrice === undefined &&
-                  cachedOrFetchedBook.asks[0]?.level === 1 &&
-                  cachedOrFetchedBook.asks[0].qty > 0 &&
-                  Number.isSafeInteger(cachedOrFetchedBook.asks[0].price) &&
-                  cachedOrFetchedBook.asks[0].price > 0
-                ? cachedOrFetchedBook.asks[0].price
+              : hasValidUncrossedTopOfBook
+                ? topAsk.price
                 : undefined;
           if (candidateAsk1 !== undefined) {
             decisionQuotePrice = candidateAsk1;
@@ -4471,13 +4483,8 @@ export class PaperBroker {
             Number.isSafeInteger(autopilot.bestBid1) &&
             autopilot.bestBid1 > 0
               ? autopilot.bestBid1
-              : cachedOrFetchedBook !== undefined &&
-                  cachedOrFetchedBook.expectedPrice === undefined &&
-                  cachedOrFetchedBook.bids[0]?.level === 1 &&
-                  cachedOrFetchedBook.bids[0].qty > 0 &&
-                  Number.isSafeInteger(cachedOrFetchedBook.bids[0].price) &&
-                  cachedOrFetchedBook.bids[0].price > 0
-                ? cachedOrFetchedBook.bids[0].price
+              : hasValidUncrossedTopOfBook
+                ? topBid.price
                 : undefined;
           if (candidateBid1 !== undefined) {
             decisionQuotePrice = candidateBid1;
