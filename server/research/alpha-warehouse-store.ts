@@ -60,7 +60,15 @@ export type WarehouseCollectionSource =
 /** 수집 실행 상태 코드. */
 export type WarehouseCollectionStatus = 'ok' | 'partial' | 'skipped' | 'failed';
 
-/** 1. `pit_universe_membership` 레코드 타입. */
+/**
+ * 1. `pit_universe_membership` 레코드 타입.
+ *
+ * ### 생존 편향 및 필드 해석 주의사항 (`M4`)
+ * - `marketCap`: 해당 분기 시작일 직전(`< quarterStart`) 시점의 Point-in-Time 시가총액이 실측 확보된 경우에만 기록하며,
+ *   현재 마스터 스냅샷 시가총액을 과거 분기에 소급 복사하지 않는다(미확보 과거 분기는 `null` 고정).
+ * - `isDelisted`: 현재 시점 기준 정적 상폐·흡수합병 여부 메타 플래그(통계·감사용)이며 미래 상폐 여부를 담고 있으므로
+ *   과거 시점의 ML 예측 피처 입력으로 직접 사용해서는 안 된다.
+ */
 export interface PitUniverseMembershipRow {
   asOfQuarter: string;
   code: string;
@@ -165,6 +173,7 @@ export interface WarehouseCollectionRunInput {
   status: WarehouseCollectionStatus;
   rowsWritten: number;
   reason?: string | null;
+  summaryJson?: string | null;
   startedAt: string;
   finishedAt: string;
 }
@@ -176,6 +185,7 @@ export interface WarehouseCollectionRunRecord extends WarehouseCollectionRunInpu
   fromDate: string | null;
   toDate: string | null;
   reason: string | null;
+  summaryJson: string | null;
 }
 
 /** 단일 PIT 테이블 통계 요약. */
@@ -290,8 +300,7 @@ export function addPitCalendarDays(isoDate: string, deltaDays: number): string {
 }
 
 /**
- * `YYYY-MM-DD` 기준 `businessDays`(`>= 1`) 평일 영업일(월~금)을 더한 `YYYY-MM-DD`를 반환한다.
- * - 미국 연준 H.15 `DGS10`의 `T + 2` 영업일 공표·시차 지연을 결정론적으로 산출하는 데 사용한다.
+ * `YYYY-MM-DD` 기준 `businessDays`(`>= 1`) 평일(월~금, 공휴일 미차감)을 더한 `YYYY-MM-DD`를 반환한다.
  */
 export function addPitWeekdayBusinessDays(isoDate: string, businessDays: number): string {
   let cursor = normalizePitIsoDate(isoDate, 'isoDate');
@@ -306,12 +315,99 @@ export function addPitWeekdayBusinessDays(isoDate: string, businessDays: number)
   return cursor;
 }
 
+function nthWeekdayOfMonthUtc(year: number, month1Based: number, targetWeekday: number, nth: number): number {
+  const firstWd = new Date(Date.UTC(year, month1Based - 1, 1)).getUTCDay();
+  const offset = (targetWeekday - firstWd + 7) % 7;
+  return 1 + offset + (nth - 1) * 7;
+}
+
+function lastWeekdayOfMonthUtc(year: number, month1Based: number, targetWeekday: number): number {
+  const lastDate = new Date(Date.UTC(year, month1Based, 0));
+  const lastDay = lastDate.getUTCDate();
+  const lastWd = lastDate.getUTCDay();
+  const offset = (lastWd - targetWeekday + 7) % 7;
+  return lastDay - offset;
+}
+
+function addObservedFixedUsHoliday(set: Set<string>, year: number, month1Based: number, day: number): void {
+  const dt = new Date(Date.UTC(year, month1Based - 1, day));
+  const wd = dt.getUTCDay();
+  let observedMs = dt.getTime();
+  if (wd === 6) {
+    observedMs -= 86_400_000; // 토요일 -> 직전 금요일 대체휴무
+  } else if (wd === 0) {
+    observedMs += 86_400_000; // 일요일 -> 익일 월요일 대체휴무
+  }
+  set.add(new Date(observedMs).toISOString().slice(0, 10));
+}
+
+const US_FEDERAL_HOLIDAY_CACHE = new Map<number, ReadonlySet<string>>();
+
+function getUsFederalHolidaySet(year: number): ReadonlySet<string> {
+  const cached = US_FEDERAL_HOLIDAY_CACHE.get(year);
+  if (cached) return cached;
+  const set = new Set<string>();
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+
+  // 고정 공휴일 (토/일 대체휴무 규칙 포함; 다음 해 1월 1일이 토요일이면 당해 12월 31일 대체휴무 반영)
+  addObservedFixedUsHoliday(set, year, 1, 1); // New Year's Day
+  addObservedFixedUsHoliday(set, year + 1, 1, 1);
+  if (year >= 2021) {
+    addObservedFixedUsHoliday(set, year, 6, 19); // Juneteenth National Independence Day
+  }
+  addObservedFixedUsHoliday(set, year, 7, 4); // Independence Day
+  addObservedFixedUsHoliday(set, year, 11, 11); // Veterans Day (Fed H.10/H.15 휴무)
+  addObservedFixedUsHoliday(set, year, 12, 25); // Christmas Day
+
+  // 이동 공휴일
+  set.add(`${year}-01-${pad2(nthWeekdayOfMonthUtc(year, 1, 1, 3))}`); // MLK Jr. Day (1월 셋째 월)
+  set.add(`${year}-02-${pad2(nthWeekdayOfMonthUtc(year, 2, 1, 3))}`); // Presidents' Day (2월 셋째 월)
+  set.add(`${year}-05-${pad2(lastWeekdayOfMonthUtc(year, 5, 1))}`); // Memorial Day (5월 마지막 월)
+  set.add(`${year}-09-${pad2(nthWeekdayOfMonthUtc(year, 9, 1, 1))}`); // Labor Day (9월 첫째 월)
+  set.add(`${year}-10-${pad2(nthWeekdayOfMonthUtc(year, 10, 1, 2))}`); // Columbus Day (10월 둘째 월, Fed 휴무)
+  set.add(`${year}-11-${pad2(nthWeekdayOfMonthUtc(year, 11, 4, 4))}`); // Thanksgiving Day (11월 넷째 목)
+
+  US_FEDERAL_HOLIDAY_CACHE.set(year, set);
+  return set;
+}
+
 /**
- * 거시 시계열(`pit_macro_daily`)의 최소 허용 `available_date`(`YYYY-MM-DD`)를 계산·정규화한다.
- * - `DGS10`: 연준 H.15 1영업일 공표 지연 + 미국→한국 시차 반영으로 최소 `date + 2` 평일 영업일 강제
- *   (예: 월요일 `T-2` 관측치는 수요일 `T`부터 조회 가능, 화요일 `T-1` 관측치는 목요일 `T+1`부터만 조회 가능).
- * - 그 외 미국 지수·변동성·환율(`SP500`, `NASDAQCOM`, `VIXCLS`, `DEXKOUS` 등): 최소 `date + 1` 달력일 강제
- *   (즉 조회일 `asOfDate = T` 기준 `date < T`만 허용, 당일 `date === T` 원천 배제).
+ * 지정 일자(`YYYY-MM-DD`)가 미국 연방준비제도(Federal Reserve Board H.10 / H.15 공표 기준) 영업일인지 판정한다.
+ */
+export function isUsFederalBusinessDay(isoDate: string): boolean {
+  const norm = normalizePitIsoDate(isoDate, 'isoDate');
+  const wd = new Date(`${norm}T00:00:00Z`).getUTCDay();
+  if (wd === 0 || wd === 6) return false;
+  const year = Number(norm.slice(0, 4));
+  return !getUsFederalHolidaySet(year).has(norm);
+}
+
+/**
+ * `YYYY-MM-DD` 기준 미국 연방 공휴일을 제외한 `businessDays` 영업일 뒤 날짜를 반환한다.
+ */
+export function addUsFederalBusinessDays(isoDate: string, businessDays: number): string {
+  let cursor = normalizePitIsoDate(isoDate, 'isoDate');
+  let remaining = Math.max(0, Math.trunc(businessDays));
+  while (remaining > 0) {
+    cursor = addPitCalendarDays(cursor, 1);
+    if (isUsFederalBusinessDay(cursor)) {
+      remaining -= 1;
+    }
+  }
+  return cursor;
+}
+
+/**
+ * 거시 시계열(`pit_macro_daily`)의 최소 허용 `available_date`(`YYYY-MM-DD`, KST 장전 기준)를 계산·정규화한다(`M1`·`Minor 4`).
+ * - `DEXKOUS` (연준 H.10 Foreign Exchange Rates 주간 공표):
+ *   직전 주(월~금) 일별 환율이 **다음 주 월요일 16:15 ET**(해당 월요일이 미국 연방공휴일이면 그다음 미국 연방 영업일 16:15 ET)에
+ *   일괄 주간 공표되며, 이를 한국 시각(`UTC+9`)으로 환산하면 **공표 익일 아침(`05:15` 또는 `06:15 KST`, 즉 일반 주 화요일 KST ·
+ *   미국 월요일 공휴일 주 수요일 KST)**부터 조회 가능하다.
+ * - `DGS10` (연준 H.15 Selected Interest Rates 일간 1영업일 지연 공표):
+ *   관측일 `date` 다음 미국 연방 영업일(`addUsFederalBusinessDays(date, 1)`, 미국 연방공휴일 자동 건너뜀) 16:15 ET에 공표되므로,
+ *   한국 장전 기준 `max(usReleaseDay + 1 달력일, addPitWeekdayBusinessDays(date, 2))`부터 조회 가능하다.
+ * - 미국 주가지수·변동성(`SP500`, `NASDAQCOM`, `VIXCLS` 등 당일 장마감 확정 시계열):
+ *   최소 `date + 1` 달력일 강제(조회일 `asOfDate = T` 기준 `date < T`만 허용, 당일 `date === T` 원천 배제).
  * - 호출자가 더 보수적인(늦은) `explicitAvailableDate`를 전달한 경우 더 늦은 날짜를 유지한다.
  */
 export function normalizeMacroAvailableDate(
@@ -321,10 +417,24 @@ export function normalizeMacroAvailableDate(
 ): string {
   const normSeries = seriesId.trim().toUpperCase();
   const normObsDate = normalizePitIsoDate(obsDate, 'macro.date');
-  const minAvailable =
-    normSeries === 'DGS10'
-      ? addPitWeekdayBusinessDays(normObsDate, 2)
-      : addPitCalendarDays(normObsDate, 1);
+
+  let minAvailable: string;
+  if (normSeries === 'DEXKOUS') {
+    const wd = new Date(`${normObsDate}T00:00:00Z`).getUTCDay();
+    const daysToNextMonday = wd === 0 ? 1 : 8 - wd;
+    let usReleaseDay = addPitCalendarDays(normObsDate, daysToNextMonday);
+    while (!isUsFederalBusinessDay(usReleaseDay)) {
+      usReleaseDay = addPitCalendarDays(usReleaseDay, 1);
+    }
+    minAvailable = addPitCalendarDays(usReleaseDay, 1);
+  } else if (normSeries === 'DGS10') {
+    const usReleaseDay = addUsFederalBusinessDays(normObsDate, 1);
+    const kstAfterUsRelease = addPitCalendarDays(usReleaseDay, 1);
+    const twoWeekdaysFloor = addPitWeekdayBusinessDays(normObsDate, 2);
+    minAvailable = kstAfterUsRelease > twoWeekdaysFloor ? kstAfterUsRelease : twoWeekdaysFloor;
+  } else {
+    minAvailable = addPitCalendarDays(normObsDate, 1);
+  }
 
   if (explicitAvailableDate !== undefined && explicitAvailableDate !== null && explicitAvailableDate.trim() !== '') {
     const normExplicit = normalizePitIsoDate(explicitAvailableDate, 'macro.availableDate');
@@ -545,6 +655,7 @@ CREATE TABLE IF NOT EXISTS warehouse_collection_runs (
   status TEXT NOT NULL CHECK (status IN ('ok', 'partial', 'skipped', 'failed')),
   rows_written INTEGER NOT NULL DEFAULT 0,
   reason TEXT,
+  summary_json TEXT,
   started_at TEXT NOT NULL,
   finished_at TEXT NOT NULL
 );
@@ -584,10 +695,17 @@ export class AlphaWarehouseStore {
     }
   }
 
-  /** 7개 PIT 핵심 테이블 + `warehouse_collection_runs` 메타 테이블을 멱등 생성한다. */
+  /** 7개 PIT 핵심 테이블 + `warehouse_collection_runs` 메타 테이블을 멱등 생성·마이그레이션한다. */
   ensureSchema(): void {
     this.assertOpen();
     this.db.exec(WAREHOUSE_SCHEMA_DDL);
+    const cols = this.db
+      .prepare(`PRAGMA table_info(warehouse_collection_runs)`)
+      .all() as Array<{ name?: unknown }>;
+    const hasSummaryCol = cols.some((c) => c.name === 'summary_json');
+    if (!hasSummaryCol) {
+      this.db.exec(`ALTER TABLE warehouse_collection_runs ADD COLUMN summary_json TEXT;`);
+    }
   }
 
   /** DB 연결을 안전하게 닫는다(멱등). */
@@ -703,6 +821,9 @@ export class AlphaWarehouseStore {
 
   /**
    * 2. `pit_daily_bars_dual` 배치 업서트 (`raw`+`adjusted` 이중 시세).
+   * - `adj_only`(`raw_c IS NULL`) 행으로 재업서트할 때 이미 유효한 `raw`가 적재되어 있으면
+   *   기존 `raw_*`와 이중 시세 `source`를 함께 보존하고 `adj_factor`를 `excluded.adj_c / raw_c`로 일관 재산출하여
+   *   `raw_* != NULL`인데 `source = '*_adj_only'`로 기록되는 출처 모순을 차단한다(`Minor 5`).
    * @returns 적재(업서트)된 행 수
    */
   upsertDailyBarsDual(rows: readonly PitDailyBarDualRow[]): number {
@@ -716,19 +837,28 @@ export class AlphaWarehouseStore {
           adj_factor, halted, source
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(code, date) DO UPDATE SET
-          raw_o = COALESCE(excluded.raw_o, pit_daily_bars_dual.raw_o),
-          raw_h = COALESCE(excluded.raw_h, pit_daily_bars_dual.raw_h),
-          raw_l = COALESCE(excluded.raw_l, pit_daily_bars_dual.raw_l),
-          raw_c = COALESCE(excluded.raw_c, pit_daily_bars_dual.raw_c),
-          raw_v = COALESCE(excluded.raw_v, pit_daily_bars_dual.raw_v),
+          raw_o = CASE WHEN excluded.raw_c IS NOT NULL THEN excluded.raw_o ELSE pit_daily_bars_dual.raw_o END,
+          raw_h = CASE WHEN excluded.raw_c IS NOT NULL THEN excluded.raw_h ELSE pit_daily_bars_dual.raw_h END,
+          raw_l = CASE WHEN excluded.raw_c IS NOT NULL THEN excluded.raw_l ELSE pit_daily_bars_dual.raw_l END,
+          raw_c = CASE WHEN excluded.raw_c IS NOT NULL THEN excluded.raw_c ELSE pit_daily_bars_dual.raw_c END,
+          raw_v = CASE WHEN excluded.raw_c IS NOT NULL THEN excluded.raw_v ELSE pit_daily_bars_dual.raw_v END,
           adj_o = excluded.adj_o,
           adj_h = excluded.adj_h,
           adj_l = excluded.adj_l,
           adj_c = excluded.adj_c,
           adj_v = excluded.adj_v,
-          adj_factor = COALESCE(excluded.adj_factor, pit_daily_bars_dual.adj_factor),
+          adj_factor = CASE
+            WHEN excluded.raw_c IS NOT NULL THEN excluded.adj_factor
+            WHEN pit_daily_bars_dual.raw_c IS NOT NULL AND pit_daily_bars_dual.raw_c > 0
+              THEN excluded.adj_c / pit_daily_bars_dual.raw_c
+            ELSE NULL
+          END,
           halted = excluded.halted,
-          source = excluded.source
+          source = CASE
+            WHEN excluded.raw_c IS NOT NULL THEN excluded.source
+            WHEN pit_daily_bars_dual.raw_c IS NOT NULL THEN pit_daily_bars_dual.source
+            ELSE excluded.source
+          END
       `);
       let count = 0;
       for (const r of rows) {
@@ -848,6 +978,23 @@ export class AlphaWarehouseStore {
       `);
       let count = 0;
       for (const r of rows) {
+        const foreignNet = normalizeFiniteOrNull(r.foreignNetKrw);
+        const instNet = normalizeFiniteOrNull(r.instNetKrw);
+        const pensionNet = normalizeFiniteOrNull(r.pensionNetKrw);
+        const retailNet = normalizeFiniteOrNull(r.retailNetKrw);
+        const programNet = normalizeFiniteOrNull(r.programNetKrw);
+        const foreignExhaust = normalizeFiniteOrNull(r.foreignExhaustPct);
+        // 전 수급·소진율 필드가 모두 NULL인 무의미 스텁 행은 적재 대상에서 제외한다(M2).
+        if (
+          foreignNet === null &&
+          instNet === null &&
+          pensionNet === null &&
+          retailNet === null &&
+          programNet === null &&
+          foreignExhaust === null
+        ) {
+          continue;
+        }
         const code = normalizeSymbolCode(r.code, 'flows.code');
         const date = normalizePitIsoDate(r.date, 'flows.date');
         const source = r.source.trim();
@@ -855,12 +1002,12 @@ export class AlphaWarehouseStore {
         stmt.run(
           code,
           date,
-          normalizeFiniteOrNull(r.foreignNetKrw),
-          normalizeFiniteOrNull(r.instNetKrw),
-          normalizeFiniteOrNull(r.pensionNetKrw),
-          normalizeFiniteOrNull(r.retailNetKrw),
-          normalizeFiniteOrNull(r.programNetKrw),
-          normalizeFiniteOrNull(r.foreignExhaustPct),
+          foreignNet,
+          instNet,
+          pensionNet,
+          retailNet,
+          programNet,
+          foreignExhaust,
           source,
         );
         count += 1;
@@ -926,6 +1073,8 @@ export class AlphaWarehouseStore {
 
   /**
    * 4. `pit_fundamentals` 배치 업서트.
+   * - 모든 재무 지표(`per`, `pbr`, `roe`, `epsGrowth`, `revenueGrowth`)가 `null`인 무의미 행은 적재를 거부한다(`M3`).
+   * - `ON CONFLICT DO UPDATE`에 `COALESCE`를 적용해 기존에 확보된 정상 재무 지표를 부분 `NULL` 응답이 덮어쓰지 못하도록 보호한다(`M3`).
    * @returns 적재(업서트)된 행 수
    */
   upsertFundamentals(rows: readonly PitFundamentalRow[]): number {
@@ -937,15 +1086,29 @@ export class AlphaWarehouseStore {
           per, pbr, roe, eps_growth, revenue_growth, source
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(code, filing_date, fiscal_period) DO UPDATE SET
-          per = excluded.per,
-          pbr = excluded.pbr,
-          roe = excluded.roe,
-          eps_growth = excluded.eps_growth,
-          revenue_growth = excluded.revenue_growth,
+          per = COALESCE(excluded.per, pit_fundamentals.per),
+          pbr = COALESCE(excluded.pbr, pit_fundamentals.pbr),
+          roe = COALESCE(excluded.roe, pit_fundamentals.roe),
+          eps_growth = COALESCE(excluded.eps_growth, pit_fundamentals.eps_growth),
+          revenue_growth = COALESCE(excluded.revenue_growth, pit_fundamentals.revenue_growth),
           source = excluded.source
       `);
       let count = 0;
       for (const r of rows) {
+        const per = normalizeFiniteOrNull(r.per);
+        const pbr = normalizeFiniteOrNull(r.pbr);
+        const roe = normalizeFiniteOrNull(r.roe);
+        const epsGrowth = normalizeFiniteOrNull(r.epsGrowth);
+        const revenueGrowth = normalizeFiniteOrNull(r.revenueGrowth);
+        if (
+          per === null &&
+          pbr === null &&
+          roe === null &&
+          epsGrowth === null &&
+          revenueGrowth === null
+        ) {
+          continue;
+        }
         const code = normalizeSymbolCode(r.code, 'fundamentals.code');
         const filingDate = normalizePitIsoDate(r.filingDate, 'fundamentals.filingDate');
         const fiscalPeriod = r.fiscalPeriod.trim();
@@ -956,11 +1119,11 @@ export class AlphaWarehouseStore {
           code,
           filingDate,
           fiscalPeriod,
-          normalizeFiniteOrNull(r.per),
-          normalizeFiniteOrNull(r.pbr),
-          normalizeFiniteOrNull(r.roe),
-          normalizeFiniteOrNull(r.epsGrowth),
-          normalizeFiniteOrNull(r.revenueGrowth),
+          per,
+          pbr,
+          roe,
+          epsGrowth,
+          revenueGrowth,
           source,
         );
         count += 1;
@@ -1282,8 +1445,8 @@ export class AlphaWarehouseStore {
       const stmt = this.db.prepare(`
         INSERT INTO warehouse_collection_runs (
           run_id, source_name, code, from_date, to_date,
-          status, rows_written, reason, started_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          status, rows_written, reason, summary_json, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       let count = 0;
       for (const e of entries) {
@@ -1296,8 +1459,101 @@ export class AlphaWarehouseStore {
           e.status,
           Math.max(0, Math.trunc(e.rowsWritten)),
           e.reason ? e.reason.trim() : null,
+          e.summaryJson ? e.summaryJson.trim() : null,
           e.startedAt,
           e.finishedAt,
+        );
+        count += 1;
+      }
+      return count;
+    });
+  }
+
+  /**
+   * 완료된 KRX 거래일(`maxCompletedDate`)을 초과하는 미완료 당일·미래 일봉/수급/미시구조 레코드를 정리한다(`M2` 교정용).
+   */
+  purgeUncompletedTradingRowsAfter(maxCompletedDate: string): {
+    barsDeleted: number;
+    flowsDeleted: number;
+    microstructureDeleted: number;
+  } {
+    const cutoff = normalizePitIsoDate(maxCompletedDate, 'maxCompletedDate');
+    return this.runInTransaction(() => {
+      const bRes = this.db
+        .prepare(`DELETE FROM pit_daily_bars_dual WHERE date > ?`)
+        .run(cutoff);
+      const fRes = this.db
+        .prepare(`DELETE FROM pit_investor_flows WHERE date > ?`)
+        .run(cutoff);
+      const mRes = this.db
+        .prepare(`DELETE FROM pit_microstructure_daily WHERE date > ?`)
+        .run(cutoff);
+      return {
+        barsDeleted: Number(bRes.changes ?? 0),
+        flowsDeleted: Number(fRes.changes ?? 0),
+        microstructureDeleted: Number(mRes.changes ?? 0),
+      };
+    });
+  }
+
+  /**
+   * 저장된 `pit_macro_daily` 행들의 `available_date`를 최신 `normalizeMacroAvailableDate()` 규칙에 맞춰 일괄 재정규화한다(`M1` 교정용).
+   */
+  recomputeStoredMacroAvailableDates(seriesId?: string): number {
+    const targetSeries = seriesId?.trim().toUpperCase();
+    return this.runInTransaction(() => {
+      const rows = (
+        targetSeries
+          ? this.db
+              .prepare(`SELECT series_id, date, available_date FROM pit_macro_daily WHERE series_id = ?`)
+              .all(targetSeries)
+          : this.db.prepare(`SELECT series_id, date, available_date FROM pit_macro_daily`).all()
+      ) as Array<{ series_id: string; date: string; available_date: string }>;
+
+      const updateStmt = this.db.prepare(
+        `UPDATE pit_macro_daily SET available_date = ? WHERE series_id = ? AND date = ?`,
+      );
+      let updated = 0;
+      for (const r of rows) {
+        const corrected = normalizeMacroAvailableDate(r.series_id, r.date, null);
+        if (corrected !== r.available_date) {
+          updateStmt.run(corrected, r.series_id, r.date);
+          updated += 1;
+        }
+      }
+      return updated;
+    });
+  }
+
+  /**
+   * `pit_universe_membership` 테이블을 교체 재구축할 때 잔존 상폐 분기 행 등이 남지 않도록 기존 멤버십 행을 전체 교체한다(`M4`·`Minor 11`).
+   */
+  replaceAllUniverseMembership(rows: readonly PitUniverseMembershipRow[]): number {
+    return this.runInTransaction(() => {
+      this.db.exec(`DELETE FROM pit_universe_membership;`);
+      if (rows.length === 0) return 0;
+      const stmt = this.db.prepare(`
+        INSERT INTO pit_universe_membership (
+          as_of_quarter, code, track, adv20_krw, market_cap, is_delisted
+        ) VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      let count = 0;
+      for (const r of rows) {
+        const q = r.asOfQuarter.trim().toUpperCase();
+        if (!QUARTER_RE.test(q)) {
+          throw new Error(`asOfQuarter 형식이 올바르지 않습니다('${r.asOfQuarter}').`);
+        }
+        if (r.track !== 'krx_stock_s' && r.track !== 'krx_etf_e') {
+          throw new Error(`허용되지 않는 트랙입니다('${String(r.track)}').`);
+        }
+        const code = normalizeSymbolCode(r.code, 'universe.code');
+        stmt.run(
+          q,
+          code,
+          r.track,
+          normalizeFiniteOrNull(r.adv20Krw),
+          normalizeFiniteOrNull(r.marketCap),
+          r.isDelisted ? 1 : 0,
         );
         count += 1;
       }
@@ -1330,7 +1586,7 @@ export class AlphaWarehouseStore {
     const rows = this.db
       .prepare(
         `SELECT id, run_id, source_name, code, from_date, to_date,
-                status, rows_written, reason, started_at, finished_at
+                status, rows_written, reason, summary_json, started_at, finished_at
          FROM warehouse_collection_runs
          ${whereSql}
          ORDER BY id ASC`,
@@ -1347,6 +1603,7 @@ export class AlphaWarehouseStore {
       status: r.status as WarehouseCollectionStatus,
       rowsWritten: Number(r.rows_written),
       reason: typeof r.reason === 'string' ? r.reason : null,
+      summaryJson: typeof r.summary_json === 'string' ? r.summary_json : null,
       startedAt: String(r.started_at),
       finishedAt: String(r.finished_at),
     }));

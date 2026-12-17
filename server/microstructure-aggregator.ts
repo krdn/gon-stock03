@@ -1,5 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { resolveConfirmedKrxHours } from '../shared/krx-calendar.ts';
@@ -836,6 +847,7 @@ export function resolveMicrostructureSpoolPath(options?: {
 
 /**
  * 인프로세스 집계기의 유효 요약(`tickCount > 0`)을 외부 싱크 콜백(예: `AlphaWarehouseStore.upsertMicrostructureDaily`)으로 전달한다.
+ * - `drain: true` 지정 시 반드시 `sink(rows)` 호출이 예외 없이 성공한 이후에만 인메모리 상태를 비워 데이터 유실을 방지한다(`Minor 1`).
  */
 export function flushMicrostructureSummariesToSink(
   sink: (rows: MicrostructureDailySummary[]) => void,
@@ -846,12 +858,12 @@ export function flushMicrostructureSummariesToSink(
   },
 ): MicrostructureDailySummary[] {
   const agg = options?.aggregator ?? sharedMicrostructureAggregator;
-  const rows =
-    options?.drain === true
-      ? agg.drainDailySummaries(options?.date)
-      : agg.getDailySummaries(options?.date);
+  const rows = agg.getDailySummaries(options?.date);
   if (rows.length > 0) {
     sink(rows);
+  }
+  if (options?.drain === true) {
+    agg.clear(options?.date);
   }
   return rows;
 }
@@ -859,6 +871,7 @@ export function flushMicrostructureSummariesToSink(
 /**
  * 디스크에 내보내진 미시구조 스풀 스냅샷 JSON 파일을 읽어 `tickCount > 0` 레코드 배열을 반환한다.
  * 파일이 존재하지 않으면 빈 배열을 반환하며, 심볼릭 링크는 보안상 거부한다.
+ * 동일 `(date, code)` 중복 레코드가 존재하면 `tickCount`가 더 큰(더 완전한) 집계를 유지한다(`Minor 2`).
  */
 export function readMicrostructureSpoolSnapshot(options?: {
   spoolPath?: string;
@@ -890,7 +903,10 @@ export function readMicrostructureSpoolSnapshot(options?: {
     if (!Number.isInteger(r.tickCount) || r.tickCount <= 0) continue;
     if (normFrom && date < normFrom) continue;
     if (normTo && date > normTo) continue;
-    byKey.set(`${date}:${code}`, {
+    const key = `${date}:${code}`;
+    const prev = byKey.get(key);
+    if (prev && prev.tickCount > r.tickCount) continue;
+    byKey.set(key, {
       code,
       date,
       open30Ret: typeof r.open30Ret === 'number' && Number.isFinite(r.open30Ret) ? r.open30Ret : null,
@@ -917,7 +933,11 @@ export function readMicrostructureSpoolSnapshot(options?: {
 
 /**
  * 라이브 서버의 인프로세스 `MicrostructureAggregator` 요약(`tickCount > 0`)을 원자적 디스크 스풀 JSON으로 내보낸다.
- * 기존 스풀 파일이 있으면 `(date, code)` 기준으로 병합하여 별도 CLI 수집기가 안전하게 읽을 수 있도록 보장한다.
+ * - 내구성 보장(`Minor 1`): 비파괴 `getDailySummaries`로 먼저 읽고 임시 파일 `write` + `fsyncSync` + `renameSync`가
+ *   모두 성공한 뒤에만 `drain: true` 시 인메모리 `clear`를 수행한다(디스크 쓰기 실패 시 메모리 요약 100% 보존).
+ * - 기존 스풀 JSON이 손상된 경우 `.corrupt-*` 백업으로 격리 후 신규 집계를 안전하게 기록한다.
+ * - 단조 병합(`Minor 2`): 동일 `(date, code)`에 대해 기존 스풀의 `tickCount`가 더 크면 기존 종일 집계를 유지하여
+ *   재기동 직후 부분 집계가 종일 집계를 덮어쓰지 못하게 보호한다.
  */
 export function exportMicrostructureSpoolSnapshot(options?: {
   date?: string;
@@ -926,24 +946,45 @@ export function exportMicrostructureSpoolSnapshot(options?: {
   env?: Readonly<Record<string, string | undefined>>;
   aggregator?: MicrostructureAggregator;
   nowIso?: string;
-}): { spoolPath: string; exportedCount: number; totalSpooledCount: number } {
+}): {
+  spoolPath: string;
+  exportedCount: number;
+  totalSpooledCount: number;
+  quarantinedCorruptPath: string | null;
+} {
   const targetPath = resolveMicrostructureSpoolPath({
     spoolPath: options?.spoolPath,
     env: options?.env,
   });
   const agg = options?.aggregator ?? sharedMicrostructureAggregator;
-  const freshRows =
-    options?.drain === true
-      ? agg.drainDailySummaries(options?.date)
-      : agg.getDailySummaries(options?.date);
+  // 쓰기·fsync·rename 완료 전까지 절대 drain(clear)하지 않는다.
+  const freshRows = agg.getDailySummaries(options?.date);
 
   const merged = new Map<string, MicrostructureDailySummary>();
-  for (const existing of readMicrostructureSpoolSnapshot({ spoolPath: targetPath })) {
-    merged.set(`${existing.date}:${existing.code}`, existing);
+  let quarantinedCorruptPath: string | null = null;
+  if (existsSync(targetPath)) {
+    const st = lstatSync(targetPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`미시구조 스풀 경로('${targetPath}')는 일반 파일이어야 합니다.`);
+    }
+    try {
+      for (const existing of readMicrostructureSpoolSnapshot({ spoolPath: targetPath })) {
+        merged.set(`${existing.date}:${existing.code}`, existing);
+      }
+    } catch {
+      const quarantine = `${targetPath}.corrupt-${randomUUID().slice(0, 8)}`;
+      renameSync(targetPath, quarantine);
+      quarantinedCorruptPath = quarantine;
+    }
   }
+
   for (const row of freshRows) {
     if (row.tickCount > 0) {
-      merged.set(`${row.date}:${row.code}`, row);
+      const key = `${row.date}:${row.code}`;
+      const prev = merged.get(key);
+      if (!prev || row.tickCount >= prev.tickCount) {
+        merged.set(key, row);
+      }
     }
   }
 
@@ -959,12 +1000,40 @@ export function exportMicrostructureSpoolSnapshot(options?: {
     exportedAt: options?.nowIso ?? new Date().toISOString(),
     rows: sortedRows,
   };
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
   const tmpPath = `${targetPath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  renameSync(tmpPath, targetPath);
+  let fd: number | null = null;
+  try {
+    fd = openSync(tmpPath, 'w', 0o600);
+    writeFileSync(fd, serialized, { encoding: 'utf8' });
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore tmp cleanup failure
+    }
+    throw err;
+  }
+
+  if (options?.drain === true) {
+    agg.clear(options?.date);
+  }
+
   return {
     spoolPath: targetPath,
     exportedCount: freshRows.length,
     totalSpooledCount: sortedRows.length,
+    quarantinedCorruptPath,
   };
 }

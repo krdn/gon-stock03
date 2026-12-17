@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -62,15 +62,8 @@ function makeTickRow(params: {
   return row;
 }
 
-test('PR-0B2 [m1 & m2]: isUnpopulatedZeroFixture 제거 · 15:30 KST 이후/주말/휴장일/수능일 세션 가드 · tickCount>0 필터 · 스풀 수거 계약', () => {
-  // 1) m1: 프로덕션 소스코드에 테스트 픽스처 전용 분기(isUnpopulatedZeroFixture)가 존재하지 않음을 검증
-  const prodSource = readFileSync(
-    path.resolve(import.meta.dirname, '..', 'server', 'microstructure-aggregator.ts'),
-    'utf8',
-  );
-  assert.equal(prodSource.includes('isUnpopulatedZeroFixture'), false);
-
-  // 실제 '0' 체결강도(cntgVol='0', ccldDvsn='0' 동반 포함)는 왜곡 없이 0으로 파싱되고 빈 문자열만 null로 파싱됨
+test('PR-0B2 [m1 & m2]: 실제 0 체결강도 행위 보존 · 15:30 KST 이후/주말/휴장일/수능일 세션 가드 · tickCount>0 필터 · 스풀 내구성/병합', () => {
+  // 1) m1(Nit 1): 실제 '0' 체결강도(cntgVol='0', ccldDvsn='0' 동반 포함)는 왜곡 없이 0으로 파싱되고 빈 문자열만 null로 파싱됨
   const zeroTick = parseH0stcnt0MicrostructureTick(
     makeTickRow({ cntgVol: '0', cttr: '0', ccldDvsn: '0' }),
   );
@@ -176,29 +169,69 @@ test('PR-0B2 [m1 & m2]: isUnpopulatedZeroFixture 제거 · 15:30 KST 이후/주�
   const rawWithZeroTick = agg.getDailySummaries('2026-11-16', { includeZeroTick: true });
   assert.equal(rawWithZeroTick.length, 2);
 
-  // 스풀 내보내기/읽기 계약 검증
+  // 스풀 내보내기/읽기 계약 및 내구성·단조 병합(Minor 1 & 2) 검증
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'gon-p0b2-spool-'));
+  const roDir = path.join(tmpDir, 'readonly-dir');
+  mkdirSync(roDir, { mode: 0o700 });
+  chmodSync(roDir, 0o500);
   try {
     assert.throws(
       () => resolveMicrostructureSpoolPath({ spoolPath: path.join(tmpDir, 'workspace.sqlite') }),
       /SQLite DB 파일/,
     );
+
+    // Minor 1(a): 디스크 쓰기 실패 시 drain: true여도 인메모리 요약이 절대 유실되지 않아야 함
+    assert.throws(() =>
+      exportMicrostructureSpoolSnapshot({
+        aggregator: agg,
+        spoolPath: path.join(roDir, 'spool.json'),
+        drain: true,
+      }),
+    );
+    assert.equal(
+      agg.getDailySummaries('2026-11-16').length,
+      1,
+      '디스크 쓰기 실패 시 인메모리 미시구조 요약이 보존되어야 한다',
+    );
+
+    // Minor 1(b): 기존 스풀 JSON이 손상된 경우 .corrupt-* 로 격리하고 신규 집계를 정상 저장해야 함
     const spoolPath = path.join(tmpDir, 'microstructure-daily-spool.json');
+    writeFileSync(spoolPath, '{ broken_json_payload!!!', 'utf8');
+
+    // tickCount를 10건으로 늘린 종일 집계 생성
+    for (let k = 0; k < 9; k += 1) {
+      agg.recordRawH0stcnt0Row(
+        makeTickRow({ code: '005930', date: '20261116', hour: '151500', price: 71100, cttr: '120' }),
+      );
+    }
     const exp = exportMicrostructureSpoolSnapshot({
       aggregator: agg,
       spoolPath,
       drain: true,
       nowIso: '2026-11-16T07:00:00.000Z',
     });
+    assert.ok(exp.quarantinedCorruptPath !== null, '손상된 기존 스풀 파일 격리 경로가 반환되어야 한다');
     assert.equal(exp.exportedCount, 1);
     assert.equal(exp.totalSpooledCount, 1);
     assert.equal(agg.getDailySummaries('2026-11-16', { includeZeroTick: true }).length, 0);
 
+    // Minor 2: 재기동 직후 부분 집계(tickCount=1)를 내보내도 기존 스풀의 종일 집계(tickCount=10)가 덮어써지지 않아야 함
+    const partialAgg = new MicrostructureAggregator();
+    partialAgg.recordRawH0stcnt0Row(
+      makeTickRow({ code: '005930', date: '20261116', hour: '152900', price: 99999, cttr: '50' }),
+    );
+    exportMicrostructureSpoolSnapshot({
+      aggregator: partialAgg,
+      spoolPath,
+      drain: true,
+    });
+
     const loaded = readMicrostructureSpoolSnapshot({ spoolPath });
     assert.equal(loaded.length, 1);
     assert.equal(loaded[0]?.code, '005930');
-    assert.equal(loaded[0]?.tickCount, 1);
+    assert.equal(loaded[0]?.tickCount, 10, '부분 집계(1틱)가 종일 집계(10틱)를 덮어쓰지 못해야 한다');
   } finally {
+    chmodSync(roDir, 0o700);
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
@@ -472,14 +505,22 @@ test('PR-0B2 [Look-Ahead Hard Gates]: pit_fundamentals(<T) · DGS10(<=T-2) · SP
     assert.equal(fundAtMay15[0]?.filingDate, '2026-05-14');
     assert.equal(fundAtMay15[0]?.fiscalPeriod, '2026Q1');
 
-    // 2) pit_macro_daily: DGS10 T+2 영업일 지연 및 SP500/DEXKOUS T+1 지연 검증
+    // 2) pit_macro_daily: DGS10(H.15 일간+미국공휴일) · SP500(T+1) · DEXKOUS(H.10 주간 공표+미국 월요일 공휴일 완충) 검증(M1 & Minor 4)
     // 2026-11-13(금), 2026-11-16(월, T-2), 2026-11-17(화, T-1), 2026-11-18(수, T)
-    assert.equal(normalizeMacroAvailableDate('DGS10', '2026-11-13'), '2026-11-17'); // 금 + 2영업일 = 화
-    assert.equal(normalizeMacroAvailableDate('DGS10', '2026-11-16'), '2026-11-18'); // 월 + 2영업일 = 수
-    assert.equal(normalizeMacroAvailableDate('DGS10', '2026-11-17'), '2026-11-19'); // 화 + 2영업일 = 목
+    assert.equal(normalizeMacroAvailableDate('DGS10', '2026-11-13'), '2026-11-17'); // 금 + 1미영업일(월 16:15 ET) -> 화 KST
+    assert.equal(normalizeMacroAvailableDate('DGS10', '2026-11-16'), '2026-11-18'); // 월 -> 수 KST
+    assert.equal(normalizeMacroAvailableDate('DGS10', '2026-11-17'), '2026-11-19'); // 화 -> 목 KST
+    // 2026-11-11(수, 미국 Veterans Day 연방공휴일): 화요일(11-10) DGS10은 목요일(11-12 16:15 ET) 공표 -> 금요일(11-13 KST)부터 가능
+    assert.equal(normalizeMacroAvailableDate('DGS10', '2026-11-10'), '2026-11-13');
     // 명시적으로 너무 이른 availableDate('2026-11-17')를 주입해도 최소 T+2('2026-11-19')로 강제 승격, 더 보수적인 날짜는 보존
     assert.equal(normalizeMacroAvailableDate('DGS10', '2026-11-17', '2026-11-17'), '2026-11-19');
     assert.equal(normalizeMacroAvailableDate('DGS10', '2026-11-17', '2026-11-23'), '2026-11-23');
+
+    // M1: DEXKOUS 주간 H.10 공표 주기 검증
+    // 화요일(2026-11-17) 관측치 -> 다음 주 월요일(2026-11-23 16:15 ET) 공표 -> 화요일(2026-11-24 KST)부터 조회 가능
+    assert.equal(normalizeMacroAvailableDate('DEXKOUS', '2026-11-17'), '2026-11-24');
+    // 미국 노동절(2026-09-07 월요일) 직전 주 화요일(2026-09-01) 관측치 -> 화요일(09-08 16:15 ET) 공표 -> 수요일(2026-09-09 KST)부터 가능
+    assert.equal(normalizeMacroAvailableDate('DEXKOUS', '2026-09-01'), '2026-09-09');
 
     store.upsertMacroDaily([
       { date: '2026-11-13', seriesId: 'DGS10', value: 4.1, source: 'fred_csv' },
@@ -496,6 +537,7 @@ test('PR-0B2 [Look-Ahead Hard Gates]: pit_fundamentals(<T) · DGS10(<=T-2) · SP
       { date: '2026-11-18', seriesId: 'SP500', value: 5950, source: 'fred_csv' },
       { date: '2026-11-17', seriesId: 'DEXKOUS', value: 1390.5, source: 'fred_csv' },
       { date: '2026-11-18', seriesId: 'DEXKOUS', value: 1395.0, source: 'fred_csv' },
+      { date: '2026-09-01', seriesId: 'DEXKOUS', value: 1340.0, source: 'fred_csv' },
     ]);
 
     // 월요일(2026-11-16) 아침 조회 시 금요일(2026-11-13) DGS10은 아직 미공표(화요일 이용 가능) -> 빈 배열
@@ -508,16 +550,40 @@ test('PR-0B2 [Look-Ahead Hard Gates]: pit_fundamentals(<T) · DGS10(<=T-2) · SP
       ['2026-11-13', '2026-11-16'],
     );
 
-    // 수요일(T = 2026-11-18) 조회 시 SP500 및 DEXKOUS는 T-1(2026-11-17)까지만 반환되고 당일 T(2026-11-18)는 제외됨
+    // 수요일(T = 2026-11-18) 조회 시 SP500은 T-1(2026-11-17)까지만 반환되고 당일 T(2026-11-18)는 제외됨
     const spxAtWed = store.queryMacroAsOf('SP500', '2026-11-18');
     assert.deepEqual(
       spxAtWed.map((r) => r.date),
       ['2026-11-17'],
     );
-    const fxAtWed = store.queryMacroAsOf('DEXKOUS', '2026-11-18');
+
+    // M1 핵심 검증: 화요일(2026-11-17) DEXKOUS 관측치는 당주 수요일(11-18)·금요일(11-20)·다음 주 월요일(11-23 KST 아침)에는
+    // 절대 조회되지 않으며, 다음 주 화요일(2026-11-24 KST)부터만 조회되어야 한다.
     assert.deepEqual(
-      fxAtWed.map((r) => r.date),
-      ['2026-11-17'],
+      store.queryMacroAsOf('DEXKOUS', '2026-11-18', { fromDate: '2026-11-01' }),
+      [],
+    );
+    assert.deepEqual(
+      store.queryMacroAsOf('DEXKOUS', '2026-11-20', { fromDate: '2026-11-01' }),
+      [],
+    );
+    assert.deepEqual(
+      store.queryMacroAsOf('DEXKOUS', '2026-11-23', { fromDate: '2026-11-01' }),
+      [],
+    );
+    assert.deepEqual(
+      store.queryMacroAsOf('DEXKOUS', '2026-11-24', { fromDate: '2026-11-01' }).map((r) => r.date),
+      ['2026-11-17', '2026-11-18'],
+    );
+
+    // 미국 노동절(2026-09-07 월) 주간 공표 지연: 화요일(2026-09-08 KST)에는 미공표, 수요일(2026-09-09 KST)에 공표 확인
+    assert.deepEqual(
+      store.queryMacroAsOf('DEXKOUS', '2026-09-08', { fromDate: '2026-09-01' }),
+      [],
+    );
+    assert.deepEqual(
+      store.queryMacroAsOf('DEXKOUS', '2026-09-09', { fromDate: '2026-09-01' }).map((r) => r.date),
+      ['2026-09-01'],
     );
 
     // 3) pit_etf_graph: 미래 스냅샷 소급 절대 차단 및 as_of_date <= T 최신 스냅샷만 반환
@@ -1149,6 +1215,514 @@ test('PR-0B2 [Collector Pipeline]: 오프라인 모킹 수집 · FHKST01010900 �
       assert.equal(pitFunds[0]?.fiscalPeriod, '2024FY');
     } finally {
       verifyStore3.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PR-0B2 [1R Audit Regression M2/M3/M4/Minor5/6/9/11]: 장중 toDate 클램프·OpenDART 상태코드/COALESCE·과거 시총 NULL·상폐 분기 정리·dry-run 무인증', async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'gon-p0b2-r1-audit-'));
+  const dbPath = path.join(tmpDir, 'r1-audit-warehouse.sqlite');
+
+  try {
+    // 1) Minor 9: --dry-run 실행 시 resolveSecretsFn이 절대 호출되지 않아야 함
+    let secretCalls = 0;
+    const dryCfg = parseCollectAlphaWarehouseCliArgs(
+      ['--db', dbPath, '--dry-run', '--tracks', 'S,E', '--limit', '4'],
+      {},
+      new Date('2026-12-18T10:30:00+09:00'),
+    );
+    const dryRes = await runAlphaWarehouseCollection({
+      config: dryCfg,
+      transport: async () => new Response('offline', { status: 503 }),
+      now: () => new Date('2026-12-18T10:30:00+09:00'),
+      log: () => {},
+      resolveSecretsFn: async () => {
+        secretCalls += 1;
+        throw new Error('dry-run에서는 시크릿 해석기가 호출되어서는 안 됨');
+      },
+    });
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(secretCalls, 0);
+
+    // 2) M4 + Minor 6 + Minor 11: 과거 분기 market_cap === null, raw/adj 비혼용 일관 ADV20, 상폐 직후 분기 즉시 제외
+    const mixedBars = [
+      {
+        code: '000060',
+        date: '2022-12-28',
+        rawO: 40000,
+        rawH: 41000,
+        rawL: 39000,
+        rawC: 40000,
+        rawV: 1000, // rawTV = 40,000,000
+        adjO: 20000,
+        adjH: 20500,
+        adjL: 19500,
+        adjC: 20000,
+        adjV: 1000, // adjTV = 20,000,000
+        adjFactor: 0.5,
+        halted: false,
+        source: 'naver_dual_raw_adj',
+      },
+      {
+        code: '000060',
+        date: '2022-12-29',
+        rawO: null,
+        rawH: null,
+        rawL: null,
+        rawC: null,
+        rawV: null, // raw 결측 -> 20일 창 전체를 일관되게 adjC*adjV로 산출해야 함(Minor 6)
+        adjO: 20000,
+        adjH: 21000,
+        adjL: 19800,
+        adjC: 20000,
+        adjV: 3000, // adjTV = 60,000,000 -> 일관 adj 평균 = 40,000,000 (혼용 시 50,000,000이 되어버림)
+        adjFactor: null,
+        halted: false,
+        source: 'naver_adj_only',
+      },
+      {
+        code: '000060',
+        date: '2023-02-20', // 2023Q1 중 상장폐지 -> 2023Q1에는 포함, 2023Q2('2023-04-01')부터는 즉시 제외(Minor 11)
+        rawO: null,
+        rawH: null,
+        rawL: null,
+        rawC: null,
+        rawV: null,
+        adjO: 25000,
+        adjH: 25000,
+        adjL: 25000,
+        adjC: 25000,
+        adjV: 1000,
+        adjFactor: null,
+        halted: false,
+        source: 'naver_adj_only',
+      },
+    ];
+    const qMembership = derivePitQuarterlyUniverseRows({
+      symbols: [
+        {
+          code: '000060',
+          name: '메리츠화재',
+          track: 'krx_stock_s',
+          isDelisted: true,
+          approxMarketCapKrw: 5_000_000_000_000, // 현재 스냅샷 시총이 있어도 과거 분기에 복사 금지(M4)
+        },
+      ],
+      barsByCode: new Map([['000060', mixedBars]]),
+      fromDate: '2023-01-01',
+      toDate: '2023-12-31',
+    });
+    assert.deepEqual(
+      qMembership.map((r) => r.asOfQuarter),
+      ['2023Q1'],
+      '2023-02-20 상폐 종목은 2023Q2 이후 분기에 잔류해서는 안 된다',
+    );
+    assert.equal(
+      qMembership[0]?.marketCap,
+      null,
+      '현재 스냅샷 시가총액이 과거 분기(2023Q1)에 소급 복사되어서는 안 된다',
+    );
+    assert.equal(
+      qMembership[0]?.adv20Krw,
+      40_000_000,
+      'raw 일부 결측 시 행별 혼용 없이 일관된 adj 거래대금 평균을 사용해야 한다',
+    );
+
+    // 3) Minor 5 & M3 스토어 단위 검증: raw+source 일관 보존, 전 필드 NULL 수급/재무 제외, 재무 COALESCE 비파괴 업서트
+    const memStore = new AlphaWarehouseStore(':memory:');
+    try {
+      memStore.upsertDailyBarsDual([
+        {
+          code: '091990',
+          date: '2023-10-04',
+          rawO: 62000,
+          rawH: 62500,
+          rawL: 60800,
+          rawC: 60000,
+          rawV: 500000,
+          adjO: 62000,
+          adjH: 62500,
+          adjL: 60800,
+          adjC: 60000,
+          adjV: 500000,
+          adjFactor: 1,
+          halted: false,
+          source: 'kis_raw_naver_adj',
+        },
+      ]);
+      // 이후 raw가 없는 naver_adj_only로 재업서트되더라도 기존 raw와 출처(kis_raw_naver_adj)가 모순 없이 보존되고 adjFactor가 갱신됨
+      memStore.upsertDailyBarsDual([
+        {
+          code: '091990',
+          date: '2023-10-04',
+          rawO: null,
+          rawH: null,
+          rawL: null,
+          rawC: null,
+          rawV: null,
+          adjO: 31000,
+          adjH: 31250,
+          adjL: 30400,
+          adjC: 30000,
+          adjV: 1000000,
+          adjFactor: null,
+          halted: false,
+          source: 'naver_adj_only',
+        },
+      ]);
+      const preservedBar = memStore.queryDailyBarsAsOf('091990', '2023-10-04')[0]!;
+      assert.equal(preservedBar.rawC, 60000);
+      assert.equal(preservedBar.adjC, 30000);
+      assert.equal(preservedBar.adjFactor, 0.5);
+      assert.equal(preservedBar.source, 'kis_raw_naver_adj');
+
+      // 전 필드 NULL 수급 행 거부
+      assert.equal(
+        memStore.upsertInvestorFlows([
+          {
+            code: '005930',
+            date: '2026-12-18',
+            foreignNetKrw: null,
+            instNetKrw: null,
+            pensionNetKrw: null,
+            retailNetKrw: null,
+            programNetKrw: null,
+            foreignExhaustPct: null,
+            source: 'stub',
+          },
+        ]),
+        0,
+      );
+
+      // M3: 전 필드 NULL 재무 행 거부 및 COALESCE로 기존 정상 재무 지표 비파괴 보존
+      assert.equal(
+        memStore.upsertFundamentals([
+          {
+            code: '005930',
+            filingDate: '2025-03-18',
+            fiscalPeriod: '2024FY',
+            per: null,
+            pbr: null,
+            roe: null,
+            epsGrowth: null,
+            revenueGrowth: null,
+            source: 'opendart_pit_rcept_dt',
+          },
+        ]),
+        0,
+      );
+      memStore.upsertFundamentals([
+        {
+          code: '005930',
+          filingDate: '2025-03-18',
+          fiscalPeriod: '2024FY',
+          per: 14.2,
+          pbr: 1.35,
+          roe: 0.095,
+          epsGrowth: 0.42,
+          revenueGrowth: 0.12,
+          source: 'opendart_pit_rcept_dt',
+        },
+      ]);
+      memStore.upsertFundamentals([
+        {
+          code: '005930',
+          filingDate: '2025-03-18',
+          fiscalPeriod: '2024FY',
+          per: null,
+          pbr: null,
+          roe: 0.098, // roe만 갱신되고 per/pbr/epsGrowth/revenueGrowth가 NULL로 들어온 경우
+          epsGrowth: null,
+          revenueGrowth: null,
+          source: 'opendart_pit_rcept_dt',
+        },
+      ]);
+      const preservedFund = memStore.queryFundamentalsAsOf('005930', '2025-03-19')[0]!;
+      assert.equal(preservedFund.per, 14.2, '기존 정상 PER가 NULL로 덮어써져서는 안 된다');
+      assert.equal(preservedFund.pbr, 1.35, '기존 정상 PBR가 NULL로 덮어써져서는 안 된다');
+      assert.equal(preservedFund.roe, 0.098);
+      assert.equal(preservedFund.epsGrowth, 0.42);
+    } finally {
+      memStore.close();
+    }
+
+    // 4) M2 통합 검증: 장중(10:30 KST) 수집 시 당일 미완료 봉/수급이 클램프 제외되고,
+    //    장마감 후(18:00 KST) --resume 실행 시 영구 스킵되지 않고 정상 적재됨을 검증
+    const intradayTransport: typeof fetch = async (input) => {
+      const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      if (u.pathname === '/api/data/master') {
+        return Response.json({
+          instruments: [{ code: '005930', name: '삼성전자', group: 'ST', kind: 'stock' }],
+          removed: [],
+        });
+      }
+      if (u.hostname === 'api.stock.naver.com') {
+        // 업스트림이 장중 미완료 당일(20261218) 봉까지 반환하는 상황 모사
+        return Response.json([
+          {
+            localDate: '20210104',
+            openPrice: 81000,
+            highPrice: 84400,
+            lowPrice: 80200,
+            closePrice: 83000,
+            accumulatedTradingVolume: 38000000,
+            foreignRetentionRate: 55.7,
+          },
+          {
+            localDate: '20261217',
+            openPrice: 175000,
+            highPrice: 181000,
+            lowPrice: 174000,
+            closePrice: 180800,
+            accumulatedTradingVolume: 17500000,
+            foreignRetentionRate: 45.6,
+          },
+          {
+            localDate: '20261218',
+            openPrice: 181000,
+            highPrice: 182000,
+            lowPrice: 180500,
+            closePrice: 181500,
+            accumulatedTradingVolume: 1200000,
+            foreignRetentionRate: 45.6,
+          },
+        ]);
+      }
+      if (u.hostname === 'm.stock.naver.com') {
+        const ep = u.pathname.split('/')[4];
+        if (ep === 'price') {
+          return Response.json([
+            {
+              localTradedAt: '2026-12-18',
+              openPrice: '181,000',
+              highPrice: '182,000',
+              lowPrice: '180,500',
+              closePrice: '181,500',
+              accumulatedTradingVolume: 1200000,
+            },
+            {
+              localTradedAt: '2026-12-17',
+              openPrice: '175,000',
+              highPrice: '181,000',
+              lowPrice: '174,000',
+              closePrice: '180,800',
+              accumulatedTradingVolume: 17500000,
+            },
+            {
+              localTradedAt: '2021-01-04',
+              openPrice: '81,000',
+              highPrice: '84,400',
+              lowPrice: '80,200',
+              closePrice: '83,000',
+              accumulatedTradingVolume: 38000000,
+            },
+          ]);
+        }
+        if (ep === 'trend') {
+          return Response.json([
+            {
+              bizdate: '20261218',
+              foreignerPureBuyQuant: '+100',
+              organPureBuyQuant: '-50',
+              individualPureBuyQuant: '-50',
+              foreignerHoldRatio: '45.61%',
+              closePrice: '181,500',
+            },
+            {
+              bizdate: '20261217',
+              foreignerPureBuyQuant: '-2,000',
+              organPureBuyQuant: '+1,500',
+              individualPureBuyQuant: '+500',
+              foreignerHoldRatio: '45.61%',
+              closePrice: '180,800',
+            },
+            {
+              bizdate: '20210104',
+              foreignerPureBuyQuant: '+1,000',
+              organPureBuyQuant: '-500',
+              individualPureBuyQuant: '-500',
+              foreignerHoldRatio: '55.70%',
+              closePrice: '83,000',
+            },
+          ]);
+        }
+      }
+      return new Response('offline', { status: 503 });
+    };
+
+    // (a) 장중 10:30 KST 실행 (--to 2026-12-18 명시 전달해도 2026-12-17로 강제 클램프)
+    const intradayCfg = parseCollectAlphaWarehouseCliArgs(
+      [
+        '--db',
+        dbPath,
+        '--from',
+        '2021-01-01',
+        '--to',
+        '2026-12-18',
+        '--tracks',
+        'S',
+        '--limit',
+        '10',
+        '--sources',
+        'bars,flows,universe',
+        '--delay-ms',
+        '0',
+      ],
+      {},
+      new Date('2026-12-18T10:30:00+09:00'),
+    );
+    const intradayRes = await runAlphaWarehouseCollection({
+      config: intradayCfg,
+      transport: intradayTransport,
+      now: () => new Date('2026-12-18T10:30:00+09:00'),
+      log: () => {},
+      skipKisFlock: true,
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: null, extraSecrets: [] }),
+    });
+    assert.equal(
+      intradayRes.stats?.tables.pit_daily_bars_dual.maxDateOrKey,
+      '2026-12-17',
+      '장중(10:30 KST) 수집 시 미완료 당일(2026-12-18) 일봉이 적재되어서는 안 된다',
+    );
+    assert.equal(
+      intradayRes.stats?.tables.pit_investor_flows.maxDateOrKey,
+      '2026-12-17',
+      '장중(10:30 KST) 수집 시 미완료 당일(2026-12-18) 수급이 적재되어서는 안 된다',
+    );
+
+    // (b) 장마감 이후 18:00 KST --resume 실행: 2026-12-18이 영구 스킵되지 않고 이제 정상 수집됨
+    const postCloseCfg = parseCollectAlphaWarehouseCliArgs(
+      [
+        '--db',
+        dbPath,
+        '--from',
+        '2021-01-01',
+        '--to',
+        '2026-12-18',
+        '--tracks',
+        'S',
+        '--limit',
+        '10',
+        '--sources',
+        'bars,flows',
+        '--resume',
+        '--delay-ms',
+        '0',
+      ],
+      {},
+      new Date('2026-12-18T18:00:00+09:00'),
+    );
+    const postCloseRes = await runAlphaWarehouseCollection({
+      config: postCloseCfg,
+      transport: intradayTransport,
+      now: () => new Date('2026-12-18T18:00:00+09:00'),
+      log: () => {},
+      skipKisFlock: true,
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: null, extraSecrets: [] }),
+    });
+    assert.equal(postCloseRes.stats?.tables.pit_daily_bars_dual.maxDateOrKey, '2026-12-18');
+    assert.equal(postCloseRes.stats?.tables.pit_investor_flows.maxDateOrKey, '2026-12-18');
+
+    // 5) M3 통합 검증: OpenDART status='013'(empty->skipped), status='020'(한도초과->failed & 잔여 호출 즉시 중단)
+    let dartMode: '013' | '020' | '010' = '013';
+    let dartListCalls = 0;
+    const dartErrorTransport: typeof fetch = async (input) => {
+      const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      if (u.pathname === '/api/data/master') {
+        return Response.json({
+          instruments: [
+            { code: '005930', name: '삼성전자', group: 'ST', kind: 'stock' },
+            { code: '000660', name: 'SK하이닉스', group: 'ST', kind: 'stock' },
+          ],
+          removed: [],
+        });
+      }
+      if (u.hostname === 'opendart.fss.or.kr') {
+        if (u.pathname === '/api/corpCode.xml') {
+          return new Response(
+            '<result>' +
+              '<list><corp_code>00126380</corp_code><stock_code>005930</stock_code></list>' +
+              '<list><corp_code>00164779</corp_code><stock_code>000660</stock_code></list>' +
+              '<list><corp_code>00999999</corp_code><stock_code>091990</stock_code></list>' +
+              '<list><corp_code>00888888</corp_code><stock_code>000060</stock_code></list>' +
+              '</result>',
+            { status: 200 },
+          );
+        }
+        if (u.pathname === '/api/list.json') {
+          dartListCalls += 1;
+          if (dartMode === '013') {
+            return Response.json({ status: '013', message: '조회된 데이타가 없습니다.' });
+          }
+          if (dartMode === '020') {
+            return Response.json({ status: '020', message: '요청 제한을 초과하였습니다.' });
+          }
+          return Response.json({ status: '010', message: '등록되지 않은 키입니다.' });
+        }
+      }
+      return new Response('offline', { status: 503 });
+    };
+
+    const dartTestCfg = parseCollectAlphaWarehouseCliArgs(
+      ['--db', dbPath, '--tracks', 'S', '--limit', '4', '--sources', 'fundamentals'],
+      {},
+      new Date('2026-12-18T18:05:00+09:00'),
+    );
+
+    // 013: 정상 empty -> skipped, 0행 적재
+    const res013 = await runAlphaWarehouseCollection({
+      config: dartTestCfg,
+      transport: dartErrorTransport,
+      now: () => new Date('2026-12-18T18:05:00+09:00'),
+      log: () => {},
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: 'k', extraSecrets: [] }),
+    });
+    const checkStore = new AlphaWarehouseStore({ dbPath, readOnly: true });
+    try {
+      const runs013 = checkStore.queryCollectionRuns({ runId: res013.runId });
+      assert.ok(runs013.every((r) => r.status === 'skipped'));
+      const uniRuns = checkStore.queryCollectionRuns({ sourceName: 'universe' });
+      assert.ok(uniRuns[0]?.summaryJson?.includes('"survivorshipCaveat":true'));
+    } finally {
+      checkStore.close();
+    }
+
+    // 020: 첫 종목에서 한도 초과 감지 즉시 failed 기록 및 잔여 종목 호출 중단(dartListCalls === 1)
+    dartMode = '020';
+    dartListCalls = 0;
+    const res020 = await runAlphaWarehouseCollection({
+      config: dartTestCfg,
+      transport: dartErrorTransport,
+      now: () => new Date('2026-12-18T18:06:00+09:00'),
+      log: () => {},
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: 'k', extraSecrets: [] }),
+    });
+    assert.equal(dartListCalls, 1, 'OpenDART 020 한도 초과 시 잔여 종목 API 호출을 즉시 중단해야 한다');
+
+    // 010: 키 오류 시에도 즉시 failed 기록 및 잔여 호출 중단
+    dartMode = '010';
+    dartListCalls = 0;
+    const res010 = await runAlphaWarehouseCollection({
+      config: dartTestCfg,
+      transport: dartErrorTransport,
+      now: () => new Date('2026-12-18T18:07:00+09:00'),
+      log: () => {},
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: 'k', extraSecrets: [] }),
+    });
+    assert.equal(dartListCalls, 1);
+
+    const checkStore2 = new AlphaWarehouseStore({ dbPath, readOnly: true });
+    try {
+      const runs020 = checkStore2.queryCollectionRuns({ runId: res020.runId });
+      assert.ok(runs020.every((r) => r.status === 'failed'));
+      assert.ok(runs020.some((r) => r.reason?.includes('rate_limited')));
+
+      const runs010 = checkStore2.queryCollectionRuns({ runId: res010.runId });
+      assert.ok(runs010.every((r) => r.status === 'failed'));
+    } finally {
+      checkStore2.close();
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });

@@ -27,6 +27,7 @@ import { redactSensitive } from '../server/redact.ts';
 import {
   buildDualTrackUniversePlan,
   buildPitFundamentalRowFromOpenDart,
+  buildUniverseSurvivorshipSummary,
   convertKisFlowRowsToPit,
   derivePitQuarterlyUniverseRows,
   extractVerifiedEtfGraphRows,
@@ -853,6 +854,55 @@ async function withOptionalKisChunkLock<T>(
   }
 }
 
+type OpenDartStatusCheck =
+  | { kind: 'ok' }
+  | { kind: 'empty' }
+  | { kind: 'abort_source'; code: string; isRateLimit: boolean; reason: string }
+  | { kind: 'symbol_error'; code: string; reason: string };
+
+/**
+ * OpenDART JSON 응답의 `status` 코드를 판별한다(`M3`).
+ * - `'000'`: 정상 응답
+ * - `'013'`: 조회된 데이터 없음 (정상 empty)
+ * - `'020'`(요청 제한 초과), `'010'`/`'011'`(키 오류), `'800'`(시스템 점검): 즉시 실패 기록 및 잔여 호출 중단
+ * - 그 외 모든 비정상/누락 코드: `symbol_error` 실패 처리 (`NULL` 행을 정상 적재하지 않음)
+ */
+export function classifyOpenDartResponseStatus(
+  payload: Record<string, unknown>,
+  endpointLabel: string,
+): OpenDartStatusCheck {
+  const status = typeof payload.status === 'string' ? payload.status.trim() : '';
+  const message = typeof payload.message === 'string' ? payload.message.trim() : '';
+  if (status === '000') {
+    return { kind: 'ok' };
+  }
+  if (status === '013') {
+    return { kind: 'empty' };
+  }
+  const detail = message ? `${status || 'MISSING_STATUS'}(${message})` : status || 'MISSING_STATUS';
+  if (status === '020') {
+    return {
+      kind: 'abort_source',
+      code: '020',
+      isRateLimit: true,
+      reason: `opendart_rate_limited(${endpointLabel}): ${detail}`,
+    };
+  }
+  if (status === '010' || status === '011' || status === '800') {
+    return {
+      kind: 'abort_source',
+      code: status,
+      isRateLimit: false,
+      reason: `opendart_global_error(${endpointLabel}): ${detail}`,
+    };
+  }
+  return {
+    kind: 'symbol_error',
+    code: status || 'MISSING_STATUS',
+    reason: `opendart_api_error(${endpointLabel}): ${detail}`,
+  };
+}
+
 async function collectOpenDartFundamentals(params: {
   store: AlphaWarehouseStore;
   transport: typeof fetch;
@@ -881,6 +931,15 @@ async function collectOpenDartFundamentals(params: {
     xmlText = buf.toString('utf8');
   }
 
+  // corpCode.xml이 오류 XML/JSON(<status>010</status> 등)으로 반환된 경우 즉시 실패 처리
+  const xmlStatusMatch = /<status>\s*([0-9]{3})\s*<\/status>/.exec(xmlText);
+  if (xmlStatusMatch && xmlStatusMatch[1] !== '000') {
+    const xmlMsgMatch = /<message>\s*([^<]+)\s*<\/message>/.exec(xmlText);
+    throw new Error(
+      `opendart_corp_code_error: ${xmlStatusMatch[1]}${xmlMsgMatch ? `(${xmlMsgMatch[1].trim()})` : ''}`,
+    );
+  }
+
   const corpCodeByStock = new Map<string, string>();
   const listRegex = /<list>([\s\S]*?)<\/list>/g;
   let match: RegExpExecArray | null;
@@ -897,7 +956,8 @@ async function collectOpenDartFundamentals(params: {
   const bgnDe = params.fromDate.replaceAll('-', '');
   const endDe = params.toDate.replaceAll('-', '');
 
-  for (const sym of stockSymbols) {
+  for (let idx = 0; idx < stockSymbols.length; idx += 1) {
+    const sym = stockSymbols[idx]!;
     const startedAt = params.nowIso();
     const corpCode = corpCodeByStock.get(sym.code);
     if (!corpCode) {
@@ -924,8 +984,60 @@ async function collectOpenDartFundamentals(params: {
         string,
         unknown
       >;
+      const listStatus = classifyOpenDartResponseStatus(listJson, 'list.json');
+      if (listStatus.kind === 'empty') {
+        params.store.recordCollectionRun({
+          runId: params.runId,
+          sourceName: 'fundamentals',
+          code: sym.code,
+          fromDate: params.fromDate,
+          toDate: params.toDate,
+          status: 'skipped',
+          rowsWritten: 0,
+          reason: 'no_periodic_filings_in_range(013)',
+          startedAt,
+          finishedAt: params.nowIso(),
+        });
+        continue;
+      }
+      if (listStatus.kind === 'abort_source') {
+        params.store.recordCollectionRun({
+          runId: params.runId,
+          sourceName: 'fundamentals',
+          code: sym.code,
+          fromDate: params.fromDate,
+          toDate: params.toDate,
+          status: 'failed',
+          rowsWritten: 0,
+          reason: params.safeRedact(listStatus.reason),
+          startedAt,
+          finishedAt: params.nowIso(),
+        });
+        if (idx + 1 < stockSymbols.length) {
+          params.store.recordCollectionRun({
+            runId: params.runId,
+            sourceName: 'fundamentals',
+            code: null,
+            fromDate: params.fromDate,
+            toDate: params.toDate,
+            status: 'failed',
+            rowsWritten: 0,
+            reason: params.safeRedact(
+              `${listStatus.isRateLimit ? 'rate_limited' : 'aborted'}_remaining_${stockSymbols.length - idx - 1}_symbols(${listStatus.code})`,
+            ),
+            startedAt: params.nowIso(),
+            finishedAt: params.nowIso(),
+          });
+        }
+        break;
+      }
+      if (listStatus.kind === 'symbol_error') {
+        throw new Error(listStatus.reason);
+      }
+
       const listArr = Array.isArray(listJson.list) ? listJson.list : [];
       const rowsToUpsert = [];
+      let abortSourceCheck: Extract<OpenDartStatusCheck, { kind: 'abort_source' }> | null = null;
 
       for (const item of listArr) {
         if (typeof item !== 'object' || item === null) continue;
@@ -954,6 +1066,18 @@ async function collectOpenDartFundamentals(params: {
           string,
           unknown
         >;
+        const acntStatus = classifyOpenDartResponseStatus(acntJson, 'fnlttSinglAcnt.json');
+        if (acntStatus.kind === 'empty') {
+          continue;
+        }
+        if (acntStatus.kind === 'abort_source') {
+          abortSourceCheck = acntStatus;
+          break;
+        }
+        if (acntStatus.kind === 'symbol_error') {
+          throw new Error(acntStatus.reason);
+        }
+
         const acntList = Array.isArray(acntJson.list) ? acntJson.list : [];
 
         let revenueCurrent: number | null = null;
@@ -982,23 +1106,63 @@ async function collectOpenDartFundamentals(params: {
           }
         }
 
-        rowsToUpsert.push(
-          buildPitFundamentalRowFromOpenDart({
-            code: sym.code,
-            rceptDt,
-            bsnsYear,
-            reprtCode,
-            revenueCurrent,
-            revenuePrior,
-            netIncomeCurrent,
-            netIncomePrior,
-            totalEquity,
-          }),
-        );
+        const candidateRow = buildPitFundamentalRowFromOpenDart({
+          code: sym.code,
+          rceptDt,
+          bsnsYear,
+          reprtCode,
+          revenueCurrent,
+          revenuePrior,
+          netIncomeCurrent,
+          netIncomePrior,
+          totalEquity,
+        });
+        if (
+          candidateRow.per !== null ||
+          candidateRow.pbr !== null ||
+          candidateRow.roe !== null ||
+          candidateRow.epsGrowth !== null ||
+          candidateRow.revenueGrowth !== null
+        ) {
+          rowsToUpsert.push(candidateRow);
+        }
       }
 
       const written = params.store.upsertFundamentals(rowsToUpsert);
       totalWritten += written;
+
+      if (abortSourceCheck !== null) {
+        params.store.recordCollectionRun({
+          runId: params.runId,
+          sourceName: 'fundamentals',
+          code: sym.code,
+          fromDate: params.fromDate,
+          toDate: params.toDate,
+          status: 'failed',
+          rowsWritten: written,
+          reason: params.safeRedact(abortSourceCheck.reason),
+          startedAt,
+          finishedAt: params.nowIso(),
+        });
+        if (idx + 1 < stockSymbols.length) {
+          params.store.recordCollectionRun({
+            runId: params.runId,
+            sourceName: 'fundamentals',
+            code: null,
+            fromDate: params.fromDate,
+            toDate: params.toDate,
+            status: 'failed',
+            rowsWritten: 0,
+            reason: params.safeRedact(
+              `${abortSourceCheck.isRateLimit ? 'rate_limited' : 'aborted'}_remaining_${stockSymbols.length - idx - 1}_symbols(${abortSourceCheck.code})`,
+            ),
+            startedAt: params.nowIso(),
+            finishedAt: params.nowIso(),
+          });
+        }
+        break;
+      }
+
       params.store.recordCollectionRun({
         runId: params.runId,
         sourceName: 'fundamentals',
@@ -1007,7 +1171,7 @@ async function collectOpenDartFundamentals(params: {
         toDate: params.toDate,
         status: written > 0 ? 'ok' : 'skipped',
         rowsWritten: written,
-        reason: written > 0 ? null : 'no_periodic_filings_in_range',
+        reason: written > 0 ? null : 'no_usable_fundamental_metrics',
         startedAt,
         finishedAt: params.nowIso(),
       });
@@ -1046,17 +1210,19 @@ export async function runAlphaWarehouseCollection(
   const skipKisFlock = options.skipKisFlock ?? false;
   const runId = randomUUID();
 
-  const resolveSecrets = options.resolveSecretsFn ?? resolveWarehouseCollectorSecrets;
-  const { kisCredentials, openDartApiKey, extraSecrets } = await resolveSecrets(env);
-  const safeRedact = (msg: string): string => redactSensitive(msg, extraSecrets, env);
+  const nowKstIso = formatSystemNowAsKstIso(nowFn());
+  // M2: 장전·장중·휴장일·미래 날짜 입력 시에도 항상 확정 완료된 최신 KRX 거래일로 클램프(Fail-Closed)
+  const effectiveTradingToDate = resolveLatestCompletedKrxTradingDate(config.toDate, nowKstIso);
 
+  // Minor 9: --dry-run 실행 시 외부 시크릿(Infisical) 조회를 전혀 수행하지 않고 마스터/유니버스 플랜만 산출 후 조기 반환
+  const preSecretRedact = (msg: string): string => redactSensitive(msg, [], env);
   const { symbols, masterSourceLabel } = await resolveUniverseSymbols({
     transport,
     apiOrigin: config.apiOrigin,
     tracks: config.tracks,
     targetTrackSCount: config.targetTrackSCount,
     limit: config.limit,
-    safeRedact,
+    safeRedact: preSecretRedact,
     log,
   });
 
@@ -1066,7 +1232,7 @@ export async function runAlphaWarehouseCollection(
 
   log(
     `[alpha-warehouse] runId=${runId} db=${config.dbPath} dryRun=${config.dryRun} ` +
-      `range=${config.fromDate}..${config.toDate} symbols=${symbols.length} ` +
+      `range=${config.fromDate}..${config.toDate} (effectiveTradingTo=${effectiveTradingToDate}) symbols=${symbols.length} ` +
       `(S=${trackSCount}, E=${trackECount}, delisted=${delistedPlannedCount}, master=${masterSourceLabel})`,
   );
 
@@ -1083,6 +1249,10 @@ export async function runAlphaWarehouseCollection(
     };
   }
 
+  const resolveSecrets = options.resolveSecretsFn ?? resolveWarehouseCollectorSecrets;
+  const { kisCredentials, openDartApiKey, extraSecrets } = await resolveSecrets(env);
+  const safeRedact = (msg: string): string => redactSensitive(msg, extraSecrets, env);
+
   const store = new AlphaWarehouseStore({ dbPath: config.dbPath, env });
   const createKis =
     options.createKisClientFn ??
@@ -1093,11 +1263,7 @@ export async function runAlphaWarehouseCollection(
   const kisClient = kisCredentials ? createKis(kisCredentials, transport) : null;
 
   try {
-    const nowKstIso = formatSystemNowAsKstIso(nowFn());
-    const latestExpectedTradingDate = resolveLatestCompletedKrxTradingDate(
-      config.toDate,
-      nowKstIso,
-    );
+    const latestExpectedTradingDate = effectiveTradingToDate;
     const warmupFromDate = addPitCalendarDays(config.fromDate, -BARS_WARMUP_CALENDAR_DAYS);
 
     // 종목별 외인소진율 캐시 (bars 수집 시 확보된 일별 foreignRetentionRate를 flows 병합에 재사용)
@@ -1106,237 +1272,264 @@ export async function runAlphaWarehouseCollection(
     const barsForUniverse = new Map<string, PitDailyBarDualRow[]>();
 
     // =========================================================================
-    // 1. BARS (`pit_daily_bars_dual`)
+    // 1. BARS (`pit_daily_bars_dual`) — M2: effectiveTradingToDate 클램프 강제
     // =========================================================================
     if (config.sources.includes('bars')) {
-      const existingCoverage = config.resume ? store.getBarCoverageByCode() : new Map();
-      const completedReqFrom = config.resume
-        ? store.getMinCompletedRequestedFromByCode('bars')
-        : new Map<string, string>();
-      const runLogs: WarehouseCollectionRunInput[] = [];
-      const needKisRawDelisted: Array<{
-        sym: PlannedUniverseSymbol;
-        adjBars: ParsedAdjustedDailyBar[];
-      }> = [];
-      let completedBarsSymbols = 0;
+      if (config.fromDate > effectiveTradingToDate) {
+        store.recordCollectionRun({
+          runId,
+          sourceName: 'bars',
+          code: null,
+          fromDate: config.fromDate,
+          toDate: effectiveTradingToDate,
+          status: 'skipped',
+          rowsWritten: 0,
+          reason: `clamped_to_completed_trading_day(effectiveTo=${effectiveTradingToDate} < from=${config.fromDate})`,
+          startedAt: nowIso(),
+          finishedAt: nowIso(),
+        });
+      } else {
+        const existingCoverage = config.resume ? store.getBarCoverageByCode() : new Map();
+        const completedReqFrom = config.resume
+          ? store.getMinCompletedRequestedFromByCode('bars')
+          : new Map<string, string>();
+        const runLogs: WarehouseCollectionRunInput[] = [];
+        const needKisRawDelisted: Array<{
+          sym: PlannedUniverseSymbol;
+          adjBars: ParsedAdjustedDailyBar[];
+        }> = [];
+        let completedBarsSymbols = 0;
 
-      await runWithConcurrency(symbols, config.concurrency, async (sym) => {
-        const startedAt = nowIso();
-        const cov = existingCoverage.get(sym.code);
-        const priorReqFrom = completedReqFrom.get(sym.code);
-        const historyCoversFrom =
-          cov !== undefined &&
-          (cov.minDate <= addPitCalendarDays(config.fromDate, 45) ||
-            (priorReqFrom !== undefined && priorReqFrom <= config.fromDate));
-        const resumeSatisfied =
-          config.resume &&
-          cov !== undefined &&
-          cov.rowCount > 0 &&
-          historyCoversFrom &&
-          (sym.isDelisted ? cov.hasRaw || kisClient === null : cov.maxDate >= latestExpectedTradingDate);
+        await runWithConcurrency(symbols, config.concurrency, async (sym) => {
+          const startedAt = nowIso();
+          const cov = existingCoverage.get(sym.code);
+          const priorReqFrom = completedReqFrom.get(sym.code);
+          const historyCoversFrom =
+            cov !== undefined &&
+            (cov.minDate <= addPitCalendarDays(config.fromDate, 45) ||
+              (priorReqFrom !== undefined && priorReqFrom <= config.fromDate));
+          const resumeSatisfied =
+            config.resume &&
+            cov !== undefined &&
+            cov.rowCount > 0 &&
+            historyCoversFrom &&
+            (sym.isDelisted
+              ? cov.hasRaw || kisClient === null
+              : cov.maxDate >= latestExpectedTradingDate);
 
-        if (resumeSatisfied) {
-          if (config.sources.includes('universe')) {
-            barsForUniverse.set(
-              sym.code,
-              store.queryDailyBarsAsOf(sym.code, config.toDate, { fromDate: warmupFromDate }),
-            );
-          }
-          runLogs.push({
-            runId,
-            sourceName: 'bars',
-            code: sym.code,
-            fromDate: config.fromDate,
-            toDate: config.toDate,
-            status: 'skipped',
-            rowsWritten: 0,
-            reason: `resume_up_to_date(max=${cov!.maxDate})`,
-            startedAt,
-            finishedAt: nowIso(),
-          });
-          return;
-        }
-
-        try {
-          const adjBars = await fetchNaverAdjustedBarsForSymbol({
-            transport,
-            code: sym.code,
-            fromDate: warmupFromDate,
-            toDate: config.toDate,
-          });
-          if (adjBars.length === 0) {
+          if (resumeSatisfied) {
+            if (config.sources.includes('universe')) {
+              barsForUniverse.set(
+                sym.code,
+                store.queryDailyBarsAsOf(sym.code, effectiveTradingToDate, {
+                  fromDate: warmupFromDate,
+                }),
+              );
+            }
             runLogs.push({
               runId,
               sourceName: 'bars',
               code: sym.code,
               fromDate: config.fromDate,
-              toDate: config.toDate,
+              toDate: effectiveTradingToDate,
               status: 'skipped',
               rowsWritten: 0,
-              reason: 'no_public_adjusted_bars',
+              reason: `resume_up_to_date(max=${cov!.maxDate})`,
               startedAt,
               finishedAt: nowIso(),
             });
             return;
           }
 
-          const exhaustMap = new Map<string, number>();
-          for (const b of adjBars) {
-            if (b.foreignExhaustPct !== null) {
-              exhaustMap.set(b.date, b.foreignExhaustPct);
-            }
-          }
-          if (exhaustMap.size > 0) {
-            foreignExhaustCache.set(sym.code, exhaustMap);
-          }
-
-          const stopBefore =
-            config.resume && cov ? addPitCalendarDays(cov.maxDate, -5) : warmupFromDate;
-          const rawBars = await fetchNaverRawBarsForSymbol({
-            transport,
-            code: sym.code,
-            stopBeforeDate: stopBefore,
-            delayMs: config.delayMs,
-          });
-
-          if (rawBars.length === 0 && sym.isDelisted && kisClient !== null) {
-            needKisRawDelisted.push({ sym, adjBars });
-            return;
-          }
-
-          const dualRows = mergeDualDailyBars({
-            code: sym.code,
-            adjustedBars: adjBars,
-            rawBars,
-            fromDate: warmupFromDate,
-            toDate: config.toDate,
-            adjProvider: 'naver',
-            rawProvider: 'naver',
-          });
-
-          const written = store.upsertDailyBarsDual(dualRows);
-          if (config.sources.includes('universe')) {
-            barsForUniverse.set(sym.code, dualRows);
-          }
-          runLogs.push({
-            runId,
-            sourceName: 'bars',
-            code: sym.code,
-            fromDate: config.fromDate,
-            toDate: config.toDate,
-            status: rawBars.length > 0 ? 'ok' : 'partial',
-            rowsWritten: written,
-            reason: rawBars.length > 0 ? null : 'raw_unavailable_public_adj_only',
-            startedAt,
-            finishedAt: nowIso(),
-          });
-        } catch (err) {
-          runLogs.push({
-            runId,
-            sourceName: 'bars',
-            code: sym.code,
-            fromDate: config.fromDate,
-            toDate: config.toDate,
-            status: 'failed',
-            rowsWritten: 0,
-            reason: safeRedact(err instanceof Error ? err.message : String(err)),
-            startedAt,
-            finishedAt: nowIso(),
-          });
-        } finally {
-          completedBarsSymbols += 1;
-          if (completedBarsSymbols % 50 === 0 || completedBarsSymbols === symbols.length) {
-            log(`[bars] 진행 ${completedBarsSymbols}/${symbols.length}`);
-          }
-        }
-      });
-
-      // 상장폐지 종목 중 공개 `/price` 원주가가 비어 있는 소수 종목은 KIS `FHKST03010100(raw)`으로 정밀 보강
-      if (needKisRawDelisted.length > 0 && kisClient !== null) {
-        log(`[bars] 상폐 종목 ${needKisRawDelisted.length}건 KIS 원주가(raw) 보강 시작...`);
-        for (const item of needKisRawDelisted) {
-          const startedAt = nowIso();
-          const firstAdjDate = item.adjBars[0]?.date ?? warmupFromDate;
-          const lastAdjDate = item.adjBars.at(-1)?.date ?? config.toDate;
           try {
-            const kisRawBars = await withOptionalKisChunkLock(skipKisFlock, kisLockPath, () =>
-              fetchKisRawBarsForSymbol({
-                kis: kisClient,
-                code: item.sym.code,
-                fromDate: firstAdjDate,
-                toDate: lastAdjDate,
-              }),
-            );
+            const adjBars = (
+              await fetchNaverAdjustedBarsForSymbol({
+                transport,
+                code: sym.code,
+                fromDate: warmupFromDate,
+                toDate: effectiveTradingToDate,
+              })
+            ).filter((b) => b.date <= effectiveTradingToDate);
+            if (adjBars.length === 0) {
+              runLogs.push({
+                runId,
+                sourceName: 'bars',
+                code: sym.code,
+                fromDate: config.fromDate,
+                toDate: effectiveTradingToDate,
+                status: 'skipped',
+                rowsWritten: 0,
+                reason: 'no_public_adjusted_bars',
+                startedAt,
+                finishedAt: nowIso(),
+              });
+              return;
+            }
+
+            const exhaustMap = new Map<string, number>();
+            for (const b of adjBars) {
+              if (b.foreignExhaustPct !== null && b.date <= effectiveTradingToDate) {
+                exhaustMap.set(b.date, b.foreignExhaustPct);
+              }
+            }
+            if (exhaustMap.size > 0) {
+              foreignExhaustCache.set(sym.code, exhaustMap);
+            }
+
+            const stopBefore =
+              config.resume && cov ? addPitCalendarDays(cov.maxDate, -5) : warmupFromDate;
+            const rawBars = (
+              await fetchNaverRawBarsForSymbol({
+                transport,
+                code: sym.code,
+                stopBeforeDate: stopBefore,
+                delayMs: config.delayMs,
+              })
+            ).filter((b) => b.date <= effectiveTradingToDate);
+
+            if (rawBars.length === 0 && sym.isDelisted && kisClient !== null) {
+              needKisRawDelisted.push({ sym, adjBars });
+              return;
+            }
+
             const dualRows = mergeDualDailyBars({
-              code: item.sym.code,
-              adjustedBars: item.adjBars,
-              rawBars: kisRawBars,
+              code: sym.code,
+              adjustedBars: adjBars,
+              rawBars,
               fromDate: warmupFromDate,
-              toDate: config.toDate,
+              toDate: effectiveTradingToDate,
               adjProvider: 'naver',
-              rawProvider: 'kis',
+              rawProvider: 'naver',
             });
+
             const written = store.upsertDailyBarsDual(dualRows);
             if (config.sources.includes('universe')) {
-              barsForUniverse.set(item.sym.code, dualRows);
+              barsForUniverse.set(sym.code, dualRows);
             }
             runLogs.push({
               runId,
               sourceName: 'bars',
-              code: item.sym.code,
+              code: sym.code,
               fromDate: config.fromDate,
-              toDate: config.toDate,
-              status: kisRawBars.length > 0 ? 'ok' : 'partial',
+              toDate: effectiveTradingToDate,
+              status: rawBars.length > 0 ? 'ok' : 'partial',
               rowsWritten: written,
-              reason:
-                kisRawBars.length > 0 ? 'delisted_kis_raw_restored' : 'raw_unavailable_adj_only',
+              reason: rawBars.length > 0 ? null : 'raw_unavailable_public_adj_only',
               startedAt,
               finishedAt: nowIso(),
             });
           } catch (err) {
-            // KIS 잠금/통신 실패 시에도 이미 확보한 adjusted 일봉은 가짜 raw 없이 정직하게 적재
-            const fallbackRows = mergeDualDailyBars({
-              code: item.sym.code,
-              adjustedBars: item.adjBars,
-              rawBars: [],
-              fromDate: warmupFromDate,
-              toDate: config.toDate,
-              adjProvider: 'naver',
-              rawProvider: 'naver',
-            });
-            const written = store.upsertDailyBarsDual(fallbackRows);
-            if (config.sources.includes('universe')) {
-              barsForUniverse.set(item.sym.code, fallbackRows);
-            }
             runLogs.push({
               runId,
               sourceName: 'bars',
-              code: item.sym.code,
+              code: sym.code,
               fromDate: config.fromDate,
-              toDate: config.toDate,
-              status: 'partial',
-              rowsWritten: written,
-              reason: `kis_raw_fallback_adj_only: ${safeRedact(err instanceof Error ? err.message : String(err))}`,
+              toDate: effectiveTradingToDate,
+              status: 'failed',
+              rowsWritten: 0,
+              reason: safeRedact(err instanceof Error ? err.message : String(err)),
               startedAt,
               finishedAt: nowIso(),
             });
+          } finally {
+            completedBarsSymbols += 1;
+            if (completedBarsSymbols % 50 === 0 || completedBarsSymbols === symbols.length) {
+              log(`[bars] 진행 ${completedBarsSymbols}/${symbols.length}`);
+            }
           }
-          await sleepMs(80);
-        }
-      }
+        });
 
-      store.recordCollectionRunsBatch(runLogs);
+        // 상장폐지 종목 중 공개 `/price` 원주가가 비어 있는 소수 종목은 KIS `FHKST03010100(raw)`으로 정밀 보강
+        if (needKisRawDelisted.length > 0 && kisClient !== null) {
+          log(`[bars] 상폐 종목 ${needKisRawDelisted.length}건 KIS 원주가(raw) 보강 시작...`);
+          for (const item of needKisRawDelisted) {
+            const startedAt = nowIso();
+            const firstAdjDate = item.adjBars[0]?.date ?? warmupFromDate;
+            const lastAdjDate = item.adjBars.at(-1)?.date ?? effectiveTradingToDate;
+            try {
+              const kisRawBars = (
+                await withOptionalKisChunkLock(skipKisFlock, kisLockPath, () =>
+                  fetchKisRawBarsForSymbol({
+                    kis: kisClient,
+                    code: item.sym.code,
+                    fromDate: firstAdjDate,
+                    toDate: lastAdjDate,
+                  }),
+                )
+              ).filter((b) => b.date <= effectiveTradingToDate);
+              const dualRows = mergeDualDailyBars({
+                code: item.sym.code,
+                adjustedBars: item.adjBars,
+                rawBars: kisRawBars,
+                fromDate: warmupFromDate,
+                toDate: effectiveTradingToDate,
+                adjProvider: 'naver',
+                rawProvider: 'kis',
+              });
+              const written = store.upsertDailyBarsDual(dualRows);
+              if (config.sources.includes('universe')) {
+                barsForUniverse.set(item.sym.code, dualRows);
+              }
+              runLogs.push({
+                runId,
+                sourceName: 'bars',
+                code: item.sym.code,
+                fromDate: config.fromDate,
+                toDate: effectiveTradingToDate,
+                status: kisRawBars.length > 0 ? 'ok' : 'partial',
+                rowsWritten: written,
+                reason:
+                  kisRawBars.length > 0 ? 'delisted_kis_raw_restored' : 'raw_unavailable_adj_only',
+                startedAt,
+                finishedAt: nowIso(),
+              });
+            } catch (err) {
+              // KIS 잠금/통신 실패 시에도 이미 확보한 adjusted 일봉은 가짜 raw 없이 정직하게 적재
+              const fallbackRows = mergeDualDailyBars({
+                code: item.sym.code,
+                adjustedBars: item.adjBars,
+                rawBars: [],
+                fromDate: warmupFromDate,
+                toDate: effectiveTradingToDate,
+                adjProvider: 'naver',
+                rawProvider: 'naver',
+              });
+              const written = store.upsertDailyBarsDual(fallbackRows);
+              if (config.sources.includes('universe')) {
+                barsForUniverse.set(item.sym.code, fallbackRows);
+              }
+              runLogs.push({
+                runId,
+                sourceName: 'bars',
+                code: item.sym.code,
+                fromDate: config.fromDate,
+                toDate: effectiveTradingToDate,
+                status: 'partial',
+                rowsWritten: written,
+                reason: `kis_raw_fallback_adj_only: ${safeRedact(err instanceof Error ? err.message : String(err))}`,
+                startedAt,
+                finishedAt: nowIso(),
+              });
+            }
+            await sleepMs(80);
+          }
+        }
+
+        store.recordCollectionRunsBatch(runLogs);
+      }
     }
 
     // =========================================================================
-    // 2. UNIVERSE (`pit_universe_membership`) — Point-in-Time 분기별 ADV20 반영
+    // 2. UNIVERSE (`pit_universe_membership`) — Point-in-Time 분기별 ADV20 및 생존편향 고지(M4)
     // =========================================================================
     if (config.sources.includes('universe')) {
       const startedAt = nowIso();
       try {
+        const universeToDate =
+          effectiveTradingToDate >= config.fromDate ? effectiveTradingToDate : config.toDate;
         if (barsForUniverse.size === 0) {
           for (const sym of symbols) {
-            const existingBars = store.queryDailyBarsAsOf(sym.code, config.toDate, {
+            const existingBars = store.queryDailyBarsAsOf(sym.code, effectiveTradingToDate, {
               fromDate: warmupFromDate,
             });
             if (existingBars.length > 0) {
@@ -1348,18 +1541,28 @@ export async function runAlphaWarehouseCollection(
           symbols,
           barsByCode: barsForUniverse,
           fromDate: config.fromDate,
-          toDate: config.toDate,
+          toDate: universeToDate,
         });
-        const written = store.upsertUniverseMembership(universeRows);
+        const written =
+          config.limit === null && config.tracks.length === 2
+            ? store.replaceAllUniverseMembership(universeRows)
+            : store.upsertUniverseMembership(universeRows);
+        const survivorshipSummary = buildUniverseSurvivorshipSummary({
+          masterSourceLabel,
+          trackSCount,
+          trackECount,
+          delistedRestoredCount: delistedPlannedCount,
+        });
         store.recordCollectionRun({
           runId,
           sourceName: 'universe',
           code: null,
           fromDate: config.fromDate,
-          toDate: config.toDate,
+          toDate: universeToDate,
           status: 'ok',
           rowsWritten: written,
-          reason: `master=${masterSourceLabel}`,
+          reason: `master=${masterSourceLabel};survivorshipCaveat=true`,
+          summaryJson: JSON.stringify(survivorshipSummary),
           startedAt,
           finishedAt: nowIso(),
         });
@@ -1381,174 +1584,192 @@ export async function runAlphaWarehouseCollection(
     }
 
     // =========================================================================
-    // 3. FLOWS (`pit_investor_flows`) — KIS `FHKST01010900` + 공개 수급 5년+ 폴백/병합
+    // 3. FLOWS (`pit_investor_flows`) — M2: effectiveTradingToDate 클램프 강제
     // =========================================================================
     if (config.sources.includes('flows')) {
-      const existingFlowCov = config.resume ? store.getFlowCoverageByCode() : new Map();
-      const completedFlowReqFrom = config.resume
-        ? store.getMinCompletedRequestedFromByCode('flows')
-        : new Map<string, string>();
-      const isFlowResumeComplete = (sym: PlannedUniverseSymbol): boolean => {
-        if (!config.resume) return false;
-        const cov = existingFlowCov.get(sym.code);
-        if (!cov || cov.rowCount <= 0) return false;
-        const priorReqFrom = completedFlowReqFrom.get(sym.code);
-        const historyCoversFrom =
-          cov.minDate <= addPitCalendarDays(config.fromDate, 45) ||
-          (priorReqFrom !== undefined && priorReqFrom <= config.fromDate);
-        if (!historyCoversFrom) return false;
-        return sym.isDelisted ? true : cov.maxDate >= latestExpectedTradingDate;
-      };
-      const kisFlowByCode = new Map<string, ReturnType<typeof convertKisFlowRowsToPit>>();
-      const kisFallbackNotes = new Map<string, string>();
+      if (config.fromDate > effectiveTradingToDate) {
+        store.recordCollectionRun({
+          runId,
+          sourceName: 'flows',
+          code: null,
+          fromDate: config.fromDate,
+          toDate: effectiveTradingToDate,
+          status: 'skipped',
+          rowsWritten: 0,
+          reason: `clamped_to_completed_trading_day(effectiveTo=${effectiveTradingToDate} < from=${config.fromDate})`,
+          startedAt: nowIso(),
+          finishedAt: nowIso(),
+        });
+      } else {
+        const existingFlowCov = config.resume ? store.getFlowCoverageByCode() : new Map();
+        const completedFlowReqFrom = config.resume
+          ? store.getMinCompletedRequestedFromByCode('flows')
+          : new Map<string, string>();
+        const isFlowResumeComplete = (sym: PlannedUniverseSymbol): boolean => {
+          if (!config.resume) return false;
+          const cov = existingFlowCov.get(sym.code);
+          if (!cov || cov.rowCount <= 0) return false;
+          const priorReqFrom = completedFlowReqFrom.get(sym.code);
+          const historyCoversFrom =
+            cov.minDate <= addPitCalendarDays(config.fromDate, 45) ||
+            (priorReqFrom !== undefined && priorReqFrom <= config.fromDate);
+          if (!historyCoversFrom) return false;
+          return sym.isDelisted ? true : cov.maxDate >= latestExpectedTradingDate;
+        };
+        const kisFlowByCode = new Map<string, ReturnType<typeof convertKisFlowRowsToPit>>();
+        const kisFallbackNotes = new Map<string, string>();
 
-      // KIS FHKST01010900 조회 가능 시 우선 대상 종목(비상폐 보통주 중심, 상한 내 10종목 청크 잠금 양보) 호출
-      if (kisClient !== null && config.kisFlowsMaxSymbols > 0) {
-        const kisTargets = symbols
-          .filter((s) => {
-            if (s.isDelisted) return false;
-            if (isFlowResumeComplete(s)) return false;
-            return true;
-          })
-          .slice(0, config.kisFlowsMaxSymbols);
+        // KIS FHKST01010900 조회 가능 시 우선 대상 종목(비상폐 보통주 중심, 상한 내 10종목 청크 잠금 양보) 호출
+        if (kisClient !== null && config.kisFlowsMaxSymbols > 0) {
+          const kisTargets = symbols
+            .filter((s) => {
+              if (s.isDelisted) return false;
+              if (isFlowResumeComplete(s)) return false;
+              return true;
+            })
+            .slice(0, config.kisFlowsMaxSymbols);
 
-        const chunkSize = 10;
-        for (let offset = 0; offset < kisTargets.length; offset += chunkSize) {
-          const chunk = kisTargets.slice(offset, offset + chunkSize);
-          try {
-            await withOptionalKisChunkLock(skipKisFlock, kisLockPath, async () => {
-              for (const sym of chunk) {
-                const res = await kisClient.fetchInvestorDailyFlows(sym.code);
-                if (res.ok) {
-                  kisFlowByCode.set(
-                    sym.code,
-                    convertKisFlowRowsToPit(res.rows, {
-                      fromDate: config.fromDate,
-                      toDate: config.toDate,
-                    }),
-                  );
-                } else if (res.fallbackRecommended) {
-                  kisFallbackNotes.set(
-                    sym.code,
-                    `kis_fallback_to_public(${safeRedact(res.msgCd ?? res.reason)})`,
-                  );
+          const chunkSize = 10;
+          for (let offset = 0; offset < kisTargets.length; offset += chunkSize) {
+            const chunk = kisTargets.slice(offset, offset + chunkSize);
+            try {
+              await withOptionalKisChunkLock(skipKisFlock, kisLockPath, async () => {
+                for (const sym of chunk) {
+                  const res = await kisClient.fetchInvestorDailyFlows(sym.code);
+                  if (res.ok) {
+                    kisFlowByCode.set(
+                      sym.code,
+                      convertKisFlowRowsToPit(res.rows, {
+                        fromDate: config.fromDate,
+                        toDate: effectiveTradingToDate,
+                      }),
+                    );
+                  } else if (res.fallbackRecommended) {
+                    kisFallbackNotes.set(
+                      sym.code,
+                      `kis_fallback_to_public(${safeRedact(res.msgCd ?? res.reason)})`,
+                    );
+                  }
                 }
+              });
+            } catch (err) {
+              for (const sym of chunk) {
+                kisFallbackNotes.set(
+                  sym.code,
+                  `kis_lock_or_transport_fallback(${safeRedact(err instanceof Error ? err.message : String(err))})`,
+                );
               }
-            });
-          } catch (err) {
-            for (const sym of chunk) {
-              kisFallbackNotes.set(
-                sym.code,
-                `kis_lock_or_transport_fallback(${safeRedact(err instanceof Error ? err.message : String(err))})`,
-              );
+            }
+            if (offset + chunkSize < kisTargets.length) {
+              await sleepMs(80);
             }
           }
-          if (offset + chunkSize < kisTargets.length) {
-            await sleepMs(80);
-          }
-        }
-      }
-
-      const flowRunLogs: WarehouseCollectionRunInput[] = [];
-      let completedFlowsSymbols = 0;
-
-      await runWithConcurrency(symbols, config.concurrency, async (sym) => {
-        const startedAt = nowIso();
-        const cov = existingFlowCov.get(sym.code);
-        const resumeSatisfied = isFlowResumeComplete(sym);
-
-        if (resumeSatisfied) {
-          flowRunLogs.push({
-            runId,
-            sourceName: 'flows',
-            code: sym.code,
-            fromDate: config.fromDate,
-            toDate: config.toDate,
-            status: 'skipped',
-            rowsWritten: 0,
-            reason: `resume_up_to_date(max=${cov!.maxDate})`,
-            startedAt,
-            finishedAt: nowIso(),
-          });
-          return;
         }
 
-        try {
-          const stopBefore =
-            config.resume && cov ? addPitCalendarDays(cov.maxDate, -5) : config.fromDate;
-          let publicRows: ReturnType<typeof parseNaverTrendPageJson> = [];
-          let publicErr: string | null = null;
-          try {
-            publicRows = await fetchNaverTrendFlowsForSymbol({
-              transport,
-              code: sym.code,
-              stopBeforeDate: stopBefore,
-              delayMs: config.delayMs,
-            });
-          } catch (err) {
-            publicErr = safeRedact(err instanceof Error ? err.message : String(err));
-          }
+        const flowRunLogs: WarehouseCollectionRunInput[] = [];
+        let completedFlowsSymbols = 0;
 
-          const kisRows = kisFlowByCode.get(sym.code) ?? [];
-          if (publicRows.length === 0 && kisRows.length === 0) {
+        await runWithConcurrency(symbols, config.concurrency, async (sym) => {
+          const startedAt = nowIso();
+          const cov = existingFlowCov.get(sym.code);
+          const resumeSatisfied = isFlowResumeComplete(sym);
+
+          if (resumeSatisfied) {
             flowRunLogs.push({
               runId,
               sourceName: 'flows',
               code: sym.code,
               fromDate: config.fromDate,
-              toDate: config.toDate,
-              status: publicErr ? 'failed' : 'skipped',
+              toDate: effectiveTradingToDate,
+              status: 'skipped',
               rowsWritten: 0,
-              reason: publicErr ?? kisFallbackNotes.get(sym.code) ?? 'no_flow_rows_available',
+              reason: `resume_up_to_date(max=${cov!.maxDate})`,
               startedAt,
               finishedAt: nowIso(),
             });
             return;
           }
 
-          const mergedRows = mergeInvestorFlowRows({
-            code: sym.code,
-            publicRows,
-            kisRows,
-            foreignExhaustByDate: foreignExhaustCache.get(sym.code),
-            fromDate: config.fromDate,
-            toDate: config.toDate,
-          });
-          const written = store.upsertInvestorFlows(mergedRows);
-          flowRunLogs.push({
-            runId,
-            sourceName: 'flows',
-            code: sym.code,
-            fromDate: config.fromDate,
-            toDate: config.toDate,
-            status: 'ok',
-            rowsWritten: written,
-            reason: kisFallbackNotes.get(sym.code) ?? null,
-            startedAt,
-            finishedAt: nowIso(),
-          });
-        } catch (err) {
-          flowRunLogs.push({
-            runId,
-            sourceName: 'flows',
-            code: sym.code,
-            fromDate: config.fromDate,
-            toDate: config.toDate,
-            status: 'failed',
-            rowsWritten: 0,
-            reason: safeRedact(err instanceof Error ? err.message : String(err)),
-            startedAt,
-            finishedAt: nowIso(),
-          });
-        } finally {
-          completedFlowsSymbols += 1;
-          if (completedFlowsSymbols % 50 === 0 || completedFlowsSymbols === symbols.length) {
-            log(`[flows] 진행 ${completedFlowsSymbols}/${symbols.length}`);
-          }
-        }
-      });
+          try {
+            const stopBefore =
+              config.resume && cov ? addPitCalendarDays(cov.maxDate, -5) : config.fromDate;
+            let publicRows: ReturnType<typeof parseNaverTrendPageJson> = [];
+            let publicErr: string | null = null;
+            try {
+              publicRows = (
+                await fetchNaverTrendFlowsForSymbol({
+                  transport,
+                  code: sym.code,
+                  stopBeforeDate: stopBefore,
+                  delayMs: config.delayMs,
+                })
+              ).filter((r) => r.date <= effectiveTradingToDate);
+            } catch (err) {
+              publicErr = safeRedact(err instanceof Error ? err.message : String(err));
+            }
 
-      store.recordCollectionRunsBatch(flowRunLogs);
+            const kisRows = kisFlowByCode.get(sym.code) ?? [];
+            if (publicRows.length === 0 && kisRows.length === 0) {
+              flowRunLogs.push({
+                runId,
+                sourceName: 'flows',
+                code: sym.code,
+                fromDate: config.fromDate,
+                toDate: effectiveTradingToDate,
+                status: publicErr ? 'failed' : 'skipped',
+                rowsWritten: 0,
+                reason: publicErr ?? kisFallbackNotes.get(sym.code) ?? 'no_flow_rows_available',
+                startedAt,
+                finishedAt: nowIso(),
+              });
+              return;
+            }
+
+            const mergedRows = mergeInvestorFlowRows({
+              code: sym.code,
+              publicRows,
+              kisRows,
+              foreignExhaustByDate: foreignExhaustCache.get(sym.code),
+              fromDate: config.fromDate,
+              toDate: effectiveTradingToDate,
+            });
+            const written = store.upsertInvestorFlows(mergedRows);
+            flowRunLogs.push({
+              runId,
+              sourceName: 'flows',
+              code: sym.code,
+              fromDate: config.fromDate,
+              toDate: effectiveTradingToDate,
+              status: written > 0 ? 'ok' : 'skipped',
+              rowsWritten: written,
+              reason:
+                written > 0 ? (kisFallbackNotes.get(sym.code) ?? null) : 'no_completed_flow_rows',
+              startedAt,
+              finishedAt: nowIso(),
+            });
+          } catch (err) {
+            flowRunLogs.push({
+              runId,
+              sourceName: 'flows',
+              code: sym.code,
+              fromDate: config.fromDate,
+              toDate: effectiveTradingToDate,
+              status: 'failed',
+              rowsWritten: 0,
+              reason: safeRedact(err instanceof Error ? err.message : String(err)),
+              startedAt,
+              finishedAt: nowIso(),
+            });
+          } finally {
+            completedFlowsSymbols += 1;
+            if (completedFlowsSymbols % 50 === 0 || completedFlowsSymbols === symbols.length) {
+              log(`[flows] 진행 ${completedFlowsSymbols}/${symbols.length}`);
+            }
+          }
+        });
+
+        store.recordCollectionRunsBatch(flowRunLogs);
+      }
     }
 
     // =========================================================================
@@ -1724,58 +1945,81 @@ export async function runAlphaWarehouseCollection(
     }
 
     // =========================================================================
-    // 7. MICROSTRUCTURE (`pit_microstructure_daily`) — 인프로세스 + 스풀 스냅샷 (`tickCount > 0`)
+    // 7. MICROSTRUCTURE (`pit_microstructure_daily`) — M2: effectiveTradingToDate 클램프 & tickCount > 0
     // =========================================================================
     if (config.sources.includes('microstructure')) {
       const startedAt = nowIso();
-      try {
-        const inProcessRows = sharedMicrostructureAggregator
-          .getDailySummaries()
-          .filter(
-            (r) => r.tickCount > 0 && r.date >= config.fromDate && r.date <= config.toDate,
-          );
-        const spooledRows = readMicrostructureSpoolSnapshot({
-          spoolPath: config.microstructureSpoolPath,
-          env,
-          fromDate: config.fromDate,
-          toDate: config.toDate,
-        });
-
-        const mergedByKey = new Map<string, (typeof inProcessRows)[number]>();
-        for (const r of spooledRows) mergedByKey.set(`${r.date}:${r.code}`, r);
-        for (const r of inProcessRows) mergedByKey.set(`${r.date}:${r.code}`, r);
-
-        const rowsToWrite = [...mergedByKey.values()];
-        const written = store.upsertMicrostructureDaily(rowsToWrite);
+      if (config.fromDate > effectiveTradingToDate) {
         store.recordCollectionRun({
           runId,
           sourceName: 'microstructure',
           code: null,
           fromDate: config.fromDate,
-          toDate: config.toDate,
-          status: written > 0 ? 'ok' : 'skipped',
-          rowsWritten: written,
-          reason:
-            written > 0
-              ? null
-              : 'skipped (sharedMicrostructureAggregator in-process empty & no exported spool snapshot)',
-          startedAt,
-          finishedAt: nowIso(),
-        });
-        log(`[microstructure] tickCount > 0 미시구조 요약 ${written}행 적재 완료`);
-      } catch (err) {
-        store.recordCollectionRun({
-          runId,
-          sourceName: 'microstructure',
-          code: null,
-          fromDate: config.fromDate,
-          toDate: config.toDate,
-          status: 'failed',
+          toDate: effectiveTradingToDate,
+          status: 'skipped',
           rowsWritten: 0,
-          reason: safeRedact(err instanceof Error ? err.message : String(err)),
+          reason: `clamped_to_completed_trading_day(effectiveTo=${effectiveTradingToDate} < from=${config.fromDate})`,
           startedAt,
           finishedAt: nowIso(),
         });
+      } else {
+        try {
+          const inProcessRows = sharedMicrostructureAggregator
+            .getDailySummaries()
+            .filter(
+              (r) =>
+                r.tickCount > 0 &&
+                r.date >= config.fromDate &&
+                r.date <= effectiveTradingToDate,
+            );
+          const spooledRows = readMicrostructureSpoolSnapshot({
+            spoolPath: config.microstructureSpoolPath,
+            env,
+            fromDate: config.fromDate,
+            toDate: effectiveTradingToDate,
+          });
+
+          const mergedByKey = new Map<string, (typeof inProcessRows)[number]>();
+          for (const r of spooledRows) mergedByKey.set(`${r.date}:${r.code}`, r);
+          for (const r of inProcessRows) {
+            const prev = mergedByKey.get(`${r.date}:${r.code}`);
+            if (!prev || r.tickCount >= prev.tickCount) {
+              mergedByKey.set(`${r.date}:${r.code}`, r);
+            }
+          }
+
+          const rowsToWrite = [...mergedByKey.values()];
+          const written = store.upsertMicrostructureDaily(rowsToWrite);
+          store.recordCollectionRun({
+            runId,
+            sourceName: 'microstructure',
+            code: null,
+            fromDate: config.fromDate,
+            toDate: effectiveTradingToDate,
+            status: written > 0 ? 'ok' : 'skipped',
+            rowsWritten: written,
+            reason:
+              written > 0
+                ? null
+                : 'skipped (sharedMicrostructureAggregator in-process empty & no exported spool snapshot)',
+            startedAt,
+            finishedAt: nowIso(),
+          });
+          log(`[microstructure] tickCount > 0 미시구조 요약 ${written}행 적재 완료`);
+        } catch (err) {
+          store.recordCollectionRun({
+            runId,
+            sourceName: 'microstructure',
+            code: null,
+            fromDate: config.fromDate,
+            toDate: effectiveTradingToDate,
+            status: 'failed',
+            rowsWritten: 0,
+            reason: safeRedact(err instanceof Error ? err.message : String(err)),
+            startedAt,
+            finishedAt: nowIso(),
+          });
+        }
       }
     }
 

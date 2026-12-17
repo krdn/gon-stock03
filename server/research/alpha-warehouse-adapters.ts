@@ -109,6 +109,12 @@ function isExcludedCommonStockName(name: string): boolean {
 
 /**
  * 듀얼 트랙 300+종 유니버스(`krx_stock_s` 보통주 200~250종 + 상폐 복원, `krx_etf_e` 연금적격 실물 1x ETF 98종)를 결정론적으로 구성한다.
+ *
+ * ### 생존 편향(Survivorship Bias) 정직 고지 (`M4`)
+ * - 본 유니버스는 현재 KRX/DWS 마스터(KOSPI200·KOSDAQ150·시총 상위 보통주)에 2022년 고유동성 생존편향 감사 30종 및
+ *   흡수합병·주식교환 상장폐지 복원 3종(`091990`, `000060`, `008560`), 동결 연금적격 실물 1x ETF 98종을 결합한
+ *   **부분 생존편향 완화 유니버스**이며, 2021~2026년 중 상장폐지된 전 종목 전수 아카이브가 아니다.
+ * - `isDelisted` 플래그는 현재 시점 기준의 정적 메타데이터(집계·감사용)이므로 과거 시점 ML 피처로 직접 투입해서는 안 된다.
  */
 export function buildDualTrackUniversePlan(params: {
   masterInstruments: readonly MasterInstrumentCandidateInput[];
@@ -269,16 +275,53 @@ export function enumeratePitQuarters(
   return out;
 }
 
+/** `pit_universe_membership` 수집 메타데이터(`warehouse_collection_runs.summary_json` 기록용, `M4`). */
+export interface UniverseSurvivorshipAuditSummary {
+  selectionBasis: string;
+  survivorshipCaveat: true;
+  survivorshipNote: string;
+  isDelistedFlagSemantics: string;
+  historicalMarketCapPolicy: 'pit_only_else_null';
+  trackSCount: number;
+  trackECount: number;
+  delistedRestoredCount: number;
+}
+
+/** 유니버스 선정 기준과 생존 편향 제약을 정직하게 기술한 메타데이터 객체를 생성한다(`M4`). */
+export function buildUniverseSurvivorshipSummary(params: {
+  masterSourceLabel: string;
+  trackSCount: number;
+  trackECount: number;
+  delistedRestoredCount: number;
+}): UniverseSurvivorshipAuditSummary {
+  return {
+    selectionBasis: `${params.masterSourceLabel} + 2022_survivorship_audit_30 + delisted_restored_3(091990,000060,008560) + frozen_pension_spot1x_etf_98`,
+    survivorshipCaveat: true,
+    survivorshipNote:
+      '현재 마스터(KOSPI200/KOSDAQ150/시총 상위) 기반 후보 풀에 2022 감사 30종과 흡수합병·주식교환 상폐 3종을 복원 결합한 부분 완화 유니버스이며 2021~2026 전 상장폐지 종목 전수 아카이브가 아님',
+    isDelistedFlagSemantics:
+      '현재 시점 기준 정적 상폐 여부 메타 플래그(통계·감사용)이며 미래 상폐 정보를 포함하므로 과거 시점 ML 예측 피처 입력으로 직접 사용 금지',
+    historicalMarketCapPolicy: 'pit_only_else_null',
+    trackSCount: params.trackSCount,
+    trackECount: params.trackECount,
+    delistedRestoredCount: params.delistedRestoredCount,
+  };
+}
+
 /**
  * 수집된 일봉 시계열과 유니버스 플랜으로부터 분기별 Point-in-Time 유니버스 멤버십 레코드를 생성한다.
- * - `adv20Krw`는 반드시 해당 분기 시작일 이전(`bar.date < quarterStartDate`) 직전 최대 20거래일의 평균 거래대금만 사용한다(미래 거래대금 참조 금지).
- * - 상장 이전 분기(`firstBarDate > quarterEndDate`) 및 상장폐지 완료 이후 분기(`isDelisted && lastActiveBarDate < prevQuarterStart`)는 제외한다.
+ * - `adv20Krw`(`Minor 6`): 반드시 해당 분기 시작일 이전(`bar.date < quarterStartDate`) 직전 최대 20거래일만 사용하며,
+ *   20거래일 전 구간에 원주가(`raw`)가 존재할 때만 일관되게 `rawC * rawV`를 사용하고 하나라도 결측이면 전 구간 `adjC * adjV`로 통일한다(행별 혼용 금지).
+ * - `marketCap`(`M4`): 해당 분기 시작일 직전의 검증된 PIT 시가총액 맵(`pitMarketCapByQuarterCode`)이 명시 제공된 경우에만 기록하며,
+ *   현재 마스터 스냅샷 시가총액(`approxMarketCapKrw`)을 과거 분기에 절대 복사하지 않고 `null`로 저장한다.
+ * - 상장 이전 분기(`firstBarDate > quarterEndDate`) 및 상장폐지 완료 이후 분기(`isDelisted && lastActiveBarDate < quarterStartDate`, `Minor 11`)는 제외한다.
  */
 export function derivePitQuarterlyUniverseRows(params: {
   symbols: readonly PlannedUniverseSymbol[];
   barsByCode: ReadonlyMap<string, readonly PitDailyBarDualRow[]>;
   fromDate: string;
   toDate: string;
+  pitMarketCapByQuarterCode?: ReadonlyMap<string, number>;
 }): PitUniverseMembershipRow[] {
   const quarters = enumeratePitQuarters(params.fromDate, params.toDate);
   if (quarters.length === 0) return [];
@@ -296,33 +339,42 @@ export function derivePitQuarterlyUniverseRows(params: {
       if (firstBarDate !== null && firstBarDate > q.endDate) {
         continue;
       }
-      if (sym.isDelisted && lastActiveBarDate !== null && lastActiveBarDate < q.prevQuarterStart) {
+      // Minor 11: 분기 시작일(`q.startDate`) 이전에 이미 최종 유효 거래가 종료된 상폐 종목은 해당 분기부터 즉시 제외
+      if (sym.isDelisted && lastActiveBarDate !== null && lastActiveBarDate < q.startDate) {
         continue;
       }
 
-      // 분기 시작일 직전(strictly `< q.startDate`) 유효 거래일 최대 20개만 사용
-      const trailing: number[] = [];
-      for (let i = activeBars.length - 1; i >= 0 && trailing.length < 20; i -= 1) {
+      // 분기 시작일 직전(strictly `< q.startDate`) 유효 거래일 최대 20개 추출
+      const trailingBars: PitDailyBarDualRow[] = [];
+      for (let i = activeBars.length - 1; i >= 0 && trailingBars.length < 20; i -= 1) {
         const b = activeBars[i]!;
         if (b.date < q.startDate) {
-          const tv =
-            b.rawC !== null && b.rawV !== null && b.rawC > 0 && b.rawV > 0
-              ? b.rawC * b.rawV
-              : b.adjC * b.adjV;
-          trailing.push(tv);
+          trailingBars.push(b);
         }
       }
-      const adv20Krw =
-        trailing.length > 0
-          ? trailing.reduce((acc, v) => acc + v, 0) / trailing.length
-          : null;
+
+      let adv20Krw: number | null = null;
+      if (trailingBars.length > 0) {
+        const useConsistentRaw = trailingBars.every(
+          (b) => b.rawC !== null && b.rawV !== null && b.rawC > 0 && b.rawV > 0,
+        );
+        const sumTv = useConsistentRaw
+          ? trailingBars.reduce((acc, b) => acc + b.rawC! * b.rawV!, 0)
+          : trailingBars.reduce((acc, b) => acc + b.adjC * b.adjV, 0);
+        adv20Krw = sumTv / trailingBars.length;
+      }
+
+      // M4: 현재 스냅샷 시총(approxMarketCapKrw) 소급 복사 원천 차단 — 검증된 PIT 시총이 없으면 항상 null
+      const pitMcap = params.pitMarketCapByQuarterCode?.get(`${q.quarter}:${sym.code}`);
+      const marketCap =
+        typeof pitMcap === 'number' && Number.isFinite(pitMcap) && pitMcap > 0 ? pitMcap : null;
 
       out.push({
         asOfQuarter: q.quarter,
         code: sym.code,
         track: sym.track,
         adv20Krw,
-        marketCap: sym.approxMarketCapKrw,
+        marketCap,
         isDelisted: sym.isDelisted,
       });
     }
@@ -615,26 +667,49 @@ export function parseNaverTrendPageJson(
     const foreignHold = parseLooseNumber(rec.foreignerHoldRatio);
 
     if (close === null || close <= 0) {
-      // 상장폐지 직전 정리/정지일(`closePrice: '-'`)에 수량이 모두 0이고 보유율도 없으면 건너뜀
-      if (foreignHold === null) continue;
+      // 종가가 확정되지 않은 장전/미결 스텁 행 또는 상폐 후 정리 스텁(`closePrice: '-'`)은 제외(M2)
+      continue;
     }
 
-    const mult = close !== null && close > 0 ? close : null;
+    const foreignNetKrw = foreignQty !== null ? foreignQty * close : null;
+    const instNetKrw = instQty !== null ? instQty * close : null;
+    const retailNetKrw = retailQty !== null ? retailQty * close : null;
+    const foreignExhaustPct =
+      foreignHold !== null && foreignHold >= 0 && foreignHold <= 100 ? foreignHold : null;
+
+    if (
+      foreignNetKrw === null &&
+      instNetKrw === null &&
+      retailNetKrw === null &&
+      foreignExhaustPct === null
+    ) {
+      continue;
+    }
+
     byDate.set(date, {
       code: normCode,
       date,
-      foreignNetKrw: foreignQty !== null && mult !== null ? foreignQty * mult : null,
-      instNetKrw: instQty !== null && mult !== null ? instQty * mult : null,
+      foreignNetKrw,
+      instNetKrw,
       pensionNetKrw: null,
-      retailNetKrw: retailQty !== null && mult !== null ? retailQty * mult : null,
+      retailNetKrw,
       programNetKrw: null,
-      foreignExhaustPct:
-        foreignHold !== null && foreignHold >= 0 && foreignHold <= 100 ? foreignHold : null,
+      foreignExhaustPct,
       source: 'naver_trend_krw',
     });
   }
 
-  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  return [...byDate.values()]
+    .filter(
+      (r) =>
+        r.foreignNetKrw !== null ||
+        r.instNetKrw !== null ||
+        r.pensionNetKrw !== null ||
+        r.retailNetKrw !== null ||
+        r.programNetKrw !== null ||
+        r.foreignExhaustPct !== null,
+    )
+    .sort((a, b) => a.date.localeCompare(b.date));
 }
 
 /**
@@ -685,7 +760,17 @@ export function mergeInvestorFlowRows(params: {
     });
   }
 
-  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+  return [...byDate.values()]
+    .filter(
+      (r) =>
+        r.foreignNetKrw !== null ||
+        r.instNetKrw !== null ||
+        r.pensionNetKrw !== null ||
+        r.retailNetKrw !== null ||
+        r.programNetKrw !== null ||
+        r.foreignExhaustPct !== null,
+    )
+    .sort((a, b) => a.date.localeCompare(b.date));
 }
 
 /**
