@@ -138,12 +138,12 @@ test('코드 집합·정규 정렬·재생·혼합 목록과 pruning', () => {
     assert.deepEqual(new Set(singleExperimentListSchema.parse({experiments:store.experiments()}).experiments.map(e=>e.id)),new Set([v1.id,v2.id]));
     const oldFaber = createExperiment(store,{...input,rule:faber});
     const rotations = [sector,clenow].map(rule=>createExperiment(store,{...input,rule}));
-    // Captured from af0a65e with these fixture run IDs.
+    // Captured with fixture run IDs under 0.20% KR stock sell tax & ETF exemption SSOT (#346).
     assert.deepEqual([v1,v2,exp,oldFaber].map(e=>[e.inputHash,createHash('sha256').update(JSON.stringify(e.result)).digest('hex')]),[
-      ['250f7976c8002efc246c4f1333a20a732c05899cb972faacbef30356cef4d0e4','de6678fb43545d5a36ce18179bb8d78fc03d9f2adf417ab2145e70791c67e5a7'],
-      ['f40d68ca7e3be93c5ae36be9092fc9454bd9416cca13d38dc350108dd261117a','bd8a82457ff1e58f66ff644b2b27eeb0b2e4252baae6abeed9e263c320832d71'],
-      ['9a46a90c03160db1b4811ae5214774d9a78e74d957ac56318148f89cedf74a98','de477f99df9203c9ab52eb768af8c26d9cb7a51c02dc9ca70a2874eb085dbd28'],
-      ['08234c5fb632ad9150ba6d86b2fd1dca1bc199e3de2a49536a3ae2767313ea83','74baff423e88eb6438731723f52e9154853d8804a824bf54f1d866afbfc5bc8a'],
+      ['250f7976c8002efc246c4f1333a20a732c05899cb972faacbef30356cef4d0e4','1c517f6438693afbc6d05adedb6289d6106ee61793fed8bb745fe7461e72bd31'],
+      ['f40d68ca7e3be93c5ae36be9092fc9454bd9416cca13d38dc350108dd261117a','249c3ee8896d37a299f6fac8dac3aeebef1c3177ded6ebdafce66ef98552274c'],
+      ['9a46a90c03160db1b4811ae5214774d9a78e74d957ac56318148f89cedf74a98','f1c7d28d647c5271244e05d44e116793d2335450291af5fe1bb61ed3a60a5bd1'],
+      ['08234c5fb632ad9150ba6d86b2fd1dca1bc199e3de2a49536a3ae2767313ea83','e64e701356bd54cd541f338f4d21a3720a64b3f9c4e8d6ed3c2cb06621297ad2'],
     ]);
     for (const l of legs) {
       store.saveDaily({...l.collection,id:randomUUID(),startedAt:'2026-01-25T01:00:00.000Z'},l.bars);

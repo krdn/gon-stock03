@@ -253,7 +253,7 @@ test('기준 커밋의 일봉 v1·v2 10종·샹들리에 실험 ID와 결과를 
       assert.ok(replayExperiment(store,experiment.id).matches);
       digest.update(JSON.stringify([experiment.id,experiment.result]));
     }
-    assert.equal(digest.digest('hex'),'df416d735fd533651079a02a844b7b93be85d5772a245dd0d883bcee3a62df2a');
+    assert.equal(digest.digest('hex'),'dd5d95121264f0b723fee2c19f98dee4303ead64e4e2da217117512937ce8790');
   } finally { store.close(); }
 });
 
