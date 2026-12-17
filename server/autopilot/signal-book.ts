@@ -50,9 +50,25 @@ export interface PromotedStudioCandidateInput {
   genomeId: string;
   stage: PromotionStage;
   eligible: boolean;
+  /** Plane P 실무장 자격 충족 여부(Stage 2 전진 실체결 대조 통과 필수; false이면 오토파일럿 편입 차단). */
+  armingEligible?: boolean;
   artifactHash: string;
   datasetSha: string | null;
   genome: StrategyGenomeV1;
+}
+
+/**
+ * Plane P 자율 모의매매(SignalBook)에 편입 가능한 스튜디오 승격 후보인지 Fail-Closed로 판정한다.
+ * - Stage 1만 통과한 `candidate` 단계나 `armingEligible === false` 후보는 `eligible === true`여도 무조건 제외한다.
+ * - 오직 `eligible === true && stage === 'paper_probation' && armingEligible !== false` 후보만 허용한다.
+ */
+export function isAutopilotArmableStudioCandidate<
+  T extends Pick<PromotedStudioCandidateInput, 'eligible' | 'stage' | 'armingEligible'>,
+>(item: T): item is T & { stage: 'paper_probation'; eligible: true } {
+  if (!item.eligible) return false;
+  if (item.stage !== 'paper_probation') return false;
+  if (item.armingEligible === false) return false;
+  return true;
 }
 
 export interface BuildSignalBookOptions {
@@ -388,8 +404,7 @@ export function evaluateStudioBridgeForSymbol(
   const skippedReasons: string[] = [];
 
   for (const item of promoted) {
-    if (!item.eligible) continue;
-    if (item.stage !== 'candidate' && item.stage !== 'paper_probation') continue;
+    if (!isAutopilotArmableStudioCandidate(item)) continue;
     const projection = toLegacyProjection(item.genome);
     if (!projection.compatible) continue;
 
@@ -1887,7 +1902,7 @@ export async function buildAutopilotSignalBook(
   const promoted = policy.useStudioCandidates ? (options.promotedStudioCandidates ?? []) : [];
   const studioCodes = new Set<string>();
   for (const item of promoted) {
-    if (!item.eligible || (item.stage !== 'candidate' && item.stage !== 'paper_probation')) continue;
+    if (!isAutopilotArmableStudioCandidate(item)) continue;
     const proj = toLegacyProjection(item.genome);
     if (!proj.compatible) continue;
     if (proj.kind === 'single' && /^\d{6}$/.test(proj.code)) {

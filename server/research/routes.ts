@@ -788,6 +788,9 @@ export function createResearchMount(
           }
           parseStrictQuery(rawUrl, new Set());
           try {
+            // 대시보드 조회 API는 forwardPaperDir 미지정 시 기본 원장 경로를 읽기 전용으로 확인한다.
+            // 반면 POST /runs/:id/candidates의 Stage 2 검증은 격리 테스트 오염 방지를 위해
+            // mergedOptions.forwardPaperDir(예: GON_ALPHA_FORWARD_PAPER_DIR 주입)이 명시된 경우에만 활성화된다.
             const view = readAlphaForwardPaperDashboardView(mergedOptions.forwardPaperDir);
             sendJson(res, 200, view);
             return;
@@ -841,6 +844,7 @@ export function createResearchMount(
           sendJson(res, 200, {
             counts,
             nCumulative: counts.trialsCumulative,
+            nCumulativeByFamily: counts.trialsCumulativeByFamily,
             riskHalted: isRiskHaltedFailClosed(getRiskHalted),
             promotionStageCeiling: 'paper_probation',
             allowedStages: ALLOWED_PROMOTION_STAGES,
@@ -1027,6 +1031,9 @@ export function createResearchMount(
                 genomeId: body.genomeId,
                 computePool: svc.computePool,
                 dbWriteRetry: mergedOptions.dbWriteRetry,
+                ...(mergedOptions.forwardPaperDir !== undefined
+                  ? { forwardPaperDir: mergedOptions.forwardPaperDir }
+                  : {}),
                 signal: svc.shutdownSignal,
               }),
             );
@@ -1290,7 +1297,7 @@ export function createResearchMount(
             );
             const prefix = Math.max(0, holdoutStart - warmup - 1);
             const slice = sliceUniverseByIndex(synth, prefix, totalBars);
-            const nCum = Math.max(1, svc.store.countCumulativeTrials());
+            const nCum = Math.max(1, svc.store.countCumulativeTrials('synthetic'));
 
             submitted = svc.computePool.submitAblationWithPermit(permit, {
               genomeId: rec.genomeId,

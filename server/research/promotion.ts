@@ -12,9 +12,11 @@ import { computeUniverseDatasetSha } from '../../shared/quant/guardrail-inductio
 import { evaluateSimulation } from '../../shared/quant/metrics.ts';
 import {
   evaluatePromotionGuard,
+  resolveDatasetFamily,
   sliceUniverseByIndex,
 } from '../../shared/quant/splits.ts';
 import type {
+  BacktestDataIntegrityVerification,
   EvaluationResult,
   ExecutionTradeRef,
   PromotionGuardInput,
@@ -57,6 +59,7 @@ const ALLOWED_CREATE_CANDIDATE_OPTION_KEYS: ReadonlySet<string> = new Set([
   'dbWriteRetry',
   'expectedDbIdentity',
   'onPrepareDataset',
+  'forwardPaperDir',
   'signal',
 ]);
 
@@ -148,6 +151,13 @@ export interface CreateCandidateOptions {
   expectedDbIdentity?: DbFileIdentity | null;
   /** 테스트·관측용: 데이터셋 로드/슬라이스 준비 직전 콜백(admission 전 미호출 검증용). */
   onPrepareDataset?: () => void;
+  /**
+   * 18:15 무주문 전진검증 원장(`alpha-forward-paper`) 디렉터리 경로(선택, Stage 2 대조용).
+   * - 대시보드 조회 API(`GET /api/research/alpha-forward-paper`)는 미설정 시 기본 원장 디렉터리를 읽지만,
+   *   승격 심사 Stage 2는 격리 테스트 및 비의도 호스트 경로 오염을 막기 위해 `forwardPaperDir`(또는
+   *   `routes.ts`에서 `GON_ALPHA_FORWARD_PAPER_DIR` 등으로 명시 주입된 값)가 전달된 경우에만 검사한다.
+   */
+  forwardPaperDir?: string;
   /** 서비스 종료 시 비동기 쓰기 재시도·커밋을 즉시 중단하기 위한 AbortSignal. */
   signal?: AbortSignal;
 }
@@ -251,8 +261,26 @@ export async function evaluateAndCreateCandidate(
   const permit = acquired.permit;
 
   const workspaceDbPath = options.getWorkspaceDbPath();
+  let datasetFamily;
+  try {
+    datasetFamily = resolveDatasetFamily({
+      datasetFamily: run.datasetFamily ?? null,
+      datasetId: run.datasetId,
+      datasetKind: run.datasetKind,
+    });
+  } catch (err) {
+    permit.release();
+    if (ownedPool) {
+      await ownedPool.dispose();
+    }
+    throw new ResearchHttpError(
+      409,
+      'DATASET_FAMILY_MISMATCH',
+      err instanceof Error ? err.message : '라운드의 datasetFamily와 datasetKind가 일치하지 않습니다.',
+    );
+  }
   const nBudget = Math.max(1, run.summary.nBudget);
-  const initialTotalTrials = options.store.countCumulativeTrials();
+  const initialTotalTrials = options.store.countCumulativeTrials(datasetFamily);
   const initialNCumulative = Math.max(nBudget, initialTotalTrials);
 
   let universe;
@@ -323,6 +351,26 @@ export async function evaluateAndCreateCandidate(
         );
       }
 
+      // run.datasetFamily와 재로드된 universe.datasetKind 정합성 Fail-Closed 교차검증
+      try {
+        const verifiedFamily = resolveDatasetFamily({
+          datasetFamily,
+          datasetId: run.datasetId,
+          datasetKind,
+        });
+        if (verifiedFamily !== datasetFamily) {
+          throw new Error(`datasetFamily 불일치(${datasetFamily} vs ${verifiedFamily})`);
+        }
+      } catch (err) {
+        throw new ResearchHttpError(
+          409,
+          'DATASET_FAMILY_MISMATCH',
+          err instanceof Error
+            ? err.message
+            : '재로드된 데이터셋의 datasetKind와 라운드의 datasetFamily가 일치하지 않습니다.',
+        );
+      }
+
       // 전역 research_genomes 행을 일절 참조하지 않고, 검증된 universe + 불변 trial 게놈 스냅샷으로 서버 증거를 격리 워커에서 도출
       const devUniverse = sliceUniverseByIndex(universe, 0, trainDays);
       submittedPromise = activePool.submitPromotionEvalWithPermit(permit, {
@@ -352,12 +400,38 @@ export async function evaluateAndCreateCandidate(
 
   const { sha256: evalTradesSha256 } = canonicalJsonSha256(evalTrades);
 
+  const targetCodes = Array.from(new Set(evalTrades.map((tr) => tr.code.trim().toUpperCase())));
   const rawBasis = deriveServerRawExecutionBasis(workspaceDbPath, universe, evalTrades, {
     store: options.store,
+    ...(options.forwardPaperDir !== undefined ? { forwardPaperDir: options.forwardPaperDir } : {}),
+    attribution: {
+      genomeId: immutableGenome.id,
+      runId: run.id,
+      strategyIds: [
+        immutableGenome.id,
+        `pending-strategy-${immutableGenome.id.slice(0, 12)}`,
+        run.id,
+      ],
+      targetCodes,
+    },
   });
   const rawExecutionEvidence = rawBasis.evidence;
+  const backtestIntegrityEvidence = rawBasis.backtestEvidence;
   const rawExecutionDiagnostics = rawBasis.rawExecutionDiagnostics;
   const corporateActionLedger = rawBasis.corporateActionLedger;
+  const shadowLedgerVerified = devSim1x.invariantsVerified === true;
+  const effectiveBacktestIntegrity: BacktestDataIntegrityVerification = shadowLedgerVerified
+    ? rawBasis.backtestDataIntegrity
+    : {
+        ...rawBasis.backtestDataIntegrity,
+        passed: false,
+        frictionAndShadowLedgerVerified: false,
+        failures: [
+          ...rawBasis.backtestDataIntegrity.failures,
+          devSim1x.invariantViolationReason ??
+            '독립 Shadow 원장 불변식(invariantsVerified) 검증에 실패했습니다.',
+        ],
+      };
 
   const ruleComplexityCount = immutableGenome.risk.unconstrained
     ? 0
@@ -384,7 +458,10 @@ export async function evaluateAndCreateCandidate(
       tradingDays,
       trainDays,
       holdoutDays,
-      rawExecutionEvidence: rawExecutionEvidence ?? undefined,
+      rawExecutionEvidence: (rawExecutionEvidence ?? backtestIntegrityEvidence) ?? undefined,
+      backtestDataIntegrity: effectiveBacktestIntegrity,
+      forwardExecutionVerification: rawBasis.forwardExecutionVerification,
+      shadowLedgerVerified,
       evalTradeCount: evalTrades.length,
       evalTrades,
       initialPositions: {},
@@ -410,11 +487,15 @@ export async function evaluateAndCreateCandidate(
       );
     }
 
+    // 주의(원자성·해시 결정성): candidate.evidence 및 artifactHash에는
+    // insertCandidateIfTrialsMatch가 잠금 검증하는 자기 패밀리(datasetFamily)의 nCumulative만 기록한다.
+    // 타 패밀리의 가변 카운트(trialsCumulativeByFamily)는 해시 불안정 및 비원자 스냅샷을 유발하므로 포함하지 않는다.
     const evidence: Record<string, unknown> = {
       runId: run.id,
       trialId: scoredTrial.trialId,
       datasetId: run.datasetId,
       datasetKind,
+      datasetFamily,
       datasetSha: expectedDatasetSha,
       evalTradesSha256,
       evalTradeCount: evalTrades.length,
@@ -429,8 +510,13 @@ export async function evaluateAndCreateCandidate(
       stress2xExpectedReturnPct: stress2xTotalReturnPct,
       corporateActionLedger,
       rawExecutionEvidence,
+      backtestIntegrityEvidence,
       rawExecutionDiagnostics,
       rawExecutionVerification: verdict.rawExecutionVerification,
+      backtestDataIntegrity: verdict.backtestDataIntegrity,
+      forwardExecutionVerification: verdict.forwardExecutionVerification,
+      armingEligible: verdict.armingEligible,
+      stage2RequiredForArming: verdict.stage2RequiredForArming,
       legacyCompatibility: legacyProjection.compatible
         ? { compatible: true, kind: legacyProjection.kind, code: legacyProjection.code }
         : {
@@ -440,20 +526,40 @@ export async function evaluateAndCreateCandidate(
           },
     };
 
+    // artifactHash 결정성: 시계(Date.now) 기반 임시 초안 기간(startsAt/endsAt)은 해시 입력에서 제외한다.
+    const compatibleContractForHash = compatibleContractDto
+      ? {
+          ...compatibleContractDto,
+          tradingSettingsDraftTemplate: {
+            ...compatibleContractDto.tradingSettingsDraftTemplate,
+            terms: {
+              ...compatibleContractDto.tradingSettingsDraftTemplate.terms,
+              startsAt: undefined,
+              endsAt: undefined,
+            },
+          },
+        }
+      : null;
+
     const { sha256: artifactHash } = canonicalJsonSha256({
       schemaVersion: 'research-candidate-artifact/1',
       runId: run.id,
       trialId: scoredTrial.trialId,
       genomeId: immutableGenome.id,
+      datasetFamily,
       datasetSha: expectedDatasetSha,
       evalTradesSha256,
       corporateActionLedger,
       rawExecutionDiagnostics,
+      backtestDataIntegrity: verdict.backtestDataIntegrity,
+      forwardExecutionVerification: verdict.forwardExecutionVerification,
+      armingEligible: verdict.armingEligible,
+      stage2RequiredForArming: verdict.stage2RequiredForArming,
       eligible: verdict.eligible,
       recommendedStage: verdict.recommendedStage,
       primaryReason: verdict.primaryReason,
       reasons: verdict.reasons,
-      compatibleContractDto,
+      compatibleContractDto: compatibleContractForHash,
       evidence,
     });
 
@@ -464,6 +570,10 @@ export async function evaluateAndCreateCandidate(
       artifactHash,
       eligible: verdict.eligible,
       recommendedStage: verdict.recommendedStage,
+      armingEligible: verdict.armingEligible,
+      stage2RequiredForArming: verdict.stage2RequiredForArming,
+      backtestDataIntegrity: verdict.backtestDataIntegrity,
+      forwardExecutionVerification: verdict.forwardExecutionVerification,
       primaryReason: verdict.primaryReason,
       reasons: verdict.reasons,
       compatibleContractDto,
@@ -491,7 +601,7 @@ export async function evaluateAndCreateCandidate(
     // 2차 Fail-Closed 위험 정지 재검사 (DB 저장 직전)
     assertPromotionNotHalted(options.getRiskHalted);
 
-    const currentTotalTrials = options.store.countCumulativeTrials();
+    const currentTotalTrials = options.store.countCumulativeTrials(datasetFamily);
     lastObservedTrials = currentTotalTrials;
     const effectiveNCumulative = Math.max(nBudget, currentTotalTrials);
     const canReuseWorkerMetrics = effectiveNCumulative === initialNCumulative;
@@ -510,6 +620,7 @@ export async function evaluateAndCreateCandidate(
       candidate,
       nBudget,
       expectedEffectiveNCumulative: effectiveNCumulative,
+      datasetFamily,
       assertNotHalted: () => assertPromotionNotHalted(options.getRiskHalted),
       expectedIdentity: options.expectedDbIdentity,
       retry: options.dbWriteRetry,

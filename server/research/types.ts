@@ -6,9 +6,12 @@
 import { createHash } from 'node:crypto';
 import type {
   AblationReport,
+  BacktestDataIntegrityVerification,
   CpcvDiagnosticReport,
+  DatasetFamily,
   DatasetKind,
   EvaluationResult,
+  ForwardExecutionVerification,
   GuardrailEvidence,
   LegacyExitOverlay,
   LegacyPortfolioSignalSpec,
@@ -227,6 +230,8 @@ export interface ResearchRunSummary {
   reasonCode?: string;
   datasetId: ResearchDatasetId;
   datasetKind: DatasetKind;
+  /** 누적 시행 풀 격리용 데이터셋 패밀리. */
+  datasetFamily?: DatasetFamily;
   datasetSha: string | null;
   tradingDays: number;
   trainDays: number;
@@ -288,6 +293,8 @@ export interface ResearchRunRecord {
   fencingToken: number;
   datasetId: ResearchDatasetId;
   datasetKind: DatasetKind;
+  /** 다중검정(DSR) 누적 시행 풀(`nCumulative`) 격리용 데이터셋 패밀리. */
+  datasetFamily: DatasetFamily;
   datasetSha: string | null;
   seed: string;
   mode: ResearchRunMode;
@@ -315,6 +322,8 @@ export interface ResearchRunEventRecord {
 export interface ResearchTrialEvidenceSnapshot {
   datasetSha: string;
   datasetKind: DatasetKind;
+  /** 누적 시행 풀 격리용 데이터셋 패밀리. */
+  datasetFamily?: DatasetFamily;
   tradingDays: number;
   trainDays: number;
   holdoutDays: number;
@@ -336,6 +345,8 @@ export interface ResearchTrialRecord {
   trialId: string;
   runId: string;
   trialKey?: string | null;
+  /** 다중검정(DSR) 누적 시행 풀(`nCumulative`) 격리용 데이터셋 패밀리. */
+  datasetFamily: DatasetFamily;
   lineageId: string;
   genomeId: string;
   parentGenomeId: string | null;
@@ -463,6 +474,14 @@ export interface ResearchCandidateRecord {
   artifactHash: string;
   eligible: boolean;
   recommendedStage: PromotionStage;
+  /** Plane P 실무장 자격 충족 여부(Stage 1 + Stage 2 모두 통과 시 true, Stage 2 미충족 시 false). */
+  armingEligible?: boolean;
+  /** Stage 1은 통과했으나 Plane P 실무장 전 Stage 2 전진 실체결 대조가 필요한지 여부. */
+  stage2RequiredForArming?: boolean;
+  /** 1단계(Plane R/A) 백테스트 데이터·기업행위·B군 마찰·Shadow 원장 무결성 검증 결과. */
+  backtestDataIntegrity?: BacktestDataIntegrityVerification;
+  /** 2단계(Plane P 실무장 직전) 전진 실체결 대조 검증 결과. */
+  forwardExecutionVerification?: ForwardExecutionVerification;
   primaryReason: PromotionRejectionCode | null;
   reasons: PromotionRejectionCode[];
   compatibleContractDto: CompatibleContractDto | null;

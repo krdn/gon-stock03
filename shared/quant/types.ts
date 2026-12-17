@@ -11,6 +11,32 @@ export type DatasetKind =
   | 'synthetic_regime_benchmark'
   | 'demo_sine_fixture';
 
+/**
+ * 다중검정(DSR) 누적 시행 풀(`nCumulative`) 격리용 데이터셋 패밀리 분류.
+ * - `'synthetic'`: 합성 벤치마크 및 데모 픽스처(`synthetic_regime_benchmark`, `demo_sine_fixture`)
+ * - `'observed_daily'`: 로컬 관측 일봉 데이터셋(`observed_daily_adjusted`, `observed_daily_raw`)
+ * - `'ai_alpha_warehouse'`: Point-in-Time 멀티모달 AI 데이터 웨어하우스
+ */
+export type DatasetFamily = 'synthetic' | 'observed_daily' | 'ai_alpha_warehouse';
+
+/** 런타임 검증용 데이터셋 패밀리 상수 목록. */
+export const DATASET_FAMILIES: readonly DatasetFamily[] = [
+  'synthetic',
+  'observed_daily',
+  'ai_alpha_warehouse',
+] as const;
+
+/** Stage 1(이중 시세·기업행위 원장·B군 마찰 기반) 증거 출처 식별자. */
+export const BACKTEST_DATA_INTEGRITY_SOURCE_ID =
+  'isolated-research-ledger-and-raw-daily-bars' as const;
+
+/** Stage 1+2(브로커 실체결 1:1 매칭 포함) 증거 출처 식별자. */
+export const BROKER_EXECUTION_SOURCE_ID =
+  'isolated-research-ledger-and-broker-executions' as const;
+
+/** Stage 2(Plane P 실무장 직전) 최소 요구 전진 실체결·정산 건수. */
+export const MIN_FORWARD_EXECUTION_SAMPLES = 10;
+
 /** 전략 승격 수명주기 단계(Plane L 영구 잠금: 실거래 리터럴 부재). */
 export type PromotionStage = 'research' | 'arena' | 'candidate' | 'paper_probation';
 
@@ -804,6 +830,58 @@ export type PromotionRejectionCode =
   | 'FAILED_2X_COST_STRESS'
   | 'HARD_GATES_FAILED';
 
+/**
+ * 1단계(Plane R/A 연구 후보 승격 통과 조건):
+ * raw+adjusted 이중 시세 무결성, 독립 기업행위 원장 교차검증, B군 마찰·독립 Shadow 원장 100% 일치 검증 결과.
+ */
+export interface BacktestDataIntegrityVerification {
+  /** 1단계 백테스트 데이터 무결성 통과 여부. */
+  passed: boolean;
+  /** 원주가(raw) + 수정주가(adjusted) 이중 시세 무결성 통과 여부. */
+  dualPriceIntegrityPassed: boolean;
+  /** 독립 기업행위(corporate action) 원장 교차검증·커버리지·단위 정합성 통과 여부. */
+  corporateActionVerified: boolean;
+  /** B군 마찰(KRX 호가·±30% 가격제한·매도세) 및 독립 Shadow 원장 100% 일치 통과 여부. */
+  frictionAndShadowLedgerVerified: boolean;
+  /** 검증한 표본 수. */
+  checkedSamples: number;
+  /** 최소 요구 표본 수. */
+  requiredSamples: number;
+  /** 평가 체결(evalTrades)과 1:1 일치한 표본 수. */
+  matchedEvalTradeCount: number;
+  /** 실패 사유 목록(통과 시 빈 배열). */
+  failures: string[];
+}
+
+/** 2단계(Plane P 실무장 직전 조건) 전진 실체결 검증 원천. */
+export type ForwardExecutionVerificationSource =
+  | 'alpha_forward_paper'
+  | 'kis_vts_broker_executions'
+  | 'none';
+
+/**
+ * 2단계(Plane P 실무장 직전 조건):
+ * 18:15 무주문 전진검증 원장(`alpha-forward-paper`) 또는 KIS VTS `broker_executions` ≥ 10건 실체결 대조 결과.
+ */
+export interface ForwardExecutionVerification {
+  /** 2단계 전진 실체결 대조 통과 여부(Plane P 실무장 필수 조건). */
+  passed: boolean;
+  /** 통과 또는 점검된 전진 실체결 원천. */
+  source: ForwardExecutionVerificationSource;
+  /** 확인된 전진 실체결 또는 정산 완료 건수. */
+  verifiedExecutions: number;
+  /** 최소 요구 건수(기본 10건 이상). */
+  requiredExecutions: number;
+  /** KIS VTS 브로커 실체결 검증 건수. */
+  brokerMatchedCount: number;
+  /** 18:15 무주문 전진검증(`alpha-forward-paper`) 정산 완료 거래일 수. */
+  forwardPaperSettlementCount: number;
+  /** 18:15 무주문 전진검증 해시체인 무결성 통과 여부. */
+  forwardPaperChainValid: boolean;
+  /** 미충족 또는 손상 사유 목록(통과 시 빈 배열). */
+  failures: string[];
+}
+
 /** 승격 가드 판정 입력. */
 export interface PromotionGuardInput {
   datasetKind: DatasetKind;
@@ -812,6 +890,12 @@ export interface PromotionGuardInput {
   holdoutDays: number;
   /** 실행일 원가격/조정계수·KRX 호가/가격제한/세금 대조 증거 객체(필수). */
   rawExecutionEvidence?: RawExecutionEvidence;
+  /** 1단계(Plane R/A) 백테스트 데이터·기업행위·B군 마찰·Shadow 원장 무결성 검증 결과(선택). */
+  backtestDataIntegrity?: BacktestDataIntegrityVerification;
+  /** 2단계(Plane P 실무장 직전) 전진 실체결 대조 결과(선택). */
+  forwardExecutionVerification?: ForwardExecutionVerification;
+  /** 독립 Shadow 원장 불변식(`SimulationResult.invariantsVerified`) 통과 여부(명시적 false 시 Stage 1 즉시 실패). */
+  shadowLedgerVerified?: boolean;
   /** 평가 구간 총 체결 건수(선택: 지정 시 evalTrades.length와 정확히 일치해야 함). */
   evalTradeCount?: number;
   /** 평가 구간 체결 목록((date, code, side, qty) 실대조 및 독립 왕복 실재계산 필수). */
@@ -840,6 +924,10 @@ export interface PromotionGuardInput {
 export interface PromotionVerdict {
   eligible: boolean;
   recommendedStage: PromotionStage;
+  /** Plane P 실무장 자격 충족 여부(Stage 1 + Stage 2 모두 통과 시에만 true). */
+  armingEligible: boolean;
+  /** Stage 1은 통과했으나 Plane P 실무장 전 Stage 2 전진 실체결 대조가 추가로 필요한지 여부. */
+  stage2RequiredForArming: boolean;
   reasons: PromotionRejectionCode[];
   primaryReason: PromotionRejectionCode | null;
   nBudget: number;
@@ -847,6 +935,10 @@ export interface PromotionVerdict {
   dsrBudget: number;
   dsrCumulative: number;
   rawExecutionVerification: RawExecutionVerificationResult;
+  /** 1단계 백테스트 데이터·기업행위·B군 마찰·Shadow 원장 무결성 검증 결과. */
+  backtestDataIntegrity: BacktestDataIntegrityVerification;
+  /** 2단계 전진 실체결 대조 검증 결과(Plane P 실무장 직전 조건). */
+  forwardExecutionVerification: ForwardExecutionVerification;
 }
 
 /** 부트스트랩 신뢰구간 통계. */

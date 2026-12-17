@@ -5,9 +5,12 @@
  */
 import type {
   AblationReport,
+  BacktestDataIntegrityVerification,
   CpcvDiagnosticReport,
+  DatasetFamily,
   DatasetKind,
   EvaluationResult,
+  ForwardExecutionVerification,
   GuardrailEvidence,
   LegacyExitOverlay,
   LegacyPortfolioSignalSpec,
@@ -312,6 +315,10 @@ export interface ResearchCandidateRecord {
   artifactHash: string;
   eligible: boolean;
   recommendedStage: PromotionStage;
+  armingEligible?: boolean;
+  stage2RequiredForArming?: boolean;
+  backtestDataIntegrity?: BacktestDataIntegrityVerification;
+  forwardExecutionVerification?: ForwardExecutionVerification;
   primaryReason: PromotionRejectionCode | null;
   reasons: PromotionRejectionCode[];
   compatibleContractDto: CompatibleContractDto | null;
@@ -354,6 +361,7 @@ export interface ResearchOverviewCounts {
   activeRuns: number;
   completedRuns: number;
   trialsCumulative: number;
+  trialsCumulativeByFamily?: Record<DatasetFamily, number>;
   arenaSessions: number;
   candidates: number;
 }
@@ -362,6 +370,7 @@ export interface ResearchOverviewCounts {
 export interface ResearchOverviewResponse {
   counts: ResearchOverviewCounts;
   nCumulative: number;
+  nCumulativeByFamily?: Record<DatasetFamily, number>;
   riskHalted: boolean;
   promotionStageCeiling: 'paper_probation';
   allowedStages: PromotionStage[];
