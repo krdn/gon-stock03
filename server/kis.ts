@@ -4,7 +4,7 @@ import type { ConnectionState, ConnectionFailure, KisQuote, KisBar, KisOrderbook
 import { authenticationStatus, disconnectedConnection, freshness, QUOTE_REFRESH_MS } from '../shared/status.ts';
 import { dailyInput, INTRADAY_REFRESH_MS, MARKET_REFRESH_MS, marketDate, masterCodeSchema, ORDERBOOK_REFRESH_MS, type DailyInput, type DailyPrice } from '../shared/market-data.ts';
 import { codeSchema } from '../shared/contracts.ts';
-import { sharedMicrostructureAggregator } from './microstructure-aggregator.ts';
+import { sharedMicrostructureAggregator, toKstIsoDate } from './microstructure-aggregator.ts';
 import { isoDay, resolveSessionNotice } from '../shared/krx-calendar.ts';
 import { exchangeNotice, krxHours, type ExchangeNotice } from '../shared/trading-policy.ts';
 import {
@@ -1017,7 +1017,14 @@ export class KisClient {
     this.circuitBreakerObserver = options.onCircuitBreakerTrip;
     this.orderbookObserver =
       options.onOrderbookSnapshot === undefined
-        ? (snapshot) => sharedMicrostructureAggregator.recordOrderbook(snapshot)
+        ? (snapshot) => {
+            const kstDay = toKstIsoDate(snapshot.observedAt) ?? isoDay(koreaDate());
+            sharedMicrostructureAggregator.recordOrderbook(
+              snapshot,
+              undefined,
+              this.resolveNotice(kstDay),
+            );
+          }
         : options.onOrderbookSnapshot;
 
     const ipcOpt = typeof options.ipc === 'object' && options.ipc !== null ? options.ipc : undefined;
@@ -1144,7 +1151,14 @@ export class KisClient {
   setOrderbookObserver(observer: ((snapshot: KisOrderbook) => void) | null | undefined): void {
     this.orderbookObserver =
       observer === undefined
-        ? (snapshot) => sharedMicrostructureAggregator.recordOrderbook(snapshot)
+        ? (snapshot) => {
+            const kstDay = toKstIsoDate(snapshot.observedAt) ?? isoDay(koreaDate());
+            sharedMicrostructureAggregator.recordOrderbook(
+              snapshot,
+              undefined,
+              this.resolveNotice(kstDay),
+            );
+          }
         : observer;
   }
   /** 현재 KIS 서킷브레이커가 오픈(활성) 상태인지 반환한다. */
