@@ -22,6 +22,7 @@ import {
   KRX_REGULAR_SESSION_CLOSE_MARGIN_MS,
 } from '../src/lib/realtime-autopilot-display.ts';
 import {
+  classifyCandidateStatus,
   describeDailyCloseCash,
   filterAutopilotEvents,
   resolveCandidateLiveHolding,
@@ -613,4 +614,88 @@ test('⑥ #480: 최소 5필드 및 확장 7필드 paperRisk.orders.rows 픽스�
   assert.deepEqual(expExtended, expMinimal);
   assert.equal(expExtended.status, 'ok');
   assert.equal(expExtended.maxAmount, 5 * 70_000 + 2 * 70_000);
+});
+
+test('⑦ item:717 classifyCandidateStatus는 allocatedBudget<=0 구간을 장중 진입 완료·보유 중 제외·예산 미배정으로 구분하고 기존 판정 순위를 유지한다', () => {
+  const zeroBudgetCand = { vetoed: false, votes: { totalScore: 3 }, allocatedBudget: 0 };
+
+  // 1) 당일 장중 매수 완료(boughtIntraday: true) + allocatedBudget: 0 → 장중 진입 완료 (ok)
+  const intraday = classifyCandidateStatus(zeroBudgetCand, { isHeld: true, boughtIntraday: true });
+  assert.deepEqual(intraday, {
+    kind: 'entered_intraday',
+    label: '장중 진입 완료',
+    tone: 'ok',
+    reason: '당일 매수 체결 완료로 잔여 배정 회수',
+  });
+
+  // 2) 이월 보유 중(isHeld: true, boughtIntraday: false) + allocatedBudget: 0 → 보유 중 제외 (neutral)
+  const carried = classifyCandidateStatus(zeroBudgetCand, { isHeld: true, boughtIntraday: false });
+  assert.deepEqual(carried, {
+    kind: 'held_excluded',
+    label: '보유 중 제외',
+    tone: 'neutral',
+    reason: '이미 보유 중으로 신규 매수 배정 제외',
+  });
+
+  // 3) 미보유(isHeld: false) 또는 liveHolding 미전달 + allocatedBudget: 0 → 기존 예산 미배정 (warn)
+  const expectedNoBudget = {
+    kind: 'no_budget',
+    label: '예산 미배정',
+    tone: 'warn',
+    reason: '종목·동시보유 한도 또는 예산 여력 소진',
+  };
+  assert.deepEqual(
+    classifyCandidateStatus(zeroBudgetCand, { isHeld: false, boughtIntraday: false }),
+    expectedNoBudget,
+  );
+  assert.deepEqual(classifyCandidateStatus(zeroBudgetCand), expectedNoBudget);
+  assert.deepEqual(classifyCandidateStatus(zeroBudgetCand, null), expectedNoBudget);
+
+  // 4) vetoed / low_score / eligible 기존 판정 순위 및 결과 불변 확인
+  assert.deepEqual(
+    classifyCandidateStatus(
+      { vetoed: true, votes: { totalScore: 4 }, allocatedBudget: 0 },
+      { isHeld: true, boughtIntraday: true },
+    ),
+    { kind: 'vetoed', label: '거부됨', tone: 'danger' },
+  );
+  assert.deepEqual(
+    classifyCandidateStatus(
+      { vetoed: false, votes: { totalScore: 0 }, allocatedBudget: 0 },
+      { isHeld: true, boughtIntraday: true },
+    ),
+    {
+      kind: 'low_score',
+      label: '점수 미달',
+      tone: 'neutral',
+      reason: '합산 점수 1점 미만 관망',
+    },
+  );
+  assert.deepEqual(
+    classifyCandidateStatus(
+      { vetoed: false, votes: { totalScore: 2 }, allocatedBudget: 1_000_000 },
+      { isHeld: true, boughtIntraday: true },
+    ),
+    { kind: 'eligible', label: '진입 후보', tone: 'ok' },
+  );
+  assert.deepEqual(
+    classifyCandidateStatus(
+      { vetoed: false, votes: { totalScore: 2 }, allocatedBudget: 1_000_000 },
+      { isHeld: false, boughtIntraday: false },
+    ),
+    { kind: 'eligible', label: '진입 후보', tone: 'ok' },
+  );
+
+  // 5) resolveCandidateLiveHolding 연계 통합 확인 (장중 신규/추가 매수 vs 이월 보유 vs 미보유)
+  const positionByCode = new Map([
+    ['207940', { qty: 1 }],
+    ['005930', { qty: 10 }],
+  ]);
+  const liveIntraday = resolveCandidateLiveHolding({ code: '207940', heldQty: 0 }, positionByCode);
+  const liveCarried = resolveCandidateLiveHolding({ code: '005930', heldQty: 10 }, positionByCode);
+  const liveUnheld = resolveCandidateLiveHolding({ code: '035720', heldQty: 0 }, positionByCode);
+
+  assert.equal(classifyCandidateStatus(zeroBudgetCand, liveIntraday).kind, 'entered_intraday');
+  assert.equal(classifyCandidateStatus(zeroBudgetCand, liveCarried).kind, 'held_excluded');
+  assert.equal(classifyCandidateStatus(zeroBudgetCand, liveUnheld).kind, 'no_budget');
 });
