@@ -1350,6 +1350,47 @@ test('[PR-0A 1R B1] Stage 2 미충족 candidate(eligible=1, armingEligible=false
         },
         createdAt: '2026-12-18T00:02:00.000Z',
       });
+
+      // [R2 B1 에지 케이스]
+      // 1) genome.stage='paper_probation'이어도 candidate의 recommended_stage가 'arena'/'candidate'이면 무조건 차단
+      // 2) recommended_stage='paper_probation'이어도 evidence_json이 손상(비JSON 또는 비객체 배열)되면 Fail-Closed 차단
+      const rawB1Db = (resStore as unknown as { db: DatabaseSync }).db;
+      rawB1Db
+        .prepare("UPDATE main.research_genomes SET stage = 'paper_probation' WHERE genome_id = ?")
+        .run(genomeBlocked.id);
+      const insRawCand = rawB1Db.prepare(`
+        INSERT INTO main.research_candidates (
+          id, run_id, genome_id, artifact_hash, eligible, recommended_stage,
+          primary_reason, reasons_json, compatible_contract_dto_json, evidence_json, created_at
+        ) VALUES (?, ?, ?, ?, 1, ?, NULL, '[]', NULL, ?, ?)
+      `);
+      insRawCand.run(
+        'cand-b1-genome-paper-but-arena',
+        run.id,
+        genomeBlocked.id,
+        '8'.repeat(64),
+        'arena',
+        JSON.stringify({ datasetSha: 'a'.repeat(64), armingEligible: true }),
+        '2026-12-18T00:03:00.000Z',
+      );
+      insRawCand.run(
+        'cand-b1-malformed-evidence-json',
+        run.id,
+        genomeBlocked.id,
+        '9'.repeat(64),
+        'paper_probation',
+        '{corrupted-json-not-parseable',
+        '2026-12-18T00:04:00.000Z',
+      );
+      insRawCand.run(
+        'cand-b1-array-evidence-json',
+        run.id,
+        genomeBlocked.id,
+        '0'.repeat(64),
+        'paper_probation',
+        '[1,2,3]',
+        '2026-12-18T00:05:00.000Z',
+      );
     } finally {
       resStore.close();
     }

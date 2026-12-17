@@ -1283,22 +1283,60 @@ test(
           'INSERT INTO RESEARCH_GENOMES (GENOME_ID, STAGE, FAMILY, GENOME_JSON) VALUES (?, ?, ?, ?)',
         )
         .run(studioGenome.id, 'paper_probation', studioGenome.family, JSON.stringify(studioGenome));
-      rawB
-        .prepare(
-          `INSERT INTO RESEARCH_CANDIDATES
-             (ID, RUN_ID, GENOME_ID, ARTIFACT_HASH, ELIGIBLE, RECOMMENDED_STAGE, EVIDENCE_JSON, CREATED_AT)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          'cand-upper-b',
-          'run-upper-b',
-          studioGenome.id,
-          'f'.repeat(64),
-          1,
-          'arena',
-          JSON.stringify({ datasetSha: '1'.repeat(64) }),
-          '2026-12-02T13:00:00.000Z',
-        );
+      const insertCandB = rawB.prepare(
+        `INSERT INTO RESEARCH_CANDIDATES
+           (ID, RUN_ID, GENOME_ID, ARTIFACT_HASH, ELIGIBLE, RECOMMENDED_STAGE, EVIDENCE_JSON, CREATED_AT)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      // 부정 대조: genome STAGE='paper_probation'이어도 RECOMMENDED_STAGE가 'arena' 또는 'candidate'이면
+      // B1 Fail-Closed 계약에 따라 페이퍼 오토파일럿 편입에서 반드시 제외되어야 한다.
+      insertCandB.run(
+        'cand-upper-b-blocked-arena',
+        'run-upper-b',
+        studioGenome.id,
+        'e'.repeat(64),
+        1,
+        'arena',
+        JSON.stringify({ datasetSha: '2'.repeat(64) }),
+        '2026-12-02T13:02:00.000Z',
+      );
+      insertCandB.run(
+        'cand-upper-b-blocked-candidate',
+        'run-upper-b',
+        studioGenome.id,
+        'd'.repeat(64),
+        1,
+        'candidate',
+        JSON.stringify({
+          datasetSha: '3'.repeat(64),
+          armingEligible: false,
+          stage2RequiredForArming: true,
+          backtestDataIntegrity: { passed: true },
+          forwardExecutionVerification: { passed: false, source: 'none', verifiedExecutions: 0 },
+        }),
+        '2026-12-02T13:01:00.000Z',
+      );
+      // 양성 대조: 전 컬럼 대문자 스키마에서 RECOMMENDED_STAGE='paper_probation' + Stage 2 통과(armingEligible=true) 행만 정상 파싱·편입
+      insertCandB.run(
+        'cand-upper-b',
+        'run-upper-b',
+        studioGenome.id,
+        'f'.repeat(64),
+        1,
+        'paper_probation',
+        JSON.stringify({
+          datasetSha: '1'.repeat(64),
+          armingEligible: true,
+          stage2RequiredForArming: false,
+          backtestDataIntegrity: { passed: true },
+          forwardExecutionVerification: {
+            passed: true,
+            source: 'kis_vts_broker_executions',
+            verifiedExecutions: 10,
+          },
+        }),
+        '2026-12-02T13:00:00.000Z',
+      );
       rawB.close();
       chmodSync(researchDbB, 0o400);
 
