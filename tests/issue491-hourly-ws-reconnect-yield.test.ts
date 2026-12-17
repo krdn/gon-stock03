@@ -1318,6 +1318,91 @@ test('#491-4: unknown/sending 주문·attempts>=2·타이머 부재·시계 역�
     await h.autopilot.flushQueue();
     assert.equal(countBalance(), beforeCombinedYield + 1, 'lastDefensePollMs 간격 미도달 시 중복 폴링 금지');
 
+    const countDeadlineExpired = () =>
+      h.store
+        .autopilotEvents(account)
+        .filter((e) => e.kind === 'ws_mode' && e.detail.includes('[deadline_expired]')).length;
+    assert.equal(countDeadlineExpired(), 1, '실제 양보 후 만료된 1건만 [deadline_expired]로 기록되어야 한다');
+
+    const ws4 = h.sockets[3]!;
+    ws4.emit('open');
+    ws4.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await flushMicrotasks(25);
+    await h.autopilot.flushQueue();
+    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+    // 3-b) 미양보(wsYieldedInCurrentDisconnect === false) 상태에서 데드라인 경과 시 [deadline_expired] 오기록 방지 및 runDefensePollOnce 재개 안전 보존
+    const tNoYieldRest = Date.parse('2026-12-10T12:10:01.000+09:00');
+    h.setNow(tNoYieldRest);
+    ws4.terminate(); // wsInitialFastReconnectPending=true, wsReconnectAttempts=1, wsYieldedInCurrentDisconnect=false
+    internal.lastDefensePollMs = tNoYieldRest - 7_500;
+    h.setNow(tNoYieldRest + 3_500); // elapsed = 3,500ms > AUTOPILOT_WS_INITIAL_YIELD_MAX_MS(3,000ms)
+    const queueRef = (
+      h.autopilot as unknown as { queue: { hasHighPriorityPendingOrActive: () => boolean } }
+    ).queue;
+    let blockReconnectGateOnce = true;
+    const highPriStub = t.mock.method(queueRef, 'hasHighPriorityPendingOrActive', () => {
+      if (blockReconnectGateOnce) {
+        blockReconnectGateOnce = false;
+        return true;
+      }
+      return false;
+    });
+    const beforeNoYieldRest = countBalance();
+    await h.autopilot.runSupervisorTick();
+    await h.autopilot.flushQueue();
+    highPriStub.mock.restore();
+    assert.equal(
+      countBalance(),
+      beforeNoYieldRest + 1,
+      '미양보 defense_only_rest 데드라인 경과 시에도 runDefensePollOnce는 즉시 실행되어야 한다',
+    );
+    assert.equal(
+      countDeadlineExpired(),
+      1,
+      '실제 양보를 하지 않은 defense_only_rest에서는 wsInitialFastReconnectPending=true여도 [deadline_expired] 경고를 기록하면 안 된다',
+    );
+
+    await h.autopilot.runSupervisorTick();
+    await flushMicrotasks(25);
+    const ws5 = h.sockets[4]!;
+    ws5.emit('open');
+    ws5.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await flushMicrotasks(25);
+    await h.autopilot.flushQueue();
+    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+    const tNoYieldConn = Date.parse('2026-12-10T12:20:01.000+09:00');
+    h.setNow(tNoYieldConn);
+    internal.lastDefensePollMs = tNoYieldConn - 5_500; // t+1,000ms 시점에는 6,500ms < 7,500ms로 폴링 미도래(미양보)
+    ws5.terminate();
+    h.advanceMs(1_000);
+    await h.autopilot.runSupervisorTick();
+    await flushMicrotasks(10);
+    h.advanceMs(1_500); // t+2,500ms: wsReconnectTimer 발화 -> ws6 connecting 진입
+    await flushMicrotasks(25);
+    assert.equal(h.autopilot.snapshot().wsMode, 'connecting');
+    const beforeNoYieldConn = countBalance();
+    h.advanceMs(5_000); // t+7,500ms: connectElapsedMs=5,000ms < 7,500ms이나 disconnectElapsedMs=7,500ms >= 7,500ms 도달
+    await h.autopilot.runSupervisorTick();
+    await h.autopilot.flushQueue();
+    assert.equal(
+      countBalance(),
+      beforeNoYieldConn + 1,
+      '미양보 connecting 정체 시에도 단일 절대 데드라인 도달 즉시 runDefensePollOnce가 실행되어야 한다',
+    );
+    assert.equal(
+      countDeadlineExpired(),
+      1,
+      '실제 양보를 하지 않은 connecting 데드라인 도달 시에도 [deadline_expired] 경고를 기록하면 안 된다',
+    );
+    const ws6 = h.sockets[5]!;
+    ws6.emit('open');
+    ws6.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await flushMicrotasks(25);
+    await h.autopilot.flushQueue();
+    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
     // 4) rollover 및 disarm/close 시 wsDisconnectStartedAtMs === -Infinity 리셋 검증
     seedPreOpenBaseline(h.store, account, '2026-12-11', 10_000_000);
     h.setNow(Date.parse('2026-12-11T08:45:00.000+09:00'));

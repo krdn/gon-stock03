@@ -199,6 +199,7 @@ function createIssue400Harness(opts: {
   sessionDate?: string;
   scanning?: () => boolean;
   useGlobalDateNow?: boolean;
+  random?: () => number;
 }) {
   let nowMs = opts.initialNowMs;
   if (!opts.useGlobalDateNow) {
@@ -427,6 +428,7 @@ function createIssue400Harness(opts: {
     sync,
     dedicatedRun: false,
     now: readNow,
+    random: opts.random ?? (() => 0),
     notifier,
   });
 

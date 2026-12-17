@@ -6119,8 +6119,7 @@ export class PaperAutopilot {
                   hasDisconnectStart &&
                   elapsed >= 0 &&
                   (elapsed > AUTOPILOT_WS_INITIAL_YIELD_MAX_MS || elapsed >= minIntervalMs) &&
-                  (this.wsYieldedInCurrentDisconnect ||
-                    (this.wsInitialFastReconnectPending && this.wsReconnectAttempts === 1));
+                  this.wsYieldedInCurrentDisconnect;
                 this.wsYieldedInCurrentDisconnect = false;
                 if (deadlineExpired) {
                   this.recordWsReconnectYieldOutcome(
@@ -6175,12 +6174,7 @@ export class PaperAutopilot {
           effectiveOutageElapsedMs >= minIntervalMs &&
           connectingNowMs - this.lastDefensePollMs >= minIntervalMs
         ) {
-          if (
-            this.wsYieldedInCurrentDisconnect ||
-            (Number.isFinite(disconnectElapsedMs) &&
-              disconnectElapsedMs >= minIntervalMs &&
-              connectElapsedMs < minIntervalMs)
-          ) {
+          if (this.wsYieldedInCurrentDisconnect) {
             this.wsYieldedInCurrentDisconnect = false;
             this.recordWsReconnectYieldOutcome(
               'warning',
