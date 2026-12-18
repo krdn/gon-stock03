@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import datetime as dt
+import math
 from pathlib import Path
 import time
 from typing import Any
@@ -187,6 +188,80 @@ def _build_initial_oof_scores(
     return pl.concat(parts, how="vertical").unique(subset=["date", "code"], keep="last")
 
 
+def _export_wfo_oos_scores(
+    out_path: Path,
+    *,
+    track: TrackName,
+    horizon: int,
+    dataset_digest: str,
+    raw_dev_end: dt.date,
+    holdout_start: dt.date,
+    wfo_folds: list[Any],
+    oos_df: pl.DataFrame,
+) -> Path:
+    """Purged WFO OOS 폴드 점수를 Node 24 Arena용 `ai-alpha-wfo-oos-scores/1` JSON으로 저장한다.
+
+    Holdout 시작일 이상(`date >= holdout_start`) 행이 단 1건이라도 포함되면 즉시 `ValueError`로 중단한다.
+    """
+    folds_meta: list[dict[str, Any]] = []
+    fold_id_by_date: dict[str, int] = {}
+    for fold in wfo_folds:
+        if not fold.test_dates:
+            continue
+        if fold.test_dates[-1] >= holdout_start:
+            raise ValueError(
+                f"HOLDOUT_SEALED: WFO 폴드 {fold.fold_id} 테스트 종료일({fold.test_dates[-1]})이 "
+                f"Holdout 시작일({holdout_start})을 침범합니다."
+            )
+        folds_meta.append(
+            {
+                "foldId": int(fold.fold_id),
+                "trainEndDate": fold.train_dates[-1].isoformat(),
+                "testStartDate": fold.test_dates[0].isoformat(),
+                "testEndDate": fold.test_dates[-1].isoformat(),
+                "testDays": len(fold.test_dates),
+            }
+        )
+        for d in fold.test_dates:
+            fold_id_by_date[d.isoformat()] = int(fold.fold_id)
+
+    scores_by_date: dict[str, dict[str, list[float]]] = {}
+    for row in oos_df.select(
+        ["date", "code", "score", "meta_prob", "regime_prob_0", "regime_prob_1", "regime_prob_2"]
+    ).iter_rows():
+        d_val: dt.date = row[0]
+        if d_val >= holdout_start:
+            raise ValueError(
+                f"HOLDOUT_SEALED: OOS 점수 날짜({d_val})가 Holdout 시작일({holdout_start}) 이상입니다."
+            )
+        day_map = scores_by_date.setdefault(d_val.isoformat(), {})
+        day_map[str(row[1])] = [
+            round(float(row[2]), 8),
+            round(float(row[3]), 6),
+            round(float(row[4]), 6),
+            round(float(row[5]), 6),
+            round(float(row[6]), 6),
+        ]
+
+    sorted_days = sorted(scores_by_date.keys())
+    payload: dict[str, Any] = {
+        "schemaVersion": "ai-alpha-wfo-oos-scores/1",
+        "track": track,
+        "horizonDays": int(horizon),
+        "datasetDigest": dataset_digest,
+        "rawDevEndDate": raw_dev_end.isoformat(),
+        "holdoutSealed": True,
+        "holdoutStartDate": holdout_start.isoformat(),
+        "oosStartDate": sorted_days[0] if sorted_days else "",
+        "oosEndDate": sorted_days[-1] if sorted_days else "",
+        "tupleFormat": ["alphaScore", "metaWinProb", "regimeProb0", "regimeProb1", "regimeProb2"],
+        "folds": folds_meta,
+        "foldIdByDate": fold_id_by_date,
+        "scoresByDate": scores_by_date,
+    }
+    return save_json(out_path.expanduser(), payload)
+
+
 def _lookup_oof_scores(target_df: pl.DataFrame, oof_pool: pl.DataFrame) -> np.ndarray:
     """`target_df`의 `(date, code)` 행 순서를 보존해 누적 OOF 점수를 매핑한다(미매칭은 `NaN`)."""
     if target_df.height == 0:
@@ -247,6 +322,19 @@ def run_train_from_dataset(
         getattr(args, "delisting_haircut_bps", DEFAULT_DELISTING_HAIRCUT_BPS)
     )
     skip_symbolic: bool = bool(getattr(args, "skip_symbolic", False))
+    raw_buffer_bps = getattr(args, "no_trade_buffer_bps", None)
+    buffer_bps_override: float | None = None
+    if raw_buffer_bps is not None:
+        buffer_bps_override = float(raw_buffer_bps)
+        if not math.isfinite(buffer_bps_override) or buffer_bps_override < 0.0:
+            raise ValueError(
+                f"no_trade_buffer_bps는 0 이상의 유한수여야 합니다: {raw_buffer_bps!r}"
+            )
+    raw_tuning_trials = getattr(args, "tuning_trials", 0)
+    if isinstance(raw_tuning_trials, bool) or int(raw_tuning_trials) < 0:
+        raise ValueError(f"tuning_trials는 0 이상의 정수여야 합니다: {raw_tuning_trials!r}")
+    tuning_trials: int = int(raw_tuning_trials)
+    wfo_scores_out_arg = getattr(args, "wfo_scores_out", None)
     purge_days = horizon + 2
     embargo_days = 5
     target_entry_mode = "open_t1"
@@ -367,8 +455,14 @@ def run_train_from_dataset(
     )
     gmm_cfg = RegimeGmmConfig(seed=seed)
     meta_cfg = MetaLabelerConfig(seed=seed)
+    base_policy = PortfolioPolicyConfig.for_track(track)
     policy = replace(
-        PortfolioPolicyConfig.for_track(track),
+        base_policy,
+        no_trade_buffer_bps=(
+            base_policy.no_trade_buffer_bps
+            if buffer_bps_override is None
+            else buffer_bps_override
+        ),
         execution_lag_days=execution_lag,
         execution_convention=execution_convention,
         delisting_haircut_bps=delisting_haircut_bps,
@@ -615,7 +709,7 @@ def run_train_from_dataset(
         "baseModels": 3,  # LightGBM, CatBoost, Ridge
         "ensemble": 1,
         "metaSizer": 1,
-        "tuningTrials": 0,
+        "tuningTrials": tuning_trials,
     }
     n_trials_total = sum(n_trials_breakdown.values())
     dsr_info = compute_dsr_observed(sim_1x.net_returns, n_trials=n_trials_total)
@@ -798,6 +892,18 @@ def run_train_from_dataset(
     stem = f"ai-alpha-v1-{track}-h{horizon}"
     artifact_path = save_json(out_dir / f"{stem}.artifact.json", artifact)
     golden_path = save_json(out_dir / f"{stem}.golden-{golden['nSamples']}.json", golden)
+    wfo_scores_path: Path | None = None
+    if wfo_scores_out_arg:
+        wfo_scores_path = _export_wfo_oos_scores(
+            Path(str(wfo_scores_out_arg)),
+            track=track,
+            horizon=horizon,
+            dataset_digest=dataset_digest,
+            raw_dev_end=raw_dev_end,
+            holdout_start=holdout_dates[0],
+            wfo_folds=wfo_folds,
+            oos_df=oos_df,
+        )
 
     elapsed = time.perf_counter() - t0
     report = {
@@ -809,6 +915,8 @@ def run_train_from_dataset(
         "artifactId": artifact["artifactId"],
         "artifactPath": str(artifact_path),
         "goldenPath": str(golden_path),
+        "wfoScoresPath": str(wfo_scores_path) if wfo_scores_path is not None else None,
+        "noTradeBufferBps": float(policy.no_trade_buffer_bps),
         "goldenSamples": golden["nSamples"],
         "goldenNanRows": golden["nanRowCount"],
         "goldenMaxAbsError": golden["maxAbsError"],
@@ -897,6 +1005,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="심볼릭 알파 탐색 생략(n_trials=5 순수 3-모델 앙상블 DSR 비교용)",
+    )
+    tr.add_argument(
+        "--no-trade-buffer-bps",
+        type=float,
+        default=None,
+        help="No-Trade Buffer 오버라이드(bps, >=0). 미지정 시 트랙 기본 정책(25bp) 사용.",
+    )
+    tr.add_argument(
+        "--tuning-trials",
+        type=int,
+        default=0,
+        help="사전 등록 그리드/하드닝 누적 추가 시행 수(>=0). nTrialsBreakdown.tuningTrials 및 DSR 분모에 정직 합산.",
+    )
+    tr.add_argument(
+        "--wfo-scores-out",
+        type=str,
+        default=None,
+        help="Node 24 Arena용 Purged WFO OOS 폴드 점수 JSON 출력 경로(Holdout 시작일 이상 날짜 차단).",
     )
     tr.add_argument("--execution-lag-days", type=int, default=1)
     tr.add_argument(

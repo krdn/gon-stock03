@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { loadWarehouseTape } from '../scripts/run-ai-alpha-arena.ts';
+import { loadWarehouseTape, parseCliArgs } from '../scripts/run-ai-alpha-arena.ts';
 import {
   buildAutopilotSignalBook,
   evaluateAiAlphaShadowAdapter,
@@ -373,10 +373,13 @@ test('run-ai-alpha-arena CLI: --allow-holdout-once 없이 2025-10-13 이후 평�
         CREATE TABLE pit_macro_daily (series_id TEXT, date TEXT, value REAL);
       `);
       db.prepare('INSERT INTO pit_universe_membership VALUES (?, ?, ?, ?)').run('2025Q4', '005930', 'krx_stock_s', 0);
+      // PIT 계약: 과거 분기의 is_delisted=1 정적 플래그 종목도 생존편향 없이 포함되어야 한다.
+      db.prepare('INSERT INTO pit_universe_membership VALUES (?, ?, ?, ?)').run('2025Q4', '091990', 'krx_stock_s', 1);
       const insBar = db.prepare('INSERT INTO pit_daily_bars_dual VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       for (const d of ['2025-10-10', '2025-10-13', '2025-10-14']) {
         insBar.run('005930', d, 70000, 1000, 70000, 71000, 69000, 70500, 1000, 0);
       }
+      insBar.run('091990', '2025-10-10', 60000, 500, 60000, 61000, 59000, 60500, 500, 0);
       const insMacro = db.prepare('INSERT INTO pit_macro_daily VALUES (?, ?, ?)');
       for (const d of ['2025-10-10', '2025-10-13', '2025-10-14']) {
         insMacro.run('SP500', d, 5000);
@@ -389,6 +392,24 @@ test('run-ai-alpha-arena CLI: --allow-holdout-once 없이 2025-10-13 이후 평�
     assert.deepEqual(
       tape.macro.SP500.map((m) => m.date),
       ['20251010'],
+    );
+    assert.ok(tape.stockCodes.includes('091990'), 'is_delisted=1 과거 PIT 멤버가 제외되면 안 됩니다');
+    assert.ok(tape.membershipByQuarterTrack.get('2025Q4|krx_stock_s')?.has('091990'));
+
+    // --stock-horizon / --etf-horizon 파싱 및 잘못된 값 거부
+    const parsedH = parseCliArgs([
+      '--ai-alpha-dir',
+      tmpDir,
+      '--stock-horizon',
+      '20',
+      '--etf-horizon',
+      '5',
+    ]);
+    assert.equal(parsedH.stockHorizon, 20);
+    assert.equal(parsedH.etfHorizon, 5);
+    assert.throws(
+      () => parseCliArgs(['--ai-alpha-dir', tmpDir, '--stock-horizon', '15']),
+      /--stock-horizon/,
     );
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
