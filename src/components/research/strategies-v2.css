@@ -2221,11 +2221,25 @@ details[open] > .sv2-pb-summary::after {
   font-size: 12px;
 }
 
+.sv2-aialpha-regime-row.is-missing {
+  opacity: 0.65;
+}
+
 .sv2-aialpha-regime-track {
   height: 8px;
   border-radius: 999px;
   background: #e9eff2;
   overflow: hidden;
+}
+
+.sv2-aialpha-regime-track.is-missing {
+  background: repeating-linear-gradient(
+    -45deg,
+    #e9eff2,
+    #e9eff2 4px,
+    #dde5e9 4px,
+    #dde5e9 8px
+  );
 }
 
 .sv2-aialpha-regime-fill {
