@@ -53,6 +53,11 @@ function extractRowVector(
   featureNames: readonly string[],
 ): (number | null)[] {
   if (Array.isArray(row)) {
+    if (row.length !== featureNames.length) {
+      throw new ArtifactValidationError(
+        `배열 입력 행 길이(${row.length})가 featureNames 길이(${featureNames.length})와 불일치합니다.`,
+      );
+    }
     const out: (number | null)[] = new Array(row.length);
     for (let i = 0; i < row.length; i += 1) {
       const v = row[i];

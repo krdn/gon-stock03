@@ -10,6 +10,7 @@ import { parseAst } from 'vite';
 import {
   ArtifactValidationError,
   LookAheadViolationError,
+  MAX_ARTIFACT_JSON_BYTES,
   canonicalizeRawArtifactJson,
   computeArtifactId,
   computeArtifactIdFromJson,
@@ -18,6 +19,7 @@ import {
   formatPythonFloat,
   inferBatch,
   inferRow,
+  loadVerifiedAiAlphaArtifact,
   parseAiAlphaArtifactV1,
   verifyArtifactIntegrity,
   verifyArtifactJsonIntegrity,
@@ -396,7 +398,7 @@ test('정적/AST 검사: shared/quant/ai-alpha/* 외부 npm 0건·Date 호출 0�
     .sort()
     .map((f) => join(AI_ALPHA_DIR, f));
 
-  assert.equal(files.length, 4);
+  assert.equal(files.length, 5);
 
   const suppressionRe = /@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable/;
   for (const file of files) {
@@ -497,4 +499,216 @@ test('로컬 실물 골든 벡터 2,000건(krx_stock_s · krx_etf_e) 동치 및 
       );
     }
   }
+});
+
+test('PR #504 M1~M3, M5~M7, N3 하드닝: 원문 파서 부정·크기 상한·__proto__·트리/교차 정합성·loadVerifiedAiAlphaArtifact', () => {
+  const fixture = loadOfflineFixture();
+
+  // M7: loadVerifiedAiAlphaArtifact 정상 로드
+  const verified = loadVerifiedAiAlphaArtifact(fixture.artifactRawJson);
+  assert.equal(verified.artifactId, fixture.artifactId);
+
+  // M3/M5: 원문 파서 부정 케이스는 모두 ArtifactValidationError로 통일
+  const badRawInputs = [
+    '{"a": NaN}',
+    '{"a": Infinity}',
+    '{"a": -Infinity}',
+    '{"a": 1e999}',
+    '{"a": 1} trailing',
+    '{"a": "\\q"}',
+    '{"a": "\x01"}',
+    `${'{"a":'.repeat(66)}1${'}'.repeat(66)}`,
+    '{"__proto__": {"polluted": 1}}',
+    '{"a": {"\\u005f\\u005fproto\\u005f\\u005f": 1}}',
+    '[1, 2, 3]',
+    '{"a": 1, "a": 2}',
+  ];
+  for (const raw of badRawInputs) {
+    assert.throws(
+      () => canonicalizeRawArtifactJson(raw),
+      (err) => err instanceof ArtifactValidationError,
+      `거부 누락 또는 오류 타입 불일치: ${raw.slice(0, 40)}`,
+    );
+  }
+
+  // M5: MAX_ARTIFACT_JSON_BYTES (8 MiB) 상한 초과 거부
+  const oversized = `{"pad":"${'x'.repeat(MAX_ARTIFACT_JSON_BYTES + 16)}"}`;
+  assert.throws(
+    () => verifyArtifactJsonIntegrity(oversized),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M3: 루트 artifactId 누락 / 비문자열 / 대문자 hex
+  assert.equal(verifyArtifactJsonIntegrity('{"a":1}').valid, false);
+  assert.equal(verifyArtifactJsonIntegrity('{"artifactId":123,"a":1}').valid, false);
+  assert.equal(
+    verifyArtifactJsonIntegrity(
+      `{"artifactId":"${fixture.artifactId.toUpperCase()}","a":1}`,
+    ).valid,
+    false,
+  );
+
+  // M7: 알 수 없는 최상위 키 삽입 시 (원문 해시가 맞아도) 객체 경로 재검증에서 차단
+  const withExtra = cloneJson(JSON.parse(fixture.artifactRawJson) as Record<string, unknown>);
+  withExtra.unknownExtraField = 42;
+  withExtra.artifactId = computeArtifactId(withExtra);
+  assert.throws(
+    () => loadVerifiedAiAlphaArtifact(JSON.stringify(withExtra)),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M7: __proto__ 키가 linearModel.weights에 포함된 경우 parseAiAlphaArtifactV1에서도 명시 거부
+  const protoRaw = '{"weights":{"__proto__":1.0}}';
+  const protoObj = cloneJson(JSON.parse(fixture.artifactRawJson) as Record<string, unknown>);
+  (protoObj.linearModel as Record<string, unknown>).weights = (
+    JSON.parse(protoRaw) as { weights: unknown }
+  ).weights;
+  assert.throws(
+    () => parseAiAlphaArtifactV1(protoObj),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M1: standard tree featureIdx 범위 이탈 / 내부 노드 -1 자식 / leftChild 범위 이탈 / missingType 비허용
+  const baseObj = JSON.parse(fixture.artifactRawJson) as Record<string, unknown>;
+  const makeMutated = (mutate: (o: Record<string, unknown>) => void) => {
+    const o = cloneJson(baseObj);
+    mutate(o);
+    return o;
+  };
+  const lgbTree = (o: Record<string, unknown>) =>
+    ((o.gbdtTrees as Record<string, unknown>[])[0].trees as Record<string, unknown>[])[0];
+  const cbTree = (o: Record<string, unknown>) =>
+    ((o.gbdtTrees as Record<string, unknown>[])[1].trees as Record<string, unknown>[])[0];
+
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => { (lgbTree(o).featureIdx as number[])[0] = 999; })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => { (lgbTree(o).leftChild as number[])[0] = -1; })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => { (lgbTree(o).rightChild as number[])[0] = 999; })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => { (lgbTree(o).missingType as string[])[0] = 'Bogus'; })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => {
+      ((cbTree(o).splits as Record<string, unknown>[])[0]).featureIdx = 999;
+    })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => {
+      ((cbTree(o).splits as Record<string, unknown>[])[0]).nanMode = 'BogusMode';
+    })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M3: 트리 순환(0 -> 0) 실행 시 ArtifactValidationError
+  const cycleArtifact = parseAiAlphaArtifactV1(
+    makeMutated((o) => {
+      const t = lgbTree(o);
+      t.featureIdx = [0, -1];
+      t.threshold = [0.0, 0.0];
+      t.leftChild = [0, -1];
+      t.rightChild = [0, -1];
+      t.defaultLeft = [true, false];
+      t.missingType = ['None', 'None'];
+      t.leafValue = [0.0, 1.0];
+    }),
+  );
+  assert.throws(
+    () => inferRow(cycleArtifact, fixture.asOfDate, new Array(cycleArtifact.featureNames.length).fill(0)),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M2: 분류기 weights 길이 != 1 + nComponents
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => {
+      const clf = (o.metaLabeler as Record<string, unknown>).classifier as Record<string, unknown>;
+      clf.featureNames = ['alpha', 'r0'];
+      clf.imputationMedians = [0, 0];
+      clf.scaleMeans = [0, 0];
+      clf.scaleStds = [1, 1];
+      clf.weights = [0.1, 0.2];
+    })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M2: 레짐 featureNames가 featureNames에 없음
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => {
+      const rm = (o.metaLabeler as Record<string, unknown>).regimeModel as Record<string, unknown>;
+      (rm.featureNames as string[])[0] = 'nonexistent_regime_feat';
+    })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M2: 앙상블 컴포넌트 이름 미존재
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => {
+      const comps = (o.ensemblePolicy as Record<string, unknown>).components as Record<string, unknown>[];
+      comps.push({ name: 'ghost_model', weight: 0.1, mean: 0, std: 1 });
+    })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M2: gbdtTrees 이름 중복
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => {
+      const trees = o.gbdtTrees as Record<string, unknown>[];
+      trees.push(cloneJson(trees[0]));
+    })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M2: AST feature.name 미존재
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => {
+      o.symbolicAlphas = [{
+        id: 'bad_sym',
+        ast: { op: 'feature', name: 'missing_feat' },
+        weight: 1.0,
+        oosRankIc: 0.01,
+        oosIcir: 0.1,
+        depth: 1,
+        size: 1,
+      }];
+    })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M2: inferBatch 배열 행 길이 불일치 거부
+  assert.throws(
+    () => inferBatch(verified, fixture.asOfDate, [[0.1]]),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // N3: oosAuditSummary.executionLagDays != portfolioPolicy.executionLagDays
+  assert.throws(
+    () => parseAiAlphaArtifactV1(makeMutated((o) => {
+      (o.oosAuditSummary as Record<string, unknown>).executionLagDays = 9;
+    })),
+    (err) => err instanceof ArtifactValidationError,
+  );
+
+  // M3: GMM 분산 <= 0 및 앙상블 std = 0 안전 처리 (유한 출력, 확률 합 1)
+  const edgeArtifact = parseAiAlphaArtifactV1(
+    makeMutated((o) => {
+      const rm = (o.metaLabeler as Record<string, unknown>).regimeModel as Record<string, unknown>;
+      rm.covariances = (rm.covariances as number[][]).map((row) => row.map(() => -1.0));
+      const comps = (o.ensemblePolicy as Record<string, unknown>).components as Record<string, unknown>[];
+      for (const c of comps) c.std = 0.0;
+    }),
+  );
+  const edgeOut = inferRow(edgeArtifact, fixture.asOfDate, new Array(edgeArtifact.featureNames.length).fill(0.5));
+  assert.ok(Number.isFinite(edgeOut.alphaScore));
+  assert.ok(Number.isFinite(edgeOut.metaWinProb));
+  const probSum = edgeOut.regimeProbs.reduce((s, v) => s + v, 0);
+  assert.ok(Math.abs(probSum - 1.0) < 1e-9);
 });

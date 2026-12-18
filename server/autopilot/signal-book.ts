@@ -16,6 +16,15 @@ import {
 } from '../../shared/paper-autopilot.ts';
 import { portfolioCodes, portfolioWarmup, targetWeights } from '../../shared/portfolio-rules.ts';
 import { toLegacyProjection } from '../../shared/quant/genome.ts';
+import {
+  TRACK_HARD_MAX_WEIGHT,
+  allocateAiAlphaTopK,
+  assertIsoDate,
+  inferBatch,
+  type AiAlphaFeatureRow,
+  type AiAlphaModelArtifactV1,
+  type AiAlphaTrack,
+} from '../../shared/quant/ai-alpha/index.ts';
 import type { PromotionStage, StrategyGenomeV1 } from '../../shared/quant/types.ts';
 import {
   STRATEGY_CATALOG,
@@ -83,6 +92,10 @@ export interface BuildSignalBookOptions {
   promotedStudioCandidates?: readonly PromotedStudioCandidateInput[];
   extraDisclosures?: readonly MorningItem[];
   extraIndicators?: MorningReport['indicators'];
+  /** AI Alpha Shadow 관측 입력 (절대 불변: `shadowOnly: true`, 발주 점수 기여 `0`, 반환 `PaperAutopilotSignalBook` 및 `inputsHash` 무변경). */
+  aiAlphaShadow?: AiAlphaShadowAdapterParams;
+  /** AI Alpha Shadow 관측 결과 수신 콜백 (내부 예외는 `try/catch`로 완전 격리). */
+  onAiAlphaShadowObserved?: (result: AiAlphaShadowAdapterResult) => void;
 }
 
 function canonicalHash(value: unknown): string {
@@ -1863,6 +1876,229 @@ export function reallocateSignalBookAfterSettlement(
 /**
  * 당일 결정론적 `SignalBook`을 생성한다(09:00 이전 장전 및 09:00 이후 중도 가동 모두 지원).
  */
+/** AI Alpha Shadow 어댑터 상태 코드. */
+export type AiAlphaShadowStatus = 'ok' | 'unavailable' | 'blocked_gate1' | 'error';
+
+/** AI Alpha Shadow 어댑터 사전 계산 스코어 입력 항목. */
+export interface AiAlphaShadowPrecomputedScore {
+  readonly alphaScore: number;
+  readonly metaWinProb: number;
+  readonly regimeProbs: readonly number[];
+  readonly targetWeight?: number;
+}
+
+/** `evaluateAiAlphaShadowAdapter` 입력 파라미터. */
+export interface AiAlphaShadowAdapterParams {
+  readonly artifact?: AiAlphaModelArtifactV1 | null;
+  readonly asOfDate?: string;
+  readonly featuresBySymbol?: Readonly<Record<string, AiAlphaFeatureRow>>;
+  readonly precomputedScoresBySymbol?: Readonly<Record<string, AiAlphaShadowPrecomputedScore>>;
+  /** 단일 종목 요약 대상 (미지정 시 상위 1위 종목을 최상위 요약 필드에 채움). */
+  readonly symbol?: string;
+  /** 동적 노출도 `E_t ∈ [0, 1]` (기본 `1.0`). */
+  readonly exposure?: number;
+  /** Gate 1 미통과 아티팩트 차단 여부 (기본 `true`). */
+  readonly requireGate1?: boolean;
+}
+
+/** AI Alpha Shadow 종목별 관측 메타데이터. */
+export interface AiAlphaShadowSymbolObservation {
+  readonly code: string;
+  readonly alphaScore: number;
+  readonly metaWinProb: number;
+  readonly regimeProbs: readonly number[];
+  readonly targetWeight: number;
+}
+
+/**
+ * `evaluateAiAlphaShadowAdapter` 반환값.
+ * - 절대 불변식: `shadowOnly: true`, `scoreContribution: 0`.
+ * - `signal-book.ts`의 진입/청산/합산 점수/투표/주문 결정에 0.0 영향을 보장한다.
+ */
+export interface AiAlphaShadowAdapterResult {
+  readonly shadowOnly: true;
+  readonly scoreContribution: 0;
+  readonly status: AiAlphaShadowStatus;
+  readonly reason?: string;
+  readonly artifactId: string | null;
+  readonly track: AiAlphaTrack | null;
+  readonly asOfDate: string | null;
+  readonly gate1Passed: boolean;
+  readonly alphaScore: number | null;
+  readonly metaWinProb: number | null;
+  readonly regimeProbs: readonly number[] | null;
+  readonly targetWeight: number | null;
+  readonly observations: readonly AiAlphaShadowSymbolObservation[];
+}
+
+function makeEmptyShadowResult(
+  status: Exclude<AiAlphaShadowStatus, 'ok'>,
+  artifact: AiAlphaModelArtifactV1 | null | undefined,
+  asOfDate: string | null,
+  gate1Passed: boolean,
+  reason: string,
+): AiAlphaShadowAdapterResult {
+  return {
+    shadowOnly: true,
+    scoreContribution: 0,
+    status,
+    reason,
+    artifactId: artifact?.artifactId ?? null,
+    track: artifact?.track ?? null,
+    asOfDate,
+    gate1Passed,
+    alphaScore: null,
+    metaWinProb: null,
+    regimeProbs: null,
+    targetWeight: null,
+    observations: [],
+  };
+}
+
+function isAiAlphaGate1Passed(artifact: AiAlphaModelArtifactV1): boolean {
+  const summary = artifact.oosAuditSummary as Record<string, unknown> | undefined;
+  if (!summary || typeof summary !== 'object') return false;
+  if (summary.gate1Passed === true) return true;
+  const kc = summary.killCriteria as Record<string, unknown> | undefined;
+  return Boolean(kc && typeof kc === 'object' && kc.overallGate1 === 'PASS');
+}
+
+/**
+ * AI Alpha v1 Shadow 관측 어댑터.
+ *
+ * - **절대 불변식**: `shadowOnly: true`, `scoreContribution: 0`.
+ * - 아티팩트 미등록, `gate1Passed !== true`, `asOfDate <= trainedThroughDate`, 추론 오류 등
+ *   모든 예외를 내부 `try/catch`로 완전 격리하여 기존 자율매매 경로에 예외를 전파하지 않는다.
+ */
+export function evaluateAiAlphaShadowAdapter(
+  params: AiAlphaShadowAdapterParams,
+): AiAlphaShadowAdapterResult {
+  const artifact = params?.artifact ?? null;
+  const rawDate = typeof params?.asOfDate === 'string' ? params.asOfDate : null;
+
+  try {
+    if (!artifact) {
+      return makeEmptyShadowResult('unavailable', null, rawDate, false, 'AI_ALPHA_ARTIFACT_UNAVAILABLE');
+    }
+    const gate1Passed = isAiAlphaGate1Passed(artifact);
+    if (params.requireGate1 !== false && !gate1Passed) {
+      return makeEmptyShadowResult('blocked_gate1', artifact, rawDate, false, 'GATE1_NOT_PASSED');
+    }
+    if (!rawDate) {
+      return makeEmptyShadowResult('unavailable', artifact, null, gate1Passed, 'AS_OF_DATE_MISSING');
+    }
+    const normalizedAsOf = assertIsoDate(rawDate, 'asOfDate');
+    const normalizedTrained = assertIsoDate(artifact.trainedThroughDate, 'artifact.trainedThroughDate');
+    if (normalizedAsOf <= normalizedTrained) {
+      return makeEmptyShadowResult(
+        'error',
+        artifact,
+        normalizedAsOf,
+        gate1Passed,
+        `LOOK_AHEAD_VIOLATION: ${normalizedAsOf} <= ${normalizedTrained}`,
+      );
+    }
+
+    const exposure =
+      typeof params.exposure === 'number' && Number.isFinite(params.exposure)
+        ? Math.max(0, Math.min(1, params.exposure))
+        : 1.0;
+    const maxWeight = Math.min(artifact.portfolioPolicy.maxWeight, TRACK_HARD_MAX_WEIGHT[artifact.track]);
+    const topK = artifact.portfolioPolicy.topK;
+
+    const rawEntries: {
+      code: string;
+      alphaScore: number;
+      metaWinProb: number;
+      regimeProbs: readonly number[];
+      presetWeight?: number;
+    }[] = [];
+
+    if (params.precomputedScoresBySymbol) {
+      for (const code of Object.keys(params.precomputedScoresBySymbol).sort()) {
+        const s = params.precomputedScoresBySymbol[code];
+        if (!s || !Number.isFinite(s.alphaScore)) continue;
+        rawEntries.push({
+          code,
+          alphaScore: s.alphaScore,
+          metaWinProb: Number.isFinite(s.metaWinProb) ? s.metaWinProb : 0.5,
+          regimeProbs: Array.isArray(s.regimeProbs) ? [...s.regimeProbs] : [],
+          presetWeight: s.targetWeight,
+        });
+      }
+    } else if (params.featuresBySymbol) {
+      const codes = Object.keys(params.featuresBySymbol).sort();
+      if (codes.length > 0) {
+        const rows = codes.map((c) => params.featuresBySymbol![c]);
+        const outputs = inferBatch(artifact, normalizedAsOf, rows);
+        for (let i = 0; i < codes.length; i += 1) {
+          const out = outputs[i];
+          rawEntries.push({
+            code: codes[i],
+            alphaScore: out.alphaScore,
+            metaWinProb: out.metaWinProb,
+            regimeProbs: [...out.regimeProbs],
+          });
+        }
+      }
+    } else {
+      return makeEmptyShadowResult('unavailable', artifact, normalizedAsOf, gate1Passed, 'NO_INPUT_FEATURES');
+    }
+
+    if (rawEntries.length === 0) {
+      return makeEmptyShadowResult('unavailable', artifact, normalizedAsOf, gate1Passed, 'EMPTY_OBSERVATIONS');
+    }
+
+    const allocated = allocateAiAlphaTopK(
+      rawEntries.map((e) => ({ code: e.code, score: e.alphaScore })),
+      topK,
+      maxWeight,
+      exposure,
+    );
+
+    const observations: AiAlphaShadowSymbolObservation[] = rawEntries
+      .map((e) => ({
+        code: e.code,
+        alphaScore: e.alphaScore,
+        metaWinProb: e.metaWinProb,
+        regimeProbs: e.regimeProbs,
+        targetWeight:
+          e.presetWeight !== undefined && Number.isFinite(e.presetWeight)
+            ? Math.max(0, Math.min(maxWeight, e.presetWeight))
+            : (allocated[e.code] ?? 0),
+      }))
+      .sort((a, b) => (b.alphaScore !== a.alphaScore ? b.alphaScore - a.alphaScore : a.code.localeCompare(b.code)));
+
+    const focus = params.symbol
+      ? (observations.find((o) => o.code === params.symbol) ?? null)
+      : (observations[0] ?? null);
+
+    return {
+      shadowOnly: true,
+      scoreContribution: 0,
+      status: 'ok',
+      artifactId: artifact.artifactId,
+      track: artifact.track,
+      asOfDate: normalizedAsOf,
+      gate1Passed,
+      alphaScore: focus?.alphaScore ?? null,
+      metaWinProb: focus?.metaWinProb ?? null,
+      regimeProbs: focus?.regimeProbs ?? null,
+      targetWeight: focus?.targetWeight ?? null,
+      observations,
+    };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'UNKNOWN_ERROR';
+    return makeEmptyShadowResult(
+      'error',
+      artifact,
+      rawDate,
+      false,
+      redactSensitive(rawMsg.slice(0, MAX_REDACT_INPUT_LENGTH)),
+    );
+  }
+}
+
 export async function buildAutopilotSignalBook(
   options: BuildSignalBookOptions,
 ): Promise<PaperAutopilotSignalBook> {
@@ -2454,6 +2690,25 @@ export async function buildAutopilotSignalBook(
       studioArtifact: c.studioEvidence?.artifactHash ?? null,
     })),
   });
+
+  // AI Alpha Shadow 관측 (절대 불변: shadowOnly=true, scoreContribution=0, 반환 signalBook/inputsHash 무변경)
+  if (options.aiAlphaShadow !== undefined) {
+    try {
+      const shadowObs = evaluateAiAlphaShadowAdapter({
+        asOfDate: day,
+        ...options.aiAlphaShadow,
+      });
+      if (options.onAiAlphaShadowObserved) {
+        try {
+          options.onAiAlphaShadowObserved(shadowObs);
+        } catch {
+          // 관측 콜백 예외는 자율매매 경로에 절대 전파하지 않는다.
+        }
+      }
+    } catch {
+      // Shadow 관측 예외 완전 격리
+    }
+  }
 
   return {
     day,

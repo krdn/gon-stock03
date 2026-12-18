@@ -12,13 +12,46 @@
  * - 따라서 본 모듈은 두 경로를 모두 제공한다:
  *   1. `computeArtifactIdFromJson` / `verifyArtifactJsonIntegrity`: 원문 JSON의 숫자 리터럴 토큰을
  *      무손실 보존한 채 키 정렬·공백 제거·`artifactId` 제외 후 SHA-256을 계산한다(임의 `oosAuditSummary` 포함 100% 정합).
+ *      **주의(M6)**: 원문 경로는 "토큰 충실" 방식(문자열 이스케이프·숫자 표기를 원문 그대로 유지)이므로
+ *      **원문이 Python 정규 표기(`ensure_ascii=False`, `repr(float)`)일 때만 일치**한다.
+ *      동일 값이라도 다른 표기(예: `1E5`, `0.10`, `"\u00e9"`)를 쓴 직렬화 출력은 안전 방향(거짓 거부)으로 불일치 판정된다.
  *   2. `computeArtifactId` / `verifyArtifactIntegrity`: 파싱된 JS 객체에서 `AiAlphaModelArtifactV1`
  *      정수 경로 스키마(`AI_ALPHA_V1_INT_PATHS`)와 `formatPythonFloat`로 Python 정규 JSON을 재현한다.
+ * - 소비자 로딩은 원문 검증 → 파싱 → `__proto__` 거부 → 객체 경로 재검증을 단일 단계로 수행하는
+ *   `loadVerifiedAiAlphaArtifact(rawJson)` 진입점을 사용해야 한다.
  */
 import { createHash } from 'node:crypto';
-import type { AiAlphaModelArtifactBodyV1, AiAlphaModelArtifactV1 } from './types.ts';
+import {
+  ArtifactValidationError,
+  parseAiAlphaArtifactV1,
+  type AiAlphaModelArtifactBodyV1,
+  type AiAlphaModelArtifactV1,
+} from './types.ts';
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const FORBIDDEN_RAW_KEYS = new Set<string>(['__proto__']);
+
+/** 원문 아티팩트 JSON 최대 허용 바이트 상한 (8 MiB, PR #504 M5). */
+export const MAX_ARTIFACT_JSON_BYTES = 8 * 1024 * 1024;
+
+function assertWithinMaxArtifactBytes(rawJson: string): void {
+  if (typeof rawJson !== 'string') {
+    throw new ArtifactValidationError('아티팩트 원문은 문자열이어야 합니다.');
+  }
+  if (rawJson.length > MAX_ARTIFACT_JSON_BYTES) {
+    throw new ArtifactValidationError(
+      `아티팩트 JSON 크기가 상한(${MAX_ARTIFACT_JSON_BYTES} bytes)을 초과했습니다.`,
+    );
+  }
+  if (rawJson.length * 3 > MAX_ARTIFACT_JSON_BYTES) {
+    const byteLen = new TextEncoder().encode(rawJson).byteLength;
+    if (byteLen > MAX_ARTIFACT_JSON_BYTES) {
+      throw new ArtifactValidationError(
+        `아티팩트 JSON 크기(${byteLen} bytes)가 상한(${MAX_ARTIFACT_JSON_BYTES} bytes)을 초과했습니다.`,
+      );
+    }
+  }
+}
 
 /**
  * Python `artifact_v1.py`가 `int`로 직렬화하는 정규 경로 집합 (`.0` 미부여).
@@ -82,7 +115,7 @@ function compareCodePoints(a: string, b: string): number {
  */
 export function formatPythonFloat(value: number): string {
   if (!Number.isFinite(value)) {
-    throw new Error(`정규 JSON 직렬화 오류: 비유한 float(${String(value)})는 허용되지 않습니다.`);
+    throw new ArtifactValidationError(`정규 JSON 직렬화 오류: 비유한 float(${String(value)})는 허용되지 않습니다.`);
   }
   if (Object.is(value, -0)) return '-0.0';
   if (value === 0) return '0.0';
@@ -148,14 +181,14 @@ function serializePythonCompatible(
   depth: number,
 ): string {
   if (depth > 64) {
-    throw new Error('정규 JSON 직렬화 오류: 중첩 깊이가 상한(64)을 초과했습니다.');
+    throw new ArtifactValidationError('정규 JSON 직렬화 오류: 중첩 깊이가 상한(64)을 초과했습니다.');
   }
   if (value === null) return 'null';
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) {
-      throw new Error(`정규 JSON 직렬화 오류: 비유한 숫자(${String(value)})는 허용되지 않습니다.`);
+      throw new ArtifactValidationError(`정규 JSON 직렬화 오류: 비유한 숫자(${String(value)})는 허용되지 않습니다.`);
     }
     if (AI_ALPHA_V1_INT_PATHS.has(path) && Number.isSafeInteger(value) && !Object.is(value, -0)) {
       return String(value);
@@ -176,7 +209,7 @@ function serializePythonCompatible(
       .filter((k) => {
         if (omitTopLevelArtifactId && k === 'artifactId') return false;
         if (obj[k] === undefined) {
-          throw new Error(`정규 JSON 직렬화 오류: undefined 값(${path ? `${path}.${k}` : k})은 허용되지 않습니다.`);
+          throw new ArtifactValidationError(`정규 JSON 직렬화 오류: undefined 값(${path ? `${path}.${k}` : k})은 허용되지 않습니다.`);
         }
         return true;
       })
@@ -190,7 +223,7 @@ function serializePythonCompatible(
     }
     return `{${parts.join(',')}}`;
   }
-  throw new Error(`정규 JSON 직렬화 오류: 지원하지 않는 타입(${typeof value})입니다.`);
+  throw new ArtifactValidationError(`정규 JSON 직렬화 오류: 지원하지 않는 타입(${typeof value})입니다.`);
 }
 
 /**
@@ -201,7 +234,7 @@ export function canonicalizeArtifactBody(
   artifactOrBody: AiAlphaModelArtifactBodyV1 | AiAlphaModelArtifactV1 | Readonly<Record<string, unknown>>,
 ): string {
   if (artifactOrBody === null || typeof artifactOrBody !== 'object' || Array.isArray(artifactOrBody)) {
-    throw new Error('정규 JSON 직렬화 오류: 최상위 값은 객체여야 합니다.');
+    throw new ArtifactValidationError('정규 JSON 직렬화 오류: 최상위 값은 객체여야 합니다.');
   }
   return serializePythonCompatible(artifactOrBody, '', true, 0);
 }
@@ -250,7 +283,7 @@ function readStringToken(cur: RawJsonCursor): string {
   const { src } = cur;
   const start = cur.pos;
   if (src.charCodeAt(start) !== 34) {
-    throw new Error(`JSON 파싱 오류(위치 ${start}): 문자열 시작 따옴표가 필요합니다.`);
+    throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${start}): 문자열 시작 따옴표가 필요합니다.`);
   }
   cur.pos += 1;
   while (cur.pos < src.length) {
@@ -263,16 +296,20 @@ function readStringToken(cur: RawJsonCursor): string {
     if (ch === 34) {
       cur.pos += 1;
       const raw = src.slice(start, cur.pos);
-      // JSON.parse로 이스케이프/제어문자 유효성 검증
-      JSON.parse(raw);
+      // JSON.parse로 이스케이프/제어문자 유효성 검증 (SyntaxError -> ArtifactValidationError 통일)
+      try {
+        JSON.parse(raw);
+      } catch {
+        throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${start}): 유효하지 않은 문자열 이스케이프입니다.`);
+      }
       return raw;
     }
     if (ch < 0x20) {
-      throw new Error(`JSON 파싱 오류(위치 ${cur.pos}): 이스케이프되지 않은 제어 문자입니다.`);
+      throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${cur.pos}): 이스케이프되지 않은 제어 문자입니다.`);
     }
     cur.pos += 1;
   }
-  throw new Error(`JSON 파싱 오류(위치 ${start}): 닫히지 않은 문자열입니다.`);
+  throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${start}): 닫히지 않은 문자열입니다.`);
 }
 
 const JSON_NUMBER_TOKEN_RE = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
@@ -281,12 +318,12 @@ function readNumberToken(cur: RawJsonCursor): string {
   JSON_NUMBER_TOKEN_RE.lastIndex = cur.pos;
   const match = JSON_NUMBER_TOKEN_RE.exec(cur.src);
   if (!match) {
-    throw new Error(`JSON 파싱 오류(위치 ${cur.pos}): 유효하지 않은 숫자 토큰입니다.`);
+    throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${cur.pos}): 유효하지 않은 숫자 토큰입니다.`);
   }
   const token = match[0];
   const parsed = Number(token);
   if (!Number.isFinite(parsed)) {
-    throw new Error(`JSON 파싱 오류(위치 ${cur.pos}): 비유한 숫자(${token})는 허용되지 않습니다.`);
+    throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${cur.pos}): 비유한 숫자(${token})는 허용되지 않습니다.`);
   }
   cur.pos += token.length;
   return token;
@@ -294,11 +331,11 @@ function readNumberToken(cur: RawJsonCursor): string {
 
 function canonicalizeRawValue(cur: RawJsonCursor, isRoot: boolean, depth: number): string {
   if (depth > 64) {
-    throw new Error('JSON 파싱 오류: 중첩 깊이가 상한(64)을 초과했습니다.');
+    throw new ArtifactValidationError('JSON 파싱 오류: 중첩 깊이가 상한(64)을 초과했습니다.');
   }
   skipWs(cur);
   if (cur.pos >= cur.src.length) {
-    throw new Error('JSON 파싱 오류: 예기치 않은 입력 끝입니다.');
+    throw new ArtifactValidationError('JSON 파싱 오류: 예기치 않은 입력 끝입니다.');
   }
   const ch = cur.src.charCodeAt(cur.pos);
   if (ch === 123) {
@@ -315,13 +352,16 @@ function canonicalizeRawValue(cur: RawJsonCursor, isRoot: boolean, depth: number
       skipWs(cur);
       const rawKey = readStringToken(cur);
       const key = JSON.parse(rawKey) as string;
+      if (FORBIDDEN_RAW_KEYS.has(key)) {
+        throw new ArtifactValidationError(`JSON 파싱 오류: 금지된 객체 키('${key}')는 허용되지 않습니다.`);
+      }
       if (seen.has(key)) {
-        throw new Error(`JSON 파싱 오류: 중복 객체 키('${key}')는 허용되지 않습니다.`);
+        throw new ArtifactValidationError(`JSON 파싱 오류: 중복 객체 키('${key}')는 허용되지 않습니다.`);
       }
       seen.add(key);
       skipWs(cur);
       if (cur.src.charCodeAt(cur.pos) !== 58) {
-        throw new Error(`JSON 파싱 오류(위치 ${cur.pos}): ':'가 필요합니다.`);
+        throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${cur.pos}): ':'가 필요합니다.`);
       }
       cur.pos += 1;
       const rawVal = canonicalizeRawValue(cur, false, depth + 1);
@@ -338,7 +378,7 @@ function canonicalizeRawValue(cur: RawJsonCursor, isRoot: boolean, depth: number
         break;
       }
       if (sep !== 44) {
-        throw new Error(`JSON 파싱 오류(위치 ${cur.pos}): ',' 또는 '}'가 필요합니다.`);
+        throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${cur.pos}): ',' 또는 '}'가 필요합니다.`);
       }
       cur.pos += 1;
     }
@@ -363,7 +403,7 @@ function canonicalizeRawValue(cur: RawJsonCursor, isRoot: boolean, depth: number
         break;
       }
       if (sep !== 44) {
-        throw new Error(`JSON 파싱 오류(위치 ${cur.pos}): ',' 또는 ']'가 필요합니다.`);
+        throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${cur.pos}): ',' 또는 ']'가 필요합니다.`);
       }
       cur.pos += 1;
     }
@@ -385,26 +425,29 @@ function canonicalizeRawValue(cur: RawJsonCursor, isRoot: boolean, depth: number
   if (ch === 45 || (ch >= 48 && ch <= 57)) {
     return readNumberToken(cur);
   }
-  throw new Error(`JSON 파싱 오류(위치 ${cur.pos}): 예기치 않은 토큰입니다.`);
+  throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${cur.pos}): 예기치 않은 토큰입니다.`);
 }
 
 /**
  * 원문 JSON 문자열에서 숫자 리터럴 토큰(`1.0`, `1e-05` 등)을 무손실 보존한 채
  * 키 정렬·공백 제거·최상위 `artifactId` 제외 정규 JSON과 `artifactId`를 추출한다.
+ *
+ * 원문이 Python 정규 표기(`ensure_ascii=False`, `repr(float)`)일 때만 Python 해시와 일치한다.
  */
 export function canonicalizeRawArtifactJson(rawJson: string): {
   readonly canonical: string;
   readonly artifactId: string | null;
 } {
+  assertWithinMaxArtifactBytes(rawJson);
   const cur: RawJsonCursor = { src: rawJson, pos: 0, extractedArtifactId: null };
   skipWs(cur);
   if (cur.pos >= cur.src.length || cur.src.charCodeAt(cur.pos) !== 123) {
-    throw new Error('JSON 파싱 오류: 아티팩트 루트는 JSON 객체여야 합니다.');
+    throw new ArtifactValidationError('JSON 파싱 오류: 아티팩트 루트는 JSON 객체여야 합니다.');
   }
   const canonical = canonicalizeRawValue(cur, true, 0);
   skipWs(cur);
   if (cur.pos !== cur.src.length) {
-    throw new Error(`JSON 파싱 오류(위치 ${cur.pos}): 루트 객체 뒤에 불필요한 문자가 있습니다.`);
+    throw new ArtifactValidationError(`JSON 파싱 오류(위치 ${cur.pos}): 루트 객체 뒤에 불필요한 문자가 있습니다.`);
   }
   return { canonical, artifactId: cur.extractedArtifactId };
 }
@@ -425,4 +468,33 @@ export function verifyArtifactJsonIntegrity(rawJson: string): ArtifactIntegrityR
   const actual = createHash('sha256').update(canonical, 'utf8').digest('hex');
   const valid = artifactId !== null && SHA256_HEX_RE.test(artifactId) && artifactId === actual;
   return { valid, expected: artifactId, actual };
+}
+
+/**
+ * 원문 JSON으로부터 무결성·스키마·객체 경로 재검증을 모두 통과한 `AiAlphaModelArtifactV1`을 반환한다 (PR #504 M7 단일 진입점).
+ *
+ * 1. 크기 상한(`MAX_ARTIFACT_JSON_BYTES`)·깊이·중복 키·`__proto__` 키 거부·원문 SHA-256 `artifactId` 검증
+ * 2. `JSON.parse` 및 `parseAiAlphaArtifactV1` 스키마·교차 정합성 검증
+ * 3. 파싱된 객체 경로 `verifyArtifactIntegrity` 재검증 (알 수 없는 키 드롭·변조 차단)
+ */
+export function loadVerifiedAiAlphaArtifact(rawJson: string): AiAlphaModelArtifactV1 {
+  const rawCheck = verifyArtifactJsonIntegrity(rawJson);
+  if (!rawCheck.valid) {
+    throw new ArtifactValidationError(
+      `원문 JSON 무결성 검증 실패(expected=${String(rawCheck.expected)}, actual=${rawCheck.actual}).`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new ArtifactValidationError('JSON.parse에 실패했습니다.');
+  }
+  const artifact = parseAiAlphaArtifactV1(parsed);
+  if (!verifyArtifactIntegrity(artifact)) {
+    throw new ArtifactValidationError(
+      `파싱 객체 경로 무결성 재검증 실패(artifactId=${artifact.artifactId}).`,
+    );
+  }
+  return artifact;
 }
