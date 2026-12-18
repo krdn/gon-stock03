@@ -22,6 +22,12 @@ VALID_EXECUTION_CONVENTIONS: tuple[ExecutionConvention, ...] = (
     "close_to_close_lag1",
 )
 
+# 상장폐지·영구 소실 종목 강제 청산 시 기본 추가 헤어컷(bps).
+# 기존 동작·골든 벡터 호환성 유지를 위해 보수적으로 0.0을 기본값으로 둔다.
+# KRX 정리매매 급락을 반영하는 스트레스/실전 검증에서는 500.0~3000.0 bps 또는
+# 실측 상장폐지 수익률 분포 기반 상향(--delisting-haircut-bps)을 권장한다.
+DEFAULT_DELISTING_HAIRCUT_BPS: float = 0.0
+
 # 레짐 추정용 핵심 축 6 거시·시장폭·변동성 피처
 CORE_REGIME_FEATURES: tuple[str, ...] = (
     "mc_sp500_chg_5d",
@@ -77,7 +83,7 @@ class PortfolioPolicyConfig:
     phase_offset: int = 0
     execution_lag_days: int = 1  # 장후 t 신호 → t+1 체결 → t+1→t+2 수익 귀속
     execution_convention: ExecutionConvention = "open_to_open_lag1"
-    delisting_haircut_bps: float = 0.0  # 상폐·영구 소실 강제 청산 시 보수적 헤어컷(bps)
+    delisting_haircut_bps: float = DEFAULT_DELISTING_HAIRCUT_BPS  # 상폐·영구 소실 강제 청산 시 보수적 헤어컷(bps)
 
     @classmethod
     def for_track(cls, track: TrackName) -> PortfolioPolicyConfig:
@@ -764,5 +770,5 @@ def simulate_portfolio(
         exposure=np.asarray(out_exp, dtype=np.float64),
         costs=np.asarray(out_cost, dtype=np.float64),
         delisted_liquidations=delisted_liquidations,
-        delisted_codes=tuple(delisted_codes_list),
+        delisted_codes=tuple(sorted(set(delisted_codes_list))),
     )

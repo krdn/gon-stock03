@@ -9,6 +9,7 @@ from alpha_factory.models.ensemble import (
     fit_ensemble,
 )
 from alpha_factory.models.meta_sizer import (
+    DEFAULT_DELISTING_HAIRCUT_BPS,
     ExecutionConvention,
     MetaLabelerConfig,
     PortfolioPolicyConfig,
@@ -35,6 +36,7 @@ from alpha_factory.models.symbolic_miner import (
 )
 
 __all__ = [
+    "DEFAULT_DELISTING_HAIRCUT_BPS",
     "EnsembleConfig",
     "ExecutionConvention",
     "MetaLabelerConfig",
