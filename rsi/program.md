@@ -94,6 +94,7 @@
   "frozen": {
     "repoPaths": [
       "package.json",
+      "rsi/eval/ai-scorer.mjs",
       "rsi/eval/eval-pins.json",
       "rsi/eval/propose.mjs",
       "rsi/eval/scorer.mjs",

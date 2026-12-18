@@ -96,6 +96,7 @@ const ALLOWED_EVAL_PINS_KEYS = new Set([
   'cumulativeTrials',
   'expectedHoldoutDatasetKind',
   'expectedHoldoutFullInputSha256',
+  'fileSha256',
 ]);
 
 /** 6대 불변 MetricVector6 키 순서 */
@@ -293,11 +294,44 @@ export function validateEvalPins(raw) {
     );
   }
 
+  /** @type {Readonly<Record<string, string>> | undefined} */
+  let frozenFileSha256;
+  if (Object.prototype.hasOwnProperty.call(obj, 'fileSha256') && obj.fileSha256 !== undefined) {
+    const rawMap = obj.fileSha256;
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+      throw new Error('EVAL_PINS_INVALID: eval-pins.json fileSha256은 JSON 객체여야 합니다.');
+    }
+    /** @type {Record<string, string>} */
+    const normalizedMap = {};
+    for (const [relPath, digest] of Object.entries(/** @type {Record<string, unknown>} */ (rawMap))) {
+      if (
+        typeof relPath !== 'string' ||
+        !relPath.trim() ||
+        relPath.startsWith('/') ||
+        relPath.includes('\\') ||
+        relPath.includes('\0') ||
+        /(?:^|\/)\.\.(?:\/|$)/.test(relPath)
+      ) {
+        throw new Error(
+          `EVAL_PINS_INVALID: eval-pins.json fileSha256 키가 안전한 상대 경로가 아닙니다: '${String(relPath)}'.`,
+        );
+      }
+      if (typeof digest !== 'string' || !SHA256_LOWER_HEX_RE.test(digest)) {
+        throw new Error(
+          `EVAL_PINS_INVALID: eval-pins.json fileSha256['${relPath}']는 64자리 소문자 16진수 SHA-256이어야 합니다.`,
+        );
+      }
+      normalizedMap[relPath] = digest;
+    }
+    frozenFileSha256 = Object.freeze(normalizedMap);
+  }
+
   return Object.freeze({
     schemaVersion: EVAL_PINS_SCHEMA_VERSION,
     cumulativeTrials: obj.cumulativeTrials,
     expectedHoldoutDatasetKind: obj.expectedHoldoutDatasetKind,
     expectedHoldoutFullInputSha256: rawExpectedPin,
+    ...(frozenFileSha256 ? { fileSha256: frozenFileSha256 } : {}),
   });
 }
 
