@@ -28,6 +28,7 @@ from alpha_factory.features.pipeline import (
 from alpha_factory.labels.targets import build_targets
 from alpha_factory.models.ensemble import EnsembleConfig, fit_ensemble
 from alpha_factory.models.meta_sizer import (
+    DEFAULT_DELISTING_HAIRCUT_BPS,
     ExecutionConvention,
     MetaLabelerConfig,
     PortfolioPolicyConfig,
@@ -242,7 +243,9 @@ def run_train_from_dataset(
     )
     if execution_convention not in VALID_EXECUTION_CONVENTIONS:
         raise ValueError(f"지원하지 않는 execution_convention입니다: {execution_convention!r}")
-    delisting_haircut_bps: float = float(getattr(args, "delisting_haircut_bps", 0.0))
+    delisting_haircut_bps: float = float(
+        getattr(args, "delisting_haircut_bps", DEFAULT_DELISTING_HAIRCUT_BPS)
+    )
     skip_symbolic: bool = bool(getattr(args, "skip_symbolic", False))
     purge_days = horizon + 2
     embargo_days = 5
@@ -385,6 +388,7 @@ def run_train_from_dataset(
 
     oos_parts: list[pl.DataFrame] = []
     fold_reports: list[dict[str, Any]] = []
+    fold_oof_counts: list[dict[str, int]] = []
 
     for fold in wfo_folds:
         tr_set = set(fold.train_dates)
@@ -399,6 +403,7 @@ def run_train_from_dataset(
         ens = fit_ensemble(x_tr, y_tr, feature_names, config=ens_cfg, enforce_bounds=True)
         fold_oof_pool = oof_pool.filter(pl.col("date").is_in(list(tr_set)))
         tr_oof_scores = _lookup_oof_scores(tr_df, fold_oof_pool)
+        meta_oof_samples = int(np.sum(np.isfinite(tr_oof_scores) & np.isfinite(ym_tr)))
         ms = fit_meta_sizer(tr_df, tr_oof_scores, ym_tr, gmm_config=gmm_cfg, meta_config=meta_cfg)
 
         x_te = te_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
@@ -441,15 +446,34 @@ def run_train_from_dataset(
         fold_ic = compute_daily_rank_ic(part, score_col="score", target_col=y_rank_col)
         fold_sim = simulate_portfolio(part, dev_bars, policy, cost_multiplier=1.0)
         fold_pm = compute_portfolio_metrics(fold_sim.net_returns, turnover=fold_sim.turnover)
+        fold_delisted_codes = sorted(set(fold_sim.delisted_codes))
+        fold_oof_counts.append(
+            {
+                "fold_id": int(fold.fold_id),
+                "meta_oof_samples": meta_oof_samples,
+                "train_samples": int(tr_df.height),
+                "test_samples": int(te_df.height),
+            }
+        )
+        print(
+            f"[alpha-factory] WFO fold={fold.fold_id} "
+            f"train={tr_df.height} meta_oof={meta_oof_samples} test={te_df.height} "
+            f"delisted={fold_sim.delisted_liquidations}"
+        )
         fold_reports.append(
             {
                 "foldId": fold.fold_id,
                 "testStart": str(fold.test_dates[0]),
                 "testEnd": str(fold.test_dates[-1]),
+                "trainTotalSamples": int(tr_df.height),
+                "oofTrainSamples": meta_oof_samples,
+                "testSamples": int(te_df.height),
                 "meanIc": fold_ic.mean_ic,
                 "icirDaily": fold_ic.icir_daily,
                 "totalReturn": fold_pm["totalReturn"],
                 "sharpe": fold_pm["sharpe"],
+                "delistedLiquidations": int(fold_sim.delisted_liquidations),
+                "delistedCodes": fold_delisted_codes,
             }
         )
 
@@ -521,6 +545,7 @@ def run_train_from_dataset(
     block_ic_by_split: dict[tuple[int, int], float] = {}
     block_ret_by_split: dict[tuple[int, int], list[float]] = {}
     split_pos_flags: list[float] = []
+    cpcv_fold_oof_counts: list[dict[str, int]] = []
 
     print(f"[alpha-factory] CPCV 실행: C({cpcv_n},{cpcv_k}) = {len(cpcv_folds)} splits")
     for fold in cpcv_folds:
@@ -528,6 +553,17 @@ def run_train_from_dataset(
         te_set = set(fold.test_dates)
         tr_df = panel.filter(pl.col("date").is_in(list(tr_set)))
         te_df = panel.filter(pl.col("date").is_in(list(te_set)))
+        cpcv_fold_oof_counts.append(
+            {
+                "fold_id": int(fold.fold_id),
+                "train_samples": int(tr_df.height),
+                "test_samples": int(te_df.height),
+            }
+        )
+        print(
+            f"[alpha-factory] CPCV fold={fold.fold_id} "
+            f"train={tr_df.height} test={te_df.height}"
+        )
         x_tr = tr_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
         y_tr = tr_df[y_rank_col].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
         ens_c = fit_ensemble(
@@ -613,14 +649,21 @@ def run_train_from_dataset(
     final_meta_oof_samples = int(np.sum(np.isfinite(dev_oof_scores) & np.isfinite(ym_dev)))
     final_meta = fit_meta_sizer(dev_df, dev_oof_scores, ym_dev, gmm_config=gmm_cfg, meta_config=meta_cfg)
 
+    oos_delisted_codes = sorted(set(sim_1x.delisted_codes))
+    oos_delisted_liquidations = int(sim_1x.delisted_liquidations)
+
     oos_audit_summary = {
         "executionLagDays": execution_lag,
         "executionConvention": execution_convention,
         "delistingHaircutBps": delisting_haircut_bps,
+        "delistingHaircutDefaultBps": DEFAULT_DELISTING_HAIRCUT_BPS,
+        "delistedLiquidations": oos_delisted_liquidations,
+        "delistedCodes": oos_delisted_codes,
         "targetEntryMode": target_entry_mode,
         "metaLabelerScoreSource": "expanding_purged_oof",
         "metaLabelerFinalOofSamples": final_meta_oof_samples,
         "metaLabelerFinalTotalSamples": int(dev_df.height),
+        "foldOofCounts": fold_oof_counts,
         "devHoldoutPurgeDays": len(purged_boundary_dates),
         "devTrainEndDate": dev_dates[-1].isoformat(),
         "lastLabelRealizationDate": last_label_realization_date,
@@ -720,6 +763,8 @@ def run_train_from_dataset(
             "rankIc": ho_ic.mean_ic,
             "icirDaily": ho_ic.icir_daily,
             "portfolio": ho_pm,
+            "delistedLiquidations": int(ho_sim.delisted_liquidations),
+            "delistedCodes": sorted(set(ho_sim.delisted_codes)),
         }
 
     artifact = build_artifact_v1(
@@ -771,6 +816,11 @@ def run_train_from_dataset(
         "elapsedSeconds": round(elapsed, 2),
         "oosAuditSummary": oos_audit_summary,
         "wfoFolds": fold_reports,
+        "delisted_liquidations": oos_delisted_liquidations,
+        "delisted_codes": oos_delisted_codes,
+        "delisting_haircut_bps": float(delisting_haircut_bps),
+        "fold_oof_counts": fold_oof_counts,
+        "cpcv_fold_oof_counts": cpcv_fold_oof_counts,
         "weekdayDispersion": wd_disp,
         "cpcvPathSharpes": path_sharpes,
         "dsrDetail": dsr_info,
@@ -803,6 +853,8 @@ def run_train_from_dataset(
         f"Calmar={pm_1x['calmar']:.3f} MDD={pm_1x['mdd']:.2%} Turn={pm_1x['annualTurnover']:.1f}x\n"
         f"  OOS 2x     : 총수익={pm_2x['totalReturn']:.2%} | 순초과(vs 069500)={pm_2x['excessTotalReturn']:.2%}\n"
         f"  OOS 양수폴드: {oos_pos_fold_ratio:.1%}\n"
+        f"  상폐 청산  : {oos_delisted_liquidations}건 {oos_delisted_codes} "
+        f"(haircut={delisting_haircut_bps:.1f}bps)\n"
         f"  069500 B&H : CAGR={pm_bm['cagr']:.2%} Sharpe={pm_bm['sharpe']:.3f} Calmar={pm_bm['calmar']:.3f} MDD={pm_bm['mdd']:.2%}\n"
         f"  Mom 20d    : CAGR={pm_mom['cagr']:.2%} Sharpe={pm_mom['sharpe']:.3f} Calmar={pm_mom['calmar']:.3f} MDD={pm_mom['mdd']:.2%}\n"
         f"  5요일 편차 : 축소율(std)={wd_disp['reductionPct']:.1f}% (range={wd_disp['rangeReductionPct']:.1f}%)\n"
@@ -856,8 +908,8 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument(
         "--delisting-haircut-bps",
         type=float,
-        default=0.0,
-        help="상폐·영구 소실 종목 강제 청산 시 보수적 추가 헤어컷(bps, 기본 0.0)",
+        default=DEFAULT_DELISTING_HAIRCUT_BPS,
+        help="상폐·영구 소실 종목 강제 청산 시 보수적 추가 헤어컷(bps, 기본 DEFAULT_DELISTING_HAIRCUT_BPS=0.0)",
     )
     ho_grp = tr.add_mutually_exclusive_group()
     ho_grp.add_argument("--no-holdout", dest="evaluate_holdout", action="store_false", default=False)

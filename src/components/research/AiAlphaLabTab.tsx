@@ -11,11 +11,24 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, RefreshCw, ShieldAlert } from 'lucide-react';
 import { Badge, Panel } from '../ui';
 import {
+  AI_ALPHA_LATEST_SCORES_TRACKS,
+  asFiniteNum,
+  asNonEmptyString,
+  formatTrackLabel,
+  formatTrackStatusLabel,
+  gatePillTone,
+  isRecord,
+  normalizeLatestScores,
+  resolveArtifactGate1,
+  resolveHoldoutSealState,
+  type AiAlphaLatestScoresTrack,
+  type GateVerdict,
+} from './ai-alpha-helpers';
+import {
   fetchAiAlphaArtifacts,
   fetchAiAlphaHeadToHead,
   fetchAiAlphaLatestScores,
   isAbortError,
-  type AiAlphaArtifactMetaEntry,
   type AiAlphaArtifactsView,
   type AiAlphaBufferSensitivityRow,
   type AiAlphaHeadToHeadMetricRow,
@@ -28,27 +41,7 @@ const MISSING_VALUE = '미제공';
 const HOLDOUT_RANGE_LABEL = 'Holdout 292거래일(2025-10-13~2026-12-17)';
 
 type CostMultiplier = 1 | 2;
-type GateVerdict = 'PASS' | 'FAIL' | '미확인';
-type HoldoutSealState = 'sealed' | 'unsealed' | 'unknown';
-
-interface NormalizedLatestScoreRow {
-  readonly rank: number;
-  readonly code: string;
-  readonly name: string | null;
-  readonly alphaScore: number | null;
-  readonly metaWinProb: number | null;
-  readonly targetWeight: number | null;
-}
-
-interface NormalizedLatestScores {
-  readonly asOfDate: string | null;
-  readonly generatedAt: string | null;
-  readonly track: string | null;
-  readonly artifactId: string | null;
-  readonly regimeProbs: readonly number[];
-  readonly regimeLabels: readonly string[];
-  readonly rows: readonly NormalizedLatestScoreRow[];
-}
+type ScoreTrackSelection = 'default' | AiAlphaLatestScoresTrack;
 
 interface TrackGateSummary {
   readonly key: string;
@@ -57,29 +50,7 @@ interface TrackGateSummary {
   readonly detail: string;
 }
 
-/** 일반 객체(null·배열 제외) 여부를 검사한다. */
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** 유한한 숫자만 안전하게 추출한다. */
-function asFiniteNum(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-/** 비어 있지 않은 문자열만 안전하게 추출한다. */
-function asNonEmptyString(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-/** 불리언 값만 안전하게 추출한다. */
-function asBool(value: unknown): boolean | null {
-  return typeof value === 'boolean' ? value : null;
-}
-
-/** 유한 숫자 배열만 안전하게 추출한다. */
+/** 유한 숫자 배열만 안전하게 추출한다(위상 오프셋 분산 계산용). */
 function asNumArray(value: unknown): number[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is number => typeof item === 'number' && Number.isFinite(item));
@@ -142,14 +113,6 @@ function formatErrorReason(reason: unknown, fallback: string): string {
   return reason instanceof Error && reason.message ? reason.message : fallback;
 }
 
-/** 트랙 식별자를 읽기 쉬운 한국어 라벨로 변환한다. */
-function formatTrackLabel(track: string | null | undefined): string {
-  if (track === 'krx_stock_s') return 'krx_stock_s (국내 주식)';
-  if (track === 'krx_etf_e') return 'krx_etf_e (국내 ETF)';
-  if (track === 'all') return '전체';
-  return track ? track : MISSING_VALUE;
-}
-
 /** Head-to-Head 전략 카테고리를 배지 텍스트와 톤으로 변환한다. */
 function formatCategoryBadge(category: string): { label: string; tone: string } {
   switch (category) {
@@ -164,98 +127,6 @@ function formatCategoryBadge(category: string): { label: string; tone: string } 
     default:
       return { label: category || '기타', tone: 'neutral' };
   }
-}
-
-/** 개별 아티팩트의 Gate 1 판정을 실제 응답 필드만으로 해석한다. */
-function resolveArtifactGate1(entry: AiAlphaArtifactMetaEntry): { verdict: GateVerdict; source: string } {
-  if (!entry.verified) {
-    return { verdict: '미확인', source: '무결성 검증 실패' };
-  }
-  const summary = isRecord(entry.oosAuditSummary) ? entry.oosAuditSummary : null;
-  const kc = summary && isRecord(summary.killCriteria) ? summary.killCriteria : null;
-  const overall = kc ? asNonEmptyString(kc.overallGate1) : null;
-  if (overall === 'PASS') return { verdict: 'PASS', source: 'overallGate1' };
-  if (overall === 'FAIL') return { verdict: 'FAIL', source: 'overallGate1' };
-  if (entry.gate1Passed === true) return { verdict: 'PASS', source: 'gate1Passed' };
-  if (summary && asBool(summary.gate1Passed) === false) return { verdict: 'FAIL', source: 'gate1Passed' };
-  return { verdict: 'FAIL', source: 'gate1Passed=false' };
-}
-
-/** Gate 판정을 `.sv2-pill` 톤으로 매핑한다. */
-function gatePillTone(verdict: GateVerdict): 'teal' | 'danger' | 'neutral' {
-  if (verdict === 'PASS') return 'teal';
-  if (verdict === 'FAIL') return 'danger';
-  return 'neutral';
-}
-
-/** 아티팩트 목록과 스냅샷에서 실제 Holdout 봉인 상태를 판별한다. */
-function resolveHoldoutSealState(
-  artifactsView: AiAlphaArtifactsView | null,
-  headToHeadView: AiAlphaHeadToHeadView | null,
-): HoldoutSealState {
-  const flags: boolean[] = [];
-  const snapshotSealed =
-    headToHeadView?.available && isRecord(headToHeadView.snapshot)
-      ? asBool(headToHeadView.snapshot.holdoutSealed)
-      : null;
-  if (snapshotSealed !== null) {
-    flags.push(snapshotSealed);
-  }
-  if (artifactsView?.available) {
-    for (const entry of artifactsView.artifacts) {
-      if (!entry.verified || !isRecord(entry.oosAuditSummary)) continue;
-      const artSealed = asBool(entry.oosAuditSummary.holdoutSealed);
-      if (artSealed !== null) {
-        flags.push(artSealed);
-      }
-    }
-  }
-  if (flags.length === 0) return 'unknown';
-  if (flags.some(flag => flag === false)) return 'unsealed';
-  return 'sealed';
-}
-
-/** `latest-scores` 스냅샷(`Record<string, unknown>`)을 안전하게 정규화한다. */
-function normalizeLatestScores(snapshot: Readonly<Record<string, unknown>>): NormalizedLatestScores {
-  const asOfDate = asNonEmptyString(snapshot.asOfDate) ?? asNonEmptyString(snapshot.as_of_date);
-  const generatedAt = asNonEmptyString(snapshot.generatedAt);
-  const track = asNonEmptyString(snapshot.track);
-  const artifactId = asNonEmptyString(snapshot.artifactId);
-  const regimeProbs = asNumArray(snapshot.regimeProbs ?? snapshot.regime_probs);
-  const regimeLabels = Array.isArray(snapshot.regimeLabels)
-    ? snapshot.regimeLabels.map((item, idx) => asNonEmptyString(item) ?? `레짐 ${idx + 1}`)
-    : [];
-
-  const rawList = Array.isArray(snapshot.scores)
-    ? snapshot.scores
-    : Array.isArray(snapshot.observations)
-      ? snapshot.observations
-      : [];
-
-  const rows: NormalizedLatestScoreRow[] = [];
-  rawList.forEach((item, idx) => {
-    if (!isRecord(item)) return;
-    const code = asNonEmptyString(item.code) ?? asNonEmptyString(item.symbol);
-    if (!code) return;
-    const explicitRank = asFiniteNum(item.rank);
-    rows.push({
-      rank: explicitRank !== null ? Math.round(explicitRank) : idx + 1,
-      code,
-      name: asNonEmptyString(item.name),
-      alphaScore: asFiniteNum(item.alphaScore ?? item.score),
-      metaWinProb: asFiniteNum(item.metaWinProb ?? item.metaProb),
-      targetWeight: asFiniteNum(item.targetWeight ?? item.weight),
-    });
-  });
-
-  rows.sort((a, b) => {
-    if (a.rank !== b.rank) return a.rank - b.rank;
-    const scoreA = a.alphaScore ?? Number.NEGATIVE_INFINITY;
-    const scoreB = b.alphaScore ?? Number.NEGATIVE_INFINITY;
-    return scoreB - scoreA;
-  });
-
-  return { asOfDate, generatedAt, track, artifactId, regimeProbs, regimeLabels, rows };
 }
 
 /** Head-to-Head 스냅샷에서 안전한 행 배열을 추출한다. */
@@ -313,6 +184,7 @@ export function AiAlphaLabTab() {
 
   const [loading, setLoading] = useState(false);
   const [costMultiplier, setCostMultiplier] = useState<CostMultiplier>(1);
+  const [selectedScoreTrack, setSelectedScoreTrack] = useState<ScoreTrackSelection>('default');
 
   const abortRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
@@ -361,6 +233,9 @@ export function AiAlphaLabTab() {
     }
 
     if (seq === requestSeqRef.current) {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setLoading(false);
     }
   }, []);
@@ -368,7 +243,10 @@ export function AiAlphaLabTab() {
   useEffect(() => {
     void loadAll();
     return () => {
+      // 언마운트 시 진행 중인 요청을 중단하고 시퀀스를 증가시켜 지연 응답 덮어쓰기를 차단한다.
+      requestSeqRef.current += 1;
       abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, [loadAll]);
 
@@ -411,9 +289,24 @@ export function AiAlphaLabTab() {
   const phaseRows = useMemo(() => extractPhaseRows(headToHeadView), [headToHeadView]);
 
   const normalizedScores = useMemo(() => {
-    if (!latestScoresView?.available || !isRecord(latestScoresView.snapshot)) return null;
+    if (!latestScoresView?.available) return null;
     return normalizeLatestScores(latestScoresView.snapshot);
   }, [latestScoresView]);
+
+  const availableScoreTracks = useMemo<readonly AiAlphaLatestScoresTrack[]>(() => {
+    if (!normalizedScores) return [];
+    return AI_ALPHA_LATEST_SCORES_TRACKS.filter(trackKey => Boolean(normalizedScores.tracks[trackKey]));
+  }, [normalizedScores]);
+
+  const effectiveScoreTrack: ScoreTrackSelection =
+    selectedScoreTrack !== 'default' && availableScoreTracks.includes(selectedScoreTrack)
+      ? selectedScoreTrack
+      : 'default';
+
+  const activeTrackSnapshot =
+    normalizedScores && effectiveScoreTrack !== 'default'
+      ? (normalizedScores.tracks[effectiveScoreTrack] ?? null)
+      : null;
 
   const h2hSnapshot =
     headToHeadView?.available && isRecord(headToHeadView.snapshot) ? headToHeadView.snapshot : null;
@@ -519,7 +412,12 @@ export function AiAlphaLabTab() {
                 {trackGateSummaries.map(item => (
                   <li key={item.key} className="sv2-aialpha-gate-item">
                     <span className="sv2-aialpha-gate-track">{item.label}</span>
-                    <span className={`sv2-pill ${gatePillTone(item.verdict)}`}>{item.verdict}</span>
+                    <span
+                      className={`sv2-pill ${gatePillTone(item.verdict)}`}
+                      aria-label={`${item.label} Gate 1 판정: ${item.verdict} (${item.detail})`}
+                    >
+                      {item.verdict}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -778,7 +676,13 @@ export function AiAlphaLabTab() {
                     <span className={`sv2-pill ${entry.verified ? 'teal' : 'danger'}`}>
                       {entry.verified ? '무결성 검증됨' : '검증 실패'}
                     </span>
-                    <span className={`sv2-pill ${gatePillTone(gate.verdict)}`}>Gate 1: {gate.verdict}</span>
+                    <span
+                      className={`sv2-pill ${gatePillTone(gate.verdict)}`}
+                      aria-label={`Gate 1 판정: ${gate.verdict} (${gate.source})`}
+                      data-testid="ai-alpha-artifact-gate1-badge"
+                    >
+                      Gate 1: {gate.verdict}
+                    </span>
                   </div>
 
                   <div className="sv2-aialpha-meta-line">
@@ -888,6 +792,12 @@ export function AiAlphaLabTab() {
             <div className="sv2-chip-row">
               <Badge tone="neutral">기준일: {normalizedScores.asOfDate ?? MISSING_VALUE}</Badge>
               {normalizedScores.track && <Badge tone="neutral">트랙: {formatTrackLabel(normalizedScores.track)}</Badge>}
+              {normalizedScores.shadowOnly === true && <Badge tone="dark">Shadow 전용</Badge>}
+              {normalizedScores.shadowOnly === false && (
+                <span className="sv2-pill warn">Shadow 아님 (계약 불일치)</span>
+              )}
+              {normalizedScores.holdoutSealed === true && <Badge tone="teal">Holdout 봉인</Badge>}
+              {normalizedScores.holdoutSealed === false && <span className="sv2-pill warn">Holdout 봉인 해제</span>}
               {normalizedScores.artifactId && (
                 <span className="sv2-aialpha-meta-inline">
                   artifactId: <ArtifactIdCode artifactId={normalizedScores.artifactId} />
@@ -896,74 +806,172 @@ export function AiAlphaLabTab() {
               {normalizedScores.generatedAt && <Badge tone="neutral">생성: {normalizedScores.generatedAt}</Badge>}
             </div>
 
-            <div className="sv2-grid-2">
-              <div className="sv2-dataset-item sv2-stack-xs" data-testid="ai-alpha-regime-box">
-                <strong>레짐 확률</strong>
-                {normalizedScores.regimeProbs.length === 0 ? (
-                  <span className="sv2-muted">{MISSING_VALUE}</span>
-                ) : (
-                  <div className="sv2-stack-xs">
-                    {normalizedScores.regimeProbs.map((prob, idx) => {
-                      const pct = Math.max(0, Math.min(100, prob * 100));
-                      const label = normalizedScores.regimeLabels[idx] ?? `레짐 ${idx + 1}`;
-                      return (
-                        <div key={`${label}-${idx}`} className="sv2-aialpha-regime-row">
-                          <div className="sv2-aialpha-regime-head">
-                            <span>{label}</span>
-                            <span className="sv2-aialpha-num">{pct.toFixed(1)}%</span>
-                          </div>
-                          <div
-                            className="sv2-aialpha-regime-track"
-                            role="meter"
-                            aria-label={`${label} 확률`}
-                            aria-valuemin={0}
-                            aria-valuemax={100}
-                            aria-valuenow={Number(pct.toFixed(1))}
-                          >
-                            <div className="sv2-aialpha-regime-fill" style={{ width: `${pct}%` }} />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+            {normalizedScores.ledgerRef && (
+              <div className="sv2-aialpha-meta-line" data-testid="ai-alpha-ledger-ref">
+                <span>원장 봉인: 신호일 {normalizedScores.ledgerRef.signalDate}</span>
+                <span>체결예정 {normalizedScores.ledgerRef.targetExecDate}</span>
+                <span>step #{normalizedScores.ledgerRef.stepIndex}</span>
+                <span>
+                  seal <ArtifactIdCode artifactId={normalizedScores.ledgerRef.intentSealSha256} />
+                </span>
               </div>
+            )}
 
-              <div className="sv2-dataset-item sv2-stack-xs">
-                <strong>상위 종목 스코어·목표 비중</strong>
-                {normalizedScores.rows.length === 0 ? (
-                  <span className="sv2-muted">데이터 없음</span>
-                ) : (
-                  <div className="sv2-table-scroll">
-                    <table className="sv2-table" data-testid="ai-alpha-scores-table">
-                      <caption>최신 기준일 상위 종목 스코어 및 목표 비중</caption>
-                      <thead>
-                        <tr>
-                          <th scope="col" className="number sv2-aialpha-num">순위</th>
-                          <th scope="col">종목</th>
-                          <th scope="col" className="number sv2-aialpha-num">스코어</th>
-                          <th scope="col" className="number sv2-aialpha-num">메타 승률</th>
-                          <th scope="col" className="number sv2-aialpha-num">목표 비중</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {normalizedScores.rows.slice(0, 20).map(row => (
-                          <tr key={`${row.code}-${row.rank}`}>
-                            <td className="number sv2-aialpha-num">{row.rank}</td>
-                            <td>
-                              {row.name ? `${row.name} (${row.code})` : <code>{row.code}</code>}
-                            </td>
-                            <td className="number sv2-aialpha-num">{fmtOptNum(row.alphaScore, 4)}</td>
-                            <td className="number sv2-aialpha-num">{fmtOptRatioPct(row.metaWinProb, 1)}</td>
-                            <td className="number sv2-aialpha-num">{fmtOptRatioPct(row.targetWeight, 2)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+            {availableScoreTracks.length > 0 && (
+              <div className="sv2-chip-row">
+                <div
+                  className="sv2-seg"
+                  role="group"
+                  aria-label="최신 스코어 트랙 선택"
+                  data-testid="ai-alpha-score-track-toggle"
+                >
+                  <button
+                    type="button"
+                    className={effectiveScoreTrack === 'default' ? 'active' : ''}
+                    aria-pressed={effectiveScoreTrack === 'default'}
+                    onClick={() => setSelectedScoreTrack('default')}
+                  >
+                    기본 스냅샷
+                  </button>
+                  {availableScoreTracks.map(trackKey => (
+                    <button
+                      key={trackKey}
+                      type="button"
+                      className={effectiveScoreTrack === trackKey ? 'active' : ''}
+                      aria-pressed={effectiveScoreTrack === trackKey}
+                      onClick={() => setSelectedScoreTrack(trackKey)}
+                    >
+                      {trackKey}
+                    </button>
+                  ))}
+                </div>
+                {activeTrackSnapshot && (
+                  <>
+                    <Badge tone="neutral">상태: {formatTrackStatusLabel(activeTrackSnapshot.status)}</Badge>
+                    <span
+                      className={`sv2-pill ${
+                        activeTrackSnapshot.gate1Passed === true
+                          ? 'teal'
+                          : activeTrackSnapshot.gate1Passed === false
+                            ? 'danger'
+                            : 'neutral'
+                      }`}
+                    >
+                      Gate 1:{' '}
+                      {activeTrackSnapshot.gate1Passed === true
+                        ? 'PASS'
+                        : activeTrackSnapshot.gate1Passed === false
+                          ? 'FAIL'
+                          : '미확인'}
+                    </span>
+                    <Badge tone="neutral">
+                      목표 비중:{' '}
+                      {activeTrackSnapshot.targetWeights === null
+                        ? '유지'
+                        : Object.keys(activeTrackSnapshot.targetWeights).length === 0
+                          ? '전량 현금'
+                          : `${Object.keys(activeTrackSnapshot.targetWeights).length}종목`}
+                    </Badge>
+                  </>
                 )}
               </div>
-            </div>
+            )}
+
+            {(() => {
+              const displayRegimeProbs = activeTrackSnapshot
+                ? activeTrackSnapshot.regimeProbs
+                : normalizedScores.regimeProbs;
+              const displayRegimeLabels = activeTrackSnapshot
+                ? activeTrackSnapshot.regimeLabels
+                : normalizedScores.regimeLabels;
+              const displayRows = activeTrackSnapshot ? activeTrackSnapshot.scores : normalizedScores.rows;
+              const showRowTrack =
+                effectiveScoreTrack === 'dual_ab' ||
+                (effectiveScoreTrack === 'default' && normalizedScores.track === 'dual_ab');
+
+              return (
+                <div className="sv2-grid-2">
+                  <div className="sv2-dataset-item sv2-stack-xs" data-testid="ai-alpha-regime-box">
+                    <strong>레짐 확률</strong>
+                    {displayRegimeProbs.length === 0 ? (
+                      <span className="sv2-muted">{MISSING_VALUE}</span>
+                    ) : (
+                      <div className="sv2-stack-xs">
+                        {displayRegimeProbs.map((prob, idx) => {
+                          const isMissing = prob === null;
+                          const pct = isMissing ? 0 : Math.max(0, Math.min(100, prob * 100));
+                          const label = displayRegimeLabels[idx] ?? `레짐 ${idx + 1}`;
+                          return (
+                            <div
+                              key={`${label}-${idx}`}
+                              className={`sv2-aialpha-regime-row${isMissing ? ' is-missing' : ''}`}
+                              data-testid={`ai-alpha-regime-row-${idx}`}
+                            >
+                              <div className="sv2-aialpha-regime-head">
+                                <span>{label}</span>
+                                <span className={isMissing ? 'sv2-muted' : 'sv2-aialpha-num'}>
+                                  {isMissing ? '미확인' : `${pct.toFixed(1)}%`}
+                                </span>
+                              </div>
+                              <div
+                                className={`sv2-aialpha-regime-track${isMissing ? ' is-missing' : ''}`}
+                                role="meter"
+                                aria-label={`${label} 확률`}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={Number(pct.toFixed(1))}
+                                aria-valuetext={isMissing ? '미확인' : `${pct.toFixed(1)}%`}
+                                aria-disabled={isMissing ? true : undefined}
+                              >
+                                <div className="sv2-aialpha-regime-fill" style={{ width: `${pct}%` }} />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="sv2-dataset-item sv2-stack-xs">
+                    <strong>상위 종목 스코어·목표 비중</strong>
+                    {displayRows.length === 0 ? (
+                      <span className="sv2-muted">데이터 없음</span>
+                    ) : (
+                      <div className="sv2-table-scroll">
+                        <table className="sv2-table" data-testid="ai-alpha-scores-table">
+                          <caption>최신 기준일 상위 종목 스코어 및 목표 비중</caption>
+                          <thead>
+                            <tr>
+                              <th scope="col" className="number sv2-aialpha-num">순위</th>
+                              <th scope="col">종목</th>
+                              <th scope="col" className="number sv2-aialpha-num">스코어</th>
+                              <th scope="col" className="number sv2-aialpha-num">메타 승률</th>
+                              <th scope="col" className="number sv2-aialpha-num">목표 비중</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {displayRows.slice(0, 20).map(row => (
+                              <tr key={`${row.code}-${row.rank}`}>
+                                <td className="number sv2-aialpha-num">{row.rank}</td>
+                                <td>
+                                  {row.name ? `${row.name} (${row.code})` : <code>{row.code}</code>}
+                                  {showRowTrack && row.track && (
+                                    <span className="sv2-muted"> · {row.track === 'krx_stock_s' ? '주식' : 'ETF'}</span>
+                                  )}
+                                </td>
+                                <td className="number sv2-aialpha-num">{fmtOptNum(row.alphaScore, 4)}</td>
+                                <td className="number sv2-aialpha-num">{fmtOptRatioPct(row.metaWinProb, 1)}</td>
+                                <td className="number sv2-aialpha-num">{fmtOptRatioPct(row.targetWeight, 2)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
       </Panel>
