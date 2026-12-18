@@ -32,6 +32,7 @@
 - `regimeProbs` (`readonly (number | null)[]`) / `regimeLabels` (`readonly string[]`): 인덱스 `i` 기준으로 1:1 매핑된다. `null`·비유한·음수·`1` 초과 값이 섞여 있어도 **배열에서 제거(`.filter()`)하지 말고 인덱스를 유지**한 채 해당 슬롯을 `미확인`으로 표기한다.
 - `scores`: 상위 종목 행 목록(`rank`, `code`, `name`, `track`, `alphaScore`, `metaWinProb`, `targetWeight`).
 - `tracks`: `krx_stock_s`, `krx_etf_e`, `dual_ab`별 하위 스냅샷 맵(`portfolioId`, `artifactId`, `horizonDays`, `gate1Passed`, `status`, `shadowOnly`, `regimeProbs`, `regimeLabels`, `targetWeights`, `scores`).
+  - 소유자 결정(`item:783`)에 따라 트랙 E(`krx_etf_e`)는 공식 보류 상태이며, 18:15 전진검증 기본 활성 구성은 **트랙 S 단독(`krx_stock_s`)**이다(`krx_etf_e`·`dual_ab` 엔트리가 없는 트랙 S 단독 스냅샷도 정상 상태다. 상세 운영 정책·`MN-4` 기업행위 결속·`M2`~`M4` 경계는 [AI Alpha 전진검증 운영 런북](operations/ai-alpha-forward-paper-runbook.md) 참조).
   - `targetWeights === null`은 **기존 비중 유지**, `{}`(빈 객체)는 **전량 현금**을 뜻한다. 손상된 맵을 `{}`로 변환하지 않는다.
 - `ledgerRef` *(선택, `object | null`)*: 해시체인 원장 봉인 참조(`runId`, `signalDate`, `targetExecDate`, `stepIndex`, `intentSealSha256`, `inputBarsSnapshotSha256`).
 

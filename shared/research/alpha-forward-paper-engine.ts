@@ -1730,31 +1730,30 @@ function collectTrackedUniverseCodes(
     }
     for (const aiMap of [state.aiAlphaPortfolios5bp, state.aiAlphaPortfolios10bp]) {
       if (!aiMap) continue;
-      for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
-        const aiLedger = aiMap[tid];
+      for (const aiLedger of Object.values(aiMap)) {
         if (!aiLedger) continue;
         for (const [heldCode, pos] of Object.entries(aiLedger.positions)) {
-          if (pos.qty > 0) codes.add(heldCode);
+          if (pos && Number.isFinite(pos.qty) && pos.qty > 0) codes.add(heldCode);
         }
       }
     }
     const pendingAi = state.latestUnsettledIntent?.payload.aiAlphaIntents;
     if (pendingAi) {
-      for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
-        const tw = pendingAi[tid]?.targetWeights;
+      for (const intent of Object.values(pendingAi)) {
+        const tw = intent?.targetWeights;
         if (!tw) continue;
         for (const [code, w] of Object.entries(tw)) {
-          if (Number.isFinite(w) && w > 1e-6) codes.add(code);
+          if (Number.isFinite(w) && w > 0) codes.add(code);
         }
       }
     }
   }
   if (extraAiIntents) {
-    for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
-      const tw = extraAiIntents[tid]?.targetWeights;
+    for (const intent of Object.values(extraAiIntents)) {
+      const tw = intent?.targetWeights;
       if (!tw) continue;
       for (const [code, w] of Object.entries(tw)) {
-        if (Number.isFinite(w) && w > 1e-6) codes.add(code);
+        if (Number.isFinite(w) && w > 0) codes.add(code);
       }
     }
   }
@@ -1777,11 +1776,10 @@ function collectHeldLastRawCloses(
   }
   for (const aiMap of [state.aiAlphaPortfolios10bp, state.aiAlphaPortfolios5bp]) {
     if (!aiMap) continue;
-    for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
-      const aiLedger = aiMap[tid];
+    for (const aiLedger of Object.values(aiMap)) {
       if (!aiLedger) continue;
       for (const [code, pos] of Object.entries(aiLedger.positions)) {
-        if (pos.qty > 0 && pos.lastRawCloseWon > 0 && !out.has(code)) {
+        if (pos && pos.qty > 0 && pos.lastRawCloseWon > 0 && !out.has(code)) {
           out.set(code, pos.lastRawCloseWon);
         }
       }
@@ -2014,6 +2012,7 @@ function collectBlockingCodesForDay(
   cfg: FrozenAlphaForwardPaperConfig,
   state: ReconstructedForwardChainState,
   evalIso: string,
+  extraAiIntents?: Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>>,
 ): Set<string> {
   const blocking = new Set<string>([cfg.bm1Code, cfg.bm2Code]);
   for (const holdCode of state.pendingCorporateActionHolds.keys()) {
@@ -2042,21 +2041,13 @@ function collectBlockingCodesForDay(
     }
   }
 
-  const aiTierMaps: Array<
-    Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackLedgerState>>>
-  > = [];
-  if (activeTierSet.has(5) && state.aiAlphaPortfolios5bp) {
-    aiTierMaps.push(state.aiAlphaPortfolios5bp);
-  }
-  if (activeTierSet.has(10) && state.aiAlphaPortfolios10bp) {
-    aiTierMaps.push(state.aiAlphaPortfolios10bp);
-  }
-  for (const aiMap of aiTierMaps) {
-    for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
-      const aiLedger = aiMap[tid];
+  // PR #512 M1 & MN-4: 트랙 E 보류·이월 여부나 활성 티어 구성과 무관하게 aiAlphaPortfolios5bp/10bp에 남아 있는 모든 활성 보유 종목(qty > 0)을 결속한다.
+  for (const aiMap of [state.aiAlphaPortfolios5bp, state.aiAlphaPortfolios10bp]) {
+    if (!aiMap) continue;
+    for (const aiLedger of Object.values(aiMap)) {
       if (!aiLedger) continue;
       for (const [code, pos] of Object.entries(aiLedger.positions)) {
-        if (pos.qty > 0) blocking.add(code);
+        if (pos && Number.isFinite(pos.qty) && pos.qty > 0) blocking.add(code);
       }
     }
   }
@@ -2082,13 +2073,26 @@ function collectBlockingCodesForDay(
     }
     const aiTargets = state.latestUnsettledIntent.payload.aiAlphaIntents;
     if (aiTargets) {
-      for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
-        const weightMap = aiTargets[tid]?.targetWeights;
+      for (const intent of Object.values(aiTargets)) {
+        const weightMap = intent?.targetWeights;
         if (!weightMap) continue;
         for (const [code, w] of Object.entries(weightMap)) {
-          if (Number.isFinite(w) && w > 1e-6) {
+          if (Number.isFinite(w) && w > 0) {
             blocking.add(code);
           }
+        }
+      }
+    }
+  }
+
+  // 당일(evalIso) 신규 봉인 예정 AI 목표 종목(w > 0)은 외부 스냅샷 주입 비중이므로 미검증 기업행위 감지 시 오염된 주문서 봉인을 차단(CORP_ACTION_PENDING)한다.
+  if (extraAiIntents) {
+    for (const intent of Object.values(extraAiIntents)) {
+      const weightMap = intent?.targetWeights;
+      if (!weightMap) continue;
+      for (const [code, w] of Object.entries(weightMap)) {
+        if (Number.isFinite(w) && w > 0) {
+          blocking.add(code);
         }
       }
     }
@@ -2656,7 +2660,7 @@ export function stepForwardPaperDay(
   const prevSettledAnchorIso = lastSettledIso ?? state.startedDate;
   const lateUnappliedSuspects: UnverifiedCorporateActionSuspect[] = [];
   const deferredHaltedEligibleEventIds = new Set<string>();
-  const blockingCodes = collectBlockingCodesForDay(cfg, state, evalIso);
+  const blockingCodes = collectBlockingCodesForDay(cfg, state, evalIso, prevalidatedAiAlphaIntents);
   if (needsSettlementToday) {
     for (const ev of activeStdEvents) {
       if (

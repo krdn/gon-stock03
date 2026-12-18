@@ -279,7 +279,7 @@ systemctl --user list-timers gon-stock03-alpha-forward-paper.timer
 
 ### 7.4 상태 점검 · 체인 감사 · Opt-In 즉시 해제(비활성화) 절차
 
-- **실행 로그 및 정본 체인 무결성 점검**:
+- **실행 로그 및 정본 체인 무결성 점검** (AI Alpha 트랙 S 단독 기본 구성 · `MN-4` 기업행위 결속 · `M2` 디스크 `latest-scores.json` 재해시 검증 런북은 [ai-alpha-forward-paper-runbook.md](../operations/ai-alpha-forward-paper-runbook.md) 참조):
   ```bash
   journalctl --user -u gon-stock03-alpha-forward-paper.service -n 50 --no-pager
   npx tsx scripts/alpha-forward-paper-cli.ts status --ledger-dir ~/.local/share/gon-stock03/paper-forward --json

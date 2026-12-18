@@ -953,6 +953,11 @@ export const AI_ALPHA_LATEST_SCORES_SCHEMA = 'ai-alpha-latest-scores/1' as const
 export const AI_ALPHA_FORWARD_TRACKS = ['krx_stock_s', 'krx_etf_e', 'dual_ab'] as const;
 export type AiAlphaForwardTrackId = (typeof AI_ALPHA_FORWARD_TRACKS)[number];
 
+/**
+ * 18:15 무주문 전진검증 기본 활성 트랙 목록 (`item:783`: 트랙 E `krx_etf_e` 공식 보류에 따라 트랙 S 단독 `krx_stock_s` 고정).
+ */
+export const DEFAULT_AI_ALPHA_ACTIVE_FORWARD_TRACKS = ['krx_stock_s'] as const;
+
 /** 트랙별 승격 상태 (무주문 전진검증은 `research_only`에서도 허용되나 승격 가드는 완화하지 않음). */
 export const AI_ALPHA_FORWARD_TRACK_STATUSES = [
   'research_only',

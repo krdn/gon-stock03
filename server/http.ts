@@ -573,11 +573,13 @@ export function makeServer(
   const paper = new PaperBroker(store, kis, approval, contract, checkInstrument);
   let research: ResearchMountHandle;
   try {
+    const envForwardPaperDir = process.env.GON_ALPHA_FORWARD_PAPER_DIR?.trim();
     research = createResearchMount(
       { getRiskHalted: () => store.read().risk.halted, getWorkspaceDbPath: () => store.path },
       {
         rsiDir: process.env.GON_ORCA_RSI_DIR,
-        forwardPaperDir: process.env.GON_ALPHA_FORWARD_PAPER_DIR,
+        forwardPaperDir:
+          envForwardPaperDir && envForwardPaperDir.length > 0 ? envForwardPaperDir : undefined,
         aiAlphaDir: process.env.GON_AI_ALPHA_DIR,
         nodeEnv: process.env.NODE_ENV,
         projectRoot: process.cwd(),
