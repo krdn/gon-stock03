@@ -1,0 +1,808 @@
+/**
+ * AI Alpha Engine v1 (`AiAlphaModelArtifactV1`) 스키마 계약 및 순수 런타임 검증기.
+ *
+ * - 외부 npm 의존성 0개 · Node 내장 모듈 0개 · Node 24 네이티브 erasable TS 완전 호환.
+ * - 기기 시계(`Date.now`, `new Date`) 호출 0건: 날짜 검증은 순수 정수 달력 산술로 수행한다.
+ * - `ml/alpha-factory/src/alpha_factory/export/artifact_v1.py` 및 실제 산출물 JSON과 1:1 일치한다.
+ */
+
+export const AI_ALPHA_SCHEMA_VERSION = 'ai-alpha-v1' as const;
+export const AI_ALPHA_GOLDEN_SCHEMA_VERSION = 'ai-alpha-golden-v1' as const;
+export const AI_ALPHA_TRACKS = ['krx_stock_s', 'krx_etf_e'] as const;
+export const AI_ALPHA_HORIZONS = [5, 10, 20] as const;
+
+export const SYMBOLIC_UNARY_POINTWISE_OPS = [
+  'neg',
+  'abs',
+  'sign',
+  'log1p_abs',
+  'sqrt_abs',
+  'clip_z',
+  'signed_power',
+  'square',
+] as const;
+
+export const SYMBOLIC_UNARY_CS_OPS = ['cs_rank', 'cs_zscore', 'cs_demean'] as const;
+
+export const SYMBOLIC_UNARY_TS_OPS = [
+  'ts_delta_1',
+  'ts_delta_5',
+  'ts_delta_20',
+  'ts_mean_5',
+  'ts_mean_20',
+  'ts_std_5',
+  'ts_std_20',
+  'ts_rank_10',
+  'ts_rank_20',
+  'ts_min_10',
+  'ts_max_10',
+  'ts_skew_20',
+  'ts_zscore_20',
+  'decay_linear_5',
+  'decay_linear_10',
+] as const;
+
+export const SYMBOLIC_BINARY_POINTWISE_OPS = [
+  'add',
+  'sub',
+  'mul',
+  'div_safe',
+  'max2',
+  'min2',
+] as const;
+
+export const SYMBOLIC_BINARY_TS_OPS = ['ts_corr_20'] as const;
+
+export const DEFAULT_MAX_SYMBOLIC_DEPTH = 16;
+
+export type AiAlphaSchemaVersion = typeof AI_ALPHA_SCHEMA_VERSION;
+export type AiAlphaTrack = (typeof AI_ALPHA_TRACKS)[number];
+export type AiAlphaHorizonDays = (typeof AI_ALPHA_HORIZONS)[number];
+
+export type SymbolicUnaryPointwiseOp = (typeof SYMBOLIC_UNARY_POINTWISE_OPS)[number];
+export type SymbolicUnaryCsOp = (typeof SYMBOLIC_UNARY_CS_OPS)[number];
+export type SymbolicUnaryTsOp = (typeof SYMBOLIC_UNARY_TS_OPS)[number];
+export type SymbolicBinaryPointwiseOp = (typeof SYMBOLIC_BINARY_POINTWISE_OPS)[number];
+export type SymbolicBinaryTsOp = (typeof SYMBOLIC_BINARY_TS_OPS)[number];
+
+export type SymbolicUnaryOp =
+  | SymbolicUnaryPointwiseOp
+  | SymbolicUnaryCsOp
+  | SymbolicUnaryTsOp;
+export type SymbolicBinaryOp = SymbolicBinaryPointwiseOp | SymbolicBinaryTsOp;
+export type SymbolicOperator = SymbolicUnaryOp | SymbolicBinaryOp;
+
+/** 심볼릭 알파 AST 단말 노드 (`feature`). */
+export interface SymbolicFeatureNode {
+  readonly op: 'feature';
+  readonly name: string;
+}
+
+/** 심볼릭 알파 AST 연산 노드 (단항/이항). */
+export interface SymbolicOpNode {
+  readonly op: SymbolicOperator;
+  readonly args: readonly SymbolicAstNode[];
+}
+
+/** 심볼릭 알파 AST 노드 유니온. */
+export type SymbolicAstNode = SymbolicFeatureNode | SymbolicOpNode;
+
+/** 3대 선발 조건을 통과해 아티팩트에 수록된 심볼릭 알파 항목. */
+export interface SelectedSymbolicAlphaV1 {
+  readonly id: string;
+  readonly ast: SymbolicAstNode;
+  readonly weight: number;
+  readonly oosRankIc: number;
+  readonly oosIcir: number;
+  readonly depth: number;
+  readonly size: number;
+}
+
+/** LightGBM `CompactDecisionTree` (`kind === 'standard'`). */
+export interface StandardDecisionTreeV1 {
+  readonly kind: 'standard';
+  readonly featureIdx: readonly number[];
+  readonly threshold: readonly number[];
+  readonly leftChild: readonly number[];
+  readonly rightChild: readonly number[];
+  readonly defaultLeft: readonly boolean[];
+  readonly missingType: readonly string[];
+  readonly leafValue: readonly number[];
+}
+
+/** CatBoost 대칭 트리 분할 조건. */
+export interface ObliviousSplitV1 {
+  readonly featureIdx: number;
+  readonly threshold: number;
+  readonly nanMode?: string;
+}
+
+/** CatBoost 대칭 트리 (`kind === 'oblivious'`). */
+export interface ObliviousDecisionTreeV1 {
+  readonly kind: 'oblivious';
+  readonly depth: number;
+  readonly splits: readonly ObliviousSplitV1[];
+  readonly leafValues: readonly number[];
+}
+
+export type GbdtTreeV1 = StandardDecisionTreeV1 | ObliviousDecisionTreeV1;
+
+/** GBDT 모델 번들 (`lightgbm` 또는 `catboost`). */
+export interface GbdtBundleV1 {
+  readonly name: string;
+  readonly kind: 'standard' | 'oblivious';
+  readonly weight: number;
+  readonly scale: number;
+  readonly bias: number;
+  readonly trees: readonly GbdtTreeV1[];
+}
+
+/** Ridge / Huber 선형 모델 스펙. */
+export interface LinearModelV1 {
+  readonly modelType: 'ridge' | 'huber';
+  readonly intercept: number;
+  readonly weights: Readonly<Record<string, number>>;
+  readonly imputationMedians: Readonly<Record<string, number>>;
+  readonly scaleMeans: Readonly<Record<string, number>>;
+  readonly scaleStds: Readonly<Record<string, number>>;
+}
+
+/** 앙상블 결합 컴포넌트 항목 (`fixed_zscore`). */
+export interface EnsembleComponentPolicyV1 {
+  readonly name: string;
+  readonly weight: number;
+  readonly mean: number;
+  readonly std: number;
+}
+
+/** 앙상블 결합 정책. */
+export interface EnsemblePolicyV1 {
+  readonly scaling: 'fixed_zscore';
+  readonly components: readonly EnsembleComponentPolicyV1[];
+}
+
+/** 대각 공분산 가우시안 혼합 모델(GMM) 레짐 분류기. */
+export interface GmmDiagRegimeModelV1 {
+  readonly kind: 'gmm_diag';
+  readonly nComponents: number;
+  readonly featureNames: readonly string[];
+  readonly imputationMedians: readonly number[];
+  readonly scaleMeans: readonly number[];
+  readonly scaleStds: readonly number[];
+  readonly weights: readonly number[];
+  readonly means: readonly (readonly number[])[];
+  readonly covariances: readonly (readonly number[])[];
+}
+
+/** 로지스틱 회귀 메타 라벨러 분류기. */
+export interface LogisticMetaClassifierV1 {
+  readonly kind: 'logistic_regression';
+  readonly featureNames: readonly string[];
+  readonly imputationMedians: readonly number[];
+  readonly scaleMeans: readonly number[];
+  readonly scaleStds: readonly number[];
+  readonly intercept: number;
+  readonly weights: readonly number[];
+}
+
+/** 메타 라벨러 및 레짐/사이징 스펙. */
+export interface MetaLabelerV1 {
+  readonly regimeWeights: readonly number[];
+  readonly thresholdProb: number;
+  readonly targetAnnualVol: number;
+  readonly drawdownThrottleMaxDd: number;
+  readonly regimeModel: GmmDiagRegimeModelV1;
+  readonly classifier: LogisticMetaClassifierV1;
+}
+
+/** 포트폴리오 실행·비용·지연 정책. */
+export interface PortfolioPolicyV1 {
+  readonly tranches: number;
+  readonly topK: number;
+  readonly maxWeight: number;
+  readonly noTradeBufferBps: number;
+  readonly sellTaxBps: number;
+  readonly roundtripCostBps: number;
+  readonly executionLagDays: number;
+}
+
+/** AI Alpha v1 아티팩트 본문 (`artifactId` 제외). */
+export interface AiAlphaModelArtifactBodyV1 {
+  readonly schemaVersion: AiAlphaSchemaVersion;
+  readonly track: AiAlphaTrack;
+  readonly horizonDays: AiAlphaHorizonDays;
+  readonly trainedThroughDate: string;
+  readonly datasetDigest: string;
+  readonly featureSpecVersion: string;
+  readonly executionLagDays?: number;
+  readonly featureNames: readonly string[];
+  readonly symbolicAlphas: readonly SelectedSymbolicAlphaV1[];
+  readonly linearModel: LinearModelV1;
+  readonly gbdtTrees: readonly GbdtBundleV1[];
+  readonly ensemblePolicy: EnsemblePolicyV1;
+  readonly metaLabeler: MetaLabelerV1;
+  readonly portfolioPolicy: PortfolioPolicyV1;
+  readonly oosAuditSummary: Readonly<Record<string, unknown>>;
+}
+
+/** SHA-256 `artifactId`가 봉인된 AI Alpha v1 모델 아티팩트. */
+export interface AiAlphaModelArtifactV1 extends AiAlphaModelArtifactBodyV1 {
+  readonly artifactId: string;
+}
+
+/** 단일 행 추론 출력 계약. */
+export interface AiAlphaInferenceOutput {
+  readonly lightgbm: number;
+  readonly catboost: number;
+  readonly ridge: number;
+  readonly symbolic: number;
+  readonly alphaScore: number;
+  readonly regimeProbs: readonly number[];
+  readonly metaWinProb: number;
+}
+
+/** 추론 입력 행 타입 (`featureNames` 순서 배열 또는 피처명 매핑). */
+export type AiAlphaFeatureRow =
+  | readonly (number | null | undefined)[]
+  | Readonly<Record<string, number | null | undefined>>;
+
+/** 아티팩트 스키마/계약 검증 실패 오류. */
+export class ArtifactValidationError extends Error {
+  constructor(message: string) {
+    super(`ARTIFACT_VALIDATION_ERROR: ${message}`);
+    this.name = 'ArtifactValidationError';
+  }
+}
+
+/**
+ * 아티팩트 `trainedThroughDate` 이전 또는 동일 날짜 추론 시 발생하는 룩어헤드 차단 오류.
+ * `shared/research/alpha-2024-2026-engine.ts`의 `LookAheadViolationError`와 동일 시그니처를 유지한다
+ * (`shared/quant/**` 경계 규칙상 외부 디렉터리 import 불가).
+ */
+export class LookAheadViolationError extends Error {
+  constructor(message: string) {
+    super(`LOOK_AHEAD_VIOLATION: ${message}`);
+    this.name = 'LookAheadViolationError';
+  }
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+const UNARY_OP_SET = new Set<string>([
+  ...SYMBOLIC_UNARY_POINTWISE_OPS,
+  ...SYMBOLIC_UNARY_CS_OPS,
+  ...SYMBOLIC_UNARY_TS_OPS,
+]);
+
+const BINARY_OP_SET = new Set<string>([
+  ...SYMBOLIC_BINARY_POINTWISE_OPS,
+  ...SYMBOLIC_BINARY_TS_OPS,
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+/**
+ * 순수 정수 달력 산술로 `YYYY-MM-DD` 형식 및 실제 달력 존재 여부를 검증한다.
+ */
+export function assertIsoDate(value: unknown, label: string): string {
+  if (typeof value !== 'string') {
+    throw new ArtifactValidationError(`${label}은(는) YYYY-MM-DD 문자열이어야 합니다.`);
+  }
+  const match = ISO_DATE_RE.exec(value);
+  if (!match) {
+    throw new ArtifactValidationError(`${label}은(는) YYYY-MM-DD 형식이어야 합니다: ${value}`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12) {
+    throw new ArtifactValidationError(`${label}의 월이 유효하지 않습니다: ${value}`);
+  }
+  const maxDay = month === 2 && isLeapYear(year) ? 29 : DAYS_IN_MONTH[month];
+  if (day < 1 || day > maxDay) {
+    throw new ArtifactValidationError(`${label}의 일이 유효하지 않습니다: ${value}`);
+  }
+  return value;
+}
+
+function assertFiniteNumber(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new ArtifactValidationError(`${label}은(는) 유한한 숫자여야 합니다.`);
+  }
+  return value;
+}
+
+function assertSafeInteger(value: unknown, label: string, min?: number): number {
+  const num = assertFiniteNumber(value, label);
+  if (!Number.isSafeInteger(num)) {
+    throw new ArtifactValidationError(`${label}은(는) 안전한 정수여야 합니다: ${num}`);
+  }
+  if (min !== undefined && num < min) {
+    throw new ArtifactValidationError(`${label}은(는) ${min} 이상이어야 합니다: ${num}`);
+  }
+  return num;
+}
+
+function assertNonEmptyString(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ArtifactValidationError(`${label}은(는) 비어 있지 않은 문자열이어야 합니다.`);
+  }
+  return value;
+}
+
+function assertSha256Hex(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !SHA256_HEX_RE.test(value)) {
+    throw new ArtifactValidationError(`${label}은(는) 64자리 소문자 SHA-256 16진수여야 합니다.`);
+  }
+  return value;
+}
+
+function assertFiniteNumberArray(value: unknown, label: string, expectedLen?: number): number[] {
+  if (!Array.isArray(value)) {
+    throw new ArtifactValidationError(`${label}은(는) 숫자 배열이어야 합니다.`);
+  }
+  if (expectedLen !== undefined && value.length !== expectedLen) {
+    throw new ArtifactValidationError(
+      `${label} 길이가 불일치합니다(기대=${expectedLen}, 실제=${value.length}).`,
+    );
+  }
+  const out: number[] = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    out[i] = assertFiniteNumber(value[i], `${label}[${i}]`);
+  }
+  return out;
+}
+
+function assertFiniteNumberRecord(value: unknown, label: string): Record<string, number> {
+  if (!isPlainObject(value)) {
+    throw new ArtifactValidationError(`${label}은(는) 객체(문자열→숫자)여야 합니다.`);
+  }
+  const out: Record<string, number> = {};
+  for (const key of Object.keys(value)) {
+    out[key] = assertFiniteNumber(value[key], `${label}.${key}`);
+  }
+  return out;
+}
+
+function assertStringArray(value: unknown, label: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new ArtifactValidationError(`${label}은(는) 문자열 배열이어야 합니다.`);
+  }
+  const out: string[] = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    out[i] = assertNonEmptyString(value[i], `${label}[${i}]`);
+  }
+  return out;
+}
+
+function assertNoNonFiniteRecursive(value: unknown, label: string, depth: number): void {
+  if (depth > 64) {
+    throw new ArtifactValidationError(`${label}의 중첩 깊이가 상한(64)을 초과했습니다.`);
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new ArtifactValidationError(`${label}에 비유한 숫자(${String(value)})가 포함되었습니다.`);
+    }
+    return;
+  }
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertNoNonFiniteRecursive(value[i], `${label}[${i}]`, depth + 1);
+    }
+    return;
+  }
+  if (isPlainObject(value)) {
+    for (const key of Object.keys(value)) {
+      const child = value[key];
+      if (child === undefined) {
+        throw new ArtifactValidationError(`${label}.${key}에 undefined 값이 포함되었습니다.`);
+      }
+      assertNoNonFiniteRecursive(child, `${label}.${key}`, depth + 1);
+    }
+    return;
+  }
+  throw new ArtifactValidationError(`${label}에 JSON 직렬화 불가 타입(${typeof value})이 포함되었습니다.`);
+}
+
+function parseSymbolicAstNode(value: unknown, label: string, depth: number): SymbolicAstNode {
+  if (depth > DEFAULT_MAX_SYMBOLIC_DEPTH) {
+    throw new ArtifactValidationError(
+      `${label}: 심볼릭 AST 깊이가 상한(${DEFAULT_MAX_SYMBOLIC_DEPTH})을 초과했습니다.`,
+    );
+  }
+  if (!isPlainObject(value)) {
+    throw new ArtifactValidationError(`${label}: 심볼릭 AST 노드는 객체여야 합니다.`);
+  }
+  const op = assertNonEmptyString(value.op, `${label}.op`);
+  if (op === 'feature') {
+    const name = assertNonEmptyString(value.name, `${label}.name`);
+    return { op: 'feature', name };
+  }
+  const isUnary = UNARY_OP_SET.has(op);
+  const isBinary = BINARY_OP_SET.has(op);
+  if (!isUnary && !isBinary) {
+    throw new ArtifactValidationError(`${label}.op: 지원하지 않는 심볼릭 연산자입니다(${op}).`);
+  }
+  if (!Array.isArray(value.args)) {
+    throw new ArtifactValidationError(`${label}.args: 배열이어야 합니다.`);
+  }
+  const expectedArity = isUnary ? 1 : 2;
+  if (value.args.length !== expectedArity) {
+    throw new ArtifactValidationError(
+      `${label}.args: 연산자 '${op}'는 인자 ${expectedArity}개가 필요합니다(실제=${value.args.length}).`,
+    );
+  }
+  const parsedArgs = value.args.map((arg, idx) =>
+    parseSymbolicAstNode(arg, `${label}.args[${idx}]`, depth + 1),
+  );
+  return { op: op as SymbolicOperator, args: parsedArgs };
+}
+
+function parseStandardTree(value: unknown, label: string): StandardDecisionTreeV1 {
+  if (!isPlainObject(value)) {
+    throw new ArtifactValidationError(`${label}은(는) 객체여야 합니다.`);
+  }
+  if (value.kind !== 'standard') {
+    throw new ArtifactValidationError(`${label}.kind는 'standard'여야 합니다.`);
+  }
+  if (!Array.isArray(value.featureIdx) || value.featureIdx.length === 0) {
+    throw new ArtifactValidationError(`${label}.featureIdx는 비어 있지 않은 배열이어야 합니다.`);
+  }
+  const n = value.featureIdx.length;
+  const featureIdx = value.featureIdx.map((v, i) => assertSafeInteger(v, `${label}.featureIdx[${i}]`, -1));
+  const threshold = assertFiniteNumberArray(value.threshold, `${label}.threshold`, n);
+  if (!Array.isArray(value.leftChild) || value.leftChild.length !== n) {
+    throw new ArtifactValidationError(`${label}.leftChild 길이가 불일치합니다.`);
+  }
+  const leftChild = value.leftChild.map((v, i) => assertSafeInteger(v, `${label}.leftChild[${i}]`, -1));
+  if (!Array.isArray(value.rightChild) || value.rightChild.length !== n) {
+    throw new ArtifactValidationError(`${label}.rightChild 길이가 불일치합니다.`);
+  }
+  const rightChild = value.rightChild.map((v, i) => assertSafeInteger(v, `${label}.rightChild[${i}]`, -1));
+  if (!Array.isArray(value.defaultLeft) || value.defaultLeft.length !== n) {
+    throw new ArtifactValidationError(`${label}.defaultLeft 길이가 불일치합니다.`);
+  }
+  const defaultLeft = value.defaultLeft.map((v, i) => {
+    if (typeof v !== 'boolean') {
+      throw new ArtifactValidationError(`${label}.defaultLeft[${i}]는 boolean이어야 합니다.`);
+    }
+    return v;
+  });
+  const missingType = assertStringArray(value.missingType, `${label}.missingType`);
+  if (missingType.length !== n) {
+    throw new ArtifactValidationError(`${label}.missingType 길이가 불일치합니다.`);
+  }
+  const leafValue = assertFiniteNumberArray(value.leafValue, `${label}.leafValue`, n);
+
+  return {
+    kind: 'standard',
+    featureIdx,
+    threshold,
+    leftChild,
+    rightChild,
+    defaultLeft,
+    missingType,
+    leafValue,
+  };
+}
+
+function parseObliviousTree(value: unknown, label: string): ObliviousDecisionTreeV1 {
+  if (!isPlainObject(value)) {
+    throw new ArtifactValidationError(`${label}은(는) 객체여야 합니다.`);
+  }
+  if (value.kind !== 'oblivious') {
+    throw new ArtifactValidationError(`${label}.kind는 'oblivious'여야 합니다.`);
+  }
+  const depth = assertSafeInteger(value.depth, `${label}.depth`, 0);
+  if (depth > 30) {
+    throw new ArtifactValidationError(`${label}.depth는 30 이하여야 합니다: ${depth}`);
+  }
+  if (!Array.isArray(value.splits) || value.splits.length !== depth) {
+    throw new ArtifactValidationError(
+      `${label}.splits 길이가 depth(${depth})와 불일치합니다.`,
+    );
+  }
+  const splits: ObliviousSplitV1[] = value.splits.map((sp, i) => {
+    if (!isPlainObject(sp)) {
+      throw new ArtifactValidationError(`${label}.splits[${i}]는 객체여야 합니다.`);
+    }
+    const featureIdx = assertSafeInteger(sp.featureIdx, `${label}.splits[${i}].featureIdx`, 0);
+    const threshold = assertFiniteNumber(sp.threshold, `${label}.splits[${i}].threshold`);
+    const nanMode =
+      sp.nanMode === undefined ? undefined : assertNonEmptyString(sp.nanMode, `${label}.splits[${i}].nanMode`);
+    return nanMode === undefined ? { featureIdx, threshold } : { featureIdx, threshold, nanMode };
+  });
+  const expectedLeaves = 1 << depth;
+  const leafValues = assertFiniteNumberArray(value.leafValues, `${label}.leafValues`, expectedLeaves);
+  return { kind: 'oblivious', depth, splits, leafValues };
+}
+
+function parseGbdtBundle(value: unknown, label: string): GbdtBundleV1 {
+  if (!isPlainObject(value)) {
+    throw new ArtifactValidationError(`${label}은(는) 객체여야 합니다.`);
+  }
+  const name = assertNonEmptyString(value.name, `${label}.name`);
+  const kind = value.kind;
+  if (kind !== 'standard' && kind !== 'oblivious') {
+    throw new ArtifactValidationError(`${label}.kind는 'standard' 또는 'oblivious'여야 합니다.`);
+  }
+  const weight = assertFiniteNumber(value.weight, `${label}.weight`);
+  const scale = assertFiniteNumber(value.scale, `${label}.scale`);
+  const bias = assertFiniteNumber(value.bias, `${label}.bias`);
+  if (!Array.isArray(value.trees)) {
+    throw new ArtifactValidationError(`${label}.trees는 배열이어야 합니다.`);
+  }
+  const trees: GbdtTreeV1[] = value.trees.map((t, i) => {
+    if (!isPlainObject(t)) {
+      throw new ArtifactValidationError(`${label}.trees[${i}]는 객체여야 합니다.`);
+    }
+    if (t.kind === 'standard') return parseStandardTree(t, `${label}.trees[${i}]`);
+    if (t.kind === 'oblivious') return parseObliviousTree(t, `${label}.trees[${i}]`);
+    throw new ArtifactValidationError(`${label}.trees[${i}].kind가 유효하지 않습니다.`);
+  });
+  return { name, kind, weight, scale, bias, trees };
+}
+
+function parseLinearModel(value: unknown): LinearModelV1 {
+  if (!isPlainObject(value)) {
+    throw new ArtifactValidationError('linearModel은 객체여야 합니다.');
+  }
+  const modelType = value.modelType;
+  if (modelType !== 'ridge' && modelType !== 'huber') {
+    throw new ArtifactValidationError("linearModel.modelType은 'ridge' 또는 'huber'여야 합니다.");
+  }
+  return {
+    modelType,
+    intercept: assertFiniteNumber(value.intercept, 'linearModel.intercept'),
+    weights: assertFiniteNumberRecord(value.weights, 'linearModel.weights'),
+    imputationMedians: assertFiniteNumberRecord(value.imputationMedians, 'linearModel.imputationMedians'),
+    scaleMeans: assertFiniteNumberRecord(value.scaleMeans, 'linearModel.scaleMeans'),
+    scaleStds: assertFiniteNumberRecord(value.scaleStds, 'linearModel.scaleStds'),
+  };
+}
+
+function parseMetaLabeler(value: unknown): MetaLabelerV1 {
+  if (!isPlainObject(value)) {
+    throw new ArtifactValidationError('metaLabeler는 객체여야 합니다.');
+  }
+  const regimeWeights = assertFiniteNumberArray(value.regimeWeights, 'metaLabeler.regimeWeights');
+  const thresholdProb = assertFiniteNumber(value.thresholdProb, 'metaLabeler.thresholdProb');
+  const targetAnnualVol = assertFiniteNumber(value.targetAnnualVol, 'metaLabeler.targetAnnualVol');
+  const drawdownThrottleMaxDd = assertFiniteNumber(
+    value.drawdownThrottleMaxDd,
+    'metaLabeler.drawdownThrottleMaxDd',
+  );
+
+  if (!isPlainObject(value.regimeModel)) {
+    throw new ArtifactValidationError('metaLabeler.regimeModel은 객체여야 합니다.');
+  }
+  const rm = value.regimeModel;
+  if (rm.kind !== 'gmm_diag') {
+    throw new ArtifactValidationError("metaLabeler.regimeModel.kind는 'gmm_diag'여야 합니다.");
+  }
+  const nComponents = assertSafeInteger(rm.nComponents, 'metaLabeler.regimeModel.nComponents', 1);
+  const rmFeatures = assertStringArray(rm.featureNames, 'metaLabeler.regimeModel.featureNames');
+  const d = rmFeatures.length;
+  const rmMedians = assertFiniteNumberArray(rm.imputationMedians, 'metaLabeler.regimeModel.imputationMedians', d);
+  const rmMeansS = assertFiniteNumberArray(rm.scaleMeans, 'metaLabeler.regimeModel.scaleMeans', d);
+  const rmStdsS = assertFiniteNumberArray(rm.scaleStds, 'metaLabeler.regimeModel.scaleStds', d);
+  const rmWeights = assertFiniteNumberArray(rm.weights, 'metaLabeler.regimeModel.weights', nComponents);
+  if (!Array.isArray(rm.means) || rm.means.length !== nComponents) {
+    throw new ArtifactValidationError('metaLabeler.regimeModel.means 길이가 nComponents와 불일치합니다.');
+  }
+  const rmMeans = rm.means.map((row, c) =>
+    assertFiniteNumberArray(row, `metaLabeler.regimeModel.means[${c}]`, d),
+  );
+  if (!Array.isArray(rm.covariances) || rm.covariances.length !== nComponents) {
+    throw new ArtifactValidationError('metaLabeler.regimeModel.covariances 길이가 nComponents와 불일치합니다.');
+  }
+  const rmCovs = rm.covariances.map((row, c) =>
+    assertFiniteNumberArray(row, `metaLabeler.regimeModel.covariances[${c}]`, d),
+  );
+
+  if (!isPlainObject(value.classifier)) {
+    throw new ArtifactValidationError('metaLabeler.classifier는 객체여야 합니다.');
+  }
+  const clf = value.classifier;
+  if (clf.kind !== 'logistic_regression') {
+    throw new ArtifactValidationError("metaLabeler.classifier.kind는 'logistic_regression'여야 합니다.");
+  }
+  const clfFeatures = assertStringArray(clf.featureNames, 'metaLabeler.classifier.featureNames');
+  const cd = clfFeatures.length;
+  const clfMedians = assertFiniteNumberArray(clf.imputationMedians, 'metaLabeler.classifier.imputationMedians', cd);
+  const clfMeans = assertFiniteNumberArray(clf.scaleMeans, 'metaLabeler.classifier.scaleMeans', cd);
+  const clfStds = assertFiniteNumberArray(clf.scaleStds, 'metaLabeler.classifier.scaleStds', cd);
+  const clfIntercept = assertFiniteNumber(clf.intercept, 'metaLabeler.classifier.intercept');
+  const clfWeights = assertFiniteNumberArray(clf.weights, 'metaLabeler.classifier.weights', cd);
+
+  return {
+    regimeWeights,
+    thresholdProb,
+    targetAnnualVol,
+    drawdownThrottleMaxDd,
+    regimeModel: {
+      kind: 'gmm_diag',
+      nComponents,
+      featureNames: rmFeatures,
+      imputationMedians: rmMedians,
+      scaleMeans: rmMeansS,
+      scaleStds: rmStdsS,
+      weights: rmWeights,
+      means: rmMeans,
+      covariances: rmCovs,
+    },
+    classifier: {
+      kind: 'logistic_regression',
+      featureNames: clfFeatures,
+      imputationMedians: clfMedians,
+      scaleMeans: clfMeans,
+      scaleStds: clfStds,
+      intercept: clfIntercept,
+      weights: clfWeights,
+    },
+  };
+}
+
+/**
+ * 임의 입력(`unknown`)을 Fail-Closed 검증하여 `AiAlphaModelArtifactV1`으로 파싱한다.
+ *
+ * 참고: `artifactId`의 SHA-256 해시 일치는 본 함수에서 64자리 hex 형식만 확인하며,
+ * 내용 무결성 검증은 `verifyArtifactIntegrity` 또는 `verifyArtifactJsonIntegrity`로 수행한다.
+ */
+export function parseAiAlphaArtifactV1(raw: unknown): AiAlphaModelArtifactV1 {
+  if (!isPlainObject(raw)) {
+    throw new ArtifactValidationError('아티팩트 루트는 JSON 객체여야 합니다.');
+  }
+  assertNoNonFiniteRecursive(raw, 'artifact', 0);
+
+  if (raw.schemaVersion !== AI_ALPHA_SCHEMA_VERSION) {
+    throw new ArtifactValidationError(
+      `schemaVersion은 '${AI_ALPHA_SCHEMA_VERSION}'여야 합니다(실제=${String(raw.schemaVersion)}).`,
+    );
+  }
+  const artifactId = assertSha256Hex(raw.artifactId, 'artifactId');
+
+  const track = raw.track;
+  if (track !== 'krx_stock_s' && track !== 'krx_etf_e') {
+    throw new ArtifactValidationError(`track은 'krx_stock_s' 또는 'krx_etf_e'여야 합니다(실제=${String(track)}).`);
+  }
+
+  const horizonDays = raw.horizonDays;
+  if (horizonDays !== 5 && horizonDays !== 10 && horizonDays !== 20) {
+    throw new ArtifactValidationError(`horizonDays는 5, 10, 20 중 하나여야 합니다(실제=${String(horizonDays)}).`);
+  }
+
+  const trainedThroughDate = assertIsoDate(raw.trainedThroughDate, 'trainedThroughDate');
+  const datasetDigest = assertSha256Hex(raw.datasetDigest, 'datasetDigest');
+  const featureSpecVersion = assertNonEmptyString(raw.featureSpecVersion, 'featureSpecVersion');
+
+  const featureNames = assertStringArray(raw.featureNames, 'featureNames');
+  if (featureNames.length === 0) {
+    throw new ArtifactValidationError('featureNames는 최소 1개 이상이어야 합니다.');
+  }
+  const seenFeatures = new Set<string>();
+  for (const name of featureNames) {
+    if (seenFeatures.has(name)) {
+      throw new ArtifactValidationError(`featureNames에 중복 피처명이 존재합니다: ${name}`);
+    }
+    seenFeatures.add(name);
+  }
+
+  if (!Array.isArray(raw.symbolicAlphas)) {
+    throw new ArtifactValidationError('symbolicAlphas는 배열이어야 합니다.');
+  }
+  const symbolicAlphas: SelectedSymbolicAlphaV1[] = raw.symbolicAlphas.map((item, i) => {
+    const label = `symbolicAlphas[${i}]`;
+    if (!isPlainObject(item)) {
+      throw new ArtifactValidationError(`${label}은(는) 객체여야 합니다.`);
+    }
+    return {
+      id: assertNonEmptyString(item.id, `${label}.id`),
+      ast: parseSymbolicAstNode(item.ast, `${label}.ast`, 1),
+      weight: assertFiniteNumber(item.weight, `${label}.weight`),
+      oosRankIc: assertFiniteNumber(item.oosRankIc, `${label}.oosRankIc`),
+      oosIcir: assertFiniteNumber(item.oosIcir, `${label}.oosIcir`),
+      depth: assertSafeInteger(item.depth, `${label}.depth`, 1),
+      size: assertSafeInteger(item.size, `${label}.size`, 1),
+    };
+  });
+
+  const linearModel = parseLinearModel(raw.linearModel);
+
+  if (!Array.isArray(raw.gbdtTrees)) {
+    throw new ArtifactValidationError('gbdtTrees는 배열이어야 합니다.');
+  }
+  const gbdtTrees = raw.gbdtTrees.map((b, i) => parseGbdtBundle(b, `gbdtTrees[${i}]`));
+
+  if (!isPlainObject(raw.ensemblePolicy)) {
+    throw new ArtifactValidationError('ensemblePolicy는 객체여야 합니다.');
+  }
+  if (raw.ensemblePolicy.scaling !== 'fixed_zscore') {
+    throw new ArtifactValidationError("ensemblePolicy.scaling은 'fixed_zscore'여야 합니다.");
+  }
+  if (!Array.isArray(raw.ensemblePolicy.components)) {
+    throw new ArtifactValidationError('ensemblePolicy.components는 배열이어야 합니다.');
+  }
+  const components: EnsembleComponentPolicyV1[] = raw.ensemblePolicy.components.map((c, i) => {
+    const label = `ensemblePolicy.components[${i}]`;
+    if (!isPlainObject(c)) {
+      throw new ArtifactValidationError(`${label}은(는) 객체여야 합니다.`);
+    }
+    return {
+      name: assertNonEmptyString(c.name, `${label}.name`),
+      weight: assertFiniteNumber(c.weight, `${label}.weight`),
+      mean: assertFiniteNumber(c.mean, `${label}.mean`),
+      std: assertFiniteNumber(c.std, `${label}.std`),
+    };
+  });
+
+  const metaLabeler = parseMetaLabeler(raw.metaLabeler);
+
+  if (!isPlainObject(raw.portfolioPolicy)) {
+    throw new ArtifactValidationError('portfolioPolicy는 객체여야 합니다.');
+  }
+  const pp = raw.portfolioPolicy;
+  const executionLagDays = assertSafeInteger(pp.executionLagDays, 'portfolioPolicy.executionLagDays', 1);
+  if (raw.executionLagDays !== undefined) {
+    const topLag = assertSafeInteger(raw.executionLagDays, 'executionLagDays', 1);
+    if (topLag !== executionLagDays) {
+      throw new ArtifactValidationError(
+        `최상위 executionLagDays(${topLag})와 portfolioPolicy.executionLagDays(${executionLagDays})가 불일치합니다.`,
+      );
+    }
+  }
+  const portfolioPolicy: PortfolioPolicyV1 = {
+    tranches: assertSafeInteger(pp.tranches, 'portfolioPolicy.tranches', 1),
+    topK: assertSafeInteger(pp.topK, 'portfolioPolicy.topK', 1),
+    maxWeight: assertFiniteNumber(pp.maxWeight, 'portfolioPolicy.maxWeight'),
+    noTradeBufferBps: assertFiniteNumber(pp.noTradeBufferBps, 'portfolioPolicy.noTradeBufferBps'),
+    sellTaxBps: assertFiniteNumber(pp.sellTaxBps, 'portfolioPolicy.sellTaxBps'),
+    roundtripCostBps: assertFiniteNumber(pp.roundtripCostBps, 'portfolioPolicy.roundtripCostBps'),
+    executionLagDays,
+  };
+
+  if (!isPlainObject(raw.oosAuditSummary)) {
+    throw new ArtifactValidationError('oosAuditSummary는 객체여야 합니다.');
+  }
+  if (raw.oosAuditSummary.executionLagDays !== undefined) {
+    assertSafeInteger(raw.oosAuditSummary.executionLagDays, 'oosAuditSummary.executionLagDays', 1);
+  }
+
+  const result: AiAlphaModelArtifactV1 = {
+    schemaVersion: AI_ALPHA_SCHEMA_VERSION,
+    artifactId,
+    track,
+    horizonDays,
+    trainedThroughDate,
+    datasetDigest,
+    featureSpecVersion,
+    ...(raw.executionLagDays !== undefined ? { executionLagDays } : {}),
+    featureNames,
+    symbolicAlphas,
+    linearModel,
+    gbdtTrees,
+    ensemblePolicy: {
+      scaling: 'fixed_zscore',
+      components,
+    },
+    metaLabeler,
+    portfolioPolicy,
+    oosAuditSummary: raw.oosAuditSummary,
+  };
+  return result;
+}

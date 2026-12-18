@@ -1,0 +1,247 @@
+{
+  "artifactRawJson": "{\"schemaVersion\": \"ai-alpha-v1\", \"artifactId\": \"7b7a91d902ba77103f94c597fa3b50aa7db5adf6987c32471c926d7cd94a0d09\", \"track\": \"krx_stock_s\", \"horizonDays\": 10, \"trainedThroughDate\": \"2025-10-10\", \"datasetDigest\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"featureSpecVersion\": \"ai-alpha-features-v1\", \"featureNames\": [\"f_mom\", \"f_vol\", \"f_val\", \"f_zero\", \"f_reg0\", \"f_reg1\"], \"symbolicAlphas\": [], \"linearModel\": {\"modelType\": \"ridge\", \"intercept\": 0.5, \"weights\": {\"f_mom\": 0.0123456789012345, \"f_vol\": -5.4243721182899324e-05, \"f_val\": 0.0, \"f_zero\": 3.2386324205975263e-06, \"f_reg0\": 0.004, \"f_reg1\": -0.0025}, \"imputationMedians\": {\"f_mom\": 0.5, \"f_vol\": 0.0, \"f_val\": 1.0, \"f_zero\": 0.0, \"f_reg0\": 0.1, \"f_reg1\": -0.1}, \"scaleMeans\": {\"f_mom\": 0.5, \"f_vol\": 0.25, \"f_val\": 0.0, \"f_zero\": 0.0, \"f_reg0\": 0.0, \"f_reg1\": 0.0}, \"scaleStds\": {\"f_mom\": 0.2886751345948129, \"f_vol\": 1.0, \"f_val\": 0.0, \"f_zero\": 0.5, \"f_reg0\": 0.2, \"f_reg1\": 0.25}}, \"gbdtTrees\": [{\"name\": \"lightgbm\", \"kind\": \"standard\", \"weight\": 0.4, \"scale\": 1.0, \"bias\": 0.0, \"trees\": [{\"kind\": \"standard\", \"featureIdx\": [0, 3, 1, -1, -1, -1, -1], \"threshold\": [0.5, 0.2, -0.1, 0.0, 0.0, 0.0, 0.0], \"leftChild\": [1, 3, 5, -1, -1, -1, -1], \"rightChild\": [2, 4, 6, -1, -1, -1, -1], \"defaultLeft\": [true, false, true, false, false, false, false], \"missingType\": [\"None\", \"Zero\", \"NaN\", \"None\", \"None\", \"None\", \"None\"], \"leafValue\": [0.0, 0.0, 0.0, 0.125, -0.075, 0.3125, -0.1875]}, {\"kind\": \"standard\", \"featureIdx\": [2, -1, -1], \"threshold\": [0.0, 0.0, 0.0], \"leftChild\": [1, -1, -1], \"rightChild\": [2, -1, -1], \"defaultLeft\": [false, false, false], \"missingType\": [\"NaN\", \"None\", \"None\"], \"leafValue\": [0.0, -1.5185398597612612e-05, 0.05]}]}, {\"name\": \"catboost\", \"kind\": \"oblivious\", \"weight\": 0.35, \"scale\": 1.0, \"bias\": 0.5, \"trees\": [{\"kind\": \"oblivious\", \"depth\": 3, \"splits\": [{\"featureIdx\": 0, \"threshold\": 0.23809415102005005, \"nanMode\": \"Min\"}, {\"featureIdx\": 1, \"threshold\": 0.1, \"nanMode\": \"Max\"}, {\"featureIdx\": 2, \"threshold\": -0.5, \"nanMode\": \"AsFalse\"}], \"leafValues\": [-0.04, -0.02, -0.01, 0.0, 0.01, 0.02, 0.03, 0.06]}]}], \"ensemblePolicy\": {\"scaling\": \"fixed_zscore\", \"components\": [{\"name\": \"lightgbm\", \"weight\": 0.4, \"mean\": 0.1, \"std\": 0.2}, {\"name\": \"catboost\", \"weight\": 0.35, \"mean\": 0.5, \"std\": 0.03}, {\"name\": \"ridge\", \"weight\": 0.25, \"mean\": 0.5, \"std\": 0.05}]}, \"metaLabeler\": {\"regimeWeights\": [1.0, 0.7, 0.3], \"thresholdProb\": 0.5, \"targetAnnualVol\": 0.18, \"drawdownThrottleMaxDd\": 0.15, \"regimeModel\": {\"kind\": \"gmm_diag\", \"nComponents\": 3, \"featureNames\": [\"f_reg0\", \"f_reg1\"], \"imputationMedians\": [0.1, -0.1], \"scaleMeans\": [0.0, 0.0], \"scaleStds\": [0.5, 0.5], \"weights\": [0.5, 0.3, 0.2], \"means\": [[-0.5, 0.5], [0.0, 0.0], [1.2, -0.8]], \"covariances\": [[0.4, 0.6], [1.0, 1.0], [0.25, 0.5]]}, \"classifier\": {\"kind\": \"logistic_regression\", \"featureNames\": [\"alpha_score\", \"regime_prob_0\", \"regime_prob_1\", \"regime_prob_2\"], \"imputationMedians\": [0.0, 0.33, 0.33, 0.34], \"scaleMeans\": [0.0, 0.5, 0.3, 0.2], \"scaleStds\": [1.0, 0.25, 0.2, 0.15], \"intercept\": -0.07551729936689981, \"weights\": [0.42, 0.15, -0.08, -0.22]}}, \"portfolioPolicy\": {\"tranches\": 5, \"topK\": 15, \"maxWeight\": 0.12, \"noTradeBufferBps\": 25.0, \"sellTaxBps\": 20.0, \"roundtripCostBps\": 35.0, \"executionLagDays\": 1}, \"oosAuditSummary\": {\"executionLagDays\": 1, \"targetEntryMode\": \"open_t1\", \"wfoFolds\": 10, \"oosDays\": 600, \"cpcvPositivePathRatio\": 1.0, \"cpcvPathCount\": 5, \"nTrials\": 42, \"nTrialsBreakdown\": {\"symbolicMiner\": 37, \"baseModels\": 3, \"ensemble\": 1, \"metaSizer\": 1, \"tuningTrials\": 0}, \"symbolicAlphasSelected\": 0, \"holdoutSealed\": true, \"benchmark069500\": {\"nDays\": 600.0, \"annualTurnover\": 0.0}, \"baselineMomentum20d\": {\"nDays\": 600.0}}}",
+  "artifactId": "7b7a91d902ba77103f94c597fa3b50aa7db5adf6987c32471c926d7cd94a0d09",
+  "asOfDate": "2025-10-13",
+  "vectors": [
+    {
+      "features": [
+        0.8,
+        -0.2,
+        0.3,
+        0.5,
+        -0.4,
+        0.6
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": 0.3625,
+          "catboost": 0.52,
+          "ridge": 0.4988576541734745
+        },
+        "alphaScore": 0.7526216042007059,
+        "regimeProbs": [
+          0.8511333265578651,
+          0.14886179400798505,
+          4.879434149734693e-06
+        ],
+        "metaWinProb": 0.6910526689592151
+      }
+    },
+    {
+      "features": [
+        0.2,
+        0.4,
+        -0.8,
+        0.0,
+        0.1,
+        -0.1
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": -0.07501518539859761,
+          "catboost": 0.49,
+          "ridge": 0.490161857575301
+        },
+        "alphaScore": -0.515887749587357,
+        "regimeProbs": [
+          0.5183789955423842,
+          0.4063261483236816,
+          0.07529485613393425
+        ],
+        "metaWinProb": 0.46485994313041146
+      }
+    },
+    {
+      "features": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": -0.024999999999999994,
+          "catboost": 0.49,
+          "ridge": 0.5030135609302957
+        },
+        "alphaScore": -0.35159886201518825,
+        "regimeProbs": [
+          0.5183789955423842,
+          0.4063261483236816,
+          0.07529485613393425
+        ],
+        "metaWinProb": 0.48205995307461164
+      }
+    },
+    {
+      "features": [
+        0.5,
+        null,
+        0.0,
+        null,
+        1.5,
+        -1.0
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": -0.07501518539859761,
+          "catboost": 0.56,
+          "ridge": 0.5400135609302957
+        },
+        "alphaScore": 0.550037433854284,
+        "regimeProbs": [
+          1.9031626651793148e-06,
+          0.6869155203324444,
+          0.3130825765048904
+        ],
+        "metaWinProb": 0.38577166457718953
+      }
+    },
+    {
+      "features": [
+        0.23809415102005005,
+        0.1,
+        -0.5,
+        0.2,
+        0.0,
+        0.0
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": 0.12498481460140239,
+          "catboost": 0.46,
+          "ridge": 0.4888085867481821
+        },
+        "alphaScore": -0.4726541037229511,
+        "regimeProbs": [
+          0.6568389895322738,
+          0.3250205629658714,
+          0.01814044750185479
+        ],
+        "metaWinProb": 0.5191881941977229
+      }
+    },
+    {
+      "features": [
+        0.238094158,
+        0.10000001,
+        -0.4999999,
+        0.200001,
+        -1.2,
+        1.4
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": -0.07501518539859761,
+          "catboost": 0.53,
+          "ridge": 0.4508085870526262
+        },
+        "alphaScore": -0.24598743553406383,
+        "regimeProbs": [
+          0.28978066579899375,
+          0.7102193342009905,
+          1.5655943518034308e-14
+        ],
+        "metaWinProb": 0.4561831799190407
+      }
+    },
+    {
+      "features": [
+        1e-06,
+        -1e-05,
+        1e-12,
+        1.0,
+        0.5,
+        -0.5
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": -0.024999999999999994,
+          "catboost": 0.51,
+          "ridge": 0.4936367383933911
+        },
+        "alphaScore": -0.16514964136637766,
+        "regimeProbs": [
+          0.015124494637343649,
+          0.177581878408808,
+          0.8072936269538482
+        ],
+        "metaWinProb": 0.21797002411760688
+      }
+    },
+    {
+      "features": [
+        -2.5,
+        3.0,
+        -10.0,
+        -0.3,
+        2.0,
+        -2.0
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": 0.12498481460140239,
+          "catboost": 0.49,
+          "ridge": 0.43154882792207916
+        },
+        "alphaScore": -0.4089528978534662,
+        "regimeProbs": [
+          1.4408411743987306e-11,
+          0.9999072717063392,
+          9.272827925231204e-05
+        ],
+        "metaWinProb": 0.36957439540420683
+      }
+    },
+    {
+      "features": [
+        0.1,
+        0.2,
+        null,
+        0.1,
+        null,
+        0.3
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": 0.175,
+          "catboost": 0.49,
+          "ridge": 0.48189668542384784
+        },
+        "alphaScore": -0.057183239547427614,
+        "regimeProbs": [
+          0.6814802320498546,
+          0.3051235498114817,
+          0.013396218138663693
+        ],
+        "metaWinProb": 0.56978892038429
+      }
+    },
+    {
+      "features": [
+        0.9,
+        -0.05,
+        0.7,
+        0.0,
+        0.2,
+        null
+      ],
+      "expected": {
+        "components": {
+          "lightgbm": -0.1375,
+          "catboost": 0.52,
+          "ridge": 0.5221229476050503
+        },
+        "alphaScore": -0.13105192864141504,
+        "regimeProbs": [
+          0.3927072859447469,
+          0.432470470016176,
+          0.1748222440390772
+        ],
+        "metaWinProb": 0.4474459396005572
+      }
+    }
+  ]
+}
