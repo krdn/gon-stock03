@@ -155,3 +155,146 @@ def test_export_wfo_oos_scores_rejects_holdout_leak(tmp_path: Path) -> None:
             wfo_folds=[fold],
             oos_df=oos_df,
         )
+
+
+def test_gate1_owner_calibration_and_track_e_suspension() -> None:
+    """소유자 확정 Gate 1A(ICIR_daily>=0.30), Gate 1C(PIT ADV20>=50억), 트랙 E 공식 보류를 검증한다."""
+    from alpha_factory.validation.metrics import (
+        GATE_1A_MIN_ICIR_DAILY,
+        SUSPENDED_TRACKS,
+        evaluate_kill_criteria,
+    )
+
+    assert GATE_1A_MIN_ICIR_DAILY == 0.30
+    assert "krx_etf_e" in SUSPENDED_TRACKS
+
+    # ICIR_daily = 0.32: 기존 0.45 기준에서는 FAIL이었으나 정정된 0.30 기준에서는 PASS
+    ok_s = evaluate_kill_criteria(
+        mean_rank_ic=0.04,
+        icir_daily=0.32,
+        cpcv_positive_path_ratio=0.80,
+        stress_2x_excess_return=0.05,
+        oos_positive_fold_ratio=0.70,
+        strategy_sharpe=1.70,
+        strategy_calmar=1.80,
+        bh_069500_sharpe=0.85,
+        bh_069500_calmar=0.70,
+        momentum_sharpe=1.90,  # 무필터(생존편향)는 전략보다 높음
+        momentum_calmar=2.50,
+        momentum_adv50_sharpe=1.40,  # PIT ADV20>=50억 정식 기준은 전략이 상회
+        momentum_adv50_calmar=1.60,
+        weekday_dispersion_reduction_pct=80.0,
+        dsr_observed=0.96,
+        track="krx_stock_s",
+    )
+    assert ok_s["overallGate1"] == "PASS"
+    assert ok_s["trackStatus"] == "ACTIVE"
+    assert ok_s["promotionEligible"] is True
+    assert ok_s["holdoutEligible"] is True
+    assert ok_s["gates"]["gate1C_vsBaselines"]["primaryMomentumBaseline"] == "pit_adv20_gte_50eok"
+    assert ok_s["gates"]["gate1C_vsBaselines"]["unfilteredMomentumReference"]["survivorshipCaveat"] is True
+
+    # ICIR_daily = 0.29는 여전히 FAIL
+    low_icir = evaluate_kill_criteria(
+        mean_rank_ic=0.04,
+        icir_daily=0.29,
+        cpcv_positive_path_ratio=0.80,
+        stress_2x_excess_return=0.05,
+        oos_positive_fold_ratio=0.70,
+        strategy_sharpe=1.70,
+        strategy_calmar=1.80,
+        bh_069500_sharpe=0.85,
+        bh_069500_calmar=0.70,
+        momentum_sharpe=1.40,
+        momentum_calmar=1.60,
+        weekday_dispersion_reduction_pct=80.0,
+        dsr_observed=0.96,
+        track="krx_stock_s",
+    )
+    assert low_icir["gates"]["gate1A_predictability"]["status"] == "FAIL"
+    assert low_icir["overallGate1"] == "FAIL"
+
+    # 트랙 E(krx_etf_e)는 모든 정량 지표를 통과해도 공식 보류로 FAIL/SUSPENDED
+    susp_e = evaluate_kill_criteria(
+        mean_rank_ic=0.06,
+        icir_daily=0.50,
+        cpcv_positive_path_ratio=1.0,
+        stress_2x_excess_return=0.20,
+        oos_positive_fold_ratio=0.90,
+        strategy_sharpe=2.50,
+        strategy_calmar=3.00,
+        bh_069500_sharpe=0.85,
+        bh_069500_calmar=0.70,
+        momentum_sharpe=1.00,
+        momentum_calmar=1.00,
+        weekday_dispersion_reduction_pct=90.0,
+        dsr_observed=0.99,
+        track="krx_etf_e",
+    )
+    assert susp_e["overallGate1"] == "FAIL"
+    assert susp_e["trackStatus"] == "SUSPENDED"
+    assert susp_e["promotionEligible"] is False
+    assert susp_e["holdoutEligible"] is False
+    assert susp_e["gates"]["gate2And3_forwardAndHoldout"]["status"] == "SUSPENDED"
+
+
+def test_calibrated_meta_sizer_and_adv60_parity() -> None:
+    """`calibrated_vol_target` 연속성과 `min_entry_60d_median_adv_won` 매수 차단·매도 허용 패리티를 검증한다."""
+    import numpy as np
+    from alpha_factory.models.meta_sizer import (
+        DEFAULT_MIN_ENTRY_60D_MEDIAN_ADV_WON,
+        PortfolioPolicyConfig,
+        compute_dynamic_exposure,
+        simulate_portfolio,
+    )
+
+    assert DEFAULT_MIN_ENTRY_60D_MEDIAN_ADV_WON == 2_000_000_000.0
+    assert PortfolioPolicyConfig.for_track("krx_stock_s").min_entry_60d_median_adv_won == 2_000_000_000.0
+
+    rp = np.array([0.7, 0.2, 0.1])
+    # threshold=0.48 경계에서 불연속 절벽이 없어야 한다 (비포화 영역 vol=0.18)
+    e_lo = compute_dynamic_exposure(
+        rp, 0.479, 0.18, 0.0, regime_weights=(1.0, 0.85, 0.55), threshold_prob=0.48, target_annual_vol=0.18, sizing_mode="calibrated_vol_target"
+    )
+    e_hi = compute_dynamic_exposure(
+        rp, 0.481, 0.18, 0.0, regime_weights=(1.0, 0.85, 0.55), threshold_prob=0.48, target_annual_vol=0.18, sizing_mode="calibrated_vol_target"
+    )
+    assert abs(e_hi - e_lo) < 0.02
+    assert e_hi > e_lo
+    assert 0.50 < e_hi <= 1.0
+
+    # ADV60 하한 미달 종목은 신규 진입 차단, 유동 종목만 진입
+    dates = [dt.date(2025, 1, 2) + dt.timedelta(days=i) for i in range(6)]
+    bars = pl.DataFrame(
+        {
+            "code": ["LIQ"] * 6 + ["ILLIQ"] * 6,
+            "date": dates * 2,
+            "raw_c": [10_000.0] * 12,
+            "raw_v": [500_000.0] * 6 + [50_000.0] * 6,  # 50억 vs 5억
+            "adj_o": [10_000.0] * 12,
+            "adj_c": [10_000.0] * 12,
+            "adj_v": [500_000.0] * 6 + [50_000.0] * 6,
+            "halted": [0] * 12,
+        }
+    )
+    sigs = pl.DataFrame(
+        {
+            "date": dates * 2,
+            "code": ["LIQ"] * 6 + ["ILLIQ"] * 6,
+            "score": [0.5] * 6 + [1.0] * 6,  # ILLIQ 점수가 더 높지만 유동성 미달
+        }
+    )
+    pol = PortfolioPolicyConfig(
+        tranches=1, top_k=1, max_weight=1.0, no_trade_buffer_bps=0.0, min_entry_60d_median_adv_won=2_000_000_000.0
+    )
+    sim = simulate_portfolio(sigs, bars, pol, use_dynamic_exposure=False)
+    assert sim.adv_blocked_entries > 0
+    assert float(sim.exposure.max()) == 0.0
+
+    # Holdout 요청 시 보류 트랙(krx_etf_e) 즉시 차단
+    with pytest.raises(ValueError, match="TRACK_SUSPENDED"):
+        cli.run_train_from_dataset(
+            None,  # type: ignore[arg-type]
+            dataset_digest="0" * 64,
+            args=_make_args(Path("/tmp/unused"), track="krx_etf_e", evaluate_holdout=True),
+        )

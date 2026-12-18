@@ -73,6 +73,9 @@ export const AI_METRIC_WEIGHTS = Object.freeze({
   predictabilityQuality: 0.1,
 });
 
+/** 소유자 확정(`item:783`, 2026-12-18) 공식 보류 트랙 — 승격·Keep·Holdout 대상 제외 */
+export const SUSPENDED_TRACKS = Object.freeze(new Set(['krx_etf_e']));
+
 /** 기본 Hard Gate 정량 하한/상한 (완화 금지 기준) */
 export const DEFAULT_GUARD_LIMITS = Object.freeze({
   minDsrObserved: 0.95,
@@ -737,8 +740,19 @@ export function scoreSingleReport(rawReport, label = 'report', limits = DEFAULT_
     }
   }
 
+  const rawTrack =
+    typeof root.track === 'string'
+      ? root.track.trim()
+      : typeof audit.track === 'string'
+        ? audit.track.trim()
+        : null;
+  const trackSuspended = rawTrack !== null && SUSPENDED_TRACKS.has(rawTrack);
+
   /** @type {string[]} */
   const gateFailures = [];
+  if (trackSuspended) {
+    gateFailures.push(`TRACK_SUSPENDED(${rawTrack})`);
+  }
   if (dsrObserved < limits.minDsrObserved) {
     gateFailures.push(`DSR_BELOW_MIN(${dsrObserved}<${limits.minDsrObserved})`);
   }
@@ -795,6 +809,8 @@ export function scoreSingleReport(rawReport, label = 'report', limits = DEFAULT_
       oosAnnualTurnover,
       oosRankIc,
       overallGate1,
+      track: rawTrack,
+      trackSuspended,
     },
   };
 }

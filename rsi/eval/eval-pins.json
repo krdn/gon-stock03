@@ -4,6 +4,6 @@
   "expectedHoldoutDatasetKind": "synthetic_regime_benchmark",
   "expectedHoldoutFullInputSha256": "cf08399928a178f423836d830618cda91a9736664f3cdd8f44a4afeedd6201ac",
   "fileSha256": {
-    "rsi/eval/ai-scorer.mjs": "5b8f87d5add9bbe6c9c1b2180a68c5389ae7368d64b848ed6703014cb23beba3"
+    "rsi/eval/ai-scorer.mjs": "62003e34ef4f9a02fb12d0dc5f967e1d5a2fdbbc8ba1b2842b5aca18fbaf0823"
   }
 }

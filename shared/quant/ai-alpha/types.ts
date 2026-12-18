@@ -9,7 +9,18 @@
 export const AI_ALPHA_SCHEMA_VERSION = 'ai-alpha-v1' as const;
 export const AI_ALPHA_GOLDEN_SCHEMA_VERSION = 'ai-alpha-golden-v1' as const;
 export const AI_ALPHA_TRACKS = ['krx_stock_s', 'krx_etf_e'] as const;
+/** 소유자 확정(`item:783`, 2026-12-18) 승격·Holdout 적격 트랙. */
+export const AI_ALPHA_PROMOTION_ELIGIBLE_TRACKS = ['krx_stock_s'] as const;
+/** 소유자 확정(`item:783`, 2026-12-18) 공식 보류 트랙(승격·Holdout 대상 제외). */
+export const AI_ALPHA_SUSPENDED_TRACKS = ['krx_etf_e'] as const;
 export const AI_ALPHA_HORIZONS = [5, 10, 20] as const;
+/** 소유자 확정 Gate 1A 일별 ICIR 하한(연율화 약 4.76+; 기존 연율 오적용 0.45 정정). */
+export const AI_ALPHA_GATE1A_MIN_ICIR_DAILY = 0.30;
+/** 소유자 확정 Gate 1C 생존편향 보정 모멘텀 기준선 PIT ADV20 하한(50억 원). */
+export const AI_ALPHA_GATE1C_PIT_ADV20_MIN_WON = 5_000_000_000;
+/** Python ↔ Node 24 패리티용 `meta_sizer` 동적 노출도 산출 모드. */
+export const AI_ALPHA_META_SIZING_MODES = ['legacy_kelly', 'calibrated_vol_target'] as const;
+export type AiAlphaMetaSizingMode = (typeof AI_ALPHA_META_SIZING_MODES)[number];
 
 export const SYMBOLIC_UNARY_POINTWISE_OPS = [
   'neg',
@@ -191,6 +202,7 @@ export interface MetaLabelerV1 {
   readonly thresholdProb: number;
   readonly targetAnnualVol: number;
   readonly drawdownThrottleMaxDd: number;
+  readonly sizingMode?: AiAlphaMetaSizingMode;
   readonly regimeModel: GmmDiagRegimeModelV1;
   readonly classifier: LogisticMetaClassifierV1;
 }
@@ -204,6 +216,7 @@ export interface PortfolioPolicyV1 {
   readonly sellTaxBps: number;
   readonly roundtripCostBps: number;
   readonly executionLagDays: number;
+  readonly minEntry60dMedianAdvWon?: number;
 }
 
 /** AI Alpha v1 아티팩트 본문 (`artifactId` 제외). */
@@ -653,6 +666,15 @@ function parseMetaLabeler(
     value.drawdownThrottleMaxDd,
     'metaLabeler.drawdownThrottleMaxDd',
   );
+  let sizingMode: AiAlphaMetaSizingMode | undefined;
+  if (value.sizingMode !== undefined) {
+    if (value.sizingMode !== 'legacy_kelly' && value.sizingMode !== 'calibrated_vol_target') {
+      throw new ArtifactValidationError(
+        `metaLabeler.sizingMode가 허용되지 않습니다(${String(value.sizingMode)}).`,
+      );
+    }
+    sizingMode = value.sizingMode;
+  }
 
   if (!isPlainObject(value.regimeModel)) {
     throw new ArtifactValidationError('metaLabeler.regimeModel은 객체여야 합니다.');
@@ -713,6 +735,7 @@ function parseMetaLabeler(
     thresholdProb,
     targetAnnualVol,
     drawdownThrottleMaxDd,
+    ...(sizingMode !== undefined ? { sizingMode } : {}),
     regimeModel: {
       kind: 'gmm_diag',
       nComponents,
@@ -863,6 +886,15 @@ export function parseAiAlphaArtifactV1(raw: unknown): AiAlphaModelArtifactV1 {
       );
     }
   }
+  const minEntry60dMedianAdvWon =
+    pp.minEntry60dMedianAdvWon !== undefined
+      ? assertFiniteNumber(pp.minEntry60dMedianAdvWon, 'portfolioPolicy.minEntry60dMedianAdvWon')
+      : undefined;
+  if (minEntry60dMedianAdvWon !== undefined && minEntry60dMedianAdvWon < 0) {
+    throw new ArtifactValidationError(
+      `portfolioPolicy.minEntry60dMedianAdvWon은 0 이상이어야 합니다(${minEntry60dMedianAdvWon}).`,
+    );
+  }
   const portfolioPolicy: PortfolioPolicyV1 = {
     tranches: assertSafeInteger(pp.tranches, 'portfolioPolicy.tranches', 1),
     topK: assertSafeInteger(pp.topK, 'portfolioPolicy.topK', 1),
@@ -871,6 +903,7 @@ export function parseAiAlphaArtifactV1(raw: unknown): AiAlphaModelArtifactV1 {
     sellTaxBps: assertFiniteNumber(pp.sellTaxBps, 'portfolioPolicy.sellTaxBps'),
     roundtripCostBps: assertFiniteNumber(pp.roundtripCostBps, 'portfolioPolicy.roundtripCostBps'),
     executionLagDays,
+    ...(minEntry60dMedianAdvWon !== undefined ? { minEntry60dMedianAdvWon } : {}),
   };
 
   if (!isPlainObject(raw.oosAuditSummary)) {

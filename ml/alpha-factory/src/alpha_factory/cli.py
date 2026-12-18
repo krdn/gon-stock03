@@ -30,11 +30,14 @@ from alpha_factory.labels.targets import build_targets
 from alpha_factory.models.ensemble import EnsembleConfig, fit_ensemble
 from alpha_factory.models.meta_sizer import (
     DEFAULT_DELISTING_HAIRCUT_BPS,
+    DEFAULT_MIN_ENTRY_60D_MEDIAN_ADV_WON,
     ExecutionConvention,
     MetaLabelerConfig,
+    MetaSizingMode,
     PortfolioPolicyConfig,
     RegimeGmmConfig,
     VALID_EXECUTION_CONVENTIONS,
+    VALID_META_SIZING_MODES,
     fit_meta_sizer,
     simulate_portfolio,
 )
@@ -44,6 +47,8 @@ from alpha_factory.models.symbolic_miner import (
     mine_symbolic_alphas,
 )
 from alpha_factory.validation.metrics import (
+    GATE_1C_PIT_ADV20_MIN_WON,
+    SUSPENDED_TRACKS,
     compute_daily_rank_ic,
     compute_dsr_observed,
     compute_portfolio_metrics,
@@ -56,6 +61,18 @@ from alpha_factory.validation.splits import (
     generate_purged_wfo_splits,
     split_holdout_dates,
 )
+
+
+def _parse_float_tuple(raw: str | None, *, name: str, expected_len: int) -> tuple[float, ...] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in str(raw).split(",") if p.strip() != ""]
+    if len(parts) != expected_len:
+        raise ValueError(f"{name}는 쉼표로 구분된 {expected_len}개 숫자여야 합니다: {raw!r}")
+    vals = tuple(float(p) for p in parts)
+    if any(not math.isfinite(v) for v in vals):
+        raise ValueError(f"{name}에 비유한 숫자가 포함되어 있습니다: {raw!r}")
+    return vals
 
 
 def _compute_benchmark_returns(
@@ -281,6 +298,10 @@ def _lookup_oof_scores(target_df: pl.DataFrame, oof_pool: pl.DataFrame) -> np.nd
 def run_train(args: argparse.Namespace) -> dict[str, Any]:
     """단일 트랙의 전체 학습·Purged WFO/CPCV 검증·아티팩트 export를 실행한다."""
     track: TrackName = args.track
+    if bool(args.evaluate_holdout) and track in SUSPENDED_TRACKS:
+        raise ValueError(
+            f"TRACK_SUSPENDED: 트랙 {track!r}은 소유자 확정(item:783)에 따라 공식 보류되어 Holdout 평가가 차단됩니다."
+        )
     horizon: int = int(args.horizon)
     seed: int = int(args.seed)
     n_jobs: int = int(args.n_jobs)
@@ -307,6 +328,10 @@ def run_train_from_dataset(
     """
     t0 = time.perf_counter()
     track: TrackName = args.track
+    if bool(args.evaluate_holdout) and track in SUSPENDED_TRACKS:
+        raise ValueError(
+            f"TRACK_SUSPENDED: 트랙 {track!r}은 소유자 확정(item:783)에 따라 공식 보류되어 Holdout 평가가 차단됩니다."
+        )
     horizon: int = int(args.horizon)
     seed: int = int(args.seed)
     n_jobs: int = int(args.n_jobs)
@@ -335,6 +360,42 @@ def run_train_from_dataset(
         raise ValueError(f"tuning_trials는 0 이상의 정수여야 합니다: {raw_tuning_trials!r}")
     tuning_trials: int = int(raw_tuning_trials)
     wfo_scores_out_arg = getattr(args, "wfo_scores_out", None)
+    raw_min_adv60 = getattr(args, "min_entry_60d_adv_won", None)
+    min_adv60_override: float | None = None
+    if raw_min_adv60 is not None:
+        min_adv60_override = float(raw_min_adv60)
+        if not math.isfinite(min_adv60_override) or min_adv60_override < 0.0:
+            raise ValueError(
+                f"min_entry_60d_adv_won은 0 이상의 유한수여야 합니다: {raw_min_adv60!r}"
+            )
+    meta_sizing_mode: MetaSizingMode = getattr(args, "meta_sizing_mode", "legacy_kelly")
+    if meta_sizing_mode not in VALID_META_SIZING_MODES:
+        raise ValueError(f"지원하지 않는 meta_sizing_mode입니다: {meta_sizing_mode!r}")
+    raw_meta_thr = getattr(args, "meta_threshold_prob", None)
+    meta_thr_override: float | None = None
+    if raw_meta_thr is not None:
+        meta_thr_override = float(raw_meta_thr)
+        if not math.isfinite(meta_thr_override) or not (0.0 < meta_thr_override < 1.0):
+            raise ValueError(f"meta_threshold_prob는 (0, 1) 범위여야 합니다: {raw_meta_thr!r}")
+    raw_meta_vol = getattr(args, "meta_target_annual_vol", None)
+    meta_vol_override: float | None = None
+    if raw_meta_vol is not None:
+        meta_vol_override = float(raw_meta_vol)
+        if not math.isfinite(meta_vol_override) or meta_vol_override <= 0.0:
+            raise ValueError(f"meta_target_annual_vol은 양의 유한수여야 합니다: {raw_meta_vol!r}")
+    meta_regime_weights = _parse_float_tuple(
+        getattr(args, "meta_regime_weights", None), name="meta_regime_weights", expected_len=3
+    )
+    if meta_regime_weights is not None and any(w < 0.0 or w > 1.5 for w in meta_regime_weights):
+        raise ValueError(f"meta_regime_weights 각 항목은 [0.0, 1.5] 범위여야 합니다: {meta_regime_weights!r}")
+    drop_all_null_features: bool = bool(getattr(args, "drop_all_null_features", False))
+    strong_reg: bool = bool(getattr(args, "strong_reg", False))
+    ens_weights_tuple = _parse_float_tuple(
+        getattr(args, "ensemble_weights", None), name="ensemble_weights", expected_len=3
+    )
+    if ens_weights_tuple is not None:
+        if any(w < 0.0 for w in ens_weights_tuple) or sum(ens_weights_tuple) <= 0.0:
+            raise ValueError(f"ensemble_weights는 0 이상이며 합이 양수여야 합니다: {ens_weights_tuple!r}")
     purge_days = horizon + 2
     embargo_days = 5
     target_entry_mode = "open_t1"
@@ -393,6 +454,12 @@ def run_train_from_dataset(
         on=["date", "code"],
         how="left",
     ).sort(["date", "code"])
+    if drop_all_null_features:
+        # dev_dates 내부에서만 100% 결측인 비활성 컬럼 제거 (Holdout 가격·결측 패턴 미참조)
+        dev_probe = panel.filter(pl.col("date").is_in(list(dev_date_set)))
+        feature_names = [c for c in feature_names if dev_probe[c].is_not_null().sum() > 0]
+        if not feature_names:
+            raise RuntimeError("drop_all_null_features 적용 후 남은 활성 피처가 없습니다.")
     print(
         f"[alpha-factory] 분할: 전체={len(all_dates)}일, dev학습={len(dev_dates)}일 "
         f"({dev_dates[0]}~{dev_dates[-1]}), 경계purge={len(purged_boundary_dates)}일, "
@@ -448,13 +515,46 @@ def run_train_from_dataset(
         )
     print(f"[alpha-factory] Purged WFO 폴드 수: {len(wfo_folds)} (purge={purge_days}, embargo={embargo_days})")
 
-    ens_cfg = EnsembleConfig(
+    ens_kwargs: dict[str, Any] = {
+        "seed": seed,
+        "n_jobs": n_jobs,
+        "lgb_min_child_samples": 100 if track == "krx_etf_e" else 150,
+    }
+    if strong_reg:
+        ens_kwargs.update(
+            lgb_max_depth=3,
+            lgb_num_leaves=8,
+            lgb_min_child_samples=150 if track == "krx_etf_e" else 250,
+            lgb_reg_lambda=40.0,
+            cb_depth=3,
+            cb_l2_leaf_reg=40.0,
+            linear_alpha=300.0,
+        )
+    if ens_weights_tuple is not None:
+        w_sum = sum(ens_weights_tuple)
+        ens_kwargs["weights"] = {
+            "lightgbm": ens_weights_tuple[0] / w_sum,
+            "catboost": ens_weights_tuple[1] / w_sum,
+            "ridge": ens_weights_tuple[2] / w_sum,
+        }
+    ens_cfg = EnsembleConfig(**ens_kwargs)
+    gmm_cfg = RegimeGmmConfig(
         seed=seed,
-        n_jobs=n_jobs,
-        lgb_min_child_samples=100 if track == "krx_etf_e" else 150,
+        regime_weights=meta_regime_weights if meta_regime_weights is not None else RegimeGmmConfig.regime_weights,
     )
-    gmm_cfg = RegimeGmmConfig(seed=seed)
-    meta_cfg = MetaLabelerConfig(seed=seed)
+    meta_cfg = MetaLabelerConfig(
+        seed=seed,
+        threshold_prob=meta_thr_override if meta_thr_override is not None else MetaLabelerConfig.threshold_prob,
+        target_annual_vol=meta_vol_override if meta_vol_override is not None else MetaLabelerConfig.target_annual_vol,
+        sizing_mode=meta_sizing_mode,
+    )
+    sim_meta_kwargs: dict[str, Any] = {
+        "regime_weights": gmm_cfg.regime_weights,
+        "threshold_prob": meta_cfg.threshold_prob,
+        "target_annual_vol": meta_cfg.target_annual_vol,
+        "max_dd_throttle": meta_cfg.drawdown_throttle_max_dd,
+        "sizing_mode": meta_cfg.sizing_mode,
+    }
     base_policy = PortfolioPolicyConfig.for_track(track)
     policy = replace(
         base_policy,
@@ -466,6 +566,11 @@ def run_train_from_dataset(
         execution_lag_days=execution_lag,
         execution_convention=execution_convention,
         delisting_haircut_bps=delisting_haircut_bps,
+        min_entry_60d_median_adv_won=(
+            base_policy.min_entry_60d_median_adv_won
+            if min_adv60_override is None
+            else min_adv60_override
+        ),
     )
 
     # m1: 메타 라벨러는 인-샘플 앙상블 점수가 아닌 내부 Expanding Purged OOF + 직전 WFO OOS 점수로만 학습
@@ -538,7 +643,7 @@ def run_train_from_dataset(
         )
 
         fold_ic = compute_daily_rank_ic(part, score_col="score", target_col=y_rank_col)
-        fold_sim = simulate_portfolio(part, dev_bars, policy, cost_multiplier=1.0)
+        fold_sim = simulate_portfolio(part, dev_bars, policy, cost_multiplier=1.0, **sim_meta_kwargs)
         fold_pm = compute_portfolio_metrics(fold_sim.net_returns, turnover=fold_sim.turnover)
         fold_delisted_codes = sorted(set(fold_sim.delisted_codes))
         fold_oof_counts.append(
@@ -578,8 +683,8 @@ def run_train_from_dataset(
     )
 
     # 3. 포트폴리오 시뮬레이션 (1x 기본, 2x 스트레스, 069500 B&H, 20일 모멘텀 베이스라인 — 모두 dev_bars·동일 lag)
-    sim_1x = simulate_portfolio(oos_df, dev_bars, policy, cost_multiplier=1.0)
-    sim_2x = simulate_portfolio(oos_df, dev_bars, policy, cost_multiplier=2.0)
+    sim_1x = simulate_portfolio(oos_df, dev_bars, policy, cost_multiplier=1.0, **sim_meta_kwargs)
+    sim_2x = simulate_portfolio(oos_df, dev_bars, policy, cost_multiplier=2.0, **sim_meta_kwargs)
     bm_rets = _compute_benchmark_returns(
         dev_bars,
         "069500",
@@ -596,9 +701,10 @@ def run_train_from_dataset(
     )
     pm_bm = compute_portfolio_metrics(bm_rets)
 
-    # 단순 20일 모멘텀 베이스라인 (동일 OOS 구간·동일 트랙)
+    # 단순 20일 모멘텀 베이스라인 (동일 OOS 구간·동일 트랙: 무필터 참고치 + 생존편향 보정 PIT ADV20>=50억 정식 기준)
+    oos_date_list = oos_df.select("date").unique()["date"].to_list()
     mom_sig = (
-        panel.filter(pl.col("date").is_in(oos_df.select("date").unique()["date"].to_list()))
+        panel.filter(pl.col("date").is_in(oos_date_list))
         .select(["date", "code", pl.col("pv_ret_20d").alias("score")])
         .sort(["date", "code"])
     )
@@ -607,8 +713,42 @@ def run_train_from_dataset(
     )
     pm_mom = compute_portfolio_metrics(sim_mom.net_returns, turnover=sim_mom.turnover)
 
+    pm_mom_adv50: dict[str, float] | None = None
+    if track == "krx_stock_s" and "raw_c" in dev_bars.columns and "raw_v" in dev_bars.columns:
+        adv20_df = (
+            dev_bars.select(["code", "date", "raw_c", "raw_v", "adj_c", "adj_v"])
+            .sort(["code", "date"])
+            .with_columns(
+                pl.when(
+                    pl.col("raw_c").is_not_null()
+                    & pl.col("raw_v").is_not_null()
+                    & (pl.col("raw_c") > 0.0)
+                    & (pl.col("raw_v") > 0.0)
+                )
+                .then(pl.col("raw_c").cast(pl.Float64) * pl.col("raw_v").cast(pl.Float64))
+                .otherwise(pl.col("adj_c").cast(pl.Float64) * pl.col("adj_v").cast(pl.Float64))
+                .fill_null(0.0)
+                .alias("_tv")
+            )
+            .with_columns(
+                pl.col("_tv").rolling_median(window_size=20, min_samples=1).over("code").alias("_adv20")
+            )
+            .select(["code", "date", "_adv20"])
+        )
+        mom_sig_adv50 = (
+            mom_sig.join(adv20_df, on=["code", "date"], how="left")
+            .filter(pl.col("_adv20") >= GATE_1C_PIT_ADV20_MIN_WON)
+            .select(["date", "code", "score"])
+            .sort(["date", "code"])
+        )
+        if mom_sig_adv50.height > 0:
+            sim_mom_adv50 = simulate_portfolio(
+                mom_sig_adv50, dev_bars, policy, cost_multiplier=1.0, use_dynamic_exposure=False
+            )
+            pm_mom_adv50 = compute_portfolio_metrics(sim_mom_adv50.net_returns, turnover=sim_mom_adv50.turnover)
+
     # 5요일 위상 편차
-    wd_disp = compute_weekday_dispersion(oos_df, dev_bars, policy, cost_multiplier=1.0)
+    wd_disp = compute_weekday_dispersion(oos_df, dev_bars, policy, cost_multiplier=1.0, **sim_meta_kwargs)
 
     # 4. CPCV (C(N, k))
     cpcv_n = int(args.cpcv_groups)
@@ -730,6 +870,9 @@ def run_train_from_dataset(
         weekday_dispersion_reduction_pct=float(wd_disp["reductionPct"]),
         dsr_observed=float(dsr_info["dsr"]),
         holdout_evaluated=bool(args.evaluate_holdout),
+        track=track,
+        momentum_adv50_sharpe=pm_mom_adv50["sharpe"] if pm_mom_adv50 is not None else None,
+        momentum_adv50_calmar=pm_mom_adv50["calmar"] if pm_mom_adv50 is not None else None,
     )
 
     # 7. 최종 아티팩트 모델 학습 (strictly dev_dates — Holdout 봉인 유지!)
@@ -753,6 +896,14 @@ def run_train_from_dataset(
         "delistingHaircutDefaultBps": DEFAULT_DELISTING_HAIRCUT_BPS,
         "delistedLiquidations": oos_delisted_liquidations,
         "delistedCodes": oos_delisted_codes,
+        "minEntry60dMedianAdvWon": float(policy.min_entry_60d_median_adv_won),
+        "advBlockedEntries": int(sim_1x.adv_blocked_entries),
+        "metaSizingMode": str(meta_cfg.sizing_mode),
+        "oosMeanExposure": float(np.mean(sim_1x.exposure)) if sim_1x.exposure.size > 0 else 0.0,
+        "activeFeatureCount": len(feature_names),
+        "trackStatus": kill["trackStatus"],
+        "promotionEligible": kill["promotionEligible"],
+        "holdoutEligible": kill["holdoutEligible"],
         "targetEntryMode": target_entry_mode,
         "metaLabelerScoreSource": "expanding_purged_oof",
         "metaLabelerFinalOofSamples": final_meta_oof_samples,
@@ -794,7 +945,8 @@ def run_train_from_dataset(
         "cpcvSplitCount": len(cpcv_folds),
         "symbolicAlphasSelected": len(sym_result.selected),
         "benchmark069500": pm_bm,
-        "baselineMomentum20d": pm_mom,
+        "baselineMomentum20d": {**pm_mom, "survivorshipCaveat": True},
+        "baselineMomentum20dPitAdv50": pm_mom_adv50,
         "holdoutSealed": not bool(args.evaluate_holdout),
         "killCriteria": kill,
     }
@@ -917,6 +1069,11 @@ def run_train_from_dataset(
         "goldenPath": str(golden_path),
         "wfoScoresPath": str(wfo_scores_path) if wfo_scores_path is not None else None,
         "noTradeBufferBps": float(policy.no_trade_buffer_bps),
+        "minEntry60dMedianAdvWon": float(policy.min_entry_60d_median_adv_won),
+        "metaSizingMode": str(meta_cfg.sizing_mode),
+        "trackStatus": kill["trackStatus"],
+        "promotionEligible": kill["promotionEligible"],
+        "holdoutEligible": kill["holdoutEligible"],
         "goldenSamples": golden["nSamples"],
         "goldenNanRows": golden["nanRowCount"],
         "goldenMaxAbsError": golden["maxAbsError"],
@@ -1036,6 +1193,54 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_DELISTING_HAIRCUT_BPS,
         help="상폐·영구 소실 종목 강제 청산 시 보수적 추가 헤어컷(bps, 기본 DEFAULT_DELISTING_HAIRCUT_BPS=0.0)",
+    )
+    tr.add_argument(
+        "--min-entry-60d-adv-won",
+        type=float,
+        default=None,
+        help=f"신규 진입/증액 60거래일 중앙값 거래대금 하한(원, 기본 {DEFAULT_MIN_ENTRY_60D_MEDIAN_ADV_WON:.0f}원 = Node 24 패리티).",
+    )
+    tr.add_argument(
+        "--meta-sizing-mode",
+        choices=list(VALID_META_SIZING_MODES),
+        default="legacy_kelly",
+        help="meta_sizer 노출도 산출 모드(legacy_kelly | calibrated_vol_target).",
+    )
+    tr.add_argument(
+        "--meta-threshold-prob",
+        type=float,
+        default=None,
+        help="meta_sizer 기준 확률 오버라이드((0, 1)).",
+    )
+    tr.add_argument(
+        "--meta-target-annual-vol",
+        type=float,
+        default=None,
+        help="meta_sizer 목표 연환산 변동성 오버라이드(>0, 예: 0.18).",
+    )
+    tr.add_argument(
+        "--meta-regime-weights",
+        type=str,
+        default=None,
+        help="meta_sizer 3-상태 GMM 레짐 가중치 CSV(예: 1.0,0.85,0.55).",
+    )
+    tr.add_argument(
+        "--drop-all-null-features",
+        action="store_true",
+        default=False,
+        help="dev 구간에서 100% 결측인 비활성 피처 컬럼을 학습에서 제외한다.",
+    )
+    tr.add_argument(
+        "--strong-reg",
+        action="store_true",
+        default=False,
+        help="PR #513 강화 정칙화 프리셋 적용(validate_regularization_bounds 준수).",
+    )
+    tr.add_argument(
+        "--ensemble-weights",
+        type=str,
+        default=None,
+        help="앙상블 가중치 CSV(lightgbm,catboost,ridge, 예: 0.20,0.15,0.65).",
     )
     ho_grp = tr.add_mutually_exclusive_group()
     ho_grp.add_argument("--no-holdout", dest="evaluate_holdout", action="store_false", default=False)

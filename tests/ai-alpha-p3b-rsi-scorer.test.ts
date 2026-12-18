@@ -558,3 +558,40 @@ test('6. rsi/ai-alpha-program.md는 rsi-program/1 단일 JSON 펜스 계약과 H
     assert.equal(parsed.contract.evaluation.holdout, null);
   }
 });
+
+test('7. 공식 보류 트랙(krx_etf_e)은 모든 정량 지표를 통과해도 TRACK_SUSPENDED Hard Gate로 차단된다', () => {
+  const tmp = makeTempDir();
+  try {
+    const baselinePath = writeJson(
+      path.join(tmp, 'baseline.json'),
+      makeValidReport({ track: 'krx_stock_s', oosAuditSummary: { oosSharpe: 1.0 } }),
+    );
+    const candidatePath = writeJson(
+      path.join(tmp, 'candidate_etf.json'),
+      makeValidReport({ track: 'krx_etf_e', oosAuditSummary: { oosSharpe: 2.5, dsrObserved: 0.99 } }),
+    );
+    const res = runScorerCli([
+      '--report',
+      candidatePath,
+      '--baseline',
+      baselinePath,
+      '--pins',
+      EVAL_PINS_PATH,
+      '--split',
+      'train',
+      '--dry-run',
+    ]);
+    assert.equal(res.status, 0, `stderr=${res.stderr}`);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.hardGatesPassed, false);
+    assert.equal(res.json.keep, false);
+    assert.equal(res.json.decision, 'DISCARD');
+    assert.ok(
+      Array.isArray(res.json.gateFailures) &&
+        res.json.gateFailures.includes('TRACK_SUSPENDED(krx_etf_e)'),
+      `예상 gateFailures 누락: ${JSON.stringify(res.json.gateFailures)}`,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -22,6 +22,16 @@ VALID_EXECUTION_CONVENTIONS: tuple[ExecutionConvention, ...] = (
     "close_to_close_lag1",
 )
 
+MetaSizingMode = Literal["legacy_kelly", "calibrated_vol_target"]
+VALID_META_SIZING_MODES: tuple[MetaSizingMode, ...] = (
+    "legacy_kelly",
+    "calibrated_vol_target",
+)
+
+# Node 24 B군 마찰 시뮬레이터(`shared/research/alpha-2024-2026-engine.ts:706`)와 동일한
+# 신규 진입/증액 60거래일 중앙값 거래대금 하한(20억 원).
+DEFAULT_MIN_ENTRY_60D_MEDIAN_ADV_WON: float = 2_000_000_000.0
+
 # 상장폐지·영구 소실 종목 강제 청산 시 기본 추가 헤어컷(bps).
 # 기존 동작·골든 벡터 호환성 유지를 위해 보수적으로 0.0을 기본값으로 둔다.
 # KRX 정리매매 급락을 반영하는 스트레스/실전 검증에서는 500.0~3000.0 bps 또는
@@ -66,6 +76,7 @@ class MetaLabelerConfig:
     threshold_prob: float = 0.50
     target_annual_vol: float = 0.18
     drawdown_throttle_max_dd: float = 0.15
+    sizing_mode: MetaSizingMode = "legacy_kelly"
 
 
 @dataclass(frozen=True)
@@ -84,6 +95,8 @@ class PortfolioPolicyConfig:
     execution_lag_days: int = 1  # 장후 t 신호 → t+1 체결 → t+1→t+2 수익 귀속
     execution_convention: ExecutionConvention = "open_to_open_lag1"
     delisting_haircut_bps: float = DEFAULT_DELISTING_HAIRCUT_BPS  # 상폐·영구 소실 강제 청산 시 보수적 헤어컷(bps)
+    # 신규 진입/증액 시 ex-ante 60거래일 중앙값 거래대금 하한(원). 0.0이면 비활성(경량 합성 테스트 기본).
+    min_entry_60d_median_adv_won: float = 0.0
 
     @classmethod
     def for_track(cls, track: TrackName) -> PortfolioPolicyConfig:
@@ -95,6 +108,7 @@ class PortfolioPolicyConfig:
                 no_trade_buffer_bps=25.0,
                 sell_tax_bps=20.0,
                 roundtrip_cost_bps=35.0,
+                min_entry_60d_median_adv_won=DEFAULT_MIN_ENTRY_60D_MEDIAN_ADV_WON,
             )
         if track == "krx_etf_e":
             return cls(
@@ -104,11 +118,12 @@ class PortfolioPolicyConfig:
                 no_trade_buffer_bps=25.0,
                 sell_tax_bps=0.0,
                 roundtrip_cost_bps=10.0,
+                min_entry_60d_median_adv_won=DEFAULT_MIN_ENTRY_60D_MEDIAN_ADV_WON,
             )
         raise ValueError(f"지원하지 않는 트랙입니다: {track!r}")
 
     def to_export_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "tranches": int(self.tranches),
             "topK": int(self.top_k),
             "maxWeight": float(self.max_weight),
@@ -117,6 +132,9 @@ class PortfolioPolicyConfig:
             "roundtripCostBps": float(self.roundtrip_cost_bps),
             "executionLagDays": int(self.execution_lag_days),
         }
+        if self.min_entry_60d_median_adv_won > 0.0:
+            out["minEntry60dMedianAdvWon"] = float(self.min_entry_60d_median_adv_won)
+        return out
 
 
 @dataclass
@@ -174,7 +192,7 @@ class TrainedMetaSizer:
 
     def to_export_dict(self) -> dict[str, Any]:
         """`AiAlphaModelArtifactV1.metaLabeler` 호환 딕셔너리로 직렬화한다."""
-        return {
+        out: dict[str, Any] = {
             "regimeWeights": [float(w) for w in self.gmm_config.regime_weights],
             "thresholdProb": float(self.meta_config.threshold_prob),
             "targetAnnualVol": float(self.meta_config.target_annual_vol),
@@ -200,6 +218,9 @@ class TrainedMetaSizer:
                 "weights": [float(v) for v in self.clf_weights],
             },
         }
+        if self.meta_config.sizing_mode != "legacy_kelly":
+            out["sizingMode"] = str(self.meta_config.sizing_mode)
+        return out
 
 
 def _fit_standardizer(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -346,25 +367,38 @@ def compute_dynamic_exposure(
     threshold_prob: float = 0.50,
     target_annual_vol: float = 0.18,
     max_dd_throttle: float = 0.15,
+    sizing_mode: MetaSizingMode = "legacy_kelly",
 ) -> float:
     """동적 시장 노출도 `E_t ∈ [0, 1]`을 계산한다.
 
-    `regime_mult × kelly_mult × vol_scalar × dd_throttle` 결합.
+    - `legacy_kelly`: 기존 `regime_mult × kelly_mult × vol_scalar × dd_throttle` (하위 호환).
+    - `calibrated_vol_target`: PR #509 이후 정직한 OOF 메타 확률 분포(`~0.43~0.55`)에서
+      `threshold_prob=0.50` 불연속 절벽과 삼중 감쇠를 제거한 연속 캘리브레이션 모드.
+      (`threshold_prob` 중심 연속 선형 배수 `[0.50, 1.15]` + `vol_scalar ∈ [0.35, 2.00]`).
     """
+    if sizing_mode not in VALID_META_SIZING_MODES:
+        raise ValueError(f"지원하지 않는 sizing_mode입니다: {sizing_mode!r}")
+
     rw = np.asarray(regime_weights[: len(regime_probs)], dtype=np.float64)
     rp = np.asarray(regime_probs[: len(rw)], dtype=np.float64)
     regime_mult = float(np.dot(rp, rw)) if rw.size > 0 else 1.0
 
     p = float(max(0.0, min(1.0, mean_meta_prob)))
-    if p < threshold_prob:
-        kelly_mult = 0.25 * (p / max(threshold_prob, 1e-6))
-    else:
-        # Half-Kelly 기반 확장 (임계치 이상에서 0.35 ~ 1.0)
-        half_kelly = max(0.0, (2.0 * p - 1.0) * 0.5)
-        kelly_mult = min(1.0, 0.35 + half_kelly * 2.0)
-
     vol = realized_annual_vol if (math.isfinite(realized_annual_vol) and realized_annual_vol > 0.0) else target_annual_vol
-    vol_scalar = max(0.25, min(1.50, target_annual_vol / max(vol, 0.05)))
+
+    if sizing_mode == "calibrated_vol_target":
+        # OOF 기본 승률(threshold_prob) 중심의 연속·무절벽 메타 배수 (0.50 ~ 1.15)
+        kelly_mult = max(0.50, min(1.15, 0.80 + 3.0 * (p - threshold_prob)))
+        # 이미 축소된 실현변동성으로 인한 조기 포화를 방지하기 위해 상한을 2.00까지 허용(최종 E_t <= 1.0)
+        vol_scalar = max(0.35, min(2.00, target_annual_vol / max(vol, 0.05)))
+    else:
+        if p < threshold_prob:
+            kelly_mult = 0.25 * (p / max(threshold_prob, 1e-6))
+        else:
+            # Half-Kelly 기반 확장 (임계치 이상에서 0.35 ~ 1.0)
+            half_kelly = max(0.0, (2.0 * p - 1.0) * 0.5)
+            kelly_mult = min(1.0, 0.35 + half_kelly * 2.0)
+        vol_scalar = max(0.25, min(1.50, target_annual_vol / max(vol, 0.05)))
 
     dd = min(0.0, float(current_drawdown))
     dd_ratio = min(1.0, abs(dd) / max(max_dd_throttle, 1e-6))
@@ -385,6 +419,7 @@ class PortfolioSimResult:
     costs: np.ndarray
     delisted_liquidations: int = 0
     delisted_codes: tuple[str, ...] = ()
+    adv_blocked_entries: int = 0
 
 
 def _allocate_top_k(
@@ -454,6 +489,8 @@ def simulate_portfolio(
     threshold_prob: float = 0.50,
     target_annual_vol: float = 0.18,
     max_dd_throttle: float = 0.15,
+    sizing_mode: MetaSizingMode = "legacy_kelly",
+    min_entry_60d_median_adv_won: float | None = None,
 ) -> PortfolioSimResult:
     """5일 오버래핑 트랜치 + No-Trade Buffer 비용 인식 포트폴리오를 시뮬레이션한다.
 
@@ -503,6 +540,23 @@ def simulate_portfolio(
         raise ValueError(f"delisting_haircut_bps는 [0, 10000] 범위여야 합니다: {haircut_bps!r}")
     haircut_rate = haircut_bps * 1e-4
 
+    raw_min_adv60 = (
+        policy.min_entry_60d_median_adv_won
+        if min_entry_60d_median_adv_won is None
+        else float(min_entry_60d_median_adv_won)
+    )
+    if not math.isfinite(raw_min_adv60) or raw_min_adv60 < 0.0:
+        raise ValueError(
+            f"min_entry_60d_median_adv_won은 0 이상의 유한수여야 합니다: {raw_min_adv60!r}"
+        )
+    has_raw_tv = "raw_c" in bars_df.columns and "raw_v" in bars_df.columns
+    has_adj_tv = "adj_c" in bars_df.columns and "adj_v" in bars_df.columns
+    if min_entry_60d_median_adv_won is not None and raw_min_adv60 > 0.0 and not (has_raw_tv or has_adj_tv):
+        raise ValueError(
+            "min_entry_60d_median_adv_won > 0에는 bars_df의 거래대금 산출 컬럼(raw_c/raw_v 또는 adj_c/adj_v)이 필요합니다."
+        )
+    min_adv60_won = raw_min_adv60 if (has_raw_tv or has_adj_tv) else 0.0
+
     if signals_df.height == 0 or bars_df.height == 0:
         empty = np.empty(0, dtype=np.float64)
         return PortfolioSimResult([], empty, empty, empty, empty, empty)
@@ -522,13 +576,49 @@ def simulate_portfolio(
         if d is not None
     }
 
-    # 종목별 체결일(t+lag) → 청산일(t+lag+1) 일간 수익률 계산
+    # 종목별 체결일(t+lag) → 청산일(t+lag+1) 일간 수익률 및 ex-ante 60일 중앙값 거래대금 계산
+    bar_select_cols = list(dict.fromkeys(["code", "date", price_col, "halted"]))
+    if min_adv60_won > 0.0:
+        for col in ("raw_c", "raw_v", "adj_c", "adj_v"):
+            if col in bars_df.columns and col not in bar_select_cols:
+                bar_select_cols.append(col)
+
     exec_p = pl.col(price_col).shift(-lag).over("code") if lag > 0 else pl.col(price_col)
     exit_p = pl.col(price_col).shift(-(lag + 1)).over("code")
     exec_halted = pl.col("halted").shift(-lag).over("code") if lag > 0 else pl.col("halted")
+    ret_base = bars_df.select(bar_select_cols).sort(["code", "date"])
+    if min_adv60_won > 0.0:
+        # Node 24 `scripts/run-ai-alpha-arena.ts:644-647`과 동일한 일별 거래대금 정의
+        if has_raw_tv and has_adj_tv:
+            tv_expr = (
+                pl.when(
+                    pl.col("raw_c").is_not_null()
+                    & pl.col("raw_v").is_not_null()
+                    & (pl.col("raw_c") > 0.0)
+                    & (pl.col("raw_v") > 0.0)
+                )
+                .then(pl.col("raw_c").cast(pl.Float64) * pl.col("raw_v").cast(pl.Float64))
+                .otherwise(pl.col("adj_c").cast(pl.Float64) * pl.col("adj_v").cast(pl.Float64))
+            )
+        elif has_raw_tv:
+            tv_expr = pl.col("raw_c").cast(pl.Float64) * pl.col("raw_v").cast(pl.Float64)
+        else:
+            tv_expr = pl.col("adj_c").cast(pl.Float64) * pl.col("adj_v").cast(pl.Float64)
+        ret_base = ret_base.with_columns(tv_expr.fill_null(0.0).alias("_tv"))
+        adv60_raw = pl.col("_tv").rolling_median(window_size=60, min_samples=1).over("code")
+        # 체결일 t+lag 직전 봉(strictly < t+lag)까지의 중앙값: lag=1이면 t일 기준(<= t)
+        if lag == 0:
+            adv60_expr = adv60_raw.shift(1).over("code")
+        elif lag == 1:
+            adv60_expr = adv60_raw
+        else:
+            adv60_expr = adv60_raw.shift(-(lag - 1)).over("code")
+        ret_base = ret_base.with_columns(adv60_expr.fill_null(0.0).alias("_adv60_won"))
+    else:
+        ret_base = ret_base.with_columns(pl.lit(float("inf")).alias("_adv60_won"))
+
     ret_df = (
-        bars_df.select(["code", "date", price_col, "halted"])
-        .sort(["code", "date"])
+        ret_base
         .with_columns(
             exec_p.alias("_exec_p"),
             exit_p.alias("_exit_p"),
@@ -562,6 +652,7 @@ def simulate_portfolio(
                 pl.col("_exec_halted").alias("halted"),
                 "_next_ret",
                 "_has_exit",
+                "_adv60_won",
             ]
         )
     )
@@ -580,6 +671,7 @@ def simulate_portfolio(
         pl.col("halted").fill_null(1).cast(pl.Int64),
         pl.col("_next_ret").fill_null(0.0).cast(pl.Float64),
         pl.col("_has_exit").fill_null(False).cast(pl.Boolean),
+        pl.col("_adv60_won").fill_null(0.0).cast(pl.Float64),
     )
 
     # 매수/매도 편도 비용 (왕복 = roundtrip_cost_bps)
@@ -607,6 +699,7 @@ def simulate_portfolio(
     out_cost: list[float] = []
     delisted_liquidations = 0
     delisted_codes_list: list[str] = []
+    adv_blocked_entries = 0
 
     day_groups = list(joined.group_by("date", maintain_order=True))
     if not day_groups:
@@ -631,7 +724,9 @@ def simulate_portfolio(
         sig_halted = grp["_sig_halted"].to_numpy()
         halted = grp["halted"].to_numpy()
         next_rets = grp["_next_ret"].to_numpy()
+        adv60_vals = grp["_adv60_won"].to_numpy()
         ret_map = {c: float(r) for c, r in zip(codes, next_rets, strict=True)}
+        adv60_map = {c: float(v) for c, v in zip(codes, adv60_vals, strict=True)}
         halted_set = {c for c, h in zip(codes, halted, strict=True) if h != 0}
 
         if use_dynamic_exposure:
@@ -672,6 +767,7 @@ def simulate_portfolio(
                 threshold_prob=threshold_prob,
                 target_annual_vol=target_annual_vol,
                 max_dd_throttle=max_dd_throttle,
+                sizing_mode=sizing_mode,
             )
         else:
             exposure = 1.0
@@ -722,6 +818,10 @@ def simulate_portfolio(
                     tr.pop(c, None)
             elif c in halted_set:
                 new_w = prev_w
+            elif min_adv60_won > 0.0 and tgt_w > prev_w and adv60_map.get(c, 0.0) < min_adv60_won:
+                # Node 24 executeBuyWithBudget과 동일: 60일 중앙값 거래대금 하한 미달 시 진입/증액만 차단(보유·매도 허용)
+                new_w = prev_w
+                adv_blocked_entries += 1
             elif abs(tgt_w - prev_w) < buffer:
                 new_w = prev_w
             else:
@@ -771,4 +871,5 @@ def simulate_portfolio(
         costs=np.asarray(out_cost, dtype=np.float64),
         delisted_liquidations=delisted_liquidations,
         delisted_codes=tuple(sorted(set(delisted_codes_list))),
+        adv_blocked_entries=adv_blocked_entries,
     )
