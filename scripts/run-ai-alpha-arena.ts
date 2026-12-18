@@ -11,6 +11,9 @@
 import {
   closeSync,
   constants as fsConstants,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -18,6 +21,7 @@ import {
   realpathSync,
   renameSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -333,10 +337,44 @@ export function resolveHoldoutMarkerPath(aiAlphaDir: string): string {
   return join(safeRoot, HOLDOUT_ONCE_MARKER_FILENAME);
 }
 
+/** Holdout 마커 `fsync`·POSIX 경계 단위 테스트를 위한 저수준 FS 연산 주입 인터페이스. */
+export interface HoldoutMarkerFsOps {
+  readonly openSync: typeof openSync;
+  readonly writeSync: typeof writeSync;
+  readonly fchmodSync: typeof fchmodSync;
+  readonly fstatSync: typeof fstatSync;
+  readonly fsyncSync: typeof fsyncSync;
+  readonly closeSync: typeof closeSync;
+  readonly lstatSync: typeof lstatSync;
+  readonly realpathSync: typeof realpathSync;
+}
+
+const DEFAULT_HOLDOUT_MARKER_FS_OPS: HoldoutMarkerFsOps = {
+  openSync,
+  writeSync,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
+  closeSync,
+  lstatSync,
+  realpathSync,
+};
+
+const TOLERATED_DIR_FSYNC_ERROR_CODES = new Set<string>([
+  'EINVAL',
+  'EROFS',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'EISDIR',
+  'EPERM',
+]);
+
 /**
- * `--allow-holdout-once` 영속 1회성 마커 파일을 `O_CREAT | O_EXCL | O_NOFOLLOW`로 원자 생성한다.
- * 이미 마커가 존재하면 `HOLDOUT_ALREADY_EVALUATED` 오류를 던져 재평가를 차단한다.
- * 심볼릭 링크·경로 탐색·빈 경로는 `resolveSafeAiAlphaRootDir`에서 거부한다.
+ * `--allow-holdout-once` 영속 1회성 마커 파일을 `O_CREAT | O_EXCL | O_NOFOLLOW`로 원자 생성하고
+ * 마커 파일 `fsync` + 부모 디렉터리 엔트리 `fsync`까지 완료해 내구성을 보장한다.
+ * - 이미 `aiAlphaDir`(또는 별도 출력 디렉터리 `dirname(outPath)`)에 마커가 존재하면 `HOLDOUT_ALREADY_EVALUATED`로 차단한다.
+ * - 심볼릭 링크·경로 탐색·빈 경로·디렉터리 증발(`ENOENT`/`ELOOP`/`ENOTDIR`)은 Fail-Closed 거부하며,
+ *   일부 파일시스템의 디렉터리 `fsync` 미지원(`EINVAL`/`ENOTSUP` 등)은 안전하게 허용한다.
  */
 export function acquireHoldoutOnceMarker(
   markerDir: string,
@@ -346,15 +384,42 @@ export function acquireHoldoutOnceMarker(
     readonly outPath: string;
     readonly datasetDigests?: Readonly<Record<string, string>>;
   },
+  fsOps: HoldoutMarkerFsOps = DEFAULT_HOLDOUT_MARKER_FS_OPS,
 ): string {
   const resolvedDir = resolveSafeAiAlphaRootDir(markerDir);
   mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
-  const realDir = realpathSync(resolvedDir);
+  const realDir = fsOps.realpathSync(resolvedDir);
   if (realDir !== resolvedDir) {
     throw new Error('UNSAFE_AI_ALPHA_PATH: 실제 경로가 일치하지 않는 Holdout 마커 디렉터리입니다.');
   }
   const markerPath = join(resolvedDir, HOLDOUT_ONCE_MARKER_FILENAME);
-  const existing = lstatSync(markerPath, { throwIfNoEntry: false });
+
+  // PR #512 §2-7: 디렉터리 범위 보완 — 출력 디렉터리가 별도 경로일 때도 해당 디렉터리에 이미 마커가 존재하면 교차 우회를 차단한다(외부 디렉터리 쓰기는 절대 수행하지 않음).
+  if (typeof meta.outPath === 'string' && meta.outPath.trim().length > 0) {
+    const resolvedOutDir = dirname(resolve(meta.outPath));
+    const candidateOutDirs = new Set<string>([resolvedOutDir]);
+    try {
+      candidateOutDirs.add(fsOps.realpathSync(resolvedOutDir));
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code !== 'ENOENT') {
+        throw err;
+      }
+    }
+    for (const outDir of candidateOutDirs) {
+      if (outDir === resolvedDir) continue;
+      const outExisting = fsOps.lstatSync(join(outDir, HOLDOUT_ONCE_MARKER_FILENAME), {
+        throwIfNoEntry: false,
+      });
+      if (outExisting) {
+        throw new Error(
+          `HOLDOUT_ALREADY_EVALUATED: 출력 디렉터리 범위에 이미 봉인 Holdout 1회성 마커가 존재합니다(${join(outDir, HOLDOUT_ONCE_MARKER_FILENAME)}).`,
+        );
+      }
+    }
+  }
+
+  const existing = fsOps.lstatSync(markerPath, { throwIfNoEntry: false });
   if (existing) {
     throw new Error(
       `HOLDOUT_ALREADY_EVALUATED: 봉인 Holdout 1회성 평가가 이미 실행되었습니다(마커 존재: ${markerPath}).`,
@@ -362,6 +427,8 @@ export function acquireHoldoutOnceMarker(
   }
   const payload = JSON.stringify({
     acquiredAt: new Date().toISOString(),
+    scope: 'ai_alpha_dir',
+    markerDir: resolvedDir,
     fromIso: meta.fromIso,
     toIso: meta.toIso,
     outPath: meta.outPath,
@@ -371,18 +438,27 @@ export function acquireHoldoutOnceMarker(
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   let fd: number | null = null;
   try {
-    fd = openSync(
+    fd = fsOps.openSync(
       markerPath,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
       0o600,
     );
-    writeFileSync(fd, `${payload}\n`, { encoding: 'utf8' });
-    closeSync(fd);
+    if (!fsOps.fstatSync(fd).isFile()) {
+      throw new Error(`UNSAFE_AI_ALPHA_PATH: Holdout 마커 대상이 일반 파일이 아닙니다(${markerPath}).`);
+    }
+    fsOps.fchmodSync(fd, 0o600);
+    const buf = Buffer.from(`${payload}\n`, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += fsOps.writeSync(fd, buf, offset, buf.length - offset);
+    }
+    fsOps.fsyncSync(fd);
+    fsOps.closeSync(fd);
     fd = null;
   } catch (err) {
     if (fd !== null) {
       try {
-        closeSync(fd);
+        fsOps.closeSync(fd);
       } catch {
         // 정리 오류 무시
       }
@@ -393,7 +469,41 @@ export function acquireHoldoutOnceMarker(
         `HOLDOUT_ALREADY_EVALUATED: 봉인 Holdout 1회성 평가가 이미 실행되었습니다(마커 존재: ${markerPath}).`,
       );
     }
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      throw new Error(
+        `UNSAFE_AI_ALPHA_PATH: Holdout 마커 디렉터리를 열 수 없습니다(${code}: ${resolvedDir}).`,
+      );
+    }
     throw err;
+  }
+
+  // 부모 디렉터리 엔트리(dentry) 내구성 보장: 디렉터리 fsync 수행(미지원 FS의 EINVAL 등은 허용, ENOENT/ELOOP는 Fail-Closed).
+  const dirOpenFlags =
+    fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | noFollow;
+  let dirFd: number | null = null;
+  try {
+    dirFd = fsOps.openSync(resolvedDir, dirOpenFlags);
+    fsOps.fsyncSync(dirFd);
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    if (!code || !TOLERATED_DIR_FSYNC_ERROR_CODES.has(code)) {
+      throw new Error(
+        `UNSAFE_AI_ALPHA_PATH: Holdout 마커 부모 디렉터리 fsync 검증에 실패했습니다(${code ?? 'UNKNOWN'}: ${resolvedDir}).`,
+      );
+    }
+  } finally {
+    if (dirFd !== null) {
+      try {
+        fsOps.closeSync(dirFd);
+      } catch {
+        // 디렉터리 fd 닫기 오류 무시
+      }
+    }
+  }
+
+  const verifiedStat = fsOps.lstatSync(markerPath, { throwIfNoEntry: false });
+  if (!verifiedStat || verifiedStat.isSymbolicLink() || !verifiedStat.isFile() || verifiedStat.size <= 0) {
+    throw new Error(`UNSAFE_AI_ALPHA_PATH: 생성된 Holdout 마커 무결성 확인에 실패했습니다(${markerPath}).`);
   }
   return markerPath;
 }

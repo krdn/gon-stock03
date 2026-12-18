@@ -399,6 +399,7 @@ test('A-1: AI Alpha 3트랙 해시체인 등록·research_only 허용·dual_ab �
         slippageTiersBps: [5, 10],
       },
       initialSymbolsByCode: u.sliceUpTo(u.evalStartIdx),
+      aiAlphaAsOfDate: u.t0Iso,
       aiAlphaIntents: {
         krx_stock_s: {
           trackId: 'krx_stock_s',
@@ -509,6 +510,24 @@ test('A-1: AI Alpha 3트랙 해시체인 등록·research_only 허용·dual_ab �
           },
         },
       },
+      {
+        label: 'R2-2 asOfDate 생략 차단(인텐트 전달)',
+        aiAlphaIntents: {
+          krx_stock_s: {
+            trackId: 'krx_stock_s',
+            portfolioId: FORWARD_AI_ALPHA_PORTFOLIO_IDS.krx_stock_s,
+            artifactId: 'art-stock-v1-sha256',
+            datasetDigest: 'digest-20261217-s',
+            status: 'research_only',
+            gate1Passed: false,
+            shadowOnly: true,
+            targetWeights: {},
+          },
+        },
+      },
+      {
+        label: 'R2-2 asOfDate 및 격리사유 동시 생략 차단(인텐트 미전달)',
+      },
     ];
     for (const tc of phase0InvalidCases) {
       assert.throws(
@@ -533,6 +552,7 @@ test('A-1: AI Alpha 3트랙 해시체인 등록·research_only 허용·dual_ab �
       evalDate: u.t1Iso,
       recordedAtIso: `${u.t1Iso}T18:20:00+09:00`,
       symbolsByCode: u.sliceUpTo(u.evalStartIdx + 1),
+      aiAlphaAsOfDate: u.t1Iso,
       aiAlphaIntents: {
         krx_stock_s: {
           trackId: 'krx_stock_s',
@@ -576,6 +596,7 @@ test('A-1: AI Alpha 3트랙 해시체인 등록·research_only 허용·dual_ab �
       evalDate: u.t2Iso,
       recordedAtIso: `${u.t2Iso}T18:20:00+09:00`,
       symbolsByCode: u.sliceUpTo(u.evalStartIdx + 2),
+      aiAlphaAsOfDate: u.t2Iso,
     });
     assert.equal(r2.status, 'SETTLED_AND_SEALED');
     const aiSett2 = r2.settlementRecord?.payload.aiAlphaSettlements;

@@ -61,6 +61,7 @@ import {
   normalizeAiAlphaTargetWeights,
   type AlphaForwardPaperConfigInput,
   type CorpActionAppliedPayload,
+  type DualAbHeldSleeveFallback,
   type DividendAccruedPayload,
   type DividendPaidPayload,
   type ForwardActualPortfolioId,
@@ -548,6 +549,17 @@ function wasCodeHeldEnteringExDate(
         return true;
       }
     }
+    if (priorSettlement.aiAlphaSettlements) {
+      for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
+        const aiState =
+          bps === 5
+            ? priorSettlement.aiAlphaSettlements[tid]?.state5bp
+            : priorSettlement.aiAlphaSettlements[tid]?.state10bp;
+        if ((aiState?.positions[code]?.qty ?? 0) > 0) {
+          return true;
+        }
+      }
+    }
   }
   return false;
 }
@@ -632,6 +644,24 @@ function wasCodeContinuouslyHaltedWithoutActivitySinceExDate(params: {
               heldInAnyMatchedSettlement = true;
               if (!pos.isHaltedToday) {
                 return false;
+              }
+            }
+          }
+        }
+        if (p.aiAlphaSettlements) {
+          for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
+            const aiSett = p.aiAlphaSettlements[tid];
+            if (!aiSett) continue;
+            for (const aiTrade of aiSett.trades) {
+              if (aiTrade.code === code && aiTrade.qty > 0) {
+                return false;
+              }
+            }
+            for (const bps of cfg.slippageTiersBps) {
+              const aiState = bps === 5 ? aiSett.state5bp : aiSett.state10bp;
+              const aiPos = aiState?.positions[code];
+              if (aiPos && aiPos.qty > 0) {
+                heldInAnyMatchedSettlement = true;
               }
             }
           }
@@ -1680,6 +1710,7 @@ function unlockMaturedShareLots(
 function collectTrackedUniverseCodes(
   cfg: FrozenAlphaForwardPaperConfig,
   state: ReconstructedForwardChainState | null,
+  extraAiIntents?: Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>>,
 ): Set<string> {
   const codes = new Set<string>([
     ...cfg.stock2022Top40Codes,
@@ -1697,6 +1728,35 @@ function collectTrackedUniverseCodes(
         }
       }
     }
+    for (const aiMap of [state.aiAlphaPortfolios5bp, state.aiAlphaPortfolios10bp]) {
+      if (!aiMap) continue;
+      for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
+        const aiLedger = aiMap[tid];
+        if (!aiLedger) continue;
+        for (const [heldCode, pos] of Object.entries(aiLedger.positions)) {
+          if (pos.qty > 0) codes.add(heldCode);
+        }
+      }
+    }
+    const pendingAi = state.latestUnsettledIntent?.payload.aiAlphaIntents;
+    if (pendingAi) {
+      for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
+        const tw = pendingAi[tid]?.targetWeights;
+        if (!tw) continue;
+        for (const [code, w] of Object.entries(tw)) {
+          if (Number.isFinite(w) && w > 1e-6) codes.add(code);
+        }
+      }
+    }
+  }
+  if (extraAiIntents) {
+    for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
+      const tw = extraAiIntents[tid]?.targetWeights;
+      if (!tw) continue;
+      for (const [code, w] of Object.entries(tw)) {
+        if (Number.isFinite(w) && w > 1e-6) codes.add(code);
+      }
+    }
   }
   return codes;
 }
@@ -1711,6 +1771,18 @@ function collectHeldLastRawCloses(
       for (const [code, pos] of Object.entries(map[pid].positions)) {
         if (pos.lastTradableRawClose > 0 && !out.has(code)) {
           out.set(code, pos.lastTradableRawClose);
+        }
+      }
+    }
+  }
+  for (const aiMap of [state.aiAlphaPortfolios10bp, state.aiAlphaPortfolios5bp]) {
+    if (!aiMap) continue;
+    for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
+      const aiLedger = aiMap[tid];
+      if (!aiLedger) continue;
+      for (const [code, pos] of Object.entries(aiLedger.positions)) {
+        if (pos.qty > 0 && pos.lastRawCloseWon > 0 && !out.has(code)) {
+          out.set(code, pos.lastRawCloseWon);
         }
       }
     }
@@ -1755,8 +1827,12 @@ export interface BootstrapForwardPaperRunParams {
   readonly aiAlphaIntents?: Readonly<
     Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>
   >;
-  /** PR #510 MJ-1: 전달된 AI Alpha 스냅샷의 기준일(`YYYY-MM-DD`). 지정 시 `startedDate`와 일치해야 한다. */
+  /** PR #510 MJ-1 / PR #512 R2-2: 전달된 AI Alpha 스냅샷의 기준일(`YYYY-MM-DD`). `startedDate`와 일치해야 한다. */
   readonly aiAlphaAsOfDate?: string;
+  /** PR #512 MN-1b: 봉인 원천 `latest-scores.json` 전체 내용(`ledgerRef` 제외 정본)의 Canonical JSON SHA-256(64hex). */
+  readonly aiAlphaSnapshotSha256?: string;
+  /** PR #512 §1-1: 상류 AI 스냅샷 격리/누락으로 당일 AI 인텐트를 보유 유지(`null`) 봉인하는 명시적 격리 사유. */
+  readonly aiAlphaQuarantineReason?: string;
   readonly corporateActions?: ForwardCorporateActionBundle;
   readonly exchangeNotice?: ExchangeNotice;
   readonly allowHistoricalReplayYears?: boolean;
@@ -1834,6 +1910,12 @@ export function bootstrapForwardPaperRun(
       allowHistoricalReplayYears: params.allowHistoricalReplayYears,
       ...(params.aiAlphaIntents ? { aiAlphaIntents: params.aiAlphaIntents } : {}),
       ...(params.aiAlphaAsOfDate !== undefined ? { aiAlphaAsOfDate: params.aiAlphaAsOfDate } : {}),
+      ...(params.aiAlphaSnapshotSha256 !== undefined
+        ? { aiAlphaSnapshotSha256: params.aiAlphaSnapshotSha256 }
+        : {}),
+      ...(params.aiAlphaQuarantineReason !== undefined
+        ? { aiAlphaQuarantineReason: params.aiAlphaQuarantineReason }
+        : {}),
     });
     if (stepRes.status === 'CORP_ACTION_PENDING') {
       throw new ForwardPaperError(
@@ -1893,8 +1975,12 @@ export interface StepForwardPaperDayParams {
   readonly aiAlphaIntents?: Readonly<
     Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>
   >;
-  /** PR #510 MJ-1: 전달된 AI Alpha 스냅샷의 기준일(`YYYY-MM-DD`). 지정 시 `evalDate`와 일치해야 한다. */
+  /** PR #510 MJ-1 / PR #512 R2-2: 전달된 AI Alpha 스냅샷의 기준일(`YYYY-MM-DD`). AI 트랙 등록 시 필수이며 `evalDate`와 일치해야 한다. */
   readonly aiAlphaAsOfDate?: string;
+  /** PR #512 MN-1b: 봉인 원천 `latest-scores.json` 전체 내용(`ledgerRef` 제외 정본)의 Canonical JSON SHA-256(64hex). */
+  readonly aiAlphaSnapshotSha256?: string;
+  /** PR #512 §1-1: 상류 AI 스냅샷 격리/누락으로 당일 AI 인텐트를 보유 유지(`null`) 봉인하는 명시적 격리 사유. */
+  readonly aiAlphaQuarantineReason?: string;
 }
 
 export interface StepForwardPaperDayResult {
@@ -1956,6 +2042,25 @@ function collectBlockingCodesForDay(
     }
   }
 
+  const aiTierMaps: Array<
+    Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackLedgerState>>>
+  > = [];
+  if (activeTierSet.has(5) && state.aiAlphaPortfolios5bp) {
+    aiTierMaps.push(state.aiAlphaPortfolios5bp);
+  }
+  if (activeTierSet.has(10) && state.aiAlphaPortfolios10bp) {
+    aiTierMaps.push(state.aiAlphaPortfolios10bp);
+  }
+  for (const aiMap of aiTierMaps) {
+    for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
+      const aiLedger = aiMap[tid];
+      if (!aiLedger) continue;
+      for (const [code, pos] of Object.entries(aiLedger.positions)) {
+        if (pos.qty > 0) blocking.add(code);
+      }
+    }
+  }
+
   if (
     state.latestUnsettledIntent &&
     state.latestUnsettledIntent.payload.targetExecDate === evalIso
@@ -1972,6 +2077,18 @@ function collectBlockingCodesForDay(
       for (const [code, w] of Object.entries(weightMap)) {
         if (Number.isFinite(w) && w > 1e-6) {
           blocking.add(code);
+        }
+      }
+    }
+    const aiTargets = state.latestUnsettledIntent.payload.aiAlphaIntents;
+    if (aiTargets) {
+      for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
+        const weightMap = aiTargets[tid]?.targetWeights;
+        if (!weightMap) continue;
+        for (const [code, w] of Object.entries(weightMap)) {
+          if (Number.isFinite(w) && w > 1e-6) {
+            blocking.add(code);
+          }
         }
       }
     }
@@ -2044,16 +2161,21 @@ export function stepForwardPaperDay(
   }
 
   const cfg = state.frozenConfig;
+  const prevAiSleeveWeights = extractLastActiveAiSleeveWeights(verified.records);
   // Phase 0 사전 검증: 잘못된 AI Alpha 인텐트가 정산 레코드(SETTLEMENT_SEALED) 기록 후 실패하지 않도록 먼저 검증한다.
-  const prevalidatedAiAlphaIntents =
+  const prevalidatedAiAlphaSeal =
     params.skipIntentSeal === true
       ? undefined
-      : validateAndNormalizeAiAlphaIntentsForSeal(
-          cfg.aiAlphaTracks,
-          params.aiAlphaIntents,
-          evalIso,
-          params.aiAlphaAsOfDate,
-        );
+      : validateAndNormalizeAiAlphaIntentsForSeal({
+          registeredTracks: cfg.aiAlphaTracks,
+          rawIntents: params.aiAlphaIntents,
+          signalDateIso: evalIso,
+          expectedAsOfDate: params.aiAlphaAsOfDate,
+          snapshotSha256: params.aiAlphaSnapshotSha256,
+          quarantineReason: params.aiAlphaQuarantineReason,
+          prevSleeveWeights: prevAiSleeveWeights,
+        });
+  const prevalidatedAiAlphaIntents = prevalidatedAiAlphaSeal?.intents;
   const clock = computeForwardKrxStepClock({
     t0Date: state.startedDate,
     signalDate: evalIso,
@@ -2450,7 +2572,7 @@ export function stepForwardPaperDay(
     }
   }
 
-  const trackedCodes = collectTrackedUniverseCodes(cfg, state);
+  const trackedCodes = collectTrackedUniverseCodes(cfg, state, prevalidatedAiAlphaIntents);
   const c1InspectCodes = new Set<string>();
   for (const c of trackedCodes) {
     if (
@@ -4643,7 +4765,13 @@ export function stepForwardPaperDay(
     const sortedPendingHolds = Array.from(activeHolds.values()).sort((a, b) =>
       compareAsciiLex(a.code, b.code),
     );
-    const sortedAppliedEventIds = Array.from(appliedEventIds).sort(compareAsciiLex);
+
+    const frozenHoldsForAi = new Map<string, PendingCorporateActionHold>();
+    for (const [holdCode, hold] of activeHolds.entries()) {
+      if (!releasingHoldCodes.has(holdCode)) {
+        frozenHoldsForAi.set(holdCode, hold);
+      }
+    }
 
     const aiAlphaSettlements = settleAllAiAlphaTracksForDay({
       cfg,
@@ -4654,7 +4782,18 @@ export function stepForwardPaperDay(
       matchedIntent: matchedIntent?.payload ?? null,
       symbolsByCode: params.symbolsByCode,
       activeTiers,
+      corporateActionContext: {
+        unifiedDividends,
+        eligibleShareEvents,
+        eligibleMergers,
+        eligibleDelistings,
+        frozenHoldsByCode: frozenHoldsForAi,
+        priorPendingHolds: state.pendingCorporateActionHolds,
+        appliedEventIds,
+      },
     });
+
+    const sortedAppliedEventIds = Array.from(appliedEventIds).sort(compareAsciiLex);
 
     settlementRecord = emitRecord('SETTLEMENT_SEALED', {
       stepIndex: settlementStepIndex,
@@ -4808,6 +4947,12 @@ export function stepForwardPaperDay(
     pendingExits10bp,
     ...(quarantinedUniverseCodes.length > 0 ? { quarantinedUniverseCodes } : {}),
     ...(prevalidatedAiAlphaIntents ? { aiAlphaIntents: prevalidatedAiAlphaIntents } : {}),
+    ...(prevalidatedAiAlphaSeal?.snapshotSha256 !== undefined
+      ? { aiAlphaSnapshotSha256: prevalidatedAiAlphaSeal.snapshotSha256 }
+      : {}),
+    ...(prevalidatedAiAlphaSeal?.quarantineReason !== undefined
+      ? { aiAlphaQuarantineReason: prevalidatedAiAlphaSeal.quarantineReason }
+      : {}),
   });
 
   // 외부 증인 게시 결과(`M3` · `n3`)가 함께 전달된 경우 기록 및 연속 장애 임계치 점검
@@ -4990,6 +5135,8 @@ export function catchUpForwardPaperThroughDate(
       // B-1: 누락 중간 거래일에는 사후 소급 AI 인텐트를 절대 주입하지 않는다.
       aiAlphaIntents: shouldSkipIntent ? undefined : params.aiAlphaIntents,
       aiAlphaAsOfDate: shouldSkipIntent ? undefined : params.aiAlphaAsOfDate,
+      aiAlphaSnapshotSha256: shouldSkipIntent ? undefined : params.aiAlphaSnapshotSha256,
+      aiAlphaQuarantineReason: shouldSkipIntent ? undefined : params.aiAlphaQuarantineReason,
     });
     steps.push(stepRes);
     if (isIntermediateMissedDay) {
@@ -5150,14 +5297,70 @@ export function recordForwardWitnessResult(params: {
 // AI Alpha 3트랙 무주문 전진검증(Shadow/Paper-Forward) 인텐트 검증 및 raw 시가 정산
 // ============================================================================
 
-function validateAndNormalizeAiAlphaIntentsForSeal(
-  registeredTracks: readonly FrozenForwardAiAlphaTrackRegistration[] | undefined,
-  rawIntents:
+const AI_ALPHA_SNAPSHOT_SHA256_RE = /^[0-9a-f]{64}$/;
+
+interface ValidatedAiAlphaSealBundle {
+  readonly intents: Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>>;
+  readonly snapshotSha256?: string;
+  readonly quarantineReason?: string;
+}
+
+function extractLastActiveAiSleeveWeights(
+  records: readonly ForwardChainRecord[],
+): DualAbHeldSleeveFallback {
+  let stockWeights: Readonly<Record<string, number>> | undefined;
+  let etfWeights: Readonly<Record<string, number>> | undefined;
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    const rec = records[i]!;
+    if (rec.recordType !== 'INTENT_SEALED') continue;
+    const p = rec.payload as IntentSealedPayload;
+    const ai = p.aiAlphaIntents;
+    if (!ai) continue;
+    if (stockWeights === undefined && ai.krx_stock_s && ai.krx_stock_s.targetWeights !== null) {
+      stockWeights = ai.krx_stock_s.targetWeights;
+    }
+    if (etfWeights === undefined && ai.krx_etf_e && ai.krx_etf_e.targetWeights !== null) {
+      etfWeights = ai.krx_etf_e.targetWeights;
+    }
+    if (stockWeights !== undefined && etfWeights !== undefined) break;
+  }
+  return {
+    ...(stockWeights !== undefined ? { stockWeights } : {}),
+    ...(etfWeights !== undefined ? { etfWeights } : {}),
+  };
+}
+
+function assertSnapshotSha256Hex(value: string, label: string): string {
+  if (typeof value !== 'string' || !AI_ALPHA_SNAPSHOT_SHA256_RE.test(value)) {
+    throw new ForwardPaperError(
+      'ENGINE_INVARIANT_BUG_OR_TAMPER',
+      `${label}은(는) 64자리 소문자 SHA-256 hex여야 합니다: ${String(value)}`,
+    );
+  }
+  return value;
+}
+
+function validateAndNormalizeAiAlphaIntentsForSeal(params: {
+  readonly registeredTracks: readonly FrozenForwardAiAlphaTrackRegistration[] | undefined;
+  readonly rawIntents:
     | Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>>
-    | undefined,
-  signalDateIso: string,
-  expectedAsOfDate?: string,
-): Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>> | undefined {
+    | undefined;
+  readonly signalDateIso: string;
+  readonly expectedAsOfDate?: string;
+  readonly snapshotSha256?: string;
+  readonly quarantineReason?: string;
+  readonly prevSleeveWeights?: DualAbHeldSleeveFallback;
+}): ValidatedAiAlphaSealBundle | undefined {
+  const {
+    registeredTracks,
+    rawIntents,
+    signalDateIso,
+    expectedAsOfDate,
+    snapshotSha256,
+    quarantineReason,
+    prevSleeveWeights,
+  } = params;
+
   const assertAsOfMatchesSignalDate = (rawDate: string, label: string): string => {
     const normalized = toIsoCalendarDate(rawDate, label);
     const cmp = compareAsciiLex(normalized, signalDateIso);
@@ -5173,6 +5376,22 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
 
   if (expectedAsOfDate !== undefined) {
     assertAsOfMatchesSignalDate(expectedAsOfDate, 'aiAlphaAsOfDate');
+  }
+
+  let normalizedTopSnapshotSha: string | undefined;
+  if (snapshotSha256 !== undefined) {
+    normalizedTopSnapshotSha = assertSnapshotSha256Hex(snapshotSha256, 'aiAlphaSnapshotSha256');
+  }
+
+  let normalizedQuarantineReason: string | undefined;
+  if (quarantineReason !== undefined) {
+    if (typeof quarantineReason !== 'string' || quarantineReason.trim().length === 0) {
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        'aiAlphaQuarantineReason은 비어 있지 않은 문자열이어야 합니다.',
+      );
+    }
+    normalizedQuarantineReason = quarantineReason.trim();
   }
 
   const tracks: readonly FrozenForwardAiAlphaTrackRegistration[] = registeredTracks ?? [];
@@ -5192,6 +5411,13 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
     return undefined;
   }
 
+  if (normalizedQuarantineReason !== undefined && inputKeys.length > 0) {
+    throw new ForwardPaperError(
+      'ENGINE_INVARIANT_BUG_OR_TAMPER',
+      '격리된 AI Alpha 스냅샷(aiAlphaQuarantineReason 지정)과 활성 aiAlphaIntents는 동시에 봉인할 수 없습니다.',
+    );
+  }
+
   const regById = new Map<ForwardAiAlphaTrackId, FrozenForwardAiAlphaTrackRegistration>();
   for (const reg of tracks) {
     regById.set(reg.trackId, reg);
@@ -5207,7 +5433,14 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
   }
 
   if (inputKeys.length === 0) {
-    // 등록은 되어 있으나 당일 AI 인텐트가 미전달된 경우, 모든 트랙을 보유 유지(null)로 봉인한다.
+    // PR #512 R2-2: AI 트랙 등록 원장에서 인텐트 미전달 보유 유지(null) 봉인 시에도
+    // aiAlphaAsOfDate(=== signalDate) 또는 명시적 격리 사유(aiAlphaQuarantineReason) 생략을 차단한다.
+    if (expectedAsOfDate === undefined && normalizedQuarantineReason === undefined) {
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        `AI_ALPHA_AS_OF_DATE_REQUIRED: AI Alpha 트랙이 등록된 원장에서 stepForwardPaperDay 호출 시 aiAlphaAsOfDate(${signalDateIso}) 또는 aiAlphaQuarantineReason 지정이 필수입니다.`,
+      );
+    }
     const holdAll: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>> = {};
     for (const reg of tracks) {
       holdAll[reg.trackId] = Object.freeze({
@@ -5218,12 +5451,22 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
         status: reg.status,
         gate1Passed: reg.gate1Passed,
         shadowOnly: true as const,
+        ...(expectedAsOfDate !== undefined ? { asOfDate: signalDateIso } : {}),
+        ...(normalizedQuarantineReason !== undefined
+          ? { skipReason: normalizedQuarantineReason }
+          : {}),
         targetWeights: null,
       });
     }
-    return Object.freeze(holdAll);
+    return {
+      intents: Object.freeze(holdAll),
+      ...(normalizedQuarantineReason !== undefined
+        ? { quarantineReason: normalizedQuarantineReason }
+        : {}),
+    };
   }
 
+  let resolvedSnapshotSha = normalizedTopSnapshotSha;
   const out: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>> = {};
   for (const trackId of FORWARD_AI_ALPHA_TRACK_IDS) {
     const reg = regById.get(trackId);
@@ -5251,10 +5494,34 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
           `AI Alpha 트랙(${trackId})의 artifactId/datasetDigest가 동결 등록 정보와 불일치합니다.`,
         );
       }
+      // PR #512 R2-2: AI 트랙 인텐트 봉인 시 aiAlphaAsOfDate 또는 트랙 인텐트 asOfDate 생략 불가(Fail-Closed).
+      if (supplied.asOfDate === undefined && expectedAsOfDate === undefined) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI_ALPHA_AS_OF_DATE_REQUIRED: AI Alpha 트랙(${trackId}) 인텐트 봉인 시 aiAlphaAsOfDate 또는 인텐트 asOfDate(${signalDateIso}) 지정이 필수입니다.`,
+        );
+      }
       const normalizedAsOfDate =
         supplied.asOfDate !== undefined
           ? assertAsOfMatchesSignalDate(supplied.asOfDate, `aiAlphaIntents.${trackId}.asOfDate`)
-          : undefined;
+          : signalDateIso;
+
+      let trackSnapshotSha = normalizedTopSnapshotSha;
+      if (supplied.snapshotSha256 !== undefined) {
+        const verifiedTrackSha = assertSnapshotSha256Hex(
+          supplied.snapshotSha256,
+          `aiAlphaIntents.${trackId}.snapshotSha256`,
+        );
+        if (resolvedSnapshotSha !== undefined && resolvedSnapshotSha !== verifiedTrackSha) {
+          throw new ForwardPaperError(
+            'ENGINE_INVARIANT_BUG_OR_TAMPER',
+            `AI Alpha 트랙(${trackId}) snapshotSha256이 다른 트랙/상위 해시와 불일치합니다.`,
+          );
+        }
+        resolvedSnapshotSha = verifiedTrackSha;
+        trackSnapshotSha = verifiedTrackSha;
+      }
+
       if (supplied.regimeProbs !== undefined) {
         for (let i = 0; i < supplied.regimeProbs.length; i += 1) {
           const p = supplied.regimeProbs[i]!;
@@ -5278,7 +5545,8 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
         status: reg.status,
         gate1Passed: reg.gate1Passed,
         shadowOnly: true as const,
-        ...(normalizedAsOfDate !== undefined ? { asOfDate: normalizedAsOfDate } : {}),
+        asOfDate: normalizedAsOfDate,
+        ...(trackSnapshotSha !== undefined ? { snapshotSha256: trackSnapshotSha } : {}),
         targetWeights: normWeights,
         ...(supplied.regimeProbs ? { regimeProbs: Object.freeze([...supplied.regimeProbs]) } : {}),
         ...(supplied.regimeLabels
@@ -5293,9 +5561,10 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
         etfWeights,
         reg.weightShareA ?? 0.5,
         reg.weightShareB ?? 0.5,
+        prevSleeveWeights,
       );
       const derivedAsOfDate =
-        out.krx_stock_s?.asOfDate ?? out.krx_etf_e?.asOfDate ?? (expectedAsOfDate ? signalDateIso : undefined);
+        out.krx_stock_s?.asOfDate ?? out.krx_etf_e?.asOfDate ?? signalDateIso;
       out.dual_ab = Object.freeze({
         trackId: 'dual_ab',
         portfolioId: reg.portfolioId,
@@ -5304,7 +5573,8 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
         status: reg.status,
         gate1Passed: reg.gate1Passed,
         shadowOnly: true as const,
-        ...(derivedAsOfDate !== undefined ? { asOfDate: derivedAsOfDate } : {}),
+        asOfDate: derivedAsOfDate,
+        ...(resolvedSnapshotSha !== undefined ? { snapshotSha256: resolvedSnapshotSha } : {}),
         targetWeights: derived,
       });
     } else {
@@ -5316,11 +5586,30 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
         status: reg.status,
         gate1Passed: reg.gate1Passed,
         shadowOnly: true as const,
+        asOfDate: signalDateIso,
+        ...(resolvedSnapshotSha !== undefined ? { snapshotSha256: resolvedSnapshotSha } : {}),
         targetWeights: null,
       });
     }
   }
-  return Object.freeze(out);
+
+  // 상위 또는 인텐트 중 한 곳에서 확정된 snapshotSha256이 있으면 모든 등록 트랙에 일관되게 봉인한다.
+  if (resolvedSnapshotSha !== undefined) {
+    for (const trackId of FORWARD_AI_ALPHA_TRACK_IDS) {
+      const existing = out[trackId];
+      if (existing && existing.snapshotSha256 === undefined) {
+        out[trackId] = Object.freeze({
+          ...existing,
+          snapshotSha256: resolvedSnapshotSha,
+        });
+      }
+    }
+  }
+
+  return {
+    intents: Object.freeze(out),
+    ...(resolvedSnapshotSha !== undefined ? { snapshotSha256: resolvedSnapshotSha } : {}),
+  };
 }
 
 function buildInitialAiAlphaTrackLedger(
@@ -5347,6 +5636,23 @@ function buildInitialAiAlphaTrackLedger(
   });
 }
 
+interface AiAlphaCorporateActionSettlementContext {
+  readonly unifiedDividends: readonly {
+    readonly eventId: string;
+    readonly eventType: 'cash_dividend' | 'etf_distribution';
+    readonly code: string;
+    readonly exDate: string;
+    readonly payDate: string;
+    readonly dpsWon: number;
+  }[];
+  readonly eligibleShareEvents: readonly CorporateActionEventRecord[];
+  readonly eligibleMergers: readonly ForwardMergerTermsAuxEvent[];
+  readonly eligibleDelistings: readonly ForwardDelistingAuxEvent[];
+  readonly frozenHoldsByCode: ReadonlyMap<string, PendingCorporateActionHold>;
+  readonly priorPendingHolds: ReadonlyMap<string, PendingCorporateActionHold>;
+  readonly appliedEventIds: Set<string>;
+}
+
 function settleAiAlphaTrackAtRawOpen(params: {
   readonly reg: FrozenForwardAiAlphaTrackRegistration;
   readonly prev: ForwardAiAlphaTrackLedgerState;
@@ -5357,12 +5663,23 @@ function settleAiAlphaTrackAtRawOpen(params: {
   readonly bandAbs: number;
   readonly cfg: FrozenAlphaForwardPaperConfig;
   readonly symbolsByCode: ReadonlyMap<string, ForwardSymbolBarBundle>;
+  readonly corporateActionContext?: AiAlphaCorporateActionSettlementContext;
 }): {
   readonly nextState: ForwardAiAlphaTrackLedgerState;
   readonly trades: readonly ForwardAiAlphaTrackTradeRecord[];
 } {
-  const { reg, prev, slippageBps, evalIso, evalYmd, targetWeights, bandAbs, cfg, symbolsByCode } =
-    params;
+  const {
+    reg,
+    prev,
+    slippageBps,
+    evalIso,
+    evalYmd,
+    targetWeights,
+    bandAbs,
+    cfg,
+    symbolsByCode,
+    corporateActionContext,
+  } = params;
 
   let cashWon = prev.cashWon;
   let cumFeeWon = prev.cumFeeWon;
@@ -5380,6 +5697,151 @@ function settleAiAlphaTrackAtRawOpen(params: {
     }
   }
 
+  const frozenHoldsByCode = corporateActionContext?.frozenHoldsByCode;
+
+  // PR #512 MN-4: 시가 리밸런싱 직전 verified 배당/분배금·액면분할/병합/무상증자·흡수합병·상장폐지를 반영해 허위 평가손실을 방지한다.
+  if (corporateActionContext) {
+    // 0-a) 현금배당·ETF 분배금(세전 무주문 그림자 원장 현금 가산)
+    for (const divEv of corporateActionContext.unifiedDividends) {
+      const pos = positions.get(divEv.code);
+      if (!pos || pos.qty <= 0) continue;
+      const grossDividendWon = Math.round(pos.qty * divEv.dpsWon);
+      if (grossDividendWon > 0) {
+        cashWon += grossDividendWon;
+      }
+      corporateActionContext.appliedEventIds.add(divEv.eventId);
+    }
+
+    // 0-b) 좌수 변경 기업행위(split, reverse_split, bonus_issue, stock_dividend, capital_reduction)
+    for (const ev of corporateActionContext.eligibleShareEvents) {
+      const pos = positions.get(ev.code);
+      if (!pos || pos.qty <= 0) continue;
+      const bundle = symbolsByCode.get(ev.code);
+      const isEtf = (bundle?.instrumentKind ?? 'stock') === 'etf';
+      const exYmd = toCompactYmd(ev.exDate);
+      const prevBar = bundle ? findLastTradableBarStrictlyBeforeYmd(bundle.rawBars, exYmd) : null;
+      const origHold = corporateActionContext.priorPendingHolds.get(ev.code);
+      const preEventRawClose = origHold?.frozenRawClose ?? prevBar?.close ?? pos.lastRawCloseWon;
+
+      let resolvedBasePrice: number | null = ev.exBasePrice ?? null;
+      if (resolvedBasePrice === null && preEventRawClose > 0) {
+        const baseRes = computeExDateBasePrice({
+          events: [ev],
+          code: ev.code,
+          tradeDate: ev.exDate,
+          asOf: evalIso,
+          prevRawClose: preEventRawClose,
+          isEtf,
+        });
+        if (baseRes.ok) resolvedBasePrice = baseRes.effectiveBasePrice;
+      }
+
+      const oldQty = pos.qty;
+      const oldTotalCost = oldQty * pos.avgCostWon;
+      const scaledNum = BigInt(oldQty) * BigInt(ev.ratioDen);
+      const denBig = BigInt(ev.ratioNum);
+      const newQty = Number(scaledNum / denBig);
+      const remNum = Number(scaledNum % denBig);
+      const unitExPrice =
+        resolvedBasePrice ??
+        Math.max(1, Math.round((pos.lastRawCloseWon * ev.ratioNum) / ev.ratioDen));
+      const fractionalCashWon = remNum > 0 ? Math.floor((remNum * unitExPrice) / ev.ratioNum) : 0;
+      if (fractionalCashWon > 0) {
+        cashWon += fractionalCashWon;
+      }
+      if (newQty <= 0) {
+        positions.delete(ev.code);
+      } else {
+        positions.set(ev.code, {
+          qty: newQty,
+          avgCostWon: oldTotalCost / newQty,
+          lastRawCloseWon: unitExPrice,
+        });
+      }
+      corporateActionContext.appliedEventIds.add(ev.eventId);
+    }
+
+    // 0-c) 흡수합병(merger_terms) 좌수·원가 존속법인 승계
+    for (const mg of corporateActionContext.eligibleMergers) {
+      const oldPos = positions.get(mg.code);
+      if (!oldPos || oldPos.qty <= 0) continue;
+      const survivorBundle = symbolsByCode.get(mg.survivingCode);
+      const survivorExOrTodayRaw = survivorBundle
+        ? (findBarOnYmd(survivorBundle.rawBars, toCompactYmd(mg.exDate)) ??
+          findBarOnYmd(survivorBundle.rawBars, evalYmd))
+        : null;
+      const survivorBase =
+        mg.survivingBasePriceWon ??
+        survivorExOrTodayRaw?.open ??
+        survivorExOrTodayRaw?.close ??
+        null;
+      if (survivorBase === null || !Number.isFinite(survivorBase) || survivorBase <= 0) {
+        throw new ForwardPaperError(
+          'CORP_ACTION_PENDING',
+          `흡수합병(${mg.code} -> ${mg.survivingCode}) 존속법인의 기준가를 확인할 수 없어 AI 트랙 정산을 Fail-Closed 보류합니다.`,
+          { eventId: mg.eventId, code: mg.code, survivingCode: mg.survivingCode },
+        );
+      }
+      const oldQty = oldPos.qty;
+      const oldTotalCost = oldQty * oldPos.avgCostWon;
+      const numBig = BigInt(oldQty) * BigInt(mg.survivingSharesPerOldNum);
+      const denBig = BigInt(mg.survivingSharesPerOldDen);
+      const newQty = Number(numBig / denBig);
+      const remNum = Number(numBig % denBig);
+      const fractionalCashWon =
+        (remNum > 0 ? Math.floor((remNum * survivorBase) / mg.survivingSharesPerOldDen) : 0) +
+        Math.floor(oldQty * (mg.cashPayoutPerOldShareWon ?? 0));
+      if (fractionalCashWon > 0) {
+        cashWon += fractionalCashWon;
+      }
+      positions.delete(mg.code);
+      if (newQty > 0) {
+        const existingSurv = positions.get(mg.survivingCode);
+        const prevSurvQty = existingSurv?.qty ?? 0;
+        const prevSurvCost = prevSurvQty * (existingSurv?.avgCostWon ?? 0);
+        const mergedQty = prevSurvQty + newQty;
+        positions.set(mg.survivingCode, {
+          qty: mergedQty,
+          avgCostWon: (prevSurvCost + oldTotalCost) / mergedQty,
+          lastRawCloseWon: existingSurv?.lastRawCloseWon ?? survivorBase,
+        });
+      }
+      corporateActionContext.appliedEventIds.add(mg.eventId);
+    }
+
+    // 0-d) 상장폐지(delisting: cleanup_final / immediate_zero 현금 정산)
+    for (const dl of corporateActionContext.eligibleDelistings) {
+      const pos = positions.get(dl.code);
+      if (!pos || pos.qty <= 0) continue;
+      if (dl.delistingStage === 'cleanup_start') {
+        corporateActionContext.appliedEventIds.add(dl.eventId);
+        continue;
+      }
+      const bundle = symbolsByCode.get(dl.code);
+      const todayRaw = bundle
+        ? (findBarOnYmd(bundle.rawBars, toCompactYmd(dl.exDate)) ??
+          findBarOnYmd(bundle.rawBars, evalYmd))
+        : null;
+      const settlePrice =
+        dl.delistingStage === 'immediate_zero'
+          ? 0
+          : Math.max(0, dl.finalSettlementPriceWon ?? todayRaw?.close ?? pos.lastRawCloseWon);
+      const grossWon = Math.round(pos.qty * settlePrice);
+      const feeWon = grossWon > 0 ? Math.round((grossWon * cfg.feeBps) / 10_000) : 0;
+      const txTaxBps =
+        bundle?.instrumentKind === 'stock'
+          ? cfg.stockSellTransactionTaxBps
+          : cfg.etfSellTransactionTaxBps;
+      const sellTxTaxWon = grossWon > 0 ? Math.round((grossWon * txTaxBps) / 10_000) : 0;
+      const netCash = Math.max(0, grossWon - feeWon - sellTxTaxWon);
+      cashWon += netCash;
+      cumFeeWon += feeWon;
+      cumSellTxTaxWon += sellTxTaxWon;
+      positions.delete(dl.code);
+      corporateActionContext.appliedEventIds.add(dl.eventId);
+    }
+  }
+
   const getRawBar = (code: string): ResearchDailyBar | null => {
     const bundle = symbolsByCode.get(code);
     if (!bundle) return null;
@@ -5389,9 +5851,14 @@ function settleAiAlphaTrackAtRawOpen(params: {
   };
 
   if (targetWeights !== null) {
-    // 1) 시가 기준 평가 총자산 산출(전일 봉인 목표 비중 -> 익일 실제 raw 시가 기준)
+    // 1) 시가 기준 평가 총자산 산출(전일 봉인 목표 비중 -> 익일 실제 raw 시가 기준; 동결 보류 종목은 frozenRawClose 고정)
     let openEquityWon = cashWon;
     for (const [code, pos] of positions.entries()) {
+      const frozenHold = frozenHoldsByCode?.get(code);
+      if (frozenHold) {
+        openEquityWon += pos.qty * frozenHold.frozenRawClose;
+        continue;
+      }
       const bar = getRawBar(code);
       const refOpen = bar && bar.open > 0 ? bar.open : pos.lastRawCloseWon;
       openEquityWon += pos.qty * refOpen;
@@ -5401,8 +5868,9 @@ function settleAiAlphaTrackAtRawOpen(params: {
       new Set<string>([...positions.keys(), ...Object.keys(targetWeights)]),
     ).sort(compareAsciiLex);
 
-    // 2) 매도 먼저 집행하여 현금 확보
+    // 2) 매도 먼저 집행하여 현금 확보(미검증 기업행위 동결 보류 종목은 매매 금지)
     for (const code of allCodes) {
+      if (frozenHoldsByCode?.has(code)) continue;
       const pos = positions.get(code);
       if (!pos || pos.qty <= 0) continue;
       const bar = getRawBar(code);
@@ -5455,8 +5923,9 @@ function settleAiAlphaTrackAtRawOpen(params: {
       );
     }
 
-    // 3) 매수 집행(현금 하한 >= 0 및 정수 주식 수 준수)
+    // 3) 매수 집행(현금 하한 >= 0 및 정수 주식 수 준수; 동결 보류 종목은 신규 매수 금지)
     for (const code of allCodes) {
+      if (frozenHoldsByCode?.has(code)) continue;
       const targetW = targetWeights[code] ?? 0;
       if (targetW <= 0) continue;
       const bar = getRawBar(code);
@@ -5521,14 +5990,20 @@ function settleAiAlphaTrackAtRawOpen(params: {
     }
   }
 
-  // 4) 당일 raw 종가 기준 시가평가
+  // 4) 당일 raw 종가 기준 시가평가(동결 보류 종목은 frozenRawClose로 동결 평가)
   let marketValueWon = 0;
   const frozenPositions: Record<string, ForwardAiAlphaTrackPositionState> = {};
   for (const code of Array.from(positions.keys()).sort(compareAsciiLex)) {
     const pos = positions.get(code)!;
-    const bar = getRawBar(code);
-    const closePrice =
-      bar && bar.close > 0 ? bar.close : bar && bar.open > 0 ? bar.open : pos.lastRawCloseWon;
+    const frozenHold = frozenHoldsByCode?.get(code);
+    const bar = frozenHold ? null : getRawBar(code);
+    const closePrice = frozenHold
+      ? frozenHold.frozenRawClose
+      : bar && bar.close > 0
+        ? bar.close
+        : bar && bar.open > 0
+          ? bar.open
+          : pos.lastRawCloseWon;
     const mv = Math.round(pos.qty * closePrice);
     marketValueWon += mv;
     frozenPositions[code] = Object.freeze({
@@ -5579,9 +6054,19 @@ function settleAllAiAlphaTracksForDay(params: {
   readonly matchedIntent: IntentSealedPayload | null;
   readonly symbolsByCode: ReadonlyMap<string, ForwardSymbolBarBundle>;
   readonly activeTiers: readonly ForwardSlippageBps[];
+  readonly corporateActionContext?: AiAlphaCorporateActionSettlementContext;
 }): Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackSettlement>>> | undefined {
-  const { cfg, state, evalIso, evalYmd, settlementMode, matchedIntent, symbolsByCode, activeTiers } =
-    params;
+  const {
+    cfg,
+    state,
+    evalIso,
+    evalYmd,
+    settlementMode,
+    matchedIntent,
+    symbolsByCode,
+    activeTiers,
+    corporateActionContext,
+  } = params;
   if (!cfg.aiAlphaTracks || cfg.aiAlphaTracks.length === 0) return undefined;
 
   const bandAbs = matchedIntent?.rebalanceBandAbs ?? cfg.rebalanceBandAbs;
@@ -5611,6 +6096,7 @@ function settleAllAiAlphaTracksForDay(params: {
         bandAbs,
         cfg,
         symbolsByCode,
+        corporateActionContext,
       });
       if (bps === 5) state5bp = settled.nextState;
       if (bps === 10) state10bp = settled.nextState;

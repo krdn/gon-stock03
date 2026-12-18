@@ -111,8 +111,12 @@ export interface ForwardAiAlphaTrackIntent {
   readonly status: ForwardAiAlphaTrackStatus;
   readonly gate1Passed: boolean;
   readonly shadowOnly: true;
-  /** PR #510 MJ-1: 스냅샷 기준일(`YYYY-MM-DD`). 지정 시 봉인 `signalDate`와 정확히 일치해야 한다. */
+  /** PR #510 MJ-1 / PR #512 R2-2: 스냅샷 기준일(`YYYY-MM-DD`). 봉인 `signalDate`와 정확히 일치해야 한다. */
   readonly asOfDate?: string;
+  /** PR #512 MN-1b: 봉인 원천 `latest-scores.json` 전체 내용(`ledgerRef` 제외 정본)의 Canonical JSON SHA-256(64hex). */
+  readonly snapshotSha256?: string;
+  /** PR #512 §1-1: 상류 AI 스냅샷 격리/누락으로 당일 보유 유지(`targetWeights: null`) 봉인된 사유. */
+  readonly skipReason?: string;
   /** `null`이면 비리밸런싱 보유 유지, `{}`이면 전량 현금, 그 외 종목별 목표 비중(`0..1`, 합 `<= 1`). */
   readonly targetWeights: Readonly<Record<string, number>> | null;
   readonly regimeProbs?: readonly number[];
@@ -964,6 +968,10 @@ export interface IntentSealedPayload {
   readonly quarantinedUniverseCodes?: readonly string[];
   /** AI Alpha 3트랙 무주문 전진검증 당일 목표 비중(미등록 시 생략). */
   readonly aiAlphaIntents?: Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>>;
+  /** PR #512 MN-1b: 봉인 원천 `latest-scores.json` 전체 내용(`ledgerRef` 제외 정본)의 Canonical JSON SHA-256(64hex). */
+  readonly aiAlphaSnapshotSha256?: string;
+  /** PR #512 §1-1: 상류 AI 스냅샷 격리/누락 시 기준 8/10종 봉인과 분리 기록된 AI 격리 사유. */
+  readonly aiAlphaQuarantineReason?: string;
 }
 
 export interface SettlementSealedPayload {
@@ -1424,15 +1432,25 @@ export function normalizeAiAlphaTargetWeights(
   return Object.freeze(out);
 }
 
+/** `buildDualAbTargetWeights` 편측 `null`(보유 유지) 시 직전 확정 슬리브 목표 비중 보존 옵션 (`MN-3`). */
+export interface DualAbHeldSleeveFallback {
+  readonly stockWeights?: Readonly<Record<string, number>> | null;
+  readonly etfWeights?: Readonly<Record<string, number>> | null;
+}
+
 /**
  * 주식(`krx_stock_s`)과 ETF(`krx_etf_e`) 목표 비중을 결정론적으로 결합해 `dual_ab` 목표 비중을 산출한다.
- * 둘 다 `null`이면 `null`(보유 유지)을 반환한다.
+ * - 둘 다 `null`이면 `null`(양 슬리브 모두 보유 유지)을 반환한다.
+ * - PR #512 MN-3: 한쪽 슬리브만 `null`(보유 유지)일 때 이를 현금(`{}`)으로 묵시 해석해 청산하는 의미 불일치를 차단한다.
+ *   편측 `null` 슬리브(결합 비중 > 0)는 `prevSleeveWeights`에 직전 확정 목표 비중이 제공된 경우 그 비중을 유지하고,
+ *   직전 비중이 없으면 Fail-Closed `ForwardPaperError`를 던진다(전량 현금 의도는 반드시 `{}`로 명시).
  */
 export function buildDualAbTargetWeights(
   stockWeights: Readonly<Record<string, number>> | null,
   etfWeights: Readonly<Record<string, number>> | null,
   shareA = 0.5,
   shareB = 0.5,
+  prevSleeveWeights?: DualAbHeldSleeveFallback,
 ): Readonly<Record<string, number>> | null {
   if (
     !Number.isFinite(shareA) ||
@@ -1447,8 +1465,43 @@ export function buildDualAbTargetWeights(
     );
   }
   if (stockWeights === null && etfWeights === null) return null;
-  const normA = stockWeights ? normalizeAiAlphaTargetWeights(stockWeights, 'krx_stock_s')! : {};
-  const normB = etfWeights ? normalizeAiAlphaTargetWeights(etfWeights, 'krx_etf_e')! : {};
+
+  let resolvedStock: Readonly<Record<string, number>>;
+  if (stockWeights !== null) {
+    resolvedStock = stockWeights;
+  } else if (shareA === 0) {
+    resolvedStock = {};
+  } else if (
+    prevSleeveWeights?.stockWeights !== undefined &&
+    prevSleeveWeights.stockWeights !== null
+  ) {
+    resolvedStock = prevSleeveWeights.stockWeights;
+  } else {
+    throw new ForwardPaperError(
+      'ENGINE_INVARIANT_BUG_OR_TAMPER',
+      'AI_ALPHA_DUAL_AB_ASYMMETRIC_HOLD: krx_stock_s가 보유 유지(null)이고 krx_etf_e가 리밸런싱일 때 직전 주식 슬리브 목표 비중 없이는 현금({})으로 묵시 청산할 수 없습니다(현금 목표는 {}로 명시하세요).',
+    );
+  }
+
+  let resolvedEtf: Readonly<Record<string, number>>;
+  if (etfWeights !== null) {
+    resolvedEtf = etfWeights;
+  } else if (shareB === 0) {
+    resolvedEtf = {};
+  } else if (
+    prevSleeveWeights?.etfWeights !== undefined &&
+    prevSleeveWeights.etfWeights !== null
+  ) {
+    resolvedEtf = prevSleeveWeights.etfWeights;
+  } else {
+    throw new ForwardPaperError(
+      'ENGINE_INVARIANT_BUG_OR_TAMPER',
+      'AI_ALPHA_DUAL_AB_ASYMMETRIC_HOLD: krx_etf_e가 보유 유지(null)이고 krx_stock_s가 리밸런싱일 때 직전 ETF 슬리브 목표 비중 없이는 현금({})으로 묵시 청산할 수 없습니다(현금 목표는 {}로 명시하세요).',
+    );
+  }
+
+  const normA = normalizeAiAlphaTargetWeights(resolvedStock, 'krx_stock_s')!;
+  const normB = normalizeAiAlphaTargetWeights(resolvedEtf, 'krx_etf_e')!;
   const combined: Record<string, number> = {};
   for (const [code, w] of Object.entries(normA)) {
     combined[code] = (combined[code] ?? 0) + w * shareA;
