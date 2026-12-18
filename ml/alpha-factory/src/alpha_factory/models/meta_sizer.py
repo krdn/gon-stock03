@@ -16,6 +16,12 @@ from sklearn.mixture import GaussianMixture
 from alpha_factory.data import TrackName
 from alpha_factory.features.macro import MACRO_FEATURES
 
+ExecutionConvention = Literal["open_to_open_lag1", "close_to_close_lag1"]
+VALID_EXECUTION_CONVENTIONS: tuple[ExecutionConvention, ...] = (
+    "open_to_open_lag1",
+    "close_to_close_lag1",
+)
+
 # 레짐 추정용 핵심 축 6 거시·시장폭·변동성 피처
 CORE_REGIME_FEATURES: tuple[str, ...] = (
     "mc_sp500_chg_5d",
@@ -69,7 +75,9 @@ class PortfolioPolicyConfig:
     rebalance_mode: Literal["tranche", "weekday"] = "tranche"
     rebalance_weekday: int = 0  # 0=Mon .. 4=Fri
     phase_offset: int = 0
-    execution_lag_days: int = 1  # 장후 t 신호 → t+1 종가 체결 → t+1→t+2 수익 귀속
+    execution_lag_days: int = 1  # 장후 t 신호 → t+1 체결 → t+1→t+2 수익 귀속
+    execution_convention: ExecutionConvention = "open_to_open_lag1"
+    delisting_haircut_bps: float = 0.0  # 상폐·영구 소실 강제 청산 시 보수적 헤어컷(bps)
 
     @classmethod
     def for_track(cls, track: TrackName) -> PortfolioPolicyConfig:
@@ -369,6 +377,8 @@ class PortfolioSimResult:
     turnover: np.ndarray
     exposure: np.ndarray
     costs: np.ndarray
+    delisted_liquidations: int = 0
+    delisted_codes: tuple[str, ...] = ()
 
 
 def _allocate_top_k(
@@ -431,6 +441,8 @@ def simulate_portfolio(
     cost_multiplier: float = 1.0,
     use_dynamic_exposure: bool = True,
     execution_lag_days: int | None = None,
+    execution_convention: ExecutionConvention | None = None,
+    delisting_haircut_bps: float | None = None,
     allow_zero_lag_diagnostic: bool = False,
     regime_weights: tuple[float, ...] = (1.0, 0.70, 0.30),
     threshold_prob: float = 0.50,
@@ -439,19 +451,28 @@ def simulate_portfolio(
 ) -> PortfolioSimResult:
     """5일 오버래핑 트랜치 + No-Trade Buffer 비용 인식 포트폴리오를 시뮬레이션한다.
 
-    실행 지연 계약(M2):
-        기본 `execution_lag_days = 1`: 시점 `t` 장후에 확정된 스코어(`signals_df`)로
-        `t + 1`일 종가 체결을 실행하고 `t + 1 -> t + 2` 일간 수익률
-        (`adj_c[t+2]/adj_c[t+1] - 1`)을 귀속한다. `execution_lag_days < 1`은
-        1봉 실행 낙관 편향을 막기 위해 기본 `ValueError`로 Fail-Closed 거부하며,
-        `allow_zero_lag_diagnostic=True` 명시 시에만 진단 전용으로 허용한다.
+    실행 지연·체결 계약(M2/N3):
+        - 기본 `execution_lag_days = 1`, `execution_convention = "open_to_open_lag1"`:
+          시점 `t` 장후 스코어로 `t + 1`일 시가(`adj_o`) 체결 → `t + 2`일 시가 정산
+          (`adj_o[t+2]/adj_o[t+1] - 1`, `gon-stock03` 백테스트 엔진 및 `open_t1` 타깃과 정합).
+        - `"close_to_close_lag1"`: `t + 1`일 종가(`adj_c`) 체결 → `t + 2`일 종가 정산.
+        - `execution_lag_days < 1`은 1봉 실행 낙관 편향을 막기 위해 기본 `ValueError`로
+          Fail-Closed 거부하며, `allow_zero_lag_diagnostic=True` 명시 시에만 허용한다.
+
+    상폐·데이터 영구 소실 처리(m3):
+        - 일시적 거래정지(`halted == 1` 후 이후 거래일 재개)는 기존처럼 포지션을 동결한다.
+        - `bars_df`에서 영구 소실되는 종목(`last_bar_date < global_max_date`)은
+          마지막 유효 체결일에 No-Trade Buffer·`halted`와 무관하게 강제 청산하여
+          매도 비용·매도세 및 선택적 `delisting_haircut_bps`를 차감하고 현금으로 귀속한다.
 
     Args:
         signals_df: `date, code, score` (선택: `meta_prob`, `regime_prob_0..2`).
-        bars_df: `date, code, adj_c, halted`.
+        bars_df: `date, code, adj_c, halted` (`open_to_open_lag1`은 `adj_o` 필수).
         policy: 트랙별 제약 및 리밸런싱 모드(`"tranche"` 또는 `"weekday"`).
         cost_multiplier: 비용 스트레스 배수(기본 `1.0`, 스트레스 테스트 `2.0`).
         execution_lag_days: 신호→체결 지연 거래일(미지정 시 `policy.execution_lag_days`, 기본 `1`).
+        execution_convention: 체결 기준(`"open_to_open_lag1"` 또는 `"close_to_close_lag1"`).
+        delisting_haircut_bps: 상폐 강제 청산 시 추가 헤어컷(bps, 미지정 시 `policy.delisting_haircut_bps`).
         allow_zero_lag_diagnostic: 진단 전용 `lag=0` 허용 플래그(기본 `False`).
     """
     lag = policy.execution_lag_days if execution_lag_days is None else int(execution_lag_days)
@@ -463,39 +484,67 @@ def simulate_portfolio(
             "진단 전용으로만 allow_zero_lag_diagnostic=True를 명시하세요."
         )
 
+    convention: ExecutionConvention = (
+        policy.execution_convention if execution_convention is None else execution_convention
+    )
+    if convention not in VALID_EXECUTION_CONVENTIONS:
+        raise ValueError(f"지원하지 않는 execution_convention입니다: {convention!r}")
+
+    haircut_bps = float(
+        policy.delisting_haircut_bps if delisting_haircut_bps is None else delisting_haircut_bps
+    )
+    if not math.isfinite(haircut_bps) or haircut_bps < 0.0 or haircut_bps > 10000.0:
+        raise ValueError(f"delisting_haircut_bps는 [0, 10000] 범위여야 합니다: {haircut_bps!r}")
+    haircut_rate = haircut_bps * 1e-4
+
     if signals_df.height == 0 or bars_df.height == 0:
         empty = np.empty(0, dtype=np.float64)
         return PortfolioSimResult([], empty, empty, empty, empty, empty)
 
+    price_col = "adj_o" if convention == "open_to_open_lag1" else "adj_c"
+    if price_col not in bars_df.columns:
+        raise ValueError(
+            f"execution_convention={convention!r}에는 bars_df의 {price_col!r} 컬럼이 필수입니다."
+        )
+
+    global_dates = bars_df.select("date").unique().sort("date")["date"].to_list()
+    global_max_date = global_dates[-1]
+    date_to_idx = {d: i for i, d in enumerate(global_dates)}
+    last_bar_date: dict[str, Any] = {
+        str(c): d
+        for c, d in bars_df.group_by("code").agg(pl.col("date").max().alias("_last")).iter_rows()
+        if d is not None
+    }
+
     # 종목별 체결일(t+lag) → 청산일(t+lag+1) 일간 수익률 계산
-    exec_c = pl.col("adj_c").shift(-lag).over("code") if lag > 0 else pl.col("adj_c")
-    exit_c = pl.col("adj_c").shift(-(lag + 1)).over("code")
+    exec_p = pl.col(price_col).shift(-lag).over("code") if lag > 0 else pl.col(price_col)
+    exit_p = pl.col(price_col).shift(-(lag + 1)).over("code")
     exec_halted = pl.col("halted").shift(-lag).over("code") if lag > 0 else pl.col("halted")
     ret_df = (
-        bars_df.select(["code", "date", "adj_c", "halted"])
+        bars_df.select(["code", "date", price_col, "halted"])
         .sort(["code", "date"])
         .with_columns(
-            exec_c.alias("_exec_c"),
-            exit_c.alias("_exit_c"),
+            exec_p.alias("_exec_p"),
+            exit_p.alias("_exit_p"),
             exec_halted.alias("_exec_halted"),
         )
         .with_columns(
             pl.when(
-                pl.col("_exec_c").is_not_null()
-                & (pl.col("_exec_c") > 0.0)
-                & pl.col("_exit_c").is_not_null()
-                & (pl.col("_exit_c") > 0.0)
+                pl.col("_exec_p").is_not_null()
+                & (pl.col("_exec_p") > 0.0)
+                & pl.col("_exit_p").is_not_null()
+                & (pl.col("_exit_p") > 0.0)
             )
             .then(True)
             .otherwise(False)
             .alias("_has_exit"),
             pl.when(
-                pl.col("_exec_c").is_not_null()
-                & (pl.col("_exec_c") > 0.0)
-                & pl.col("_exit_c").is_not_null()
-                & (pl.col("_exit_c") > 0.0)
+                pl.col("_exec_p").is_not_null()
+                & (pl.col("_exec_p") > 0.0)
+                & pl.col("_exit_p").is_not_null()
+                & (pl.col("_exit_p") > 0.0)
             )
-            .then(pl.col("_exit_c") / pl.col("_exec_c") - 1.0)
+            .then(pl.col("_exit_p") / pl.col("_exec_p") - 1.0)
             .otherwise(0.0)
             .alias("_next_ret"),
         )
@@ -550,6 +599,8 @@ def simulate_portfolio(
     out_turn: list[float] = []
     out_exp: list[float] = []
     out_cost: list[float] = []
+    delisted_liquidations = 0
+    delisted_codes_list: list[str] = []
 
     day_groups = list(joined.group_by("date", maintain_order=True))
     if not day_groups:
@@ -636,15 +687,34 @@ def simulate_portfolio(
             else:
                 w_target = dict(w_prev)
 
-        # No-Trade Buffer & 거래정지 동결 적용
+        # No-Trade Buffer · 거래정지 동결 · 상폐 영구 소실 강제 청산 적용(m3)
+        cur_idx = date_to_idx.get(cur_date)
+        cur_exec_date = (
+            global_dates[cur_idx + lag]
+            if (cur_idx is not None and cur_idx + lag < len(global_dates))
+            else None
+        )
         all_codes = set(w_prev.keys()) | set(w_target.keys())
         w_new: dict[str, float] = {}
         buy_turn = 0.0
         sell_turn = 0.0
+        delisting_loss = 0.0
         for c in all_codes:
             prev_w = w_prev.get(c, 0.0)
             tgt_w = w_target.get(c, 0.0)
-            if c in halted_set:
+            c_last = last_bar_date.get(c)
+            is_delisting = c_last is None or (
+                cur_exec_date is not None and c_last <= cur_exec_date and c_last < global_max_date
+            )
+            if is_delisting:
+                new_w = 0.0
+                if prev_w > 1e-12:
+                    delisting_loss += prev_w * haircut_rate
+                    delisted_liquidations += 1
+                    delisted_codes_list.append(c)
+                for tr in tranches:
+                    tr.pop(c, None)
+            elif c in halted_set:
                 new_w = prev_w
             elif abs(tgt_w - prev_w) < buffer:
                 new_w = prev_w
@@ -666,7 +736,7 @@ def simulate_portfolio(
             total_w = 1.0
 
         cost = buy_turn * buy_rate + sell_turn * sell_rate
-        gross_ret = sum(w * ret_map.get(c, 0.0) for c, w in w_new.items())
+        gross_ret = sum(w * ret_map.get(c, 0.0) for c, w in w_new.items()) - delisting_loss
         net_ret = gross_ret - cost
 
         # 익일 종가 기준 비중 드리프트
@@ -693,4 +763,6 @@ def simulate_portfolio(
         turnover=np.asarray(out_turn, dtype=np.float64),
         exposure=np.asarray(out_exp, dtype=np.float64),
         costs=np.asarray(out_cost, dtype=np.float64),
+        delisted_liquidations=delisted_liquidations,
+        delisted_codes=tuple(delisted_codes_list),
     )

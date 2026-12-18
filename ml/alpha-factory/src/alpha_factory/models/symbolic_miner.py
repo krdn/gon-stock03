@@ -451,9 +451,10 @@ def mine_symbolic_alphas(
     eval_dates: list[Any],
     config: SymbolicMinerConfig | None = None,
 ) -> SymbolicMiningResult:
-    """Purged OOS/검증 구간(`eval_dates`)에서만 심볼릭 알파를 진화 탐색·선발한다.
+    """`dev` 내부 검증 구간(`dev_val_oos`, 즉 `eval_dates`)에서만 심볼릭 알파를 진화 탐색·선발한다.
 
     주의:
+        `eval_dates`는 최종 Holdout이나 후속 WFO 테스트가 아닌 `dev` 내부 검증(`dev_val_oos`) 구간이다.
         `panel_df`는 시계열 워밍업(이전 날짜)을 포함할 수 있으나,
         적합도(Rank IC / ICIR) 및 직교성(`|ρ| < 0.65`)은 오직 `eval_dates`에서만 평가한다.
         Holdout 날짜는 `panel_df`에 절대 포함하지 말 것.
