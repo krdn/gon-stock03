@@ -264,6 +264,8 @@ def build_features(
         panel = panel.filter(pl.col("date") >= lower)
 
     out_cols = ["date", "code", "track", *feature_names]
-    assert not FORBIDDEN_FEATURE_COLUMNS.intersection(out_cols), "금지 컬럼 출력 차단"
+    leaked_out = FORBIDDEN_FEATURE_COLUMNS.intersection(out_cols)
+    if leaked_out:
+        raise ValueError(f"금지 컬럼 출력 차단: {sorted(leaked_out)}")
 
     return panel.select(out_cols).sort(["date", "code"])
