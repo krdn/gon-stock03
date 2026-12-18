@@ -688,7 +688,7 @@ test('shared/quant/** 및 server/research/**는 금지된 실행·브로커·원
 
 test('shared/quant/**는 node:crypto 단독 허용 · 금지 식별자 0건 · erasable TS · 경로 경계를 만족한다', () => {
   const quantFiles = collectTsFiles(QUANT_DIR);
-  assert.equal(quantFiles.length, 14, 'shared/quant 모듈은 정확히 14개여야 합니다.');
+  assert.equal(quantFiles.length, 18, 'shared/quant 모듈은 정확히 18개여야 합니다.');
 
   for (const file of quantFiles) {
     const source = readFileSync(file, 'utf8');
@@ -872,7 +872,9 @@ test('Node 24 무 node_modules 격리 디렉터리에서 shared/quant/* 시뮬�
 
     const quantFiles = collectTsFiles(QUANT_DIR);
     for (const src of quantFiles) {
-      copyFileSync(src, join(quantCopyDir, relative(QUANT_DIR, src)));
+      const dest = join(quantCopyDir, relative(QUANT_DIR, src));
+      mkdirSync(dirname(dest), { recursive: true });
+      copyFileSync(src, dest);
     }
     writeFileSync(join(sandboxDir, 'package.json'), JSON.stringify({ type: 'module' }) + '\n', 'utf8');
 
