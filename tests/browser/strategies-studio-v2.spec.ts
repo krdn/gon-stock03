@@ -87,7 +87,7 @@ test('시나리오 1: 7탭 WAI-ARIA roving tabindex, URL ?tab= 동기화(?enviro
 
     const tablist = page.getByRole('tablist', { name: '전략 스튜디오 영역' });
     const tabs = tablist.getByRole('tab');
-    await expect(tabs).toHaveCount(7);
+    await expect(tabs).toHaveCount(8);
     await expect(tabs.nth(0)).toHaveAttribute('aria-selected', 'true');
     await expect(tabs.nth(0)).toHaveAttribute('tabindex', '0');
     await expect(tabs.nth(1)).toHaveAttribute('tabindex', '-1');
@@ -100,7 +100,7 @@ test('시나리오 1: 7탭 WAI-ARIA roving tabindex, URL ?tab= 동기화(?enviro
     await expect(page).toHaveURL(/tab=evolution.*environment=kis-paper$/);
 
     await page.keyboard.press('End');
-    await expect(tabs.nth(6)).toBeFocused();
+    await expect(tabs.nth(7)).toBeFocused();
     await expect(page).toHaveURL(/tab=operations.*environment=kis-paper$/);
 
     await page.keyboard.press('Home');
@@ -1214,8 +1214,8 @@ test('시나리오 14: 개요 최상단 Playbook 가이드(7탭 ARIA 무결·신
     await page.waitForTimeout(250);
     page.off('request', reqCollector);
 
-    // 1. 7탭 ARIA 무결성 보존 + Playbook 가이드 최상단 렌더링 + 추가 네트워크 fetch 0건(기존 개요 3종 외 호출 없음)
-    await expect(page.getByRole('tab')).toHaveCount(7);
+    // 1. 8탭 ARIA 무결성 보존 + Playbook 가이드 최상단 렌더링 + 추가 네트워크 fetch 0건(기존 개요 3종 외 호출 없음)
+    await expect(page.getByRole('tab')).toHaveCount(8);
     const guide = page.getByTestId('playbook-guide');
     await expect(guide).toBeVisible();
     await expect(guide.locator('[role="tab"], [role="tabpanel"]')).toHaveCount(0);
@@ -1475,7 +1475,7 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
     await page.waitForTimeout(300);
     expect(autopilotCalls, '초기 개요 로드에서 autopilot-status가 자동 호출되었습니다').toBe(0);
     expect(paperFeedbackCalls, '초기 개요 로드에서 paper-feedback이 자동 호출되었습니다').toBe(0);
-    await expect(page.getByRole('tab')).toHaveCount(7);
+    await expect(page.getByRole('tab')).toHaveCount(8);
 
     // 2. 자동화·피드백 <details> 펼침 시 최초 1회 온디맨드 조회 및 렌더링 검증
     const feedbackDetails = page.getByTestId('playbook-live-feedback-details');
@@ -1536,7 +1536,7 @@ test('시나리오 15: 자동화·/paper 체결 피드백 온디맨드 조회(�
       await waitWorkbenchReady(page);
       await page.getByTestId('playbook-live-feedback-details').locator('summary').click();
       await expect(page.getByTestId('playbook-slippage-honest-notice')).toBeVisible({ timeout: 5_000 });
-      await expect(page.getByRole('tab')).toHaveCount(7);
+      await expect(page.getByRole('tab')).toHaveCount(8);
 
       for (const testId of [
         'playbook-refresh-live-feedback',

@@ -22,6 +22,7 @@ import type {
   StrategyGenomeV1,
   WalkForwardReport,
 } from '../../../shared/quant/types';
+import type { AiAlphaTrack, PortfolioPolicyV1 } from '../../../shared/quant/ai-alpha/types';
 
 /** 허용 연구 데이터셋 식별자. */
 export type ResearchDatasetId = 'synthetic-regime-benchmark' | 'observed-daily-local';
@@ -1100,4 +1101,155 @@ export function fetchAutopilotStatus(signal?: AbortSignal): Promise<AutopilotSta
 /** `/paper` 자율 모의매매 체결 피드백을 온디맨드로 조회한다 (`GET /api/research/paper-feedback`). */
 export function fetchPaperFeedback(signal?: AbortSignal): Promise<PaperFeedbackResponse> {
   return researchRequest<PaperFeedbackResponse>('/paper-feedback', { signal });
+}
+
+// ---------------------------------------------------------------------------
+// AI Alpha Lab 읽기 전용 조회 API (`GET /api/research/ai-alpha/*`, PR #506)
+// ---------------------------------------------------------------------------
+
+/** AI Alpha 아티팩트 GBDT 번들 요약. */
+export interface AiAlphaGbdtBundleSummary {
+  readonly name: string;
+  readonly kind: string;
+  readonly treeCount: number;
+}
+
+/** AI Alpha 앙상블 구성 요소 가중치 요약. */
+export interface AiAlphaEnsembleComponentSummary {
+  readonly name: string;
+  readonly weight: number;
+}
+
+/** 등록된 AI Alpha 아티팩트 메타·무결성·WFO 폴드 요약 (`server/research/ai-alpha-store.ts`). */
+export interface AiAlphaArtifactMetaEntry {
+  readonly fileName: string;
+  readonly verified: boolean;
+  readonly verificationError: string | null;
+  readonly schemaVersion: string | null;
+  readonly artifactId: string | null;
+  readonly track: AiAlphaTrack | null;
+  readonly horizonDays: number | null;
+  readonly trainedThroughDate: string | null;
+  readonly datasetDigest: string | null;
+  readonly featureSpecVersion: string | null;
+  readonly featureCount: number | null;
+  readonly gbdtBundles: readonly AiAlphaGbdtBundleSummary[];
+  readonly ensembleComponents: readonly AiAlphaEnsembleComponentSummary[];
+  readonly portfolioPolicy: PortfolioPolicyV1 | null;
+  readonly gate1Passed: boolean;
+  readonly oosAuditSummary: Readonly<Record<string, unknown>> | null;
+  readonly wfoFolds: readonly Readonly<Record<string, unknown>>[];
+  readonly weekdayDispersion: Readonly<Record<string, unknown>> | null;
+  readonly cpcvPathSharpes: readonly number[];
+  readonly dsrDetail: Readonly<Record<string, unknown>> | null;
+}
+
+/** `GET /api/research/ai-alpha/artifacts` 응답. */
+export interface AiAlphaArtifactsView {
+  readonly schemaVersion: 'ai-alpha-artifacts-view/1' | string;
+  readonly available: boolean;
+  readonly count: number;
+  readonly truncated?: boolean;
+  readonly reason?: string;
+  readonly artifacts: readonly AiAlphaArtifactMetaEntry[];
+}
+
+/** Head-to-Head Arena 전략별 성과 행 (`scripts/run-ai-alpha-arena.ts`). */
+export interface AiAlphaHeadToHeadMetricRow {
+  readonly strategyId: string;
+  readonly label: string;
+  readonly category: 'benchmark' | 'human' | 'baseline' | 'ai' | string;
+  readonly track: AiAlphaTrack | 'all' | string;
+  readonly taxMode?: string;
+  readonly costMultiplier: 1 | 2 | number;
+  readonly noTradeBufferBps?: number | null;
+  readonly totalReturnPct?: number;
+  readonly excessTotalReturnVs069500Pct?: number;
+  readonly cagrPct?: number;
+  readonly sharpe?: number;
+  readonly sortino?: number;
+  readonly calmar?: number;
+  readonly maxDrawdownPct?: number;
+  readonly annualTurnoverRatio?: number;
+  readonly annualTurnoverTradesPerYear?: number;
+  readonly roundTripCount?: number;
+  readonly maxExAnte20dAdvPct?: number;
+  readonly exceeds1PctExAnte20dAdvCount?: number;
+  readonly advCapTrimmedOrBlockedOrderCount?: number;
+  readonly cashFloorViolations?: number;
+}
+
+/** No-Trade Buffer 민감도 진단 행 (WFO OOS 진단 전용). */
+export interface AiAlphaBufferSensitivityRow {
+  readonly track: AiAlphaTrack | string;
+  readonly bufferBps: number;
+  readonly totalReturn1xPct?: number;
+  readonly cagr1xPct?: number;
+  readonly sharpe1x?: number;
+  readonly calmar1x?: number;
+  readonly mdd1xPct?: number;
+  readonly annualTurnover1xRatio?: number;
+  readonly totalReturn2xPct?: number;
+  readonly excess2xVs069500Pct?: number;
+  readonly sharpe2x?: number;
+  readonly calmar2x?: number;
+}
+
+/** 5요일/위상 오프셋 분산 요약 행. */
+export interface AiAlphaPhaseDispersionRow {
+  readonly strategyId: string;
+  readonly label: string;
+  readonly totalReturnsByOffsetPct?: readonly number[];
+  readonly medianTotalReturnPct?: number;
+  readonly stdTotalReturnPct?: number;
+  readonly rangeTotalReturnPct?: number;
+}
+
+/** `head-to-head-latest.json` 스냅샷(서버가 정제한 JSON 객체). */
+export interface AiAlphaHeadToHeadSnapshot {
+  readonly schemaVersion?: string;
+  readonly generatedAt?: string;
+  readonly engine?: string;
+  readonly evalFrom?: string;
+  readonly evalTo?: string;
+  readonly holdoutSealed?: boolean;
+  readonly holdoutStartDate?: string;
+  readonly initialCapitalWon?: number;
+  readonly benchmark069500TotalReturn1xPct?: number;
+  readonly benchmark069500TotalReturn2xPct?: number;
+  readonly headToHead?: readonly AiAlphaHeadToHeadMetricRow[];
+  readonly bufferSensitivity?: readonly AiAlphaBufferSensitivityRow[];
+  readonly phaseDispersion?: readonly AiAlphaPhaseDispersionRow[];
+  readonly [key: string]: unknown;
+}
+
+/** `GET /api/research/ai-alpha/head-to-head` 응답. */
+export interface AiAlphaHeadToHeadView {
+  readonly schemaVersion: 'ai-alpha-head-to-head-view/1' | string;
+  readonly available: boolean;
+  readonly reason?: string;
+  readonly snapshot?: AiAlphaHeadToHeadSnapshot;
+}
+
+/** `GET /api/research/ai-alpha/latest-scores` 응답. */
+export interface AiAlphaLatestScoresView {
+  readonly schemaVersion: 'ai-alpha-latest-scores-view/1' | string;
+  readonly available: boolean;
+  readonly reason?: string;
+  readonly snapshot?: Readonly<Record<string, unknown>>;
+}
+
+/** 등록된 AI Alpha 아티팩트 목록·무결성·OOS 요약을 조회한다 (`GET /api/research/ai-alpha/artifacts`). */
+export function fetchAiAlphaArtifacts(signal?: AbortSignal): Promise<AiAlphaArtifactsView> {
+  return researchRequest<AiAlphaArtifactsView>('/ai-alpha/artifacts', { signal });
+}
+
+/** 최신 Head-to-Head Arena 스냅샷을 조회한다 (`GET /api/research/ai-alpha/head-to-head`). */
+export function fetchAiAlphaHeadToHead(signal?: AbortSignal): Promise<AiAlphaHeadToHeadView> {
+  return researchRequest<AiAlphaHeadToHeadView>('/ai-alpha/head-to-head', { signal });
+}
+
+/** 최신 장후 기준 AI 스코어·레짐 확률 스냅샷을 조회한다 (`GET /api/research/ai-alpha/latest-scores`). */
+export function fetchAiAlphaLatestScores(signal?: AbortSignal): Promise<AiAlphaLatestScoresView> {
+  return researchRequest<AiAlphaLatestScoresView>('/ai-alpha/latest-scores', { signal });
 }

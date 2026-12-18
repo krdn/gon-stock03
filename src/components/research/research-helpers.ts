@@ -25,7 +25,7 @@ import type {
   ResearchTrialRecord,
 } from './research-api';
 
-/** 전략 스튜디오 v2 7개 탭 식별자. */
+/** 전략 스튜디오 v2 8개 탭 식별자. */
 export type StudioTabId =
   | 'overview'
   | 'evolution'
@@ -33,9 +33,10 @@ export type StudioTabId =
   | 'guardrails'
   | 'validation'
   | 'arena'
+  | 'ai-alpha'
   | 'operations';
 
-/** 7개 탭 메타데이터 목록. */
+/** 8개 탭 메타데이터 목록. */
 export interface StudioTabMeta {
   id: StudioTabId;
   label: string;
@@ -43,7 +44,7 @@ export interface StudioTabMeta {
   description: string;
 }
 
-/** 전략 스튜디오 v2 7개 탭 정의. */
+/** 전략 스튜디오 v2 8개 탭 정의. */
 export const STUDIO_TABS: readonly StudioTabMeta[] = [
   {
     id: 'overview',
@@ -80,6 +81,12 @@ export const STUDIO_TABS: readonly StudioTabMeta[] = [
     label: '아레나·승격',
     shortLabel: '아레나·승격',
     description: 'DEMO Shadow Arena 토너먼트·PromotionGuard 체크리스트·Plane L 영구 잠금',
+  },
+  {
+    id: 'ai-alpha',
+    label: 'AI Alpha Lab',
+    shortLabel: 'AI Alpha',
+    description: '읽기 전용 AI 알파 아티팩트·3중 진실 게이트·동일 테이프 정면 스코어카드·최신 스코어',
   },
   {
     id: 'operations',

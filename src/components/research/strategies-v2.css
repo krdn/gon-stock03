@@ -2091,3 +2091,157 @@ details[open] > .sv2-pb-summary::after {
     justify-items: stretch;
   }
 }
+
+/* AI Alpha Lab 읽기 전용 탭 */
+.sv2-aialpha-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.sv2-aialpha-icon-gap {
+  margin-right: 4px;
+  flex-shrink: 0;
+}
+
+.sv2-aialpha-spin {
+  animation: sv2-aialpha-rotate 0.9s linear infinite;
+}
+
+@keyframes sv2-aialpha-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sv2-aialpha-spin {
+    animation: none;
+  }
+}
+
+.sv2-aialpha-error-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+}
+
+.sv2-aialpha-gate-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.sv2-aialpha-gate-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.sv2-aialpha-gate-track {
+  color: #364954;
+  overflow-wrap: anywhere;
+}
+
+.sv2-aialpha-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sv2-aialpha-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 12px;
+  color: #4b5e6a;
+}
+
+.sv2-aialpha-meta-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: #4b5e6a;
+}
+
+.sv2-aialpha-id {
+  font-size: 12px;
+  background: #f1f5f7;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.sv2-aialpha-metric-grid {
+  margin: 6px 0 0;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sv2-aialpha-metric-grid > div {
+  background: #f7fafb;
+  border: 1px solid #e6ecef;
+  border-radius: 6px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+
+.sv2-aialpha-metric-grid dt {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+
+.sv2-aialpha-metric-grid dd {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--navy);
+  text-align: left;
+}
+
+.sv2-aialpha-regime-row {
+  display: grid;
+  gap: 4px;
+}
+
+.sv2-aialpha-regime-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.sv2-aialpha-regime-track {
+  height: 8px;
+  border-radius: 999px;
+  background: #e9eff2;
+  overflow: hidden;
+}
+
+.sv2-aialpha-regime-fill {
+  height: 100%;
+  background: var(--teal);
+  border-radius: 999px;
+}
+
+@media (max-width: 900px) {
+  .sv2-aialpha-metric-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .sv2-aialpha-metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
