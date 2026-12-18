@@ -94,6 +94,8 @@ interface CliArgs {
   capitalWon: number;
   allowHoldoutOnce: boolean;
   buffersBps: number[];
+  stockHorizon: 5 | 10 | 20;
+  etfHorizon: 5 | 10 | 20;
 }
 
 interface RawWfoScoresFile {
@@ -179,6 +181,16 @@ export function parseCliArgs(
   let capitalWon = DEFAULT_CAPITAL_WON;
   let allowHoldoutOnce = false;
   let buffersBps: number[] = [...DEFAULT_BUFFER_BPS_LIST];
+  let stockHorizon: 5 | 10 | 20 = 10;
+  let etfHorizon: 5 | 10 | 20 = 10;
+
+  const parseHorizon = (raw: string, flag: string): 5 | 10 | 20 => {
+    const n = Number(raw);
+    if (n !== 5 && n !== 10 && n !== 20) {
+      throw new Error(`${flag}은 5, 10, 20 중 하나여야 합니다: ${raw}`);
+    }
+    return n;
+  };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -204,6 +216,10 @@ export function parseCliArgs(
         .split(',')
         .map((s) => Number(s.trim()))
         .filter((n) => Number.isFinite(n) && n >= 0);
+    } else if (arg === '--stock-horizon' && i + 1 < argv.length) {
+      stockHorizon = parseHorizon(argv[++i]!, '--stock-horizon');
+    } else if (arg === '--etf-horizon' && i + 1 < argv.length) {
+      etfHorizon = parseHorizon(argv[++i]!, '--etf-horizon');
     } else {
       throw new Error(`알 수 없는 인자입니다: ${arg}`);
     }
@@ -223,7 +239,7 @@ export function parseCliArgs(
       `HOLDOUT_SEALED: 평가 구간(${fromIso}..${toIso})이 봉인 Holdout(${DEFAULT_HOLDOUT_START_DATE}~)을 침범합니다. --allow-holdout-once 없이는 실행할 수 없습니다.`,
     );
   }
-  return { dbPath, aiAlphaDir, outPath, fromIso, toIso, capitalWon, allowHoldoutOnce, buffersBps };
+  return { dbPath, aiAlphaDir, outPath, fromIso, toIso, capitalWon, allowHoldoutOnce, buffersBps, stockHorizon, etfHorizon };
 }
 
 function median(values: readonly number[]): number {
@@ -470,11 +486,13 @@ export function loadWarehouseTape(
       dateToIdx.set(calendarDates[i], i);
     }
 
+    // PIT 계약: is_delisted는 현재 시점 정적 플래그(미래 정보)이므로 과거 분기 멤버십 필터에 사용하지 않는다
+    // (ml/alpha-factory/src/alpha_factory/data.py의 load_universe_membership과 동일 계약).
     const memRows = db
       .prepare(
         `SELECT as_of_quarter, code, track
          FROM pit_universe_membership
-         WHERE is_delisted = 0 AND as_of_quarter <= ?
+         WHERE as_of_quarter <= ?
          ORDER BY as_of_quarter ASC, code ASC`,
       )
       .all(maxQuarterInclusive) as { as_of_quarter: string; code: string; track: AiAlphaTrack }[];
@@ -912,22 +930,22 @@ export function runArena(
   // PR #508 M-2: 아티팩트·SHA-256·대칭 lag·WFO 메타·웨어하우스 사전 검증을 모두 통과한 뒤에만 Holdout 마커를 획득한다.
   const artifactsDir = join(args.aiAlphaDir, 'artifacts');
   const stockArtifact: AiAlphaModelArtifactV1 = loadVerifiedAiAlphaArtifact(
-    readFileSync(join(artifactsDir, 'ai-alpha-v1-krx_stock_s-h10.artifact.json'), 'utf8'),
+    readFileSync(join(artifactsDir, `ai-alpha-v1-krx_stock_s-h${args.stockHorizon}.artifact.json`), 'utf8'),
   );
   const etfArtifact: AiAlphaModelArtifactV1 = loadVerifiedAiAlphaArtifact(
-    readFileSync(join(artifactsDir, 'ai-alpha-v1-krx_etf_e-h10.artifact.json'), 'utf8'),
+    readFileSync(join(artifactsDir, `ai-alpha-v1-krx_etf_e-h${args.etfHorizon}.artifact.json`), 'utf8'),
   );
   const executionLagDays = assertSymmetricExecutionLagDays([
     { track: stockArtifact.track, executionLagDays: stockArtifact.portfolioPolicy.executionLagDays },
     { track: etfArtifact.track, executionLagDays: etfArtifact.portfolioPolicy.executionLagDays },
   ]);
 
-  const stockScores = loadFoldOosScores(join(args.aiAlphaDir, 'wfo-oos-scores-krx_stock_s-h10.json'), {
+  const stockScores = loadFoldOosScores(join(args.aiAlphaDir, `wfo-oos-scores-krx_stock_s-h${args.stockHorizon}.json`), {
     track: stockArtifact.track,
     horizonDays: stockArtifact.horizonDays,
     datasetDigest: stockArtifact.datasetDigest,
   });
-  const etfScores = loadFoldOosScores(join(args.aiAlphaDir, 'wfo-oos-scores-krx_etf_e-h10.json'), {
+  const etfScores = loadFoldOosScores(join(args.aiAlphaDir, `wfo-oos-scores-krx_etf_e-h${args.etfHorizon}.json`), {
     track: etfArtifact.track,
     horizonDays: etfArtifact.horizonDays,
     datasetDigest: etfArtifact.datasetDigest,
