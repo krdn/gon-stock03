@@ -51,11 +51,13 @@ export {
 } from './types.ts';
 
 export {
+  MAX_ARTIFACT_JSON_BYTES,
   canonicalizeArtifactBody,
   canonicalizeRawArtifactJson,
   computeArtifactId,
   computeArtifactIdFromJson,
   formatPythonFloat,
+  loadVerifiedAiAlphaArtifact,
   verifyArtifactIntegrity,
   verifyArtifactJsonIntegrity,
   type ArtifactIntegrityResult,
@@ -69,3 +71,22 @@ export {
   type InferOptions,
   type SymbolicFeatureSeriesMap,
 } from './inference.ts';
+
+export {
+  DEFAULT_HOLDOUT_START_DATE,
+  TRACK_HARD_MAX_WEIGHT,
+  allocateAiAlphaTopK,
+  buildAiAlphaMultiAssetAdapter,
+  computeAiAlphaDynamicExposure,
+  normalizeAdapterIsoDate,
+  type AdapterAssetHistoryView,
+  type AdapterMorningDecisionContext,
+  type AdapterMorningExecutionPlan,
+  type AiAlphaAdapterOptions,
+  type AiAlphaAdapterScoreSource,
+  type AiAlphaFoldOosPeriod,
+  type AiAlphaFoldOosScoresInput,
+  type AiAlphaMultiAssetStrategyDefinition,
+  type AiAlphaScoreEntry,
+  type AiAlphaScoresByDate,
+} from './multi-asset-adapter.ts';
