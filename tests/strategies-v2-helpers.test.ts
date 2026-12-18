@@ -53,9 +53,10 @@ function makeValidatedGenome(draft: Omit<StrategyGenomeV1, 'id'>): StrategyGenom
   return full;
 }
 
-test('parseStudioTabFromSearch와 buildStudioSearchParams는 7개 탭과 environment 쿼리를 무손실 동기화한다', () => {
-  assert.equal(STUDIO_TABS.length, 7);
+test('parseStudioTabFromSearch와 buildStudioSearchParams는 8개 탭과 environment 쿼리를 무손실 동기화한다', () => {
+  assert.equal(STUDIO_TABS.length, 8);
   assert.equal(parseStudioTabFromSearch(''), 'overview');
+  assert.equal(parseStudioTabFromSearch('?tab=ai-alpha'), 'ai-alpha');
   assert.equal(parseStudioTabFromSearch('?tab=guardrails&environment=kis-paper'), 'guardrails');
   assert.equal(parseStudioTabFromSearch('?tab=invalid-tab'), 'overview');
 
