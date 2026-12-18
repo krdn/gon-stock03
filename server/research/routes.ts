@@ -52,6 +52,12 @@ import { readLocalRsiRuns } from './rsi-runs-reader.ts';
 import { ForwardPaperError } from '../../shared/research/alpha-forward-paper-types.ts';
 import { readAlphaForwardPaperDashboardView } from '../../shared/research/alpha-forward-paper-view.ts';
 import {
+  AiAlphaStorePathError,
+  readAiAlphaArtifactsView,
+  readAiAlphaHeadToHeadView,
+  readAiAlphaLatestScoresView,
+} from './ai-alpha-store.ts';
+import {
   ALLOWED_PROMOTION_STAGES,
   ARENA_SESSION_STATES,
   RESEARCH_RUN_STATES,
@@ -144,6 +150,7 @@ export interface ResearchMountOptions {
   iterationDelayMs?: number;
   rsiDir?: string;
   forwardPaperDir?: string;
+  aiAlphaDir?: string;
   seedsDir?: string;
   nodeEnv?: string;
   projectRoot?: string;
@@ -803,6 +810,50 @@ export function createResearchMount(
               );
             }
             throw fpErr;
+          }
+        }
+
+        // 0-e. GET /api/research/ai-alpha/{artifacts,head-to-head,latest-scores} (콜드 스타트 순수 읽기 전용 — ensureService 이전 처리)
+        // research.sqlite·workspace.sqlite 미접촉, 심볼릭 링크·경로 탐색 거부, 비-GET 메서드 405 차단.
+        if (segments.length >= 1 && segments[0] === 'ai-alpha') {
+          if (closing) {
+            throw new ResearchHttpError(503, 'SERVICE_CLOSING', '서버가 종료 중입니다.');
+          }
+          if (method !== 'GET') {
+            sendJson(res, 405, {
+              code: 'METHOD_NOT_ALLOWED',
+              error: 'AI Alpha 조회 API는 읽기 전용(GET)만 허용합니다.',
+            });
+            return;
+          }
+          if (segments.length !== 2) {
+            throw new ResearchHttpError(404, 'NOT_FOUND', '존재하지 않는 AI Alpha 조회 경로입니다.');
+          }
+          parseStrictQuery(rawUrl, new Set());
+          try {
+            const sub = segments[1];
+            if (sub === 'artifacts') {
+              sendJson(res, 200, readAiAlphaArtifactsView(mergedOptions.aiAlphaDir));
+              return;
+            }
+            if (sub === 'head-to-head') {
+              sendJson(res, 200, readAiAlphaHeadToHeadView(mergedOptions.aiAlphaDir));
+              return;
+            }
+            if (sub === 'latest-scores') {
+              sendJson(res, 200, readAiAlphaLatestScoresView(mergedOptions.aiAlphaDir));
+              return;
+            }
+            throw new ResearchHttpError(404, 'NOT_FOUND', '존재하지 않는 AI Alpha 조회 경로입니다.');
+          } catch (aiErr) {
+            if (aiErr instanceof AiAlphaStorePathError) {
+              throw new ResearchHttpError(
+                400,
+                'UNSAFE_AI_ALPHA_PATH',
+                '안전하지 않은 AI Alpha 경로가 거부되었습니다.',
+              );
+            }
+            throw aiErr;
           }
         }
 
