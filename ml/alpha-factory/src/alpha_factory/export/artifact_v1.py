@@ -34,7 +34,12 @@ __all__ = [
 
 
 def _sanitize_json_value(obj: Any) -> Any:
-    """`allow_nan=False` 보장을 위해 비유한 float를 `0.0`으로 정화하거나 중첩 구조를 순회한다."""
+    """`allow_nan=False` 계약을 Fail-Closed로 강제하며 numpy 스칼라를 변환한다(m7).
+
+    `None`은 JSON `null`로 유지하고, `NaN`/`Inf`/`-Inf` float는 `ValueError`로 즉시 거부한다.
+    """
+    if obj is None:
+        return None
     if isinstance(obj, dict):
         return {str(k): _sanitize_json_value(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -43,7 +48,9 @@ def _sanitize_json_value(obj: Any) -> Any:
         return int(obj)
     if isinstance(obj, (np.floating, float)):
         fv = float(obj)
-        return fv if math.isfinite(fv) else 0.0
+        if not math.isfinite(fv):
+            raise ValueError(f"아티팩트 직렬화 오류: 비유한 float({fv!r})는 허용되지 않습니다.")
+        return fv
     if isinstance(obj, (np.bool_, bool)):
         return bool(obj)
     return obj

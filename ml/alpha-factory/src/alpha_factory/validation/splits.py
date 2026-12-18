@@ -21,24 +21,60 @@ class SplitFold:
     test_group_ids: tuple[int, ...] = ()
 
 
+def _validate_purge_embargo(
+    *,
+    purge_days: int,
+    embargo_days: int,
+    horizon_days: int | None,
+    allow_relaxed_for_test: bool,
+) -> None:
+    """`purge >= horizon + 2` 및 `embargo >= 5` 하한을 검증한다(m2)."""
+    if purge_days < 0 or embargo_days < 0:
+        raise ValueError("purge_days/embargo_days는 0 이상이어야 합니다.")
+    if allow_relaxed_for_test:
+        return
+    if horizon_days is not None and purge_days < horizon_days + 2:
+        raise ValueError(
+            f"purge_days({purge_days})는 horizon_days + 2({horizon_days + 2}) 이상이어야 합니다."
+        )
+    if embargo_days < 5:
+        raise ValueError(f"embargo_days({embargo_days})는 5 이상이어야 합니다.")
+
+
 def split_holdout_dates(
     sorted_dates: list[TDate],
     *,
     holdout_ratio: float = 0.20,
     min_holdout_days: int = 126,
     holdout_days: int | None = None,
+    purge_days: int = 0,
+    horizon_days: int | None = None,
+    allow_relaxed_for_test: bool = False,
 ) -> tuple[list[TDate], list[TDate]]:
     """전체 정렬 거래일을 개발(dev)과 봉인 Holdout(최후 구간)으로 물리 분리한다.
+
+    `purge_days > 0`이면 `dev`와 `holdout` 사이에서 정확히 `purge_days`개 거래일을
+    제외하여 `dev` 말미 라벨이 `holdout` 가격을 참조하는 경계 누수를 차단한다(M1).
 
     Args:
         sorted_dates: 오름차순 고유 거래일 목록.
         holdout_ratio: 최후 Holdout 비율(기본 `0.20`).
         min_holdout_days: 충분한 길이가 있을 때 Holdout 최소 일수(기본 `126`거래일).
         holdout_days: 명시적 Holdout 일수 오버라이드(지정 시 비율 대신 사용).
+        purge_days: `dev`와 `holdout` 사이에 제외할 거래일 수(권장 `horizon + 2`).
+        horizon_days: 예측 지평(지정 시 `purge_days >= horizon_days + 2` 강제).
+        allow_relaxed_for_test: 단위 테스트 전용 하한 완화 플래그(기본 `False`).
     """
     n = len(sorted_dates)
     if n < 2:
         raise ValueError(f"Holdout 분리를 위해 최소 2거래일이 필요합니다: {n}")
+    if purge_days < 0:
+        raise ValueError(f"purge_days는 0 이상이어야 합니다: {purge_days}")
+    if horizon_days is not None and not allow_relaxed_for_test and purge_days < horizon_days + 2:
+        raise ValueError(
+            f"dev↔holdout 경계 purge_days({purge_days})는 "
+            f"horizon_days + 2({horizon_days + 2}) 이상이어야 합니다."
+        )
 
     if holdout_days is not None:
         h = int(holdout_days)
@@ -50,7 +86,12 @@ def split_holdout_dates(
             h = max(h, min_holdout_days)
 
     h = max(1, min(n - 1, h))
-    return list(sorted_dates[:-h]), list(sorted_dates[-h:])
+    dev_end = n - h - purge_days
+    if dev_end < 1:
+        raise ValueError(
+            f"purge_days({purge_days})와 holdout({h}) 적용 후 dev 거래일이 남지 않습니다(전체={n})."
+        )
+    return list(sorted_dates[:dev_end]), list(sorted_dates[n - h :])
 
 
 def generate_purged_wfo_splits(
@@ -61,11 +102,14 @@ def generate_purged_wfo_splits(
     step_days: int = 60,
     purge_days: int = 12,
     embargo_days: int = 5,
+    horizon_days: int = 10,
+    allow_relaxed_for_test: bool = False,
 ) -> list[SplitFold]:
     """Expanding Purged Walk-Forward 분할을 생성한다.
 
     불변식:
         - `step_days >= test_days` (OOS 테스트 구간 중복 차단)
+        - `purge_days >= horizon_days + 2`, `embargo_days >= 5` (`allow_relaxed_for_test=False` 기본).
         - 각 폴드의 `train_dates`와 `test_dates` 사이에 최소 `purge_days`개의 거래일을 제거한다.
         - Expanding 구조상 학습이 테스트 뒤에 오지 않으므로 엠바고는 감사 기록용으로 남긴다.
     """
@@ -73,8 +117,14 @@ def generate_purged_wfo_splits(
         raise ValueError(
             f"OOS 중복 차단을 위해 step_days({step_days}) >= test_days({test_days})여야 합니다."
         )
-    if min_train_days < 1 or test_days < 1 or purge_days < 0 or embargo_days < 0:
-        raise ValueError("분할 파라미터는 음수/0일 수 없습니다.")
+    if min_train_days < 1 or test_days < 1:
+        raise ValueError("min_train_days/test_days는 1 이상이어야 합니다.")
+    _validate_purge_embargo(
+        purge_days=purge_days,
+        embargo_days=embargo_days,
+        horizon_days=horizon_days,
+        allow_relaxed_for_test=allow_relaxed_for_test,
+    )
 
     n = len(sorted_dates)
     folds: list[SplitFold] = []
@@ -119,17 +169,23 @@ def generate_cpcv_splits(
     k_test: int = 2,
     purge_days: int = 12,
     embargo_days: int = 5,
+    horizon_days: int = 10,
+    allow_relaxed_for_test: bool = False,
 ) -> list[SplitFold]:
     """Combinatorial Purged Cross-Validation (`C(N, k)`) 분할을 생성한다.
 
     각 테스트 블록 `[b_start, b_end)`에 대해:
-        - 직전 `purge_days` 거래일을 학습에서 제거(선행 타깃 라벨 누수 차단).
-        - 직후 `embargo_days` 거래일을 학습에서 제거(자기상관 누수 차단).
+        - 직전 `purge_days` (`>= horizon_days + 2`) 거래일을 학습에서 제거(선행 타깃 라벨 누수 차단).
+        - 직후 `embargo_days` (`>= 5`) 거래일을 학습에서 제거(자기상관 누수 차단).
     """
     if n_groups < 3 or not (1 <= k_test < n_groups):
         raise ValueError(f"유효하지 않은 CPCV 설정입니다: n_groups={n_groups}, k_test={k_test}")
-    if purge_days < 0 or embargo_days < 0:
-        raise ValueError("purge_days/embargo_days는 0 이상이어야 합니다.")
+    _validate_purge_embargo(
+        purge_days=purge_days,
+        embargo_days=embargo_days,
+        horizon_days=horizon_days,
+        allow_relaxed_for_test=allow_relaxed_for_test,
+    )
 
     n = len(sorted_dates)
     if n < n_groups:

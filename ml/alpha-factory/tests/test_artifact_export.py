@@ -219,3 +219,51 @@ def test_artifact_tamper_and_trained_through_date_guard() -> None:
     row_dict = dict(zip(feat_names, row, strict=True))
     res_dict = reference_infer(artifact, [row_dict], inference_date=dt.date(2024, 7, 1))
     assert abs(res_list[0]["alphaScore"] - res_dict[0]["alphaScore"]) == 0.0
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf"), np.float64("nan")])
+def test_artifact_rejects_non_finite_floats_fail_closed(bad_val: object) -> None:
+    """m7: NaN/Inf/-Inf float는 0.0으로 치환하지 않고 ValueError로 즉시 거부한다."""
+    panel, feat_names = _make_synthetic_panel(n_days=20, n_codes=12, seed=5)
+    x = panel.select(feat_names).to_numpy().astype(np.float64)
+    y_rank = panel["y_rank_10d"].to_numpy().astype(np.float64)
+    y_meta = panel["y_meta_10d"].to_numpy().astype(np.float64)
+    cfg = EnsembleConfig(seed=1, n_jobs=1, lgb_n_estimators=2, cb_iterations=2)
+    ens = fit_ensemble(x, y_rank, feat_names, config=cfg, enforce_bounds=True)
+    ms = fit_meta_sizer(panel, ens.predict_components(x)["combined"], y_meta)
+
+    with pytest.raises(ValueError, match="비유한"):
+        build_artifact_v1(
+            track="krx_stock_s",
+            horizon_days=10,
+            trained_through_date="2024-06-30",
+            dataset_digest="d" * 64,
+            ensemble=ens,
+            meta_sizer=ms,
+            portfolio_policy=PortfolioPolicyConfig.for_track("krx_stock_s"),
+            oos_audit_summary={"badMetric": bad_val},
+        )
+
+
+def test_artifact_preserves_none_as_null() -> None:
+    """m7: 허용된 None 필드는 JSON null로 보존된다."""
+    panel, feat_names = _make_synthetic_panel(n_days=20, n_codes=12, seed=6)
+    x = panel.select(feat_names).to_numpy().astype(np.float64)
+    y_rank = panel["y_rank_10d"].to_numpy().astype(np.float64)
+    y_meta = panel["y_meta_10d"].to_numpy().astype(np.float64)
+    cfg = EnsembleConfig(seed=1, n_jobs=1, lgb_n_estimators=2, cb_iterations=2)
+    ens = fit_ensemble(x, y_rank, feat_names, config=cfg, enforce_bounds=True)
+    ms = fit_meta_sizer(panel, ens.predict_components(x)["combined"], y_meta)
+
+    art = build_artifact_v1(
+        track="krx_stock_s",
+        horizon_days=10,
+        trained_through_date="2024-06-30",
+        dataset_digest="d" * 64,
+        ensemble=ens,
+        meta_sizer=ms,
+        portfolio_policy=PortfolioPolicyConfig.for_track("krx_stock_s"),
+        oos_audit_summary={"optionalNote": None, "oosRankIc": 0.01},
+    )
+    assert art["oosAuditSummary"]["optionalNote"] is None
+    assert verify_artifact_id(art)

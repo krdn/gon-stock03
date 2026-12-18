@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import datetime as dt
 import math
@@ -68,6 +69,7 @@ class PortfolioPolicyConfig:
     rebalance_mode: Literal["tranche", "weekday"] = "tranche"
     rebalance_weekday: int = 0  # 0=Mon .. 4=Fri
     phase_offset: int = 0
+    execution_lag_days: int = 1  # 장후 t 신호 → t+1 종가 체결 → t+1→t+2 수익 귀속
 
     @classmethod
     def for_track(cls, track: TrackName) -> PortfolioPolicyConfig:
@@ -99,6 +101,7 @@ class PortfolioPolicyConfig:
             "noTradeBufferBps": float(self.no_trade_buffer_bps),
             "sellTaxBps": float(self.sell_tax_bps),
             "roundtripCostBps": float(self.roundtrip_cost_bps),
+            "executionLagDays": int(self.execution_lag_days),
         }
 
 
@@ -427,6 +430,8 @@ def simulate_portfolio(
     *,
     cost_multiplier: float = 1.0,
     use_dynamic_exposure: bool = True,
+    execution_lag_days: int | None = None,
+    allow_zero_lag_diagnostic: bool = False,
     regime_weights: tuple[float, ...] = (1.0, 0.70, 0.30),
     threshold_prob: float = 0.50,
     target_annual_vol: float = 0.18,
@@ -434,36 +439,76 @@ def simulate_portfolio(
 ) -> PortfolioSimResult:
     """5일 오버래핑 트랜치 + No-Trade Buffer 비용 인식 포트폴리오를 시뮬레이션한다.
 
-    시점 `t` 장후에 생성된 스코어(`signals_df`)로 목표 비중을 결정하고,
-    `t -> t+1` 일간 수익률(`adj_c[t+1]/adj_c[t] - 1`)에 적용한다(엄격 인과).
+    실행 지연 계약(M2):
+        기본 `execution_lag_days = 1`: 시점 `t` 장후에 확정된 스코어(`signals_df`)로
+        `t + 1`일 종가 체결을 실행하고 `t + 1 -> t + 2` 일간 수익률
+        (`adj_c[t+2]/adj_c[t+1] - 1`)을 귀속한다. `execution_lag_days < 1`은
+        1봉 실행 낙관 편향을 막기 위해 기본 `ValueError`로 Fail-Closed 거부하며,
+        `allow_zero_lag_diagnostic=True` 명시 시에만 진단 전용으로 허용한다.
 
     Args:
         signals_df: `date, code, score` (선택: `meta_prob`, `regime_prob_0..2`).
         bars_df: `date, code, adj_c, halted`.
         policy: 트랙별 제약 및 리밸런싱 모드(`"tranche"` 또는 `"weekday"`).
         cost_multiplier: 비용 스트레스 배수(기본 `1.0`, 스트레스 테스트 `2.0`).
+        execution_lag_days: 신호→체결 지연 거래일(미지정 시 `policy.execution_lag_days`, 기본 `1`).
+        allow_zero_lag_diagnostic: 진단 전용 `lag=0` 허용 플래그(기본 `False`).
     """
+    lag = policy.execution_lag_days if execution_lag_days is None else int(execution_lag_days)
+    if lag < 0:
+        raise ValueError(f"execution_lag_days는 0 이상이어야 합니다: {lag}")
+    if lag < 1 and not allow_zero_lag_diagnostic:
+        raise ValueError(
+            f"1봉 실행 지연(execution_lag_days >= 1)이 필수입니다(actual={lag}). "
+            "진단 전용으로만 allow_zero_lag_diagnostic=True를 명시하세요."
+        )
+
     if signals_df.height == 0 or bars_df.height == 0:
         empty = np.empty(0, dtype=np.float64)
         return PortfolioSimResult([], empty, empty, empty, empty, empty)
 
-    # 종목별 다음 거래일 수익률 계산 (t -> t+1)
+    # 종목별 체결일(t+lag) → 청산일(t+lag+1) 일간 수익률 계산
+    exec_c = pl.col("adj_c").shift(-lag).over("code") if lag > 0 else pl.col("adj_c")
+    exit_c = pl.col("adj_c").shift(-(lag + 1)).over("code")
+    exec_halted = pl.col("halted").shift(-lag).over("code") if lag > 0 else pl.col("halted")
     ret_df = (
         bars_df.select(["code", "date", "adj_c", "halted"])
         .sort(["code", "date"])
         .with_columns(
-            pl.col("adj_c").shift(-1).over("code").alias("_next_c"),
-            pl.col("halted").shift(-1).over("code").alias("_next_halted"),
+            exec_c.alias("_exec_c"),
+            exit_c.alias("_exit_c"),
+            exec_halted.alias("_exec_halted"),
         )
         .with_columns(
             pl.when(
-                (pl.col("adj_c") > 0.0) & pl.col("_next_c").is_not_null() & (pl.col("_next_c") > 0.0)
+                pl.col("_exec_c").is_not_null()
+                & (pl.col("_exec_c") > 0.0)
+                & pl.col("_exit_c").is_not_null()
+                & (pl.col("_exit_c") > 0.0)
             )
-            .then(pl.col("_next_c") / pl.col("adj_c") - 1.0)
+            .then(True)
+            .otherwise(False)
+            .alias("_has_exit"),
+            pl.when(
+                pl.col("_exec_c").is_not_null()
+                & (pl.col("_exec_c") > 0.0)
+                & pl.col("_exit_c").is_not_null()
+                & (pl.col("_exit_c") > 0.0)
+            )
+            .then(pl.col("_exit_c") / pl.col("_exec_c") - 1.0)
             .otherwise(0.0)
-            .alias("_next_ret")
+            .alias("_next_ret"),
         )
-        .select(["date", "code", "halted", "_next_ret"])
+        .select(
+            [
+                "date",
+                "code",
+                pl.col("halted").alias("_sig_halted"),
+                pl.col("_exec_halted").alias("halted"),
+                "_next_ret",
+                "_has_exit",
+            ]
+        )
     )
 
     sig_cols = ["date", "code", "score"]
@@ -476,8 +521,10 @@ def simulate_portfolio(
 
     joined = signals_df.select(sig_cols).join(ret_df, on=["date", "code"], how="left").sort(["date", "code"])
     joined = joined.with_columns(
+        pl.col("_sig_halted").fill_null(1).cast(pl.Int64),
         pl.col("halted").fill_null(1).cast(pl.Int64),
         pl.col("_next_ret").fill_null(0.0).cast(pl.Float64),
+        pl.col("_has_exit").fill_null(False).cast(pl.Boolean),
     )
 
     # 매수/매도 편도 비용 (왕복 = roundtrip_cost_bps)
@@ -491,9 +538,11 @@ def simulate_portfolio(
 
     tranches: list[dict[str, float]] = [{} for _ in range(policy.tranches)]
     w_prev: dict[str, float] = {}
-    equity = 1.0
-    peak_equity = 1.0
-    recent_rets: list[float] = []
+    # 시점 t에서 실제로 관측 완료된 수익률만 노출도 산출에 반영(FIFO 지연 큐)
+    visible_equity = 1.0
+    visible_peak = 1.0
+    visible_recent_rets: list[float] = []
+    pending_rets: deque[float] = deque()
 
     out_dates: list[dt.date] = []
     out_net: list[float] = []
@@ -502,16 +551,27 @@ def simulate_portfolio(
     out_exp: list[float] = []
     out_cost: list[float] = []
 
-    # 날짜별 마지막 거래일(next_ret 전부 0인 꼬리) 제외
     day_groups = list(joined.group_by("date", maintain_order=True))
-    if len(day_groups) <= 1:
+    if not day_groups:
         empty = np.empty(0, dtype=np.float64)
         return PortfolioSimResult([], empty, empty, empty, empty, empty)
 
-    for day_idx, (day_key, grp) in enumerate(day_groups[:-1]):
+    for day_idx, (day_key, grp) in enumerate(day_groups):
+        # 청산일(t+lag+1) 봉이 전혀 없는 말미 거래일은 제외
+        if not bool(grp["_has_exit"].any()):
+            continue
+
+        # 시점 t 시점에 실현 완료된 과거 수익률만 관측 풀에 반영
+        while len(pending_rets) > lag:
+            realized = pending_rets.popleft()
+            visible_equity *= 1.0 + realized
+            visible_peak = max(visible_peak, visible_equity)
+            visible_recent_rets.append(realized)
+
         cur_date = day_key[0] if isinstance(day_key, tuple) else day_key
         codes = grp["code"].to_list()
         scores = grp["score"].fill_null(float("nan")).to_numpy()
+        sig_halted = grp["_sig_halted"].to_numpy()
         halted = grp["halted"].to_numpy()
         next_rets = grp["_next_ret"].to_numpy()
         ret_map = {c: float(r) for c, r in zip(codes, next_rets, strict=True)}
@@ -541,11 +601,11 @@ def simulate_portfolio(
             else:
                 mean_mp = 0.55
 
-            if len(recent_rets) >= 20:
-                realized_vol = float(np.std(recent_rets[-20:], ddof=1)) * math.sqrt(252.0)
+            if len(visible_recent_rets) >= 20:
+                realized_vol = float(np.std(visible_recent_rets[-20:], ddof=1)) * math.sqrt(252.0)
             else:
                 realized_vol = target_annual_vol
-            cur_dd = equity / peak_equity - 1.0
+            cur_dd = visible_equity / visible_peak - 1.0
             exposure = compute_dynamic_exposure(
                 rp,
                 mean_mp,
@@ -559,7 +619,7 @@ def simulate_portfolio(
         else:
             exposure = 1.0
 
-        desired = _allocate_top_k(codes, scores, halted, policy.top_k, policy.max_weight, exposure)
+        desired = _allocate_top_k(codes, scores, sig_halted, policy.top_k, policy.max_weight, exposure)
 
         if policy.rebalance_mode == "tranche":
             slot = (day_idx + policy.phase_offset) % policy.tranches
@@ -571,7 +631,7 @@ def simulate_portfolio(
                     w_target[c] = w_target.get(c, 0.0) + w * inv_t
         else:
             # 단일 요일 주간 리밸런싱 (첫 날 초기 진입 + 지정 요일 리밸런싱)
-            if day_idx == 0 or (isinstance(cur_date, dt.date) and cur_date.weekday() == policy.rebalance_weekday):
+            if len(out_dates) == 0 or (isinstance(cur_date, dt.date) and cur_date.weekday() == policy.rebalance_weekday):
                 w_target = dict(desired)
             else:
                 w_target = dict(w_prev)
@@ -617,9 +677,7 @@ def simulate_portfolio(
             if w > 1e-12
         }
 
-        equity *= 1.0 + net_ret
-        peak_equity = max(peak_equity, equity)
-        recent_rets.append(net_ret)
+        pending_rets.append(net_ret)
 
         out_dates.append(cur_date)
         out_net.append(net_ret)
