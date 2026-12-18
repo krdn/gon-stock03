@@ -1,0 +1,696 @@
+"""Model D — 3-상태 GMM 레짐 메타 라벨러 + 비용 인식 5일 오버래핑 트랜치 포트폴리오 최적화."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import datetime as dt
+import math
+from typing import Any, Literal
+
+import numpy as np
+import polars as pl
+from sklearn.linear_model import LogisticRegression
+from sklearn.mixture import GaussianMixture
+
+from alpha_factory.data import TrackName
+from alpha_factory.features.macro import MACRO_FEATURES
+
+# 레짐 추정용 핵심 축 6 거시·시장폭·변동성 피처
+CORE_REGIME_FEATURES: tuple[str, ...] = (
+    "mc_sp500_chg_5d",
+    "mc_sp500_chg_20d",
+    "mc_vixcls_chg_5d",
+    "mc_vix_ratio_ma20",
+    "mc_breadth_above_sma20",
+    "mc_breadth_above_sma60",
+    "mc_breadth_adv_20d",
+    "mc_disp_ret_20d",
+    "mc_univ_vol_20d_mean",
+    "mc_univ_vol_ratio_5_20_mean",
+)
+
+
+@dataclass(frozen=True)
+class RegimeGmmConfig:
+    """3-상태 대각 공분산 GaussianMixture 설정."""
+
+    n_components: int = 3
+    seed: int = 42
+    n_init: int = 3
+    reg_covar: float = 1e-4
+    max_iter: int = 200
+    # [저변동/상승, 중립/횡보, 고변동/하락] 순 레짐 노출 가중치
+    regime_weights: tuple[float, float, float] = (1.0, 0.70, 0.30)
+
+
+@dataclass(frozen=True)
+class MetaLabelerConfig:
+    """2차 메타 라벨러(`LogisticRegression`) 설정 (C <= 1.0)."""
+
+    c_reg: float = 0.25
+    seed: int = 42
+    max_iter: int = 500
+    threshold_prob: float = 0.50
+    target_annual_vol: float = 0.18
+    drawdown_throttle_max_dd: float = 0.15
+
+
+@dataclass(frozen=True)
+class PortfolioPolicyConfig:
+    """트랙별 포트폴리오 제약 및 5일 오버래핑 트랜치·No-Trade Buffer 정책."""
+
+    tranches: int = 5
+    top_k: int = 15
+    max_weight: float = 0.12
+    no_trade_buffer_bps: float = 25.0
+    sell_tax_bps: float = 20.0
+    roundtrip_cost_bps: float = 35.0
+    rebalance_mode: Literal["tranche", "weekday"] = "tranche"
+    rebalance_weekday: int = 0  # 0=Mon .. 4=Fri
+    phase_offset: int = 0
+    execution_lag_days: int = 1  # 장후 t 신호 → t+1 종가 체결 → t+1→t+2 수익 귀속
+
+    @classmethod
+    def for_track(cls, track: TrackName) -> PortfolioPolicyConfig:
+        if track == "krx_stock_s":
+            return cls(
+                tranches=5,
+                top_k=15,
+                max_weight=0.12,
+                no_trade_buffer_bps=25.0,
+                sell_tax_bps=20.0,
+                roundtrip_cost_bps=35.0,
+            )
+        if track == "krx_etf_e":
+            return cls(
+                tranches=5,
+                top_k=8,
+                max_weight=0.25,
+                no_trade_buffer_bps=25.0,
+                sell_tax_bps=0.0,
+                roundtrip_cost_bps=10.0,
+            )
+        raise ValueError(f"지원하지 않는 트랙입니다: {track!r}")
+
+    def to_export_dict(self) -> dict[str, Any]:
+        return {
+            "tranches": int(self.tranches),
+            "topK": int(self.top_k),
+            "maxWeight": float(self.max_weight),
+            "noTradeBufferBps": float(self.no_trade_buffer_bps),
+            "sellTaxBps": float(self.sell_tax_bps),
+            "roundtripCostBps": float(self.roundtrip_cost_bps),
+            "executionLagDays": int(self.execution_lag_days),
+        }
+
+
+@dataclass
+class TrainedMetaSizer:
+    """학습 완료된 3-상태 GMM 레짐 추정기 + 로지스틱 메타 라벨러."""
+
+    regime_features: list[str]
+    regime_medians: np.ndarray
+    regime_means: np.ndarray
+    regime_stds: np.ndarray
+    gmm: GaussianMixture | None
+    gmm_order: list[int]  # 정렬 인덱스 (0=저변동, 1=중립, 2=고변동)
+    gmm_weights: np.ndarray
+    gmm_means: np.ndarray
+    gmm_covariances: np.ndarray
+    meta_features: list[str]
+    meta_medians: np.ndarray
+    meta_means: np.ndarray
+    meta_stds: np.ndarray
+    classifier: LogisticRegression | None
+    clf_intercept: float
+    clf_weights: np.ndarray
+    gmm_config: RegimeGmmConfig
+    meta_config: MetaLabelerConfig
+
+    def _transform_regime(self, x_reg: np.ndarray) -> np.ndarray:
+        arr = np.asarray(x_reg, dtype=np.float64)
+        filled = np.where(np.isfinite(arr), arr, self.regime_medians[None, :])
+        return (filled - self.regime_means[None, :]) / self.regime_stds[None, :]
+
+    def predict_regime_proba(self, x_reg: np.ndarray) -> np.ndarray:
+        """행별 3-상태 레짐 확률을 반환한다(상태 0=저변동, 1=중립, 2=고변동)."""
+        n = x_reg.shape[0]
+        if n == 0:
+            return np.empty((0, self.gmm_config.n_components), dtype=np.float64)
+        if self.gmm is None:
+            return np.tile(self.gmm_weights[None, :], (n, 1))
+        z = self._transform_regime(x_reg)
+        raw_probs = np.asarray(self.gmm.predict_proba(z), dtype=np.float64)
+        return raw_probs[:, self.gmm_order]
+
+    def predict_meta_proba(self, alpha_scores: np.ndarray, regime_probs: np.ndarray) -> np.ndarray:
+        """앙상블 스코어와 레짐 확률로 메타 승리 확률 p ∈ (0, 1)을 예측한다."""
+        n = len(alpha_scores)
+        if n == 0:
+            return np.empty(0, dtype=np.float64)
+        if self.classifier is None:
+            p = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, self.clf_intercept))))
+            return np.full(n, p, dtype=np.float64)
+        xm = np.column_stack([np.asarray(alpha_scores, dtype=np.float64), regime_probs])
+        filled = np.where(np.isfinite(xm), xm, self.meta_medians[None, :])
+        z = (filled - self.meta_means[None, :]) / self.meta_stds[None, :]
+        probs = np.asarray(self.classifier.predict_proba(z), dtype=np.float64)
+        return probs[:, 1]
+
+    def to_export_dict(self) -> dict[str, Any]:
+        """`AiAlphaModelArtifactV1.metaLabeler` 호환 딕셔너리로 직렬화한다."""
+        return {
+            "regimeWeights": [float(w) for w in self.gmm_config.regime_weights],
+            "thresholdProb": float(self.meta_config.threshold_prob),
+            "targetAnnualVol": float(self.meta_config.target_annual_vol),
+            "drawdownThrottleMaxDd": float(self.meta_config.drawdown_throttle_max_dd),
+            "regimeModel": {
+                "kind": "gmm_diag",
+                "nComponents": int(self.gmm_config.n_components),
+                "featureNames": list(self.regime_features),
+                "imputationMedians": [float(v) for v in self.regime_medians],
+                "scaleMeans": [float(v) for v in self.regime_means],
+                "scaleStds": [float(v) for v in self.regime_stds],
+                "weights": [float(v) for v in self.gmm_weights],
+                "means": [[float(x) for x in row] for row in self.gmm_means],
+                "covariances": [[float(x) for x in row] for row in self.gmm_covariances],
+            },
+            "classifier": {
+                "kind": "logistic_regression",
+                "featureNames": list(self.meta_features),
+                "imputationMedians": [float(v) for v in self.meta_medians],
+                "scaleMeans": [float(v) for v in self.meta_means],
+                "scaleStds": [float(v) for v in self.meta_stds],
+                "intercept": float(self.clf_intercept),
+                "weights": [float(v) for v in self.clf_weights],
+            },
+        }
+
+
+def _fit_standardizer(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    d = x.shape[1]
+    medians = np.zeros(d, dtype=np.float64)
+    for j in range(d):
+        valid = x[:, j][np.isfinite(x[:, j])]
+        medians[j] = float(np.median(valid)) if valid.size > 0 else 0.0
+    filled = np.where(np.isfinite(x), x, medians[None, :])
+    means = np.mean(filled, axis=0)
+    stds = np.std(filled, axis=0, ddof=0)
+    stds = np.where(stds > 1e-12, stds, 1.0)
+    return medians, means, stds, (filled - means[None, :]) / stds[None, :]
+
+
+def fit_meta_sizer(
+    train_panel: pl.DataFrame,
+    train_scores: np.ndarray,
+    train_y_meta: np.ndarray,
+    *,
+    gmm_config: RegimeGmmConfig | None = None,
+    meta_config: MetaLabelerConfig | None = None,
+) -> TrainedMetaSizer:
+    """학습 폴드에서만 3-상태 GMM과 로지스틱 메타 라벨러를 학습한다."""
+    g_cfg = gmm_config if gmm_config is not None else RegimeGmmConfig()
+    m_cfg = meta_config if meta_config is not None else MetaLabelerConfig()
+    if m_cfg.c_reg > 1.0 or m_cfg.c_reg <= 0.0:
+        raise ValueError(f"MetaLabelerConfig.c_reg는 (0, 1.0] 범위여야 합니다: {m_cfg.c_reg}")
+
+    # 사용 가능한 축 6 레짐 피처 선별
+    candidates = [c for c in CORE_REGIME_FEATURES if c in train_panel.columns]
+    if not candidates:
+        candidates = [c for c in MACRO_FEATURES if c in train_panel.columns][:10]
+
+    # 일별 1행으로 축약하여 GMM 학습 (종목 수 불균형 방지)
+    daily_df = (
+        train_panel.select(["date", *candidates])
+        .group_by("date")
+        .first()
+        .sort("date")
+    )
+    active_reg_cols = [c for c in candidates if (daily_df[c].is_not_null().sum() > 0)]
+    if not active_reg_cols:
+        active_reg_cols = candidates[:1] if candidates else []
+
+    k = g_cfg.n_components
+    if not active_reg_cols or daily_df.height < k * 3:
+        reg_med = np.zeros(len(active_reg_cols), dtype=np.float64)
+        reg_mu = np.zeros(len(active_reg_cols), dtype=np.float64)
+        reg_sd = np.ones(len(active_reg_cols), dtype=np.float64)
+        gmm = None
+        order = list(range(k))
+        gmm_w = np.full(k, 1.0 / k, dtype=np.float64)
+        gmm_m = np.zeros((k, max(len(active_reg_cols), 1)), dtype=np.float64)
+        gmm_c = np.ones((k, max(len(active_reg_cols), 1)), dtype=np.float64)
+    else:
+        x_daily = daily_df.select(active_reg_cols).to_numpy().astype(np.float64, copy=False)
+        reg_med, reg_mu, reg_sd, z_daily = _fit_standardizer(x_daily)
+        gmm = GaussianMixture(
+            n_components=k,
+            covariance_type="diag",
+            random_state=g_cfg.seed,
+            n_init=g_cfg.n_init,
+            reg_covar=g_cfg.reg_covar,
+            max_iter=g_cfg.max_iter,
+        )
+        gmm.fit(z_daily)
+        # 변동성 축 기준 결정론적 상태 정렬 (0=저변동, 1=중립, 2=고변동)
+        if "mc_univ_vol_20d_mean" in active_reg_cols:
+            sort_col = active_reg_cols.index("mc_univ_vol_20d_mean")
+        elif "mc_vix_ratio_ma20" in active_reg_cols:
+            sort_col = active_reg_cols.index("mc_vix_ratio_ma20")
+        else:
+            sort_col = 0
+        raw_means = np.asarray(gmm.means_, dtype=np.float64)
+        order = [int(i) for i in np.argsort(raw_means[:, sort_col], kind="mergesort")]
+        gmm_w = np.asarray(gmm.weights_, dtype=np.float64)[order]
+        gmm_m = raw_means[order]
+        gmm_c = np.asarray(gmm.covariances_, dtype=np.float64)[order]
+
+    # 학습 행별 레짐 확률
+    if active_reg_cols:
+        x_row_reg = train_panel.select(active_reg_cols).to_numpy().astype(np.float64, copy=False)
+    else:
+        x_row_reg = np.zeros((train_panel.height, 0), dtype=np.float64)
+
+    temp = TrainedMetaSizer(
+        regime_features=active_reg_cols,
+        regime_medians=reg_med,
+        regime_means=reg_mu,
+        regime_stds=reg_sd,
+        gmm=gmm,
+        gmm_order=order,
+        gmm_weights=gmm_w,
+        gmm_means=gmm_m,
+        gmm_covariances=gmm_c,
+        meta_features=["alpha_score", *[f"regime_prob_{i}" for i in range(k)]],
+        meta_medians=np.zeros(1 + k, dtype=np.float64),
+        meta_means=np.zeros(1 + k, dtype=np.float64),
+        meta_stds=np.ones(1 + k, dtype=np.float64),
+        classifier=None,
+        clf_intercept=0.0,
+        clf_weights=np.zeros(1 + k, dtype=np.float64),
+        gmm_config=g_cfg,
+        meta_config=m_cfg,
+    )
+    reg_probs = temp.predict_regime_proba(x_row_reg)
+
+    # 2차 메타 라벨러 학습 (유한 스코어 & {0, 1} 라벨 행만 사용)
+    scores_arr = np.asarray(train_scores, dtype=np.float64)
+    ym = np.asarray(train_y_meta, dtype=np.float64)
+    valid = np.isfinite(scores_arr) & np.isfinite(ym)
+    if np.sum(valid) >= 20 and len(np.unique(ym[valid])) >= 2:
+        xm = np.column_stack([scores_arr[valid], reg_probs[valid]])
+        m_med, m_mu, m_sd, zm = _fit_standardizer(xm)
+        clf = LogisticRegression(
+            C=m_cfg.c_reg,
+            max_iter=m_cfg.max_iter,
+            random_state=m_cfg.seed,
+            solver="lbfgs",
+        )
+        clf.fit(zm, ym[valid].astype(np.int64))
+        temp.meta_medians = m_med
+        temp.meta_means = m_mu
+        temp.meta_stds = m_sd
+        temp.classifier = clf
+        temp.clf_intercept = float(clf.intercept_[0])
+        temp.clf_weights = np.asarray(clf.coef_[0], dtype=np.float64)
+    else:
+        base_rate = float(np.mean(ym[valid])) if np.sum(valid) > 0 else 0.5
+        base_rate = max(1e-4, min(1.0 - 1e-4, base_rate))
+        temp.clf_intercept = math.log(base_rate / (1.0 - base_rate))
+
+    return temp
+
+
+def compute_dynamic_exposure(
+    regime_probs: np.ndarray,
+    mean_meta_prob: float,
+    realized_annual_vol: float,
+    current_drawdown: float,
+    *,
+    regime_weights: tuple[float, ...] = (1.0, 0.70, 0.30),
+    threshold_prob: float = 0.50,
+    target_annual_vol: float = 0.18,
+    max_dd_throttle: float = 0.15,
+) -> float:
+    """동적 시장 노출도 `E_t ∈ [0, 1]`을 계산한다.
+
+    `regime_mult × kelly_mult × vol_scalar × dd_throttle` 결합.
+    """
+    rw = np.asarray(regime_weights[: len(regime_probs)], dtype=np.float64)
+    rp = np.asarray(regime_probs[: len(rw)], dtype=np.float64)
+    regime_mult = float(np.dot(rp, rw)) if rw.size > 0 else 1.0
+
+    p = float(max(0.0, min(1.0, mean_meta_prob)))
+    if p < threshold_prob:
+        kelly_mult = 0.25 * (p / max(threshold_prob, 1e-6))
+    else:
+        # Half-Kelly 기반 확장 (임계치 이상에서 0.35 ~ 1.0)
+        half_kelly = max(0.0, (2.0 * p - 1.0) * 0.5)
+        kelly_mult = min(1.0, 0.35 + half_kelly * 2.0)
+
+    vol = realized_annual_vol if (math.isfinite(realized_annual_vol) and realized_annual_vol > 0.0) else target_annual_vol
+    vol_scalar = max(0.25, min(1.50, target_annual_vol / max(vol, 0.05)))
+
+    dd = min(0.0, float(current_drawdown))
+    dd_ratio = min(1.0, abs(dd) / max(max_dd_throttle, 1e-6))
+    dd_throttle = 1.0 - 0.75 * dd_ratio
+
+    return float(max(0.0, min(1.0, regime_mult * kelly_mult * vol_scalar * dd_throttle)))
+
+
+@dataclass(frozen=True)
+class PortfolioSimResult:
+    """포트폴리오 시뮬레이션 일별 수익률·회전율·노출도 시계열."""
+
+    dates: list[dt.date]
+    net_returns: np.ndarray
+    gross_returns: np.ndarray
+    turnover: np.ndarray
+    exposure: np.ndarray
+    costs: np.ndarray
+
+
+def _allocate_top_k(
+    codes: list[str],
+    scores: np.ndarray,
+    halted: np.ndarray,
+    top_k: int,
+    max_weight: float,
+    exposure: float,
+) -> dict[str, float]:
+    """거래 가능 상위 K개 종목에 `max_weight` 상한을 준수해 목표 비중을 배분한다."""
+    if exposure <= 0.0 or not codes:
+        return {}
+    valid_idx = [
+        i
+        for i in range(len(codes))
+        if halted[i] == 0 and math.isfinite(float(scores[i]))
+    ]
+    if not valid_idx:
+        return {}
+    valid_idx.sort(key=lambda i: (-float(scores[i]), codes[i]))
+    chosen = valid_idx[:top_k]
+
+    raw_s = np.array([float(scores[i]) for i in chosen], dtype=np.float64)
+    # 순위 기반 부드러운 가중 (softmax temperature = 1.0, 안정화)
+    centered = raw_s - float(np.mean(raw_s))
+    sd = float(np.std(centered))
+    if sd > 1e-12:
+        z = np.clip(centered / sd, -2.5, 2.5)
+        w_raw = np.exp(0.5 * z)
+    else:
+        w_raw = np.ones(len(chosen), dtype=np.float64)
+    w_raw = w_raw / float(np.sum(w_raw))
+
+    # 반복 캡 재분배 (종목당 <= max_weight)
+    weights = w_raw * exposure
+    for _ in range(len(chosen)):
+        over = weights > max_weight
+        if not np.any(over):
+            break
+        excess = float(np.sum(weights[over] - max_weight))
+        weights[over] = max_weight
+        under = ~over
+        if not np.any(under) or excess <= 1e-12:
+            break
+        under_sum = float(np.sum(weights[under]))
+        if under_sum > 1e-12:
+            weights[under] += excess * (weights[under] / under_sum)
+        else:
+            break
+
+    return {codes[idx]: float(w) for idx, w in zip(chosen, weights, strict=True) if w > 1e-12}
+
+
+def simulate_portfolio(
+    signals_df: pl.DataFrame,
+    bars_df: pl.DataFrame,
+    policy: PortfolioPolicyConfig,
+    *,
+    cost_multiplier: float = 1.0,
+    use_dynamic_exposure: bool = True,
+    execution_lag_days: int | None = None,
+    allow_zero_lag_diagnostic: bool = False,
+    regime_weights: tuple[float, ...] = (1.0, 0.70, 0.30),
+    threshold_prob: float = 0.50,
+    target_annual_vol: float = 0.18,
+    max_dd_throttle: float = 0.15,
+) -> PortfolioSimResult:
+    """5일 오버래핑 트랜치 + No-Trade Buffer 비용 인식 포트폴리오를 시뮬레이션한다.
+
+    실행 지연 계약(M2):
+        기본 `execution_lag_days = 1`: 시점 `t` 장후에 확정된 스코어(`signals_df`)로
+        `t + 1`일 종가 체결을 실행하고 `t + 1 -> t + 2` 일간 수익률
+        (`adj_c[t+2]/adj_c[t+1] - 1`)을 귀속한다. `execution_lag_days < 1`은
+        1봉 실행 낙관 편향을 막기 위해 기본 `ValueError`로 Fail-Closed 거부하며,
+        `allow_zero_lag_diagnostic=True` 명시 시에만 진단 전용으로 허용한다.
+
+    Args:
+        signals_df: `date, code, score` (선택: `meta_prob`, `regime_prob_0..2`).
+        bars_df: `date, code, adj_c, halted`.
+        policy: 트랙별 제약 및 리밸런싱 모드(`"tranche"` 또는 `"weekday"`).
+        cost_multiplier: 비용 스트레스 배수(기본 `1.0`, 스트레스 테스트 `2.0`).
+        execution_lag_days: 신호→체결 지연 거래일(미지정 시 `policy.execution_lag_days`, 기본 `1`).
+        allow_zero_lag_diagnostic: 진단 전용 `lag=0` 허용 플래그(기본 `False`).
+    """
+    lag = policy.execution_lag_days if execution_lag_days is None else int(execution_lag_days)
+    if lag < 0:
+        raise ValueError(f"execution_lag_days는 0 이상이어야 합니다: {lag}")
+    if lag < 1 and not allow_zero_lag_diagnostic:
+        raise ValueError(
+            f"1봉 실행 지연(execution_lag_days >= 1)이 필수입니다(actual={lag}). "
+            "진단 전용으로만 allow_zero_lag_diagnostic=True를 명시하세요."
+        )
+
+    if signals_df.height == 0 or bars_df.height == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return PortfolioSimResult([], empty, empty, empty, empty, empty)
+
+    # 종목별 체결일(t+lag) → 청산일(t+lag+1) 일간 수익률 계산
+    exec_c = pl.col("adj_c").shift(-lag).over("code") if lag > 0 else pl.col("adj_c")
+    exit_c = pl.col("adj_c").shift(-(lag + 1)).over("code")
+    exec_halted = pl.col("halted").shift(-lag).over("code") if lag > 0 else pl.col("halted")
+    ret_df = (
+        bars_df.select(["code", "date", "adj_c", "halted"])
+        .sort(["code", "date"])
+        .with_columns(
+            exec_c.alias("_exec_c"),
+            exit_c.alias("_exit_c"),
+            exec_halted.alias("_exec_halted"),
+        )
+        .with_columns(
+            pl.when(
+                pl.col("_exec_c").is_not_null()
+                & (pl.col("_exec_c") > 0.0)
+                & pl.col("_exit_c").is_not_null()
+                & (pl.col("_exit_c") > 0.0)
+            )
+            .then(True)
+            .otherwise(False)
+            .alias("_has_exit"),
+            pl.when(
+                pl.col("_exec_c").is_not_null()
+                & (pl.col("_exec_c") > 0.0)
+                & pl.col("_exit_c").is_not_null()
+                & (pl.col("_exit_c") > 0.0)
+            )
+            .then(pl.col("_exit_c") / pl.col("_exec_c") - 1.0)
+            .otherwise(0.0)
+            .alias("_next_ret"),
+        )
+        .select(
+            [
+                "date",
+                "code",
+                pl.col("halted").alias("_sig_halted"),
+                pl.col("_exec_halted").alias("halted"),
+                "_next_ret",
+                "_has_exit",
+            ]
+        )
+    )
+
+    sig_cols = ["date", "code", "score"]
+    has_meta = "meta_prob" in signals_df.columns
+    has_reg = all(f"regime_prob_{i}" in signals_df.columns for i in range(3))
+    if has_meta:
+        sig_cols.append("meta_prob")
+    if has_reg:
+        sig_cols.extend(["regime_prob_0", "regime_prob_1", "regime_prob_2"])
+
+    joined = signals_df.select(sig_cols).join(ret_df, on=["date", "code"], how="left").sort(["date", "code"])
+    joined = joined.with_columns(
+        pl.col("_sig_halted").fill_null(1).cast(pl.Int64),
+        pl.col("halted").fill_null(1).cast(pl.Int64),
+        pl.col("_next_ret").fill_null(0.0).cast(pl.Float64),
+        pl.col("_has_exit").fill_null(False).cast(pl.Boolean),
+    )
+
+    # 매수/매도 편도 비용 (왕복 = roundtrip_cost_bps)
+    buy_bps = max(0.0, (policy.roundtrip_cost_bps - policy.sell_tax_bps) * 0.5) * cost_multiplier
+    sell_bps = (
+        max(0.0, (policy.roundtrip_cost_bps - policy.sell_tax_bps) * 0.5) + policy.sell_tax_bps
+    ) * cost_multiplier
+    buy_rate = buy_bps * 1e-4
+    sell_rate = sell_bps * 1e-4
+    buffer = policy.no_trade_buffer_bps * 1e-4
+
+    tranches: list[dict[str, float]] = [{} for _ in range(policy.tranches)]
+    w_prev: dict[str, float] = {}
+    # 시점 t에서 실제로 관측 완료된 수익률만 노출도 산출에 반영(FIFO 지연 큐)
+    visible_equity = 1.0
+    visible_peak = 1.0
+    visible_recent_rets: list[float] = []
+    pending_rets: deque[float] = deque()
+
+    out_dates: list[dt.date] = []
+    out_net: list[float] = []
+    out_gross: list[float] = []
+    out_turn: list[float] = []
+    out_exp: list[float] = []
+    out_cost: list[float] = []
+
+    day_groups = list(joined.group_by("date", maintain_order=True))
+    if not day_groups:
+        empty = np.empty(0, dtype=np.float64)
+        return PortfolioSimResult([], empty, empty, empty, empty, empty)
+
+    for day_idx, (day_key, grp) in enumerate(day_groups):
+        # 청산일(t+lag+1) 봉이 전혀 없는 말미 거래일은 제외
+        if not bool(grp["_has_exit"].any()):
+            continue
+
+        # 시점 t 시점에 실현 완료된 과거 수익률만 관측 풀에 반영
+        while len(pending_rets) > lag:
+            realized = pending_rets.popleft()
+            visible_equity *= 1.0 + realized
+            visible_peak = max(visible_peak, visible_equity)
+            visible_recent_rets.append(realized)
+
+        cur_date = day_key[0] if isinstance(day_key, tuple) else day_key
+        codes = grp["code"].to_list()
+        scores = grp["score"].fill_null(float("nan")).to_numpy()
+        sig_halted = grp["_sig_halted"].to_numpy()
+        halted = grp["halted"].to_numpy()
+        next_rets = grp["_next_ret"].to_numpy()
+        ret_map = {c: float(r) for c, r in zip(codes, next_rets, strict=True)}
+        halted_set = {c for c, h in zip(codes, halted, strict=True) if h != 0}
+
+        if use_dynamic_exposure:
+            if has_reg:
+                rp = np.array(
+                    [
+                        float(grp["regime_prob_0"][0] or 0.0),
+                        float(grp["regime_prob_1"][0] or 0.0),
+                        float(grp["regime_prob_2"][0] or 0.0),
+                    ],
+                    dtype=np.float64,
+                )
+                if float(np.sum(rp)) <= 1e-9:
+                    rp = np.array([1.0 / 3.0] * 3)
+            else:
+                rp = np.array([1.0 / 3.0] * 3)
+
+            if has_meta:
+                mp_arr = grp["meta_prob"].fill_null(float("nan")).to_numpy()
+                top_idx = np.argsort(-np.where(np.isfinite(scores), scores, -1e18))[: policy.top_k]
+                top_mp = mp_arr[top_idx]
+                top_mp = top_mp[np.isfinite(top_mp)]
+                mean_mp = float(np.mean(top_mp)) if top_mp.size > 0 else 0.5
+            else:
+                mean_mp = 0.55
+
+            if len(visible_recent_rets) >= 20:
+                realized_vol = float(np.std(visible_recent_rets[-20:], ddof=1)) * math.sqrt(252.0)
+            else:
+                realized_vol = target_annual_vol
+            cur_dd = visible_equity / visible_peak - 1.0
+            exposure = compute_dynamic_exposure(
+                rp,
+                mean_mp,
+                realized_vol,
+                cur_dd,
+                regime_weights=regime_weights,
+                threshold_prob=threshold_prob,
+                target_annual_vol=target_annual_vol,
+                max_dd_throttle=max_dd_throttle,
+            )
+        else:
+            exposure = 1.0
+
+        desired = _allocate_top_k(codes, scores, sig_halted, policy.top_k, policy.max_weight, exposure)
+
+        if policy.rebalance_mode == "tranche":
+            slot = (day_idx + policy.phase_offset) % policy.tranches
+            tranches[slot] = desired
+            w_target: dict[str, float] = {}
+            inv_t = 1.0 / float(policy.tranches)
+            for tr in tranches:
+                for c, w in tr.items():
+                    w_target[c] = w_target.get(c, 0.0) + w * inv_t
+        else:
+            # 단일 요일 주간 리밸런싱 (첫 날 초기 진입 + 지정 요일 리밸런싱)
+            if len(out_dates) == 0 or (isinstance(cur_date, dt.date) and cur_date.weekday() == policy.rebalance_weekday):
+                w_target = dict(desired)
+            else:
+                w_target = dict(w_prev)
+
+        # No-Trade Buffer & 거래정지 동결 적용
+        all_codes = set(w_prev.keys()) | set(w_target.keys())
+        w_new: dict[str, float] = {}
+        buy_turn = 0.0
+        sell_turn = 0.0
+        for c in all_codes:
+            prev_w = w_prev.get(c, 0.0)
+            tgt_w = w_target.get(c, 0.0)
+            if c in halted_set:
+                new_w = prev_w
+            elif abs(tgt_w - prev_w) < buffer:
+                new_w = prev_w
+            else:
+                new_w = tgt_w
+            if new_w > 1e-12:
+                w_new[c] = new_w
+            diff = new_w - prev_w
+            if diff > 0.0:
+                buy_turn += diff
+            else:
+                sell_turn += -diff
+
+        # 총 비중 1.0 초과 방지
+        total_w = sum(w_new.values())
+        if total_w > 1.0 + 1e-9:
+            scale = 1.0 / total_w
+            w_new = {c: w * scale for c, w in w_new.items()}
+            total_w = 1.0
+
+        cost = buy_turn * buy_rate + sell_turn * sell_rate
+        gross_ret = sum(w * ret_map.get(c, 0.0) for c, w in w_new.items())
+        net_ret = gross_ret - cost
+
+        # 익일 종가 기준 비중 드리프트
+        denom = max(1e-9, 1.0 + gross_ret)
+        w_prev = {
+            c: w * (1.0 + ret_map.get(c, 0.0)) / denom
+            for c, w in w_new.items()
+            if w > 1e-12
+        }
+
+        pending_rets.append(net_ret)
+
+        out_dates.append(cur_date)
+        out_net.append(net_ret)
+        out_gross.append(gross_ret)
+        out_turn.append(0.5 * (buy_turn + sell_turn))
+        out_exp.append(total_w)
+        out_cost.append(cost)
+
+    return PortfolioSimResult(
+        dates=out_dates,
+        net_returns=np.asarray(out_net, dtype=np.float64),
+        gross_returns=np.asarray(out_gross, dtype=np.float64),
+        turnover=np.asarray(out_turn, dtype=np.float64),
+        exposure=np.asarray(out_exp, dtype=np.float64),
+        costs=np.asarray(out_cost, dtype=np.float64),
+    )

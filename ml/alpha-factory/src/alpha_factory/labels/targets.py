@@ -53,6 +53,14 @@ def _compute_triple_barrier_series(
 ) -> tuple[np.ndarray, np.ndarray]:
     """단일 종목 시계열에 대한 Triple-Barrier 순수익률과 이진 승패 라벨을 계산한다.
 
+    장벽 감시 구간 계약:
+        - `"close_t"`: `t`일 종가 진입, `t+1 .. t+H` (`H`거래일) 장중 고저 감시,
+          수직 장벽은 `t+H`일 종가.
+        - `"open_t1"`: `t+1`일 시가 진입, 진입일 `t+1` 장중 고저를 **포함한**
+          `t+1 .. t+1+H` (`H+1`거래일) 감시, 수직 장벽은 `t+1+H`일 종가.
+          (시가 진입 직후 당일 장중 급등락으로 장벽을 터치하는 경우를 반영하며,
+          진입일 고·저 동시 터치 시에도 보수적 하한 규칙을 적용한다.)
+
     동일 거래일에 상한·하한 장벽을 동시에 터치하면 낙관 편향을 막기 위해
     보수적으로 하한(`-k_dn * sigma_h`) 체결로 판정한다.
     거래정지(`halted == 1` 또는 `adj_h/l <= 0`)일에는 장벽 체결을 건너뛴다.
@@ -68,9 +76,12 @@ def _compute_triple_barrier_series(
 
     sqrt_h = math.sqrt(float(horizon))
     end_idx = shift_entry + max_t + horizon
-    hi_win = sliding_window_view(adj_h[shift_entry + 1 : end_idx], horizon)
-    lo_win = sliding_window_view(adj_l[shift_entry + 1 : end_idx], horizon)
-    halted_win = sliding_window_view(halted[shift_entry + 1 : end_idx], horizon)
+    # close_t: [t+1 .. t+H] (길이 H), open_t1: [t+1 .. t+1+H] (진입일 t+1 장중 포함, 길이 H+1)
+    win_start = 1
+    win_len = horizon if entry_mode == "close_t" else horizon + 1
+    hi_win = sliding_window_view(adj_h[win_start:end_idx], win_len)
+    lo_win = sliding_window_view(adj_l[win_start:end_idx], win_len)
+    halted_win = sliding_window_view(halted[win_start:end_idx], win_len)
 
     if entry_mode == "close_t":
         p0 = adj_c[:max_t]
@@ -140,6 +151,7 @@ def build_targets(
             - `"close_t"` (기본): `t`일 종가(`adj_c[t]`) 진입 → `t+H`일 종가(`adj_c[t+H]`) 청산.
               종목별 마지막 `H`거래일은 `null`.
             - `"open_t1"`: 익일 시가(`adj_o[t+1]`) 진입 → `t+1+H`일 종가 청산.
+              Triple-Barrier는 진입일 `t+1`의 장중 고저를 포함한 `t+1..t+1+H` 구간을 감시한다.
               종목별 마지막 `H+1`거래일은 `null`.
         k_up: Triple-Barrier 상한 배수(`+k_up * vol20_daily * sqrt(H)`).
         k_dn: Triple-Barrier 하한 배수(`-k_dn * vol20_daily * sqrt(H)`).

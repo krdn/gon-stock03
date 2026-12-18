@@ -12,6 +12,7 @@ import pytest
 
 from alpha_factory.data import PitWarehouseReader
 from alpha_factory.features import build_features, get_feature_names
+from alpha_factory.features.pipeline import NormalizeMode
 from tests.conftest import create_synthetic_warehouse
 
 
@@ -49,7 +50,9 @@ def _assert_bitwise_zero_diff(orig: np.ndarray, perturbed: np.ndarray, feature_n
 
 
 @pytest.mark.parametrize("normalize", ["rank", "zscore", "none"])
-def test_adversarial_future_perturbation_bitwise_invariant(tmp_path: Path, normalize: str) -> None:
+def test_adversarial_future_perturbation_bitwise_invariant(
+    tmp_path: Path, normalize: NormalizeMode
+) -> None:
     """t_cut + 1 .. T 구간의 모든 테이블을 극단 난수로 교란해도 t_cut 피처는 0.0 오차 불변."""
     orig_db = tmp_path / "orig.sqlite"
     pert_db = tmp_path / "perturbed.sqlite"
@@ -139,8 +142,8 @@ def test_adversarial_future_perturbation_bitwise_invariant(tmp_path: Path, norma
     with PitWarehouseReader(pert_db) as r_pert:
         ds_pert = r_pert.load_all()
 
-    x_orig_df = build_features(ds_orig, track="krx_stock_s", normalize=normalize)  # type: ignore[arg-type]
-    x_pert_df = build_features(ds_pert, track="krx_stock_s", normalize=normalize)  # type: ignore[arg-type]
+    x_orig_df = build_features(ds_orig, track="krx_stock_s", normalize=normalize)
+    x_pert_df = build_features(ds_pert, track="krx_stock_s", normalize=normalize)
 
     codes_o, mat_o = _extract_matrix_at_date(x_orig_df, t_cut)
     codes_p, mat_p = _extract_matrix_at_date(x_pert_df, t_cut)

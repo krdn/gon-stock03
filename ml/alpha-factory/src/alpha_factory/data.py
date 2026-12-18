@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
+import hashlib
+import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -82,12 +86,18 @@ def resolve_warehouse_path(db_path: str | os.PathLike[str] | None = None) -> Pat
 
 
 def open_readonly_sqlite(db_path: str | os.PathLike[str] | None = None) -> sqlite3.Connection:
-    """안전 가드를 통과한 SQLite 파일을 읽기 전용 URI 모드로 연다."""
+    """안전 가드를 통과한 SQLite 파일을 읽기 전용 URI 모드로 연다.
+
+    `PRAGMA query_only = ON`과 함께 `SQLITE_LIMIT_ATTACHED = 0`을 적용해
+    연결 내부에서 `ATTACH DATABASE`로 운영 SQLite를 우회 첨부하는 경로를 차단한다.
+    """
     resolved = resolve_warehouse_path(db_path)
     uri_path = quote(str(resolved), safe="/:")
     conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
     try:
         conn.execute("PRAGMA query_only = ON;")
+        if hasattr(sqlite3, "SQLITE_LIMIT_ATTACHED"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
     except Exception:
         conn.close()
         raise
@@ -107,7 +117,14 @@ def _rows_to_frame(
 
 
 def date_str_to_quarter(date_str: str) -> str:
-    """YYYY-MM-DD 문자열을 YYYYQ[1-4] 분기 키로 변환한다."""
+    """YYYY-MM-DD 문자열을 YYYYQ[1-4] 분기 키로 변환한다.
+
+    계약(`as_of_quarter`):
+        `pit_universe_membership.as_of_quarter`는 해당 분기 시작 시점에 확정된
+        유니버스 스냅샷을 뜻하며, 분기 말(e.g. `03-31`)이 아니라 분기 구간 전체에
+        대응한다. 따라서 `as_of_date = T`일 때 `as_of_quarter <= date_str_to_quarter(T)`로
+        조회하며, 파이프라인 패널 조인도 거래일의 분기 키와 정확 일치 매칭한다.
+    """
     year = date_str[:4]
     month = int(date_str[5:7])
     quarter = (month - 1) // 3 + 1
@@ -299,7 +316,15 @@ class PitWarehouseReader:
         return df.with_columns(pl.col("filing_date").str.to_date("%Y-%m-%d"))
 
     def load_macro(self, *, as_of_date: str | None = None) -> pl.DataFrame:
-        """PIT 거시 시계열을 적재한다(`available_date <= as_of_date`)."""
+        """PIT 거시 시계열을 적재한다(`available_date <= as_of_date`).
+
+        지연 계약(`available_date`):
+            미국·글로벌 거시 지표(`SP500`, `NASDAQCOM`, `VIXCLS`, `DGS10`, `DEXKOUS`)의
+            `available_date`는 KRX 거래일 기준 실제로 관측 가능한 최초 KST 일자를
+            이미 인코딩한다(예: 미국 증시 종가/VIX는 익일 KST 개장 전, `DGS10`은 `T-2`
+            공표 지연, `DEXKOUS`는 Fed H.10 주간 일괄 공개일). 따라서 로더와 피처
+            파이프라인은 관측일(`date`)이 아닌 `available_date <= as_of_date`로만 절단한다.
+        """
         cutoff = _validate_date_arg(as_of_date)
         where_sql = "WHERE available_date <= ?" if cutoff is not None else ""
         params: list[object] = [cutoff] if cutoff is not None else []
@@ -380,3 +405,130 @@ class PitWarehouseReader:
             etf_graph=self.load_etf_graph(as_of_date=cutoff),
             microstructure=self.load_microstructure(as_of_date=cutoff),
         )
+
+    def compute_dataset_digest(self) -> str:
+        """7개 PIT 테이블의 정규 정렬 스트림에 대한 SHA-256 `datasetDigest`를 계산한다.
+
+        `server/research/alpha-warehouse-store.ts`의 `computeDatasetDigest()` 계약
+        (`alpha-warehouse-digest-v1`)과 동일한 형식을 사용한다.
+        """
+        conn = self._get_conn()
+        digest = hashlib.sha256()
+        digest.update(b"alpha-warehouse-digest-v1\n")
+
+        specs: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
+            (
+                "pit_universe_membership",
+                ("as_of_quarter", "code", "track", "adv20_krw", "market_cap", "is_delisted"),
+                "",
+                "ORDER BY as_of_quarter ASC, code ASC",
+            ),
+            (
+                "pit_daily_bars_dual",
+                (
+                    "code", "date", "raw_o", "raw_h", "raw_l", "raw_c", "raw_v",
+                    "adj_o", "adj_h", "adj_l", "adj_c", "adj_v", "adj_factor",
+                    "halted", "source",
+                ),
+                "",
+                "ORDER BY code ASC, date ASC",
+            ),
+            (
+                "pit_investor_flows",
+                (
+                    "code", "date", "foreign_net_krw", "inst_net_krw", "pension_net_krw",
+                    "retail_net_krw", "program_net_krw", "foreign_exhaust_pct", "source",
+                ),
+                "",
+                "ORDER BY code ASC, date ASC",
+            ),
+            (
+                "pit_fundamentals",
+                (
+                    "code", "filing_date", "fiscal_period", "per", "pbr", "roe",
+                    "eps_growth", "revenue_growth", "source",
+                ),
+                "",
+                "ORDER BY code ASC, filing_date ASC, fiscal_period ASC",
+            ),
+            (
+                "pit_macro_daily",
+                ("series_id", "date", "available_date", "value", "source"),
+                "",
+                "ORDER BY series_id ASC, date ASC",
+            ),
+            (
+                "pit_etf_graph",
+                ("as_of_date", "etf_code", "constituent_code", "weight", "source"),
+                "",
+                "ORDER BY as_of_date ASC, etf_code ASC, constituent_code ASC",
+            ),
+            (
+                "pit_microstructure_daily",
+                (
+                    "code", "date", "open30_ret", "vwap_dev", "cttr_mean", "obi_close",
+                    "buy_volume_ratio", "tick_count", "orderbook_sample_count",
+                ),
+                "WHERE tick_count > 0",
+                "ORDER BY code ASC, date ASC",
+            ),
+        )
+
+        for table_name, cols, where_sql, order_sql in specs:
+            existing_cols = {
+                str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+            }
+            select_parts = [c if c in existing_cols else f"NULL AS {c}" for c in cols]
+            sql = f"SELECT {', '.join(select_parts)} FROM {table_name} {where_sql} {order_sql}"
+            digest.update(f"#table:{table_name}\n".encode("utf-8"))
+            cur = conn.execute(sql)
+            while True:
+                batch = cur.fetchmany(5000)
+                if not batch:
+                    break
+                lines = ["|".join(_canonical_digest_scalar(v) for v in row) for row in batch]
+                digest.update(("\n".join(lines) + "\n").encode("utf-8"))
+
+        return digest.hexdigest()
+
+
+def _canonical_digest_scalar(val: object) -> str:
+    """JS `canonicalDigestScalar`와 동일한 정규 스칼라 문자열로 직렬화한다."""
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return "null"
+        if val == 0.0:
+            return "0"
+        if val.is_integer():
+            return str(int(val))
+        # JS Number.prototype.toPrecision(12) 호환 (일반 지수 표기 구간)
+        return _js_to_precision(val, 12)
+    return json.dumps(str(val), ensure_ascii=False)
+
+
+def _js_to_precision(val: float, precision: int) -> str:
+    """ECMA-262 `Number.prototype.toPrecision(p)`(ROUND_HALF_UP)를 정확히 재현한다."""
+    sign = "-" if val < 0 else ""
+    d = Decimal.from_float(abs(val))
+    exp = d.adjusted()
+    q_exp = exp - (precision - 1)
+    rounded = d.quantize(Decimal(1).scaleb(q_exp), rounding=ROUND_HALF_UP)
+    # 반올림으로 자릿수가 올라간 경우(예: 9.999... -> 10.00...) 재조정
+    if rounded.adjusted() != exp:
+        exp = rounded.adjusted()
+        q_exp = exp - (precision - 1)
+        rounded = d.quantize(Decimal(1).scaleb(q_exp), rounding=ROUND_HALF_UP)
+
+    if exp < -6 or exp >= precision:
+        # 정확히 precision자리 가수 구성
+        digits = "".join(str(x) for x in rounded.as_tuple().digits).rjust(precision, "0")[:precision]
+        mant = digits[0] + (f".{digits[1:]}" if precision > 1 else "")
+        e_sign = "+" if exp >= 0 else "-"
+        return f"{sign}{mant}e{e_sign}{abs(exp)}"
+    return f"{sign}{rounded:f}"

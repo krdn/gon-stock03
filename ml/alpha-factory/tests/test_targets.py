@@ -130,3 +130,51 @@ def test_triple_barrier_upper_lower_and_same_day_tie() -> None:
     assert float(res["y_meta_4d"][25]) == 0.0
     assert float(res["y_meta_ret_4d"][27]) == pytest.approx(expected_dn, abs=1e-12)
     assert float(res["y_meta_4d"][27]) == 0.0
+
+
+def test_open_t1_triple_barrier_includes_entry_day_intraday() -> None:
+    """open_t1 모드에서 진입일(t+1) 장중 고저 터치를 포함해 판정한다."""
+    import datetime as dt
+    import math
+
+    n = 35
+    dates = [dt.date(2025, 1, 2) + dt.timedelta(days=i) for i in range(n)]
+    base = [100.0] * n
+    hi = [100.0] * n
+    lo = [100.0] * n
+    # t=22 기준 진입일 t+1=23 시가 100 진입 후 같은 날 장중 +5% 급등 → 상한(+3%) 터치
+    hi[23] = 105.0
+    # t=26 기준 진입일 t+1=27 장중 상·하한 동시 터치 → 보수적 하한(-3%)
+    hi[27] = 105.0
+    lo[27] = 95.0
+
+    bars = pl.DataFrame(
+        {
+            "code": ["A"] * n,
+            "date": dates,
+            "adj_o": base,
+            "adj_h": hi,
+            "adj_l": lo,
+            "adj_c": base,
+            "halted": [0] * n,
+        }
+    )
+    mem = pl.DataFrame({"as_of_quarter": ["2025Q1"], "code": ["A"], "track": ["krx_etf_e"]})
+    cost = 0.0010
+    res = build_targets(
+        bars,
+        mem,
+        track="krx_etf_e",
+        horizons=(4,),
+        entry_mode="open_t1",
+        k_up=1.5,
+        k_dn=1.5,
+        vol_min=0.01,
+        roundtrip_cost=cost,
+    )
+    expected_up = 1.5 * 0.01 * math.sqrt(4.0) - cost
+    expected_dn = -1.5 * 0.01 * math.sqrt(4.0) - cost
+    assert float(res["y_meta_ret_4d"][22]) == pytest.approx(expected_up, abs=1e-12)
+    assert float(res["y_meta_4d"][22]) == 1.0
+    assert float(res["y_meta_ret_4d"][26]) == pytest.approx(expected_dn, abs=1e-12)
+    assert float(res["y_meta_4d"][26]) == 0.0
