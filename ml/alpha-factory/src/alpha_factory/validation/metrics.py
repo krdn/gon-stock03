@@ -10,10 +10,22 @@ import numpy as np
 import polars as pl
 from scipy.stats import norm
 
-from alpha_factory.models.meta_sizer import PortfolioPolicyConfig, simulate_portfolio
+from alpha_factory.models.meta_sizer import MetaSizingMode, PortfolioPolicyConfig, simulate_portfolio
 
 _EULER_GAMMA = 0.5772156649015329
 _TRADING_DAYS = 252.0
+
+# 소유자 확정 Gate 1 기준선 (`item:783`, 2026-12-18) — 절대 완화 금지
+GATE_1A_MIN_RANK_IC: float = 0.030
+# 일별 20일 중첩 Rank IC 기준 (연율화 0.30 * sqrt(252) ≈ 4.762; 기존 연율 오적용 0.45 정정)
+GATE_1A_MIN_ICIR_DAILY: float = 0.30
+GATE_1A_MIN_CPCV_POSITIVE_PATH_RATIO: float = 0.70
+GATE_1B_MIN_OOS_POSITIVE_FOLD_RATIO: float = 0.65
+GATE_1C_PIT_ADV20_MIN_WON: float = 5_000_000_000.0
+GATE_1D_MIN_DSR_OBSERVED: float = 0.95
+
+# 공식 보류 트랙 (승격·Holdout 대상 제외)
+SUSPENDED_TRACKS: frozenset[str] = frozenset({"krx_etf_e"})
 
 
 @dataclass(frozen=True)
@@ -269,6 +281,11 @@ def compute_weekday_dispersion(
     *,
     cost_multiplier: float = 1.0,
     use_dynamic_exposure: bool = True,
+    regime_weights: tuple[float, ...] = (1.0, 0.70, 0.30),
+    threshold_prob: float = 0.50,
+    target_annual_vol: float = 0.18,
+    max_dd_throttle: float = 0.15,
+    sizing_mode: MetaSizingMode = "legacy_kelly",
 ) -> dict[str, Any]:
     """월~금 단일 요일 주간 리밸런싱 대비 5일 오버래핑 트랜치의 위상 편차 축소율을 실측한다."""
     weekday_returns: list[float] = []
@@ -280,6 +297,11 @@ def compute_weekday_dispersion(
             pol,
             cost_multiplier=cost_multiplier,
             use_dynamic_exposure=use_dynamic_exposure,
+            regime_weights=regime_weights,
+            threshold_prob=threshold_prob,
+            target_annual_vol=target_annual_vol,
+            max_dd_throttle=max_dd_throttle,
+            sizing_mode=sizing_mode,
         )
         m = compute_portfolio_metrics(sim.net_returns)
         weekday_returns.append(m["totalReturn"])
@@ -297,6 +319,11 @@ def compute_weekday_dispersion(
             pol,
             cost_multiplier=cost_multiplier,
             use_dynamic_exposure=use_dynamic_exposure,
+            regime_weights=regime_weights,
+            threshold_prob=threshold_prob,
+            target_annual_vol=target_annual_vol,
+            max_dd_throttle=max_dd_throttle,
+            sizing_mode=sizing_mode,
         )
         m = compute_portfolio_metrics(sim.net_returns)
         tranche_returns.append(m["totalReturn"])
@@ -339,29 +366,49 @@ def evaluate_kill_criteria(
     weekday_dispersion_reduction_pct: float,
     dsr_observed: float,
     holdout_evaluated: bool = False,
+    track: str | None = None,
+    momentum_adv50_sharpe: float | None = None,
+    momentum_adv50_calmar: float | None = None,
 ) -> dict[str, Any]:
-    """5대 정량 Kill Criteria를 정직하게 판정한다(미달 시 절대 기준 완화 금지)."""
-    g1a_ok = (mean_rank_ic >= 0.030) and (icir_daily >= 0.45) and (cpcv_positive_path_ratio >= 0.70)
+    """5대 정량 Kill Criteria를 정직하게 판정한다(미달 시 절대 기준 완화 금지).
+
+    - `Gate 1A`: `ICIR(daily) >= 0.30` (소유자 `item:783` 정정, 연율화 약 4.76+).
+    - `Gate 1C`: `momentum_adv50_sharpe`/`calmar`(`PIT ADV20 >= 50억`)가 제공되면
+      생존편향 보정 정식 비교 기준으로 사용하고, 무필터 `momentum_*`는 참고치로 병기한다.
+    - 공식 보류 트랙(`krx_etf_e`)은 지표와 무관하게 승격·Holdout 대상에서 제외(`FAIL`/`SUSPENDED`).
+    """
+    is_suspended = track is not None and track in SUSPENDED_TRACKS
+
+    g1a_ok = (
+        (mean_rank_ic >= GATE_1A_MIN_RANK_IC)
+        and (icir_daily >= GATE_1A_MIN_ICIR_DAILY)
+        and (cpcv_positive_path_ratio >= GATE_1A_MIN_CPCV_POSITIVE_PATH_RATIO)
+    )
     g1a_reasons: list[str] = []
-    if mean_rank_ic < 0.030:
-        g1a_reasons.append(f"Rank IC {mean_rank_ic:.4f} < 0.030")
-    if icir_daily < 0.45:
-        g1a_reasons.append(f"ICIR(daily) {icir_daily:.4f} < 0.45")
-    if cpcv_positive_path_ratio < 0.70:
+    if mean_rank_ic < GATE_1A_MIN_RANK_IC:
+        g1a_reasons.append(f"Rank IC {mean_rank_ic:.4f} < {GATE_1A_MIN_RANK_IC:.3f}")
+    if icir_daily < GATE_1A_MIN_ICIR_DAILY:
+        g1a_reasons.append(f"ICIR(daily) {icir_daily:.4f} < {GATE_1A_MIN_ICIR_DAILY:.2f}")
+    if cpcv_positive_path_ratio < GATE_1A_MIN_CPCV_POSITIVE_PATH_RATIO:
         g1a_reasons.append(f"CPCV 양수 경로 {cpcv_positive_path_ratio:.2%} < 70%")
 
-    g1b_ok = (stress_2x_excess_return > 0.0) and (oos_positive_fold_ratio >= 0.65)
+    g1b_ok = (stress_2x_excess_return > 0.0) and (oos_positive_fold_ratio >= GATE_1B_MIN_OOS_POSITIVE_FOLD_RATIO)
     g1b_reasons: list[str] = []
     if stress_2x_excess_return <= 0.0:
         g1b_reasons.append(f"비용 2x 순초과수익 {stress_2x_excess_return:.2%} <= 0%")
-    if oos_positive_fold_ratio < 0.65:
+    if oos_positive_fold_ratio < GATE_1B_MIN_OOS_POSITIVE_FOLD_RATIO:
         g1b_reasons.append(f"OOS 양수 폴드 {oos_positive_fold_ratio:.2%} < 65%")
+
+    use_adv50 = momentum_adv50_sharpe is not None and momentum_adv50_calmar is not None
+    ref_mom_sharpe = float(momentum_adv50_sharpe) if use_adv50 else float(momentum_sharpe)
+    ref_mom_calmar = float(momentum_adv50_calmar) if use_adv50 else float(momentum_calmar)
+    ref_mom_label = "Momentum(PIT ADV20>=50억)" if use_adv50 else "Momentum"
 
     g1c_ok = (
         (strategy_sharpe > bh_069500_sharpe)
         and (strategy_calmar > bh_069500_calmar)
-        and (strategy_sharpe > momentum_sharpe)
-        and (strategy_calmar > momentum_calmar)
+        and (strategy_sharpe > ref_mom_sharpe)
+        and (strategy_calmar > ref_mom_calmar)
         and (weekday_dispersion_reduction_pct >= 50.0)
     )
     g1c_reasons: list[str] = []
@@ -369,20 +416,31 @@ def evaluate_kill_criteria(
         g1c_reasons.append(f"Sharpe {strategy_sharpe:.3f} <= 069500 {bh_069500_sharpe:.3f}")
     if strategy_calmar <= bh_069500_calmar:
         g1c_reasons.append(f"Calmar {strategy_calmar:.3f} <= 069500 {bh_069500_calmar:.3f}")
-    if strategy_sharpe <= momentum_sharpe:
-        g1c_reasons.append(f"Sharpe {strategy_sharpe:.3f} <= Momentum {momentum_sharpe:.3f}")
-    if strategy_calmar <= momentum_calmar:
-        g1c_reasons.append(f"Calmar {strategy_calmar:.3f} <= Momentum {momentum_calmar:.3f}")
+    if strategy_sharpe <= ref_mom_sharpe:
+        g1c_reasons.append(f"Sharpe {strategy_sharpe:.3f} <= {ref_mom_label} {ref_mom_sharpe:.3f}")
+    if strategy_calmar <= ref_mom_calmar:
+        g1c_reasons.append(f"Calmar {strategy_calmar:.3f} <= {ref_mom_label} {ref_mom_calmar:.3f}")
     if weekday_dispersion_reduction_pct < 50.0:
         g1c_reasons.append(f"5요일 편차 축소율 {weekday_dispersion_reduction_pct:.1f}% < 50%")
 
-    g1d_ok = dsr_observed >= 0.95
-    g1d_reasons = [] if g1d_ok else [f"dsrObserved {dsr_observed:.4f} < 0.95"]
+    g1d_ok = dsr_observed >= GATE_1D_MIN_DSR_OBSERVED
+    g1d_reasons = [] if g1d_ok else [f"dsrObserved {dsr_observed:.4f} < {GATE_1D_MIN_DSR_OBSERVED:.2f}"]
 
-    gates = {
+    if is_suspended:
+        g2_status = "SUSPENDED"
+        g2_reason = f"트랙 {track} 공식 보류(소유자 item:783): 승격·Holdout 대상 제외"
+    elif not holdout_evaluated:
+        g2_status = "PENDING"
+        g2_reason = "봉인 Holdout 미소진(Gate 2 대기) 및 18:15 전진검증 20~40거래일 대기"
+    else:
+        g2_status = "EVALUATED_HOLDOUT_ONLY"
+        g2_reason = "Holdout 1회 평가 완료, 전진검증 대기"
+
+    gates: dict[str, Any] = {
         "gate1A_predictability": {
             "status": "PASS" if g1a_ok else "FAIL",
             "reason": "통과" if g1a_ok else "; ".join(g1a_reasons),
+            "icirDailyThreshold": GATE_1A_MIN_ICIR_DAILY,
         },
         "gate1B_frictionResilience": {
             "status": "PASS" if g1b_ok else "FAIL",
@@ -391,21 +449,28 @@ def evaluate_kill_criteria(
         "gate1C_vsBaselines": {
             "status": "PASS" if g1c_ok else "FAIL",
             "reason": "통과" if g1c_ok else "; ".join(g1c_reasons),
+            "primaryMomentumBaseline": "pit_adv20_gte_50eok" if use_adv50 else "unfiltered",
+            "unfilteredMomentumReference": {
+                "sharpe": float(momentum_sharpe),
+                "calmar": float(momentum_calmar),
+                "survivorshipCaveat": True,
+            },
         },
         "gate1D_multipleTesting": {
             "status": "PASS" if g1d_ok else "FAIL",
             "reason": "통과" if g1d_ok else "; ".join(g1d_reasons),
         },
         "gate2And3_forwardAndHoldout": {
-            "status": "PENDING" if not holdout_evaluated else "EVALUATED_HOLDOUT_ONLY",
-            "reason": "봉인 Holdout 미소진(Gate 2 대기) 및 18:15 전진검증 20~40거래일 대기"
-            if not holdout_evaluated
-            else "Holdout 1회 평가 완료, 전진검증 대기",
+            "status": g2_status,
+            "reason": g2_reason,
         },
     }
 
-    gate1_all_pass = g1a_ok and g1b_ok and g1c_ok and g1d_ok
+    gate1_all_pass = (not is_suspended) and g1a_ok and g1b_ok and g1c_ok and g1d_ok
     return {
         "overallGate1": "PASS" if gate1_all_pass else "FAIL",
+        "trackStatus": "SUSPENDED" if is_suspended else "ACTIVE",
+        "promotionEligible": not is_suspended,
+        "holdoutEligible": not is_suspended,
         "gates": gates,
     }

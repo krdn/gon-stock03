@@ -819,11 +819,17 @@ export function buildBaselineMomentum20dStrategy(
   tranchesCount: number,
   noTradeBufferBps: number,
   membershipByQuarterTrack: ReadonlyMap<string, ReadonlySet<string>>,
+  minPitAdv20Won = 0,
 ): MultiAssetStrategyDefinition {
   const bufferAbs = noTradeBufferBps * 1e-4;
+  const advSuffix = minPitAdv20Won > 0 ? `_adv${Math.round(minPitAdv20Won / 100_000_000)}` : '';
+  const advLabel =
+    minPitAdv20Won > 0
+      ? `, PIT ADV20>=${Math.round(minPitAdv20Won / 100_000_000)}억`
+      : ', 무필터 참고(생존편향 유의)';
   return {
-    id: `baseline_mom20d_${track}`,
-    label: `baselineMomentum20d (${track}, top${topK}, tr${tranchesCount})`,
+    id: `baseline_mom20d_${track}${advSuffix}`,
+    label: `baselineMomentum20d (${track}, top${topK}, tr${tranchesCount}${advLabel})`,
     axis: track === 'krx_stock_s' ? 'expB_stock_hybrid' : 'expA_etf_master',
     tierScope: track === 'krx_stock_s' ? 'STOCK' : 'B',
     allowsLeverageAndInverse: false,
@@ -845,6 +851,10 @@ export function buildBaselineMomentum20dStrategy(
         for (const code of ctx.eligibleCodes) {
           if (!activeMembers.has(code)) continue;
           const h = ctx.history(code);
+          if (minPitAdv20Won > 0) {
+            const adv20 = h?.medianTradingValue(20) ?? null;
+            if (adv20 === null || adv20 < minPitAdv20Won) continue;
+          }
           const ret20 = h?.returnPct(20) ?? null;
           if (ret20 !== null && Number.isFinite(ret20)) {
             entries.push({ code, score: ret20 });
@@ -1139,6 +1149,15 @@ export function runArena(
     stockArtifact.portfolioPolicy.noTradeBufferBps,
     tape.membershipByQuarterTrack,
   );
+  const momStockAdv50 = buildBaselineMomentum20dStrategy(
+    'krx_stock_s',
+    stockArtifact.portfolioPolicy.topK,
+    stockArtifact.portfolioPolicy.maxWeight,
+    stockArtifact.portfolioPolicy.tranches,
+    stockArtifact.portfolioPolicy.noTradeBufferBps,
+    tape.membershipByQuarterTrack,
+    5_000_000_000,
+  );
   const momEtf = buildBaselineMomentum20dStrategy(
     'krx_etf_e',
     etfArtifact.portfolioPolicy.topK,
@@ -1234,6 +1253,18 @@ export function runArena(
     const momSRes = runSim(momStock, tape.stockCodes, costMult, 'pretax');
     headToHead.push(
       summarizeResult(momSRes, {
+        category: 'baseline',
+        track: 'krx_stock_s',
+        taxMode: 'pretax',
+        costMultiplier: costMult,
+        noTradeBufferBps: stockArtifact.portfolioPolicy.noTradeBufferBps,
+        bmTotalReturnPct: bmRet,
+      }),
+    );
+
+    const momSAdv50Res = runSim(momStockAdv50, tape.stockCodes, costMult, 'pretax');
+    headToHead.push(
+      summarizeResult(momSAdv50Res, {
         category: 'baseline',
         track: 'krx_stock_s',
         taxMode: 'pretax',
@@ -1407,6 +1438,21 @@ export function runArena(
     evalTo: args.toIso,
     holdoutSealed: !args.allowHoldoutOnce,
     holdoutStartDate: DEFAULT_HOLDOUT_START_DATE,
+    trackPolicy: {
+      krx_stock_s: {
+        status: 'active',
+        promotionEligible: true,
+        holdoutEligible: true,
+        primaryMomentumBaseline: 'baseline_mom20d_krx_stock_s_adv50',
+        gate1aMinIcirDaily: 0.30,
+      },
+      krx_etf_e: {
+        status: 'suspended',
+        promotionEligible: false,
+        holdoutEligible: false,
+        reason: '소유자 item:783 (2026-12-18) 공식 보류: 승격·Holdout 대상 제외',
+      },
+    },
     initialCapitalWon: args.capitalWon,
     frictionSpec: {
       baseFeeBps: 2,

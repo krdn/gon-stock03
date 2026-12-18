@@ -1,0 +1,20 @@
+{
+  "id": "evt-pending-ai-alpha-track-s-breakthrough",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-18",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "feature",
+  "status": "done",
+  "affectedNodes": [
+    "engine-quant-rsi-research"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "Gate 1 기준선 보정(ICIR_daily>=0.30, PIT ADV20>=50억, 트랙 E 보류) 및 meta_sizer 캘리브레이션·유동성 패리티 반영",
+    "why": "소유자 item:783 승인과 PR #509 OOF 과소 노출(0.27~0.42)·Python/Node 24 ADV60 괴리 해소 및 누적 DSR 정직 판정",
+    "impact": "metrics/cli/meta_sizer/ai-scorer/eval-pins/canonical-json/multi-asset-adapter/run-ai-alpha-arena 및 하드닝 보고서 갱신"
+  },
+  "before": "",
+  "after": ""
+}
