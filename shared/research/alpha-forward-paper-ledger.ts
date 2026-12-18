@@ -55,6 +55,9 @@ import {
   canonicalJsonSha256,
   canonicalJsonStringify,
   type ForwardActualPortfolioId,
+  type ForwardAiAlphaTrackId,
+  type ForwardAiAlphaTrackLedgerState,
+  type ForwardAiAlphaTrackSettlement,
   type ForwardBarSnapshotRecord,
   type ForwardChainPayloadByType,
   type ForwardChainRecord,
@@ -136,6 +139,15 @@ export interface ReconstructedForwardChainState {
   readonly totalWitnessMissing: number;
   readonly portfolios5bp: Readonly<Record<ForwardActualPortfolioId, ForwardPortfolioLedgerState>>;
   readonly portfolios10bp: Readonly<Record<ForwardActualPortfolioId, ForwardPortfolioLedgerState>>;
+  readonly aiAlphaPortfolios5bp?: Readonly<
+    Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackLedgerState>>
+  >;
+  readonly aiAlphaPortfolios10bp?: Readonly<
+    Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackLedgerState>>
+  >;
+  readonly latestAiAlphaSettlements?: Readonly<
+    Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackSettlement>>
+  > | null;
   readonly latestUnsettledIntent: {
     readonly seq: number;
     readonly sealSha256: string;
@@ -966,6 +978,13 @@ export function reconstructForwardChainState(
 
   let portfolios5bp = first.payload.initialPortfolios5bp;
   let portfolios10bp = first.payload.initialPortfolios10bp;
+  let aiAlphaPortfolios5bp: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackLedgerState>> =
+    {};
+  let aiAlphaPortfolios10bp: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackLedgerState>> =
+    {};
+  let latestAiAlphaSettlements:
+    | Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackSettlement>>>
+    | null = null;
   let status: ForwardRunLifecycleStatus = 'active';
   let haltReason: string | null = null;
   let latestStepIndex = -1;
@@ -1016,6 +1035,24 @@ export function reconstructForwardChainState(
         const p = rec.payload as ForwardChainPayloadByType['SETTLEMENT_SEALED'];
         portfolios5bp = p.portfolios5bp;
         portfolios10bp = p.portfolios10bp;
+        if (p.aiAlphaSettlements) {
+          const nextAi5: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackLedgerState>> = {
+            ...aiAlphaPortfolios5bp,
+          };
+          const nextAi10: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackLedgerState>> = {
+            ...aiAlphaPortfolios10bp,
+          };
+          for (const [tid, sett] of Object.entries(p.aiAlphaSettlements) as Array<
+            [ForwardAiAlphaTrackId, ForwardAiAlphaTrackSettlement | undefined]
+          >) {
+            if (!sett) continue;
+            if (sett.state5bp) nextAi5[tid] = sett.state5bp;
+            if (sett.state10bp) nextAi10[tid] = sett.state10bp;
+          }
+          aiAlphaPortfolios5bp = nextAi5;
+          aiAlphaPortfolios10bp = nextAi10;
+          latestAiAlphaSettlements = p.aiAlphaSettlements;
+        }
         settledExecDates.add(p.execDate);
         if (lastSettledExecDate === null || compareAsciiLex(lastSettledExecDate, p.execDate) < 0) {
           lastSettledExecDate = p.execDate;
@@ -1175,6 +1212,9 @@ export function reconstructForwardChainState(
     totalWitnessMissing,
     portfolios5bp,
     portfolios10bp,
+    ...(Object.keys(aiAlphaPortfolios5bp).length > 0 ? { aiAlphaPortfolios5bp } : {}),
+    ...(Object.keys(aiAlphaPortfolios10bp).length > 0 ? { aiAlphaPortfolios10bp } : {}),
+    ...(latestAiAlphaSettlements !== null ? { latestAiAlphaSettlements } : {}),
     latestUnsettledIntent,
     settledExecDates,
     lastSettledExecDate,

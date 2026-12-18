@@ -3,8 +3,11 @@
  * 모든 상대 export에 `.ts` 확장자를 명시하여 Node 24 네이티브 erasable TS 실행과 완전 호환된다.
  */
 export {
+  AI_ALPHA_FORWARD_TRACK_STATUSES,
+  AI_ALPHA_FORWARD_TRACKS,
   AI_ALPHA_GOLDEN_SCHEMA_VERSION,
   AI_ALPHA_HORIZONS,
+  AI_ALPHA_LATEST_SCORES_SCHEMA,
   AI_ALPHA_SCHEMA_VERSION,
   AI_ALPHA_TRACKS,
   ArtifactValidationError,
@@ -17,9 +20,16 @@ export {
   SYMBOLIC_UNARY_TS_OPS,
   assertIsoDate,
   parseAiAlphaArtifactV1,
+  validateAiAlphaLatestScoresSnapshot,
   type AiAlphaFeatureRow,
+  type AiAlphaForwardTrackId,
+  type AiAlphaForwardTrackStatus,
   type AiAlphaHorizonDays,
   type AiAlphaInferenceOutput,
+  type AiAlphaLatestScoreRowV1,
+  type AiAlphaLatestScoresLedgerRefV1,
+  type AiAlphaLatestScoresSnapshotV1,
+  type AiAlphaLatestTrackSnapshotV1,
   type AiAlphaModelArtifactBodyV1,
   type AiAlphaModelArtifactV1,
   type AiAlphaSchemaVersion,

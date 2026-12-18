@@ -37,7 +37,17 @@ import {
 import { dirname, join, parse, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { KisClient, PAPER_KIS_REST_ORIGIN } from '../server/kis.ts';
+import {
+  resolveAiAlphaDirInput,
+  writeAiAlphaLatestScoresAtomic,
+} from '../server/research/ai-alpha-store.ts';
 import { addDays } from '../shared/market-data.ts';
+import {
+  AI_ALPHA_FORWARD_TRACKS,
+  validateAiAlphaLatestScoresSnapshot,
+  type AiAlphaLatestScoresLedgerRefV1,
+  type AiAlphaLatestScoresSnapshotV1,
+} from '../shared/quant/ai-alpha/index.ts';
 import type { ExchangeNotice } from '../shared/trading-policy.ts';
 import type { ResearchDailyBar } from '../shared/research/alpha-2024-2026-types.ts';
 import {
@@ -82,6 +92,8 @@ import {
   ForwardPaperError,
   freezeAlphaForwardPaperConfig,
   type AlphaForwardPaperConfigInput,
+  type ForwardAiAlphaTrackId,
+  type ForwardAiAlphaTrackIntent,
   type ForwardChainRecord,
   type ForwardSymbolBarBundle,
   type ForwardWitnessChannelKind,
@@ -1064,6 +1076,14 @@ export interface RunAlphaForwardPaperDailyOptions {
   readonly witnessUrl?: string;
   readonly witnessToken?: string;
   readonly forceHoldOnPendingDeadlineExceeded?: boolean;
+  /** PR #508 M-4: AI Alpha 데이터 디렉터리(`GON_AI_ALPHA_DIR` 우선 오버라이드; 빈 문자열/공백/심링크 Fail-Closed). */
+  readonly aiAlphaDir?: string;
+  /** `INTENT_SEALED` 직후 `latest-scores.json` 원자적 출력 활성화 여부. */
+  readonly emitLatestScores?: boolean;
+  /** 사전 산출된 `ai-alpha-latest-scores/1` JSON 입력 파일 경로(심링크·비정규 파일 거부). */
+  readonly aiAlphaScoresFile?: string;
+  /** 프로그래밍 호출용 AI Alpha 최신 스코어 스냅샷(테스트/파이프라인 주입). */
+  readonly aiAlphaScoresSnapshot?: AiAlphaLatestScoresSnapshotV1;
 }
 
 export interface RunAlphaForwardPaperDailyDeps {
@@ -1117,6 +1137,80 @@ export interface AlphaForwardPaperDailyBatchResult {
   readonly lifecycleStatus: string;
   readonly backup: ForwardRollingBackupResult | null;
   readonly detail: string;
+  /** `emitLatestScores` 활성 및 `INTENT_SEALED` 완료 시 원자 기록된 `latest-scores.json` 경로. */
+  readonly aiAlphaLatestScoresPath?: string | null;
+}
+
+/**
+ * 사전 산출된 `ai-alpha-latest-scores/1` 스냅샷에서 해시체인 봉인용 `ForwardAiAlphaTrackIntent` 맵을 추출한다.
+ */
+export function extractAiAlphaIntentsFromSnapshot(
+  snapshot: AiAlphaLatestScoresSnapshotV1,
+): Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>> {
+  const validated = validateAiAlphaLatestScoresSnapshot(snapshot);
+  const out: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>> = {};
+  for (const trackId of AI_ALPHA_FORWARD_TRACKS) {
+    const t = validated.tracks[trackId];
+    if (!t) continue;
+    out[trackId] = {
+      trackId: t.trackId,
+      portfolioId: t.portfolioId,
+      artifactId: t.artifactId,
+      datasetDigest: t.datasetDigest,
+      status: t.status,
+      gate1Passed: t.gate1Passed,
+      shadowOnly: true,
+      targetWeights: t.targetWeights,
+      regimeProbs: t.regimeProbs,
+      regimeLabels: t.regimeLabels,
+    };
+  }
+  return out;
+}
+
+/**
+ * `ai-alpha-latest-scores/1` 입력 파일을 심링크·경로 유효성 검증 후 읽기 전용으로 로드·검증한다.
+ */
+export function loadAiAlphaLatestScoresInputFile(filePath: string): AiAlphaLatestScoresSnapshotV1 {
+  const trimmed = filePath.trim();
+  if (trimmed.length === 0 || trimmed.includes('\0')) {
+    throw new ForwardDailyBatchError(
+      'AI_ALPHA_SCORES_PATH_INVALID',
+      'AI Alpha 스코어 입력 파일 경로가 유효하지 않습니다.',
+    );
+  }
+  const abs = resolve(trimmed);
+  const st = lstatSync(abs, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile()) {
+    throw new ForwardDailyBatchError(
+      'AI_ALPHA_SCORES_PATH_INVALID',
+      `AI Alpha 스코어 입력 파일은 일반 파일이어야 합니다(${abs}).`,
+    );
+  }
+  const parsed: unknown = JSON.parse(readFileSync(abs, 'utf8'));
+  return validateAiAlphaLatestScoresSnapshot(parsed);
+}
+
+/**
+ * PR #508 M-4: 배치 옵션·환경변수(`GON_AI_ALPHA_DIR`)로부터 AI Alpha 루트 디렉터리를 Fail-Closed 해석한다.
+ * - AI Alpha 옵션(`aiAlphaDir`, `emitLatestScores`, `aiAlphaScoresFile`, `aiAlphaScoresSnapshot`) 또는
+ *   환경변수 `GON_AI_ALPHA_DIR`이 명시(`!== undefined`)된 경우에만 활성화하며, 빈 문자열/공백/심링크는 즉시 거부한다.
+ */
+export function resolveBatchAiAlphaDir(
+  options: Pick<
+    RunAlphaForwardPaperDailyOptions,
+    'aiAlphaDir' | 'emitLatestScores' | 'aiAlphaScoresFile' | 'aiAlphaScoresSnapshot'
+  >,
+  envAiAlphaDir: string | undefined = process.env.GON_AI_ALPHA_DIR,
+): string | null {
+  const needsAiAlpha =
+    options.aiAlphaDir !== undefined ||
+    options.emitLatestScores === true ||
+    options.aiAlphaScoresFile !== undefined ||
+    options.aiAlphaScoresSnapshot !== undefined ||
+    envAiAlphaDir !== undefined;
+  if (!needsAiAlpha) return null;
+  return resolveAiAlphaDirInput(options.aiAlphaDir, envAiAlphaDir);
 }
 
 /**
@@ -1136,6 +1230,38 @@ export async function runAlphaForwardPaperDailyBatch(
   const lockTimeoutMs = options.lockTimeoutMs ?? DEFAULT_KIS_FLOCK_TIMEOUT_MS;
   const nowKstFn = deps.nowKstFn ?? (() => formatSystemNowAsKstIso());
   const readNowKst = () => parseIsoTimestampToKst(nowKstFn());
+
+  // PR #508 M-4: 빈 GON_AI_ALPHA_DIR=""·공백·심링크를 서버와 동일하게 실행 초반 Fail-Closed 차단한다.
+  const resolvedAiAlphaDir = resolveBatchAiAlphaDir(options);
+  const loadedAiAlphaSnapshot: AiAlphaLatestScoresSnapshotV1 | null =
+    options.aiAlphaScoresSnapshot !== undefined
+      ? validateAiAlphaLatestScoresSnapshot(options.aiAlphaScoresSnapshot)
+      : options.aiAlphaScoresFile !== undefined
+        ? loadAiAlphaLatestScoresInputFile(options.aiAlphaScoresFile)
+        : null;
+  const shouldEmitLatestScores =
+    options.emitLatestScores === true || loadedAiAlphaSnapshot !== null;
+  const emitLatestScoresForIntent = (
+    runId: string,
+    intentRec: ForwardChainRecord<'INTENT_SEALED'> | null,
+  ): string | null => {
+    if (!shouldEmitLatestScores || !loadedAiAlphaSnapshot || !resolvedAiAlphaDir) return null;
+    const ledgerRef: AiAlphaLatestScoresLedgerRefV1 | null = intentRec
+      ? {
+          runId,
+          signalDate: intentRec.payload.signalDate,
+          targetExecDate: intentRec.payload.targetExecDate,
+          stepIndex: intentRec.payload.stepIndex,
+          intentSealSha256: intentRec.recordSha256,
+          inputBarsSnapshotSha256: intentRec.payload.inputBarsSnapshotSha256,
+        }
+      : null;
+    const written = writeAiAlphaLatestScoresAtomic(resolvedAiAlphaDir, {
+      ...loadedAiAlphaSnapshot,
+      ledgerRef,
+    });
+    return written.filePath;
+  };
 
   const entryKst = readNowKst();
   const explicitTargetDate =
@@ -1525,6 +1651,10 @@ export async function runAlphaForwardPaperDailyBatch(
         corporateActionsSqlitePath: options.corporateActionsSqlitePath,
       });
 
+      const bootAiAlphaIntents =
+        loadedAiAlphaSnapshot && mergedConfigInput.aiAlphaTracks?.length
+          ? extractAiAlphaIntentsFromSnapshot(loadedAiAlphaSnapshot)
+          : undefined;
       const boot = bootstrapForwardPaperRun({
         ledgerDir: paths.ledgerDir,
         runId: options.runId ?? 'alpha-ab-v1-forward-paper',
@@ -1534,6 +1664,7 @@ export async function runAlphaForwardPaperDailyBatch(
         initialSymbolsByCode: collected.symbolsByCode,
         corporateActions,
         exchangeNotice: options.exchangeNotice,
+        ...(bootAiAlphaIntents ? { aiAlphaIntents: bootAiAlphaIntents } : {}),
       });
 
       let witnessStatus: ForwardBatchWitnessStatus = witnessEnabled
@@ -1635,6 +1766,10 @@ export async function runAlphaForwardPaperDailyBatch(
         }
       }
 
+      const aiAlphaLatestScoresPath = emitLatestScoresForIntent(
+        boot.runId,
+        boot.initialIntentRecord,
+      );
       const backup = runSnapshotAndBackup(evalDate);
       const afterVerify = verifyForwardPaperChain(paths.ledgerDir);
 
@@ -1658,6 +1793,7 @@ export async function runAlphaForwardPaperDailyBatch(
           afterVerify.state?.consecutiveWitnessMissing ?? 0,
         lifecycleStatus: afterVerify.state?.status ?? 'active',
         backup,
+        ...(aiAlphaLatestScoresPath !== null ? { aiAlphaLatestScoresPath } : {}),
         detail: `T_0(${evalDate}) 부트스트랩 및 첫 주문서 봉인 완료(configSha=${boot.configFreezeSha256.slice(0, 12)}, witness=${witnessStatus}).`,
       };
     }
@@ -2087,6 +2223,10 @@ export async function runAlphaForwardPaperDailyBatch(
       corporateActionsSqlitePath: options.corporateActionsSqlitePath,
     });
 
+    const runAiAlphaIntents =
+      loadedAiAlphaSnapshot && frozenConfig.aiAlphaTracks?.length
+        ? extractAiAlphaIntentsFromSnapshot(loadedAiAlphaSnapshot)
+        : undefined;
     const catchUpRes = catchUpForwardPaperThroughDate({
       ledgerDir: paths.ledgerDir,
       targetEvalDate: evalDate,
@@ -2098,6 +2238,7 @@ export async function runAlphaForwardPaperDailyBatch(
       forceMissedSealHoldOnPendingDeadlineExceeded:
         options.forceHoldOnPendingDeadlineExceeded,
       skipFinalIntentSeal: sealDeadlineExceeded,
+      ...(runAiAlphaIntents ? { aiAlphaIntents: runAiAlphaIntents } : {}),
     });
     const finalStep = catchUpRes.finalStep;
 
@@ -2237,6 +2378,9 @@ export async function runAlphaForwardPaperDailyBatch(
       }
     }
 
+    const aiAlphaLatestScoresPath = finalStep.intentRecord
+      ? emitLatestScoresForIntent(state.runId, finalStep.intentRecord)
+      : null;
     const backup = runSnapshotAndBackup(finalStep.evalDate);
     const finalVerified = verifyForwardPaperChain(paths.ledgerDir);
 
@@ -2279,6 +2423,7 @@ export async function runAlphaForwardPaperDailyBatch(
         finalVerified.state?.consecutiveWitnessMissing ?? 0,
       lifecycleStatus: finalVerified.state?.status ?? 'active',
       backup,
+      ...(aiAlphaLatestScoresPath !== null ? { aiAlphaLatestScoresPath } : {}),
       detail: sealDeadlineExceeded
         ? `평가일(${finalStep.evalDate}) 시세 수집 완료 시점(${preSealKst.normalizedKstIso})에 봉인 마감(08:00 KST)이 경과하여 당일 정산만 확정하고 사후 주문서 봉인을 생략했습니다(익일 MISSED_SEAL_HOLD 전환).`
         : `평가일(${finalStep.evalDate}) 정산·봉인 및 백업 완료(outcome=${outcomeCode}, resynced=${collected.resyncedCodes.length}종, witness=${witnessStatus}).`,
@@ -2319,6 +2464,9 @@ export function parseAlphaForwardPaperDailyCliArgs(
     | undefined;
   let witnessUrl: string | undefined;
   let forceHoldOnPendingDeadlineExceeded = false;
+  let aiAlphaDir: string | undefined;
+  let emitLatestScores = false;
+  let aiAlphaScoresFile: string | undefined;
   let json = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -2386,6 +2534,15 @@ export function parseAlphaForwardPaperDailyCliArgs(
       witnessUrl = nextVal();
     } else if (arg === '--force-hold-on-pending') {
       forceHoldOnPendingDeadlineExceeded = true;
+    } else if (arg === '--ai-alpha-dir') {
+      if (i + 1 >= argv.length) {
+        throw new Error("옵션 '--ai-alpha-dir'의 인자 값이 필요합니다.");
+      }
+      aiAlphaDir = argv[++i]!;
+    } else if (arg === '--emit-latest-scores') {
+      emitLatestScores = true;
+    } else if (arg === '--ai-alpha-scores-file') {
+      aiAlphaScoresFile = nextVal();
     } else if (arg === '--json') {
       json = true;
     } else {
@@ -2409,6 +2566,9 @@ export function parseAlphaForwardPaperDailyCliArgs(
       witnessMode,
       witnessUrl,
       forceHoldOnPendingDeadlineExceeded,
+      ...(aiAlphaDir !== undefined ? { aiAlphaDir } : {}),
+      ...(emitLatestScores ? { emitLatestScores } : {}),
+      ...(aiAlphaScoresFile !== undefined ? { aiAlphaScoresFile } : {}),
     },
     json,
   };

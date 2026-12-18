@@ -51,16 +51,25 @@ import {
 } from './alpha-forward-paper-ledger.ts';
 import {
   FORWARD_ACTUAL_PORTFOLIO_IDS,
+  FORWARD_AI_ALPHA_TRACK_IDS,
   FORWARD_CHAIN_GENESIS_PREV_SHA256,
   ForwardPaperError,
   assertFrozenConfigMatches,
+  buildDualAbTargetWeights,
   canonicalJsonSha256,
   freezeAlphaForwardPaperConfig,
+  normalizeAiAlphaTargetWeights,
   type AlphaForwardPaperConfigInput,
   type CorpActionAppliedPayload,
   type DividendAccruedPayload,
   type DividendPaidPayload,
   type ForwardActualPortfolioId,
+  type ForwardAiAlphaTrackId,
+  type ForwardAiAlphaTrackIntent,
+  type ForwardAiAlphaTrackLedgerState,
+  type ForwardAiAlphaTrackPositionState,
+  type ForwardAiAlphaTrackSettlement,
+  type ForwardAiAlphaTrackTradeRecord,
   type ForwardBarSnapshotRecord,
   type ForwardChainPayloadByType,
   type ForwardChainRecord,
@@ -84,6 +93,7 @@ import {
   type ForwardTradeRecord,
   type ForwardWitnessChannelKind,
   type FrozenAlphaForwardPaperConfig,
+  type FrozenForwardAiAlphaTrackRegistration,
   type IntentPortfolioTargets,
   type IntentSealedPayload,
   type PendingCorporateActionHold,
@@ -1741,6 +1751,10 @@ export interface BootstrapForwardPaperRunParams {
   readonly configInput?: AlphaForwardPaperConfigInput;
   /** T_0 부트스트랩 직후 당일(stepIndex=0) T_1 주문서까지 즉시 봉인할 경우 일봉 데이터를 함께 전달한다. */
   readonly initialSymbolsByCode?: ReadonlyMap<string, ForwardSymbolBarBundle>;
+  /** 사전 등록된 AI Alpha 3트랙(`krx_stock_s`, `krx_etf_e`, `dual_ab`)의 T_0 무주문 목표 비중(선택). */
+  readonly aiAlphaIntents?: Readonly<
+    Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>
+  >;
   readonly corporateActions?: ForwardCorporateActionBundle;
   readonly exchangeNotice?: ExchangeNotice;
   readonly allowHistoricalReplayYears?: boolean;
@@ -1816,6 +1830,7 @@ export function bootstrapForwardPaperRun(
       expectedConfig: frozenConfig,
       exchangeNotice: params.exchangeNotice,
       allowHistoricalReplayYears: params.allowHistoricalReplayYears,
+      ...(params.aiAlphaIntents ? { aiAlphaIntents: params.aiAlphaIntents } : {}),
     });
     if (stepRes.status === 'CORP_ACTION_PENDING') {
       throw new ForwardPaperError(
@@ -1871,6 +1886,10 @@ export interface StepForwardPaperDayParams {
   readonly witnessOutcome?:
     | { readonly status: 'anchored'; readonly witnessReceiptId: string; readonly anchoredAtIso?: string }
     | { readonly status: 'missing'; readonly failureReason: string };
+  /** 사전 등록된 AI Alpha 3트랙 무주문 전진검증 목표 비중(당일 종가 기준, 미등록 시 생략). */
+  readonly aiAlphaIntents?: Readonly<
+    Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>
+  >;
 }
 
 export interface StepForwardPaperDayResult {
@@ -2020,6 +2039,11 @@ export function stepForwardPaperDay(
   }
 
   const cfg = state.frozenConfig;
+  // Phase 0 사전 검증: 잘못된 AI Alpha 인텐트가 정산 레코드(SETTLEMENT_SEALED) 기록 후 실패하지 않도록 먼저 검증한다.
+  const prevalidatedAiAlphaIntents =
+    params.skipIntentSeal === true
+      ? undefined
+      : validateAndNormalizeAiAlphaIntentsForSeal(cfg.aiAlphaTracks, params.aiAlphaIntents);
   const clock = computeForwardKrxStepClock({
     t0Date: state.startedDate,
     signalDate: evalIso,
@@ -4611,6 +4635,17 @@ export function stepForwardPaperDay(
     );
     const sortedAppliedEventIds = Array.from(appliedEventIds).sort(compareAsciiLex);
 
+    const aiAlphaSettlements = settleAllAiAlphaTracksForDay({
+      cfg,
+      state,
+      evalIso,
+      evalYmd,
+      settlementMode,
+      matchedIntent: matchedIntent?.payload ?? null,
+      symbolsByCode: params.symbolsByCode,
+      activeTiers,
+    });
+
     settlementRecord = emitRecord('SETTLEMENT_SEALED', {
       stepIndex: settlementStepIndex,
       execDate: evalIso,
@@ -4627,6 +4662,7 @@ export function stepForwardPaperDay(
       pendingCorporateActionHolds: sortedPendingHolds,
       appliedCorporateActionEventIds: sortedAppliedEventIds,
       quarantinedUniverseSuspects,
+      ...(aiAlphaSettlements ? { aiAlphaSettlements } : {}),
     });
 
     // 킬스위치 발동 시 즉시 영구 중단 레코드 봉인 후 반환
@@ -4761,6 +4797,7 @@ export function stepForwardPaperDay(
     pendingExits5bp,
     pendingExits10bp,
     ...(quarantinedUniverseCodes.length > 0 ? { quarantinedUniverseCodes } : {}),
+    ...(prevalidatedAiAlphaIntents ? { aiAlphaIntents: prevalidatedAiAlphaIntents } : {}),
   });
 
   // 외부 증인 게시 결과(`M3` · `n3`)가 함께 전달된 경우 기록 및 연속 장애 임계치 점검
@@ -4940,6 +4977,8 @@ export function catchUpForwardPaperThroughDate(
       symbolsByCode: daySymbols,
       skipIntentSeal: shouldSkipIntent,
       witnessOutcome: shouldSkipIntent ? undefined : params.witnessOutcome,
+      // B-1: 누락 중간 거래일에는 사후 소급 AI 인텐트를 절대 주입하지 않는다.
+      aiAlphaIntents: shouldSkipIntent ? undefined : params.aiAlphaIntents,
     });
     steps.push(stepRes);
     if (isIntermediateMissedDay) {
@@ -5094,4 +5133,465 @@ export function recordForwardWitnessResult(params: {
     consecutiveWitnessMissing: nextConsecutive,
     pausedByWitnessOutage: paused,
   };
+}
+
+// ============================================================================
+// AI Alpha 3트랙 무주문 전진검증(Shadow/Paper-Forward) 인텐트 검증 및 raw 시가 정산
+// ============================================================================
+
+function validateAndNormalizeAiAlphaIntentsForSeal(
+  registeredTracks: readonly FrozenForwardAiAlphaTrackRegistration[] | undefined,
+  rawIntents:
+    | Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>>
+    | undefined,
+): Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>> | undefined {
+  const tracks: readonly FrozenForwardAiAlphaTrackRegistration[] = registeredTracks ?? [];
+  const inputKeys = rawIntents
+    ? (Object.keys(rawIntents).filter(
+        (k) => rawIntents[k as ForwardAiAlphaTrackId] !== undefined,
+      ) as ForwardAiAlphaTrackId[])
+    : [];
+
+  if (tracks.length === 0) {
+    if (inputKeys.length > 0) {
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        `동결 설정에 AI Alpha 트랙이 등록되지 않았는데 인텐트(${inputKeys.join(', ')})가 전달되었습니다.`,
+      );
+    }
+    return undefined;
+  }
+
+  const regById = new Map<ForwardAiAlphaTrackId, FrozenForwardAiAlphaTrackRegistration>();
+  for (const reg of tracks) {
+    regById.set(reg.trackId, reg);
+  }
+
+  for (const key of inputKeys) {
+    if (!regById.has(key)) {
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        `사전 등록되지 않은 AI Alpha 트랙 인텐트입니다: ${key}`,
+      );
+    }
+  }
+
+  if (inputKeys.length === 0) {
+    // 등록은 되어 있으나 당일 AI 인텐트가 미전달된 경우, 모든 트랙을 보유 유지(null)로 봉인한다.
+    const holdAll: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>> = {};
+    for (const reg of tracks) {
+      holdAll[reg.trackId] = Object.freeze({
+        trackId: reg.trackId,
+        portfolioId: reg.portfolioId,
+        artifactId: reg.artifactId,
+        datasetDigest: reg.datasetDigest,
+        status: reg.status,
+        gate1Passed: reg.gate1Passed,
+        shadowOnly: true as const,
+        targetWeights: null,
+      });
+    }
+    return Object.freeze(holdAll);
+  }
+
+  const out: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>> = {};
+  for (const trackId of FORWARD_AI_ALPHA_TRACK_IDS) {
+    const reg = regById.get(trackId);
+    if (!reg) continue;
+    const supplied = rawIntents?.[trackId];
+    if (supplied !== undefined) {
+      if (supplied.shadowOnly !== true) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI Alpha 트랙(${trackId}) 인텐트는 반드시 shadowOnly=true여야 합니다.`,
+        );
+      }
+      if (supplied.trackId !== trackId) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI Alpha 트랙 인텐트 키(${trackId})와 trackId(${supplied.trackId})가 불일치합니다.`,
+        );
+      }
+      if (
+        supplied.artifactId !== reg.artifactId ||
+        supplied.datasetDigest !== reg.datasetDigest
+      ) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI Alpha 트랙(${trackId})의 artifactId/datasetDigest가 동결 등록 정보와 불일치합니다.`,
+        );
+      }
+      if (supplied.regimeProbs !== undefined) {
+        for (let i = 0; i < supplied.regimeProbs.length; i += 1) {
+          const p = supplied.regimeProbs[i]!;
+          if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1) {
+            throw new ForwardPaperError(
+              'ENGINE_INVARIANT_BUG_OR_TAMPER',
+              `AI Alpha 트랙(${trackId}) regimeProbs[${i}]가 [0, 1] 유한수가 아닙니다.`,
+            );
+          }
+        }
+      }
+      const normWeights = normalizeAiAlphaTargetWeights(
+        supplied.targetWeights,
+        `aiAlphaIntents.${trackId}.targetWeights`,
+      );
+      out[trackId] = Object.freeze({
+        trackId,
+        portfolioId: reg.portfolioId,
+        artifactId: reg.artifactId,
+        datasetDigest: reg.datasetDigest,
+        status: reg.status,
+        gate1Passed: reg.gate1Passed,
+        shadowOnly: true as const,
+        targetWeights: normWeights,
+        ...(supplied.regimeProbs ? { regimeProbs: Object.freeze([...supplied.regimeProbs]) } : {}),
+        ...(supplied.regimeLabels
+          ? { regimeLabels: Object.freeze([...supplied.regimeLabels]) }
+          : {}),
+      });
+    } else if (trackId === 'dual_ab') {
+      const stockWeights = out.krx_stock_s?.targetWeights ?? null;
+      const etfWeights = out.krx_etf_e?.targetWeights ?? null;
+      const derived = buildDualAbTargetWeights(
+        stockWeights,
+        etfWeights,
+        reg.weightShareA ?? 0.5,
+        reg.weightShareB ?? 0.5,
+      );
+      out.dual_ab = Object.freeze({
+        trackId: 'dual_ab',
+        portfolioId: reg.portfolioId,
+        artifactId: reg.artifactId,
+        datasetDigest: reg.datasetDigest,
+        status: reg.status,
+        gate1Passed: reg.gate1Passed,
+        shadowOnly: true as const,
+        targetWeights: derived,
+      });
+    } else {
+      out[trackId] = Object.freeze({
+        trackId,
+        portfolioId: reg.portfolioId,
+        artifactId: reg.artifactId,
+        datasetDigest: reg.datasetDigest,
+        status: reg.status,
+        gate1Passed: reg.gate1Passed,
+        shadowOnly: true as const,
+        targetWeights: null,
+      });
+    }
+  }
+  return Object.freeze(out);
+}
+
+function buildInitialAiAlphaTrackLedger(
+  reg: FrozenForwardAiAlphaTrackRegistration,
+  slippageBps: ForwardSlippageBps,
+): ForwardAiAlphaTrackLedgerState {
+  return Object.freeze({
+    trackId: reg.trackId,
+    portfolioId: reg.portfolioId,
+    slippageBps,
+    initialCapitalWon: reg.initialCapitalWon,
+    cashWon: reg.initialCapitalWon,
+    marketValueWon: 0,
+    equityWon: reg.initialCapitalWon,
+    peakEquityWon: reg.initialCapitalWon,
+    totalReturnPct: 0,
+    drawdownPct: 0,
+    maxDrawdownPct: 0,
+    cumFeeWon: 0,
+    cumSellTxTaxWon: 0,
+    cumSlippageWon: 0,
+    positions: Object.freeze({}),
+    tradeCount: 0,
+  });
+}
+
+function settleAiAlphaTrackAtRawOpen(params: {
+  readonly reg: FrozenForwardAiAlphaTrackRegistration;
+  readonly prev: ForwardAiAlphaTrackLedgerState;
+  readonly slippageBps: ForwardSlippageBps;
+  readonly evalIso: string;
+  readonly evalYmd: string;
+  readonly targetWeights: Readonly<Record<string, number>> | null;
+  readonly bandAbs: number;
+  readonly cfg: FrozenAlphaForwardPaperConfig;
+  readonly symbolsByCode: ReadonlyMap<string, ForwardSymbolBarBundle>;
+}): {
+  readonly nextState: ForwardAiAlphaTrackLedgerState;
+  readonly trades: readonly ForwardAiAlphaTrackTradeRecord[];
+} {
+  const { reg, prev, slippageBps, evalIso, evalYmd, targetWeights, bandAbs, cfg, symbolsByCode } =
+    params;
+
+  let cashWon = prev.cashWon;
+  let cumFeeWon = prev.cumFeeWon;
+  let cumSellTxTaxWon = prev.cumSellTxTaxWon;
+  let cumSlippageWon = prev.cumSlippageWon;
+  const trades: ForwardAiAlphaTrackTradeRecord[] = [];
+  const positions = new Map<string, { qty: number; avgCostWon: number; lastRawCloseWon: number }>();
+  for (const [code, pos] of Object.entries(prev.positions)) {
+    if (pos.qty > 0) {
+      positions.set(code, {
+        qty: pos.qty,
+        avgCostWon: pos.avgCostWon,
+        lastRawCloseWon: pos.lastRawCloseWon,
+      });
+    }
+  }
+
+  const getRawBar = (code: string): ResearchDailyBar | null => {
+    const bundle = symbolsByCode.get(code);
+    if (!bundle) return null;
+    const bar = findBarOnYmd(bundle.rawBars, evalYmd);
+    if (!bar || !isTradableDailyBar(bar)) return null;
+    return bar;
+  };
+
+  if (targetWeights !== null) {
+    // 1) 시가 기준 평가 총자산 산출(전일 봉인 목표 비중 -> 익일 실제 raw 시가 기준)
+    let openEquityWon = cashWon;
+    for (const [code, pos] of positions.entries()) {
+      const bar = getRawBar(code);
+      const refOpen = bar && bar.open > 0 ? bar.open : pos.lastRawCloseWon;
+      openEquityWon += pos.qty * refOpen;
+    }
+
+    const allCodes = Array.from(
+      new Set<string>([...positions.keys(), ...Object.keys(targetWeights)]),
+    ).sort(compareAsciiLex);
+
+    // 2) 매도 먼저 집행하여 현금 확보
+    for (const code of allCodes) {
+      const pos = positions.get(code);
+      if (!pos || pos.qty <= 0) continue;
+      const bar = getRawBar(code);
+      if (!bar || bar.open <= 0) continue;
+      const rawOpen = bar.open;
+      const targetW = targetWeights[code] ?? 0;
+      const curW = openEquityWon > 0 ? (pos.qty * rawOpen) / openEquityWon : 0;
+      if (targetW > 0 && Math.abs(targetW - curW) < bandAbs) continue;
+      const targetQty = Math.floor((openEquityWon * targetW) / rawOpen);
+      const sellQty = Math.max(0, pos.qty - targetQty);
+      if (sellQty <= 0) continue;
+
+      const slipFactor = slippageBps / 10_000;
+      const execPrice = rawOpen * (1 - slipFactor);
+      const grossWon = Math.round(sellQty * execPrice);
+      const slippageWon = Math.round(sellQty * rawOpen * slipFactor);
+      const feeWon = Math.round(grossWon * (cfg.feeBps / 10_000));
+      const bundle = symbolsByCode.get(code);
+      const sellTaxBps =
+        bundle?.instrumentKind === 'stock'
+          ? cfg.stockSellTransactionTaxBps
+          : cfg.etfSellTransactionTaxBps;
+      const taxWon = Math.round(grossWon * (sellTaxBps / 10_000));
+      const proceeds = grossWon - feeWon - taxWon;
+
+      cashWon += proceeds;
+      cumFeeWon += feeWon;
+      cumSellTxTaxWon += taxWon;
+      cumSlippageWon += slippageWon;
+      pos.qty -= sellQty;
+      if (pos.qty <= 0) {
+        positions.delete(code);
+      }
+      trades.push(
+        Object.freeze({
+          trackId: reg.trackId,
+          portfolioId: reg.portfolioId,
+          execDate: evalIso,
+          slippageBps,
+          code,
+          side: 'sell',
+          qty: sellQty,
+          rawOpenPrice: rawOpen,
+          execPrice,
+          grossWon,
+          feeWon,
+          taxWon,
+          slippageWon,
+        }),
+      );
+    }
+
+    // 3) 매수 집행(현금 하한 >= 0 및 정수 주식 수 준수)
+    for (const code of allCodes) {
+      const targetW = targetWeights[code] ?? 0;
+      if (targetW <= 0) continue;
+      const bar = getRawBar(code);
+      if (!bar || bar.open <= 0) continue;
+      const rawOpen = bar.open;
+      const pos = positions.get(code);
+      const curQty = pos?.qty ?? 0;
+      const curW = openEquityWon > 0 ? (curQty * rawOpen) / openEquityWon : 0;
+      if (Math.abs(targetW - curW) < bandAbs) continue;
+      const desiredQty = Math.floor((openEquityWon * targetW) / rawOpen);
+      const deltaQty = desiredQty - curQty;
+      if (deltaQty <= 0) continue;
+
+      const slipFactor = slippageBps / 10_000;
+      const feeFactor = cfg.feeBps / 10_000;
+      const execPrice = rawOpen * (1 + slipFactor);
+      const unitTotalCost = execPrice * (1 + feeFactor);
+      if (!Number.isFinite(unitTotalCost) || unitTotalCost <= 0) continue;
+      const maxAffordable = Math.floor(cashWon / unitTotalCost);
+      let buyQty = Math.min(deltaQty, maxAffordable);
+      while (buyQty > 0) {
+        const g = Math.round(buyQty * execPrice);
+        const f = Math.round(g * feeFactor);
+        if (g + f <= cashWon) break;
+        buyQty -= 1;
+      }
+      if (buyQty <= 0) continue;
+
+      const grossWon = Math.round(buyQty * execPrice);
+      const slippageWon = Math.round(buyQty * rawOpen * slipFactor);
+      const feeWon = Math.round(grossWon * feeFactor);
+      const totalCost = grossWon + feeWon;
+
+      cashWon -= totalCost;
+      cumFeeWon += feeWon;
+      cumSlippageWon += slippageWon;
+      const prevQty = pos?.qty ?? 0;
+      const prevCost = prevQty * (pos?.avgCostWon ?? 0);
+      const nextQty = prevQty + buyQty;
+      positions.set(code, {
+        qty: nextQty,
+        avgCostWon: nextQty > 0 ? (prevCost + grossWon) / nextQty : 0,
+        lastRawCloseWon: bar.close > 0 ? bar.close : rawOpen,
+      });
+      trades.push(
+        Object.freeze({
+          trackId: reg.trackId,
+          portfolioId: reg.portfolioId,
+          execDate: evalIso,
+          slippageBps,
+          code,
+          side: 'buy',
+          qty: buyQty,
+          rawOpenPrice: rawOpen,
+          execPrice,
+          grossWon,
+          feeWon,
+          taxWon: 0,
+          slippageWon,
+        }),
+      );
+    }
+  }
+
+  // 4) 당일 raw 종가 기준 시가평가
+  let marketValueWon = 0;
+  const frozenPositions: Record<string, ForwardAiAlphaTrackPositionState> = {};
+  for (const code of Array.from(positions.keys()).sort(compareAsciiLex)) {
+    const pos = positions.get(code)!;
+    const bar = getRawBar(code);
+    const closePrice =
+      bar && bar.close > 0 ? bar.close : bar && bar.open > 0 ? bar.open : pos.lastRawCloseWon;
+    const mv = Math.round(pos.qty * closePrice);
+    marketValueWon += mv;
+    frozenPositions[code] = Object.freeze({
+      code,
+      qty: pos.qty,
+      avgCostWon: pos.avgCostWon,
+      lastRawCloseWon: closePrice,
+      marketValueWon: mv,
+    });
+  }
+
+  const equityWon = cashWon + marketValueWon;
+  const peakEquityWon = Math.max(prev.peakEquityWon, equityWon);
+  const totalReturnPct =
+    reg.initialCapitalWon > 0 ? (equityWon / reg.initialCapitalWon - 1) * 100 : 0;
+  const drawdownPct = peakEquityWon > 0 ? (equityWon / peakEquityWon - 1) * 100 : 0;
+  const maxDrawdownPct = Math.min(prev.maxDrawdownPct, drawdownPct);
+
+  return {
+    nextState: Object.freeze({
+      trackId: reg.trackId,
+      portfolioId: reg.portfolioId,
+      slippageBps,
+      initialCapitalWon: reg.initialCapitalWon,
+      cashWon,
+      marketValueWon,
+      equityWon,
+      peakEquityWon,
+      totalReturnPct,
+      drawdownPct,
+      maxDrawdownPct,
+      cumFeeWon,
+      cumSellTxTaxWon,
+      cumSlippageWon,
+      positions: Object.freeze(frozenPositions),
+      tradeCount: prev.tradeCount + trades.length,
+    }),
+    trades: Object.freeze(trades),
+  };
+}
+
+function settleAllAiAlphaTracksForDay(params: {
+  readonly cfg: FrozenAlphaForwardPaperConfig;
+  readonly state: ReconstructedForwardChainState;
+  readonly evalIso: string;
+  readonly evalYmd: string;
+  readonly settlementMode: 'normal' | 'missed_seal_hold';
+  readonly matchedIntent: IntentSealedPayload | null;
+  readonly symbolsByCode: ReadonlyMap<string, ForwardSymbolBarBundle>;
+  readonly activeTiers: readonly ForwardSlippageBps[];
+}): Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackSettlement>>> | undefined {
+  const { cfg, state, evalIso, evalYmd, settlementMode, matchedIntent, symbolsByCode, activeTiers } =
+    params;
+  if (!cfg.aiAlphaTracks || cfg.aiAlphaTracks.length === 0) return undefined;
+
+  const bandAbs = matchedIntent?.rebalanceBandAbs ?? cfg.rebalanceBandAbs;
+  const out: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackSettlement>> = {};
+
+  for (const reg of cfg.aiAlphaTracks) {
+    const sealedIntent =
+      settlementMode === 'normal' ? matchedIntent?.aiAlphaIntents?.[reg.trackId] : undefined;
+    const targetWeights = sealedIntent?.targetWeights ?? null;
+    const allTrades: ForwardAiAlphaTrackTradeRecord[] = [];
+    let state5bp: ForwardAiAlphaTrackLedgerState | undefined;
+    let state10bp: ForwardAiAlphaTrackLedgerState | undefined;
+
+    for (const bps of activeTiers) {
+      const prev =
+        (bps === 5
+          ? state.aiAlphaPortfolios5bp?.[reg.trackId]
+          : state.aiAlphaPortfolios10bp?.[reg.trackId]) ??
+        buildInitialAiAlphaTrackLedger(reg, bps);
+      const settled = settleAiAlphaTrackAtRawOpen({
+        reg,
+        prev,
+        slippageBps: bps,
+        evalIso,
+        evalYmd,
+        targetWeights,
+        bandAbs,
+        cfg,
+        symbolsByCode,
+      });
+      if (bps === 5) state5bp = settled.nextState;
+      if (bps === 10) state10bp = settled.nextState;
+      allTrades.push(...settled.trades);
+    }
+
+    out[reg.trackId] = Object.freeze({
+      trackId: reg.trackId,
+      portfolioId: reg.portfolioId,
+      artifactId: reg.artifactId,
+      datasetDigest: reg.datasetDigest,
+      status: reg.status,
+      gate1Passed: reg.gate1Passed,
+      shadowOnly: true as const,
+      ...(state5bp ? { state5bp } : {}),
+      ...(state10bp ? { state10bp } : {}),
+      trades: Object.freeze(allTrades),
+    });
+  }
+
+  return Object.freeze(out);
 }

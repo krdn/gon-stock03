@@ -1658,10 +1658,11 @@ function extractBrokerRowAttributionTokens(raw: Record<string, unknown>): string
 /**
  * 18:15 무주문 전진검증 원장(`alpha-forward-paper`)의 해시체인 무결성과 정산 완료 거래일 수를 읽기 전용으로 점검한다.
  * - `forwardPaperDir`가 명시되지 않으면 호스트 기본 경로를 임의로 열지 않고 미설정 상태를 반환한다.
- * - `attribution`이 지정된 경우 원장의 `versionId` 또는 `runId`가 후보 귀속 토큰에 포함된 경우에만 인정한다.
+ * - PR #497 이월 하드닝: `attributionTokens`가 누락되거나 비어 있으면 조용히 통과하지 않고 Fail-Closed 차단한다.
+ * - 원장의 `versionId`·`runId`·`sleeveA`/`sleeveB` `portfolioId` 중 하나가 후보 귀속 토큰에 포함된 경우에만 인정한다.
  * - Kill Switch 발동·해시 변조·미초기화 시 Stage 2 통과를 Fail-Closed 차단한다.
  */
-function inspectForwardPaperVerification(
+export function inspectForwardPaperVerification(
   forwardPaperDir?: string,
   attributionTokens?: ReadonlySet<string>,
 ): {
@@ -1695,29 +1696,41 @@ function inspectForwardPaperVerification(
         failure: `18:15 무주문 전진검증 원장(alpha-forward-paper) Kill Switch가 발동되었습니다(${String(view.alerts.killSwitch.reason ?? 'unknown')}).`,
       };
     }
-    if (attributionTokens && attributionTokens.size > 0) {
-      const ledgerIds = [
-        view.frozenRules.versionId,
-        view.progress.runId ?? '',
-        view.frozenRules.sleeveA.portfolioId,
-        view.frozenRules.sleeveB.portfolioId,
-      ].filter((id) => id.length > 0);
-      const attributed = ledgerIds.some((id) => attributionTokens.has(id));
-      if (!attributed) {
-        return {
-          chainValid: true,
-          settlementCount: 0,
-          failure: `18:15 무주문 전진검증 원장(alpha-forward-paper, versionId=${view.frozenRules.versionId})이 해당 후보 귀속 식별자와 일치하지 않아 Stage 2로 인정하지 않았습니다.`,
-        };
-      }
+    if (!attributionTokens || attributionTokens.size === 0) {
+      return {
+        chainValid: true,
+        settlementCount: 0,
+        failure:
+          '후보 귀속 식별자(attribution)가 누락되거나 비어 있어 18:15 무주문 전진검증 원장(alpha-forward-paper)을 Stage 2로 인정하지 않았습니다.',
+      };
     }
-    const settledDays =
-      typeof view.progress.settledTradingDays === 'number' &&
-      Number.isInteger(view.progress.settledTradingDays) &&
-      view.progress.settledTradingDays >= 0
-        ? view.progress.settledTradingDays
-        : 0;
-    return { chainValid: true, settlementCount: settledDays, failure: null };
+    const ledgerIds = [
+      view.frozenRules.versionId,
+      view.progress.runId ?? '',
+      view.frozenRules.sleeveA.portfolioId,
+      view.frozenRules.sleeveB.portfolioId,
+    ].filter((id) => typeof id === 'string' && id.trim().length > 0);
+    const attributed = ledgerIds.some((id) => attributionTokens.has(id));
+    if (!attributed) {
+      return {
+        chainValid: true,
+        settlementCount: 0,
+        failure: `18:15 무주문 전진검증 원장(alpha-forward-paper, versionId=${view.frozenRules.versionId})이 해당 후보 귀속 식별자와 일치하지 않아 Stage 2로 인정하지 않았습니다.`,
+      };
+    }
+    if (
+      typeof view.progress.settledTradingDays !== 'number' ||
+      !Number.isInteger(view.progress.settledTradingDays) ||
+      view.progress.settledTradingDays < 0
+    ) {
+      return {
+        chainValid: true,
+        settlementCount: 0,
+        failure:
+          '18:15 무주문 전진검증 원장(alpha-forward-paper)의 settledTradingDays 값이 유효한 음이 아닌 정수가 아니어 Fail-Closed 차단했습니다.',
+      };
+    }
+    return { chainValid: true, settlementCount: view.progress.settledTradingDays, failure: null };
   } catch {
     return {
       chainValid: false,

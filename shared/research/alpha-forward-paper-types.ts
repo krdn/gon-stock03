@@ -54,6 +54,129 @@ export const FORWARD_PORTFOLIO_IDS = [
 ] as const;
 export type ForwardPortfolioId = (typeof FORWARD_PORTFOLIO_IDS)[number];
 
+/** AI Alpha 무주문 전진검증(Shadow/Paper-Forward) 3트랙 식별자 (`krx_stock_s`, `krx_etf_e`, `dual_ab`). */
+export const FORWARD_AI_ALPHA_TRACK_IDS = ['krx_stock_s', 'krx_etf_e', 'dual_ab'] as const;
+export type ForwardAiAlphaTrackId = (typeof FORWARD_AI_ALPHA_TRACK_IDS)[number];
+
+/** AI Alpha 전진검증 트랙별 고정 포트폴리오 식별자(기존 8/10종과 별도 네임스페이스 유지). */
+export const FORWARD_AI_ALPHA_PORTFOLIO_IDS: Readonly<Record<ForwardAiAlphaTrackId, string>> =
+  Object.freeze({
+    krx_stock_s: 'ai_alpha_krx_stock_s',
+    krx_etf_e: 'ai_alpha_krx_etf_e',
+    dual_ab: 'ai_alpha_dual_ab',
+  });
+
+/** AI Alpha 트랙 승격 상태(무주문 전진검증은 `research_only`에서도 허용되며 `paper_probation` 승격 가드는 완화하지 않음). */
+export type ForwardAiAlphaTrackStatus = 'research_only' | 'candidate' | 'paper_probation';
+
+/** 사전 등록(동결)되는 AI Alpha 전진검증 트랙 메타데이터. */
+export interface ForwardAiAlphaTrackRegistration {
+  readonly trackId: ForwardAiAlphaTrackId;
+  readonly portfolioId?: string;
+  readonly artifactId: string;
+  readonly datasetDigest: string;
+  readonly horizonDays: number;
+  readonly gate1Passed: boolean;
+  readonly status: ForwardAiAlphaTrackStatus;
+  /** 절대 불변: AI Alpha 전진검증은 무주문(shadowOnly: true)만 허용. */
+  readonly shadowOnly: true;
+  /** 초기 가상 자본금(원, 미지정 시 stock=sleeveA, etf=sleeveB, dual_ab=sleeveA+sleeveB). */
+  readonly initialCapitalWon?: number;
+  /** `dual_ab` 결합 시 주식(`krx_stock_s`) / ETF(`krx_etf_e`) 비중(기본 0.5 / 0.5). */
+  readonly weightShareA?: number;
+  readonly weightShareB?: number;
+}
+
+/** 정규화·동결 완료된 AI Alpha 전진검증 트랙 설정. */
+export interface FrozenForwardAiAlphaTrackRegistration {
+  readonly trackId: ForwardAiAlphaTrackId;
+  readonly portfolioId: string;
+  readonly artifactId: string;
+  readonly datasetDigest: string;
+  readonly horizonDays: number;
+  readonly gate1Passed: boolean;
+  readonly status: ForwardAiAlphaTrackStatus;
+  readonly shadowOnly: true;
+  readonly initialCapitalWon: number;
+  readonly weightShareA?: number;
+  readonly weightShareB?: number;
+}
+
+/** `INTENT_SEALED`에 해시체인 봉인되는 AI Alpha 트랙별 당일 종가 기준 목표 비중. */
+export interface ForwardAiAlphaTrackIntent {
+  readonly trackId: ForwardAiAlphaTrackId;
+  readonly portfolioId: string;
+  readonly artifactId: string;
+  readonly datasetDigest: string;
+  readonly status: ForwardAiAlphaTrackStatus;
+  readonly gate1Passed: boolean;
+  readonly shadowOnly: true;
+  /** `null`이면 비리밸런싱 보유 유지, `{}`이면 전량 현금, 그 외 종목별 목표 비중(`0..1`, 합 `<= 1`). */
+  readonly targetWeights: Readonly<Record<string, number>> | null;
+  readonly regimeProbs?: readonly number[];
+  readonly regimeLabels?: readonly string[];
+}
+
+/** AI Alpha 무주문 전진검증 개별 보유 포지션(익일 실제 `raw` 시가 정산 전용). */
+export interface ForwardAiAlphaTrackPositionState {
+  readonly code: string;
+  readonly qty: number;
+  readonly avgCostWon: number;
+  readonly lastRawCloseWon: number;
+  readonly marketValueWon: number;
+}
+
+/** AI Alpha 무주문 전진검증 단위 슬리피지 티어 원장 스냅샷. */
+export interface ForwardAiAlphaTrackLedgerState {
+  readonly trackId: ForwardAiAlphaTrackId;
+  readonly portfolioId: string;
+  readonly slippageBps: ForwardSlippageBps;
+  readonly initialCapitalWon: number;
+  readonly cashWon: number;
+  readonly marketValueWon: number;
+  readonly equityWon: number;
+  readonly peakEquityWon: number;
+  readonly totalReturnPct: number;
+  readonly drawdownPct: number;
+  readonly maxDrawdownPct: number;
+  readonly cumFeeWon: number;
+  readonly cumSellTxTaxWon: number;
+  readonly cumSlippageWon: number;
+  readonly positions: Readonly<Record<string, ForwardAiAlphaTrackPositionState>>;
+  readonly tradeCount: number;
+}
+
+/** AI Alpha 무주문 전진검증 익일 `raw` 시가 체결 기록(실주문 0건, KIS 무접촉). */
+export interface ForwardAiAlphaTrackTradeRecord {
+  readonly trackId: ForwardAiAlphaTrackId;
+  readonly portfolioId: string;
+  readonly execDate: string;
+  readonly slippageBps: ForwardSlippageBps;
+  readonly code: string;
+  readonly side: 'buy' | 'sell';
+  readonly qty: number;
+  readonly rawOpenPrice: number;
+  readonly execPrice: number;
+  readonly grossWon: number;
+  readonly feeWon: number;
+  readonly taxWon: number;
+  readonly slippageWon: number;
+}
+
+/** `SETTLEMENT_SEALED`에 해시체인 봉인되는 AI Alpha 트랙별 정산 결과. */
+export interface ForwardAiAlphaTrackSettlement {
+  readonly trackId: ForwardAiAlphaTrackId;
+  readonly portfolioId: string;
+  readonly artifactId: string;
+  readonly datasetDigest: string;
+  readonly status: ForwardAiAlphaTrackStatus;
+  readonly gate1Passed: boolean;
+  readonly shadowOnly: true;
+  readonly state5bp?: ForwardAiAlphaTrackLedgerState;
+  readonly state10bp?: ForwardAiAlphaTrackLedgerState;
+  readonly trades: readonly ForwardAiAlphaTrackTradeRecord[];
+}
+
 /** 동결된 종목 코드·명칭 엔트리. */
 export interface FrozenSymbolIdentity {
   readonly code: string;
@@ -355,6 +478,11 @@ export interface AlphaForwardPaperConfigInput {
   readonly bm2Code?: string;
   readonly killSwitchThresholds?: Partial<ForwardKillSwitchThresholds>;
   readonly evaluationGates?: Partial<ForwardEvaluationGates>;
+  /**
+   * AI Alpha 무주문 전진검증(3트랙: `krx_stock_s`, `krx_etf_e`, `dual_ab`) 사전 등록 목록.
+   * 미지정/빈 배열이면 동결 설정에 키를 추가하지 않아 기존 `configFreezeSha256`과 1비트도 달라지지 않는다.
+   */
+  readonly aiAlphaTracks?: readonly ForwardAiAlphaTrackRegistration[];
 }
 
 /** 정규화 완료된 불변 사전 등록 설정 객체 (`configFreezeSha256` 해싱 원천). */
@@ -389,6 +517,8 @@ export interface FrozenAlphaForwardPaperConfig {
   readonly killSwitchThresholds: ForwardKillSwitchThresholds;
   readonly evaluationGates: ForwardEvaluationGates;
   readonly predictionBandCaveatNote: string;
+  /** 사전 등록된 AI Alpha 무주문 전진검증 트랙 목록(미등록 시 생략되어 기존 해시와 완전 호환). */
+  readonly aiAlphaTracks?: readonly FrozenForwardAiAlphaTrackRegistration[];
 }
 
 // ============================================================================
@@ -830,6 +960,8 @@ export interface IntentSealedPayload {
   readonly pendingExits10bp: Readonly<Record<ForwardActualPortfolioId, readonly string[]>>;
   /** m8: 당일 비보유·비매수 후보 중 미검증 이상치로 익일 매수 후보에서 자동 격리 제외된 종목 목록. */
   readonly quarantinedUniverseCodes?: readonly string[];
+  /** AI Alpha 3트랙 무주문 전진검증 당일 목표 비중(미등록 시 생략). */
+  readonly aiAlphaIntents?: Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>>;
 }
 
 export interface SettlementSealedPayload {
@@ -851,6 +983,10 @@ export interface SettlementSealedPayload {
   readonly appliedCorporateActionEventIds: readonly string[];
   /** m8: 비보유·비매수 후보 유니버스에서 당일 격리된 미검증 시세 이상치 감사 경고 목록. */
   readonly quarantinedUniverseSuspects: readonly UnverifiedCorporateActionSuspect[];
+  /** AI Alpha 3트랙 무주문 전진검증 익일 `raw` 시가 정산 결과(미등록 시 생략). */
+  readonly aiAlphaSettlements?: Readonly<
+    Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackSettlement>>
+  >;
 }
 
 export interface MissedSealHoldPayload {
@@ -1063,6 +1199,119 @@ export function freezeAlphaForwardPaperConfig(
   }
   normalizedTiers.sort((a, b) => a - b);
 
+  const sleeveACap = Math.round(input.sleeveAInitialCapitalWon ?? 50_000_000);
+  const sleeveBCap = Math.round(input.sleeveBInitialCapitalWon ?? 50_000_000);
+
+  let frozenAiAlphaTracks: readonly FrozenForwardAiAlphaTrackRegistration[] | undefined;
+  if (input.aiAlphaTracks !== undefined && input.aiAlphaTracks.length > 0) {
+    const validTrackSet = new Set<string>(FORWARD_AI_ALPHA_TRACK_IDS);
+    const validStatusSet = new Set<string>(['research_only', 'candidate', 'paper_probation']);
+    const seenTracks = new Set<string>();
+    const normalizedTracks: FrozenForwardAiAlphaTrackRegistration[] = [];
+    for (const rawTrack of input.aiAlphaTracks) {
+      if (!validTrackSet.has(rawTrack.trackId)) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `지원되지 않는 AI Alpha 트랙 식별자입니다: ${String(rawTrack.trackId)}`,
+        );
+      }
+      if (seenTracks.has(rawTrack.trackId)) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `중복된 AI Alpha 트랙 등록입니다: ${rawTrack.trackId}`,
+        );
+      }
+      seenTracks.add(rawTrack.trackId);
+      if (rawTrack.shadowOnly !== true) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI Alpha 트랙(${rawTrack.trackId})은 반드시 shadowOnly=true(무주문 전진검증 전용)여야 합니다.`,
+        );
+      }
+      if (!validStatusSet.has(rawTrack.status)) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `지원되지 않는 AI Alpha 트랙 상태입니다: ${String(rawTrack.status)}`,
+        );
+      }
+      const artifactId = typeof rawTrack.artifactId === 'string' ? rawTrack.artifactId.trim() : '';
+      const datasetDigest =
+        typeof rawTrack.datasetDigest === 'string' ? rawTrack.datasetDigest.trim() : '';
+      if (artifactId.length === 0 || datasetDigest.length === 0) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI Alpha 트랙(${rawTrack.trackId})의 artifactId/datasetDigest가 비어 있습니다.`,
+        );
+      }
+      if (!Number.isInteger(rawTrack.horizonDays) || rawTrack.horizonDays < 1) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI Alpha 트랙(${rawTrack.trackId})의 horizonDays는 1 이상의 정수여야 합니다.`,
+        );
+      }
+      if (typeof rawTrack.gate1Passed !== 'boolean') {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI Alpha 트랙(${rawTrack.trackId})의 gate1Passed는 boolean이어야 합니다.`,
+        );
+      }
+      const defaultCap =
+        rawTrack.trackId === 'krx_stock_s'
+          ? sleeveACap
+          : rawTrack.trackId === 'krx_etf_e'
+            ? sleeveBCap
+            : sleeveACap + sleeveBCap;
+      const cap =
+        rawTrack.initialCapitalWon !== undefined
+          ? Math.round(rawTrack.initialCapitalWon)
+          : defaultCap;
+      if (!Number.isFinite(cap) || cap <= 0) {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI Alpha 트랙(${rawTrack.trackId})의 initialCapitalWon은 양수여야 합니다.`,
+        );
+      }
+      let shareFields: { readonly weightShareA?: number; readonly weightShareB?: number } = {};
+      if (rawTrack.trackId === 'dual_ab') {
+        const shareA = rawTrack.weightShareA ?? 0.5;
+        const shareB = rawTrack.weightShareB ?? 0.5;
+        if (
+          !Number.isFinite(shareA) ||
+          !Number.isFinite(shareB) ||
+          shareA < 0 ||
+          shareB < 0 ||
+          Math.abs(shareA + shareB - 1) > 1e-6
+        ) {
+          throw new ForwardPaperError(
+            'ENGINE_INVARIANT_BUG_OR_TAMPER',
+            `dual_ab의 weightShareA(${shareA})+weightShareB(${shareB})는 합이 1.0인 음이 아닌 유한수여야 합니다.`,
+          );
+        }
+        shareFields = { weightShareA: shareA, weightShareB: shareB };
+      }
+      const portfolioId =
+        rawTrack.portfolioId && rawTrack.portfolioId.trim().length > 0
+          ? rawTrack.portfolioId.trim()
+          : FORWARD_AI_ALPHA_PORTFOLIO_IDS[rawTrack.trackId];
+      normalizedTracks.push(
+        Object.freeze({
+          trackId: rawTrack.trackId,
+          portfolioId,
+          artifactId,
+          datasetDigest,
+          horizonDays: rawTrack.horizonDays,
+          gate1Passed: rawTrack.gate1Passed,
+          status: rawTrack.status,
+          shadowOnly: true as const,
+          initialCapitalWon: cap,
+          ...shareFields,
+        }),
+      );
+    }
+    normalizedTracks.sort((a, b) => compareAsciiLex(a.trackId, b.trackId));
+    frozenAiAlphaTracks = Object.freeze(normalizedTracks);
+  }
+
   const config: FrozenAlphaForwardPaperConfig = Object.freeze({
     versionId: (input.versionId ?? ALPHA_FORWARD_PAPER_VERSION_ID).trim(),
     rebalanceEveryTradingDays: rebDays,
@@ -1073,8 +1322,8 @@ export function freezeAlphaForwardPaperConfig(
     sleeveBTopN: Math.max(1, Math.round(input.sleeveBTopN ?? 2)),
     exploratoryTopN: Math.max(1, Math.round(input.exploratoryTopN ?? 3)),
     rebalanceBandAbs: input.rebalanceBandAbs ?? 0.05,
-    sleeveAInitialCapitalWon: Math.round(input.sleeveAInitialCapitalWon ?? 50_000_000),
-    sleeveBInitialCapitalWon: Math.round(input.sleeveBInitialCapitalWon ?? 50_000_000),
+    sleeveAInitialCapitalWon: sleeveACap,
+    sleeveBInitialCapitalWon: sleeveBCap,
     feeBps: input.feeBps ?? 2,
     stockSellTransactionTaxBps: input.stockSellTransactionTaxBps ?? 20,
     etfSellTransactionTaxBps: input.etfSellTransactionTaxBps ?? 0,
@@ -1100,10 +1349,90 @@ export function freezeAlphaForwardPaperConfig(
     killSwitchThresholds,
     evaluationGates,
     predictionBandCaveatNote: FORWARD_PREDICTION_BAND_CAVEAT_NOTE,
+    ...(frozenAiAlphaTracks ? { aiAlphaTracks: frozenAiAlphaTracks } : {}),
   });
 
   const configFreezeSha256 = canonicalJsonSha256(config);
   return { config, configFreezeSha256 };
+}
+
+/**
+ * AI Alpha 트랙 목표 비중 맵을 Fail-Closed 검증 및 결정론적 키 정렬한다.
+ * `NaN`/`Infinity`, 음수, 1.0 초과 비중, 합계 `> 1.0 + 1e-6`은 즉시 `ForwardPaperError`를 던진다.
+ */
+export function normalizeAiAlphaTargetWeights(
+  weights: Readonly<Record<string, number>> | null,
+  label: string,
+): Readonly<Record<string, number>> | null {
+  if (weights === null) return null;
+  if (typeof weights !== 'object' || Array.isArray(weights)) {
+    throw new ForwardPaperError('ENGINE_INVARIANT_BUG_OR_TAMPER', `${label}는 객체여야 합니다.`);
+  }
+  const keys = Object.keys(weights).sort(compareAsciiLex);
+  const out: Record<string, number> = {};
+  let sum = 0;
+  for (const code of keys) {
+    const trimmed = code.trim();
+    if (trimmed.length === 0) {
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        `${label}에 빈 종목 코드가 포함되어 있습니다.`,
+      );
+    }
+    const w = weights[code]!;
+    if (typeof w !== 'number' || !Number.isFinite(w) || w < 0 || w > 1) {
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        `${label}.${trimmed} 비중(${String(w)})은 [0, 1] 범위의 유한수여야 합니다.`,
+      );
+    }
+    if (w > 0) {
+      out[trimmed] = w;
+      sum += w;
+    }
+  }
+  if (!Number.isFinite(sum) || sum > 1 + 1e-6) {
+    throw new ForwardPaperError(
+      'ENGINE_INVARIANT_BUG_OR_TAMPER',
+      `${label} 비중 합계(${sum})가 1.0을 초과했습니다.`,
+    );
+  }
+  return Object.freeze(out);
+}
+
+/**
+ * 주식(`krx_stock_s`)과 ETF(`krx_etf_e`) 목표 비중을 결정론적으로 결합해 `dual_ab` 목표 비중을 산출한다.
+ * 둘 다 `null`이면 `null`(보유 유지)을 반환한다.
+ */
+export function buildDualAbTargetWeights(
+  stockWeights: Readonly<Record<string, number>> | null,
+  etfWeights: Readonly<Record<string, number>> | null,
+  shareA = 0.5,
+  shareB = 0.5,
+): Readonly<Record<string, number>> | null {
+  if (
+    !Number.isFinite(shareA) ||
+    !Number.isFinite(shareB) ||
+    shareA < 0 ||
+    shareB < 0 ||
+    Math.abs(shareA + shareB - 1) > 1e-6
+  ) {
+    throw new ForwardPaperError(
+      'ENGINE_INVARIANT_BUG_OR_TAMPER',
+      `dual_ab 결합 비중(${shareA}, ${shareB})의 합은 1.0이어야 합니다.`,
+    );
+  }
+  if (stockWeights === null && etfWeights === null) return null;
+  const normA = stockWeights ? normalizeAiAlphaTargetWeights(stockWeights, 'krx_stock_s')! : {};
+  const normB = etfWeights ? normalizeAiAlphaTargetWeights(etfWeights, 'krx_etf_e')! : {};
+  const combined: Record<string, number> = {};
+  for (const [code, w] of Object.entries(normA)) {
+    combined[code] = (combined[code] ?? 0) + w * shareA;
+  }
+  for (const [code, w] of Object.entries(normB)) {
+    combined[code] = (combined[code] ?? 0) + w * shareB;
+  }
+  return normalizeAiAlphaTargetWeights(combined, 'dual_ab');
 }
 
 /**

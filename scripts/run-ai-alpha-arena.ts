@@ -8,11 +8,25 @@
  * - Holdout 292거래일(`2025-10-13 ~ 2026-12-17`) 절대 봉인:
  *   `--allow-holdout-once` 없이 `>= 2025-10-13` 평가 시 즉시 거부(종료 코드 1)하며 SQLite에서도 조회하지 않는다.
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import {
+  resolveAiAlphaDirInput,
+  resolveSafeAiAlphaRootDir,
+} from '../server/research/ai-alpha-store.ts';
 import type { MacroObservation } from '../shared/macro-history.ts';
 import {
   DEFAULT_HOLDOUT_START_DATE,
@@ -153,12 +167,12 @@ function isoToCompact(iso: string): string {
   return iso.replaceAll('-', '');
 }
 
-export function parseCliArgs(argv: readonly string[]): CliArgs {
-  const defaultAiDir =
-    process.env.GON_AI_ALPHA_DIR?.trim() ||
-    join(homedir(), '.local', 'share', 'gon-stock03', 'ai-alpha');
+export function parseCliArgs(
+  argv: readonly string[],
+  envAiAlphaDir: string | undefined = process.env.GON_AI_ALPHA_DIR,
+): CliArgs {
   let dbPath = join(homedir(), '.local', 'share', 'gon-stock03', 'data', 'alpha-warehouse.sqlite');
-  let aiAlphaDir = defaultAiDir;
+  let explicitAiAlphaDir: string | undefined;
   let outPath = '';
   let fromIso = DEFAULT_FROM_ISO;
   let toIso = DEFAULT_TO_ISO;
@@ -170,23 +184,23 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
     const arg = argv[i];
     if (arg === '--allow-holdout-once') {
       allowHoldoutOnce = true;
-    } else if (arg === '--db-path' && argv[i + 1]) {
-      dbPath = resolve(argv[++i]);
-    } else if (arg === '--ai-alpha-dir' && argv[i + 1]) {
-      aiAlphaDir = resolve(argv[++i]);
-    } else if (arg === '--out-path' && argv[i + 1]) {
-      outPath = resolve(argv[++i]);
-    } else if (arg === '--from' && argv[i + 1]) {
-      fromIso = assertIsoDate(argv[++i], '--from');
-    } else if (arg === '--to' && argv[i + 1]) {
-      toIso = assertIsoDate(argv[++i], '--to');
-    } else if (arg === '--capital' && argv[i + 1]) {
-      capitalWon = Number(argv[++i]);
+    } else if (arg === '--db-path' && i + 1 < argv.length) {
+      dbPath = resolve(argv[++i]!);
+    } else if (arg === '--ai-alpha-dir' && i + 1 < argv.length) {
+      explicitAiAlphaDir = argv[++i]!;
+    } else if (arg === '--out-path' && i + 1 < argv.length) {
+      outPath = resolve(argv[++i]!);
+    } else if (arg === '--from' && i + 1 < argv.length) {
+      fromIso = assertIsoDate(argv[++i]!, '--from');
+    } else if (arg === '--to' && i + 1 < argv.length) {
+      toIso = assertIsoDate(argv[++i]!, '--to');
+    } else if (arg === '--capital' && i + 1 < argv.length) {
+      capitalWon = Number(argv[++i]!);
       if (!Number.isFinite(capitalWon) || capitalWon <= 0) {
         throw new Error(`--capital은 양수여야 합니다: ${capitalWon}`);
       }
-    } else if (arg === '--buffers' && argv[i + 1]) {
-      buffersBps = argv[++i]
+    } else if (arg === '--buffers' && i + 1 < argv.length) {
+      buffersBps = argv[++i]!
         .split(',')
         .map((s) => Number(s.trim()))
         .filter((n) => Number.isFinite(n) && n >= 0);
@@ -194,6 +208,9 @@ export function parseCliArgs(argv: readonly string[]): CliArgs {
       throw new Error(`알 수 없는 인자입니다: ${arg}`);
     }
   }
+
+  // PR #508 M-4: 서버와 동일한 단일 공용 헬퍼로 해석(빈 문자열·공백·심링크·경로 탈출 Fail-Closed).
+  const aiAlphaDir = resolveAiAlphaDirInput(explicitAiAlphaDir, envAiAlphaDir);
 
   if (!outPath) {
     outPath = join(aiAlphaDir, 'head-to-head-latest.json');
@@ -293,28 +310,69 @@ interface LoadedWarehouseTape {
 }
 
 /**
- * `--allow-holdout-once` 영속 1회성 마커 파일을 `wx` 플래그로 원자 생성한다.
+ * PR #508 M-1: Holdout 1회성 마커의 표준 절대 경로를 반환한다(`--out-path`가 아닌 정규 `aiAlphaDir` 고정).
+ */
+export function resolveHoldoutMarkerPath(aiAlphaDir: string): string {
+  const safeRoot = resolveSafeAiAlphaRootDir(aiAlphaDir);
+  return join(safeRoot, HOLDOUT_ONCE_MARKER_FILENAME);
+}
+
+/**
+ * `--allow-holdout-once` 영속 1회성 마커 파일을 `O_CREAT | O_EXCL | O_NOFOLLOW`로 원자 생성한다.
  * 이미 마커가 존재하면 `HOLDOUT_ALREADY_EVALUATED` 오류를 던져 재평가를 차단한다.
+ * 심볼릭 링크·경로 탐색·빈 경로는 `resolveSafeAiAlphaRootDir`에서 거부한다.
  */
 export function acquireHoldoutOnceMarker(
   markerDir: string,
-  meta: { readonly fromIso: string; readonly toIso: string; readonly outPath: string },
+  meta: {
+    readonly fromIso: string;
+    readonly toIso: string;
+    readonly outPath: string;
+    readonly datasetDigests?: Readonly<Record<string, string>>;
+  },
 ): string {
-  const resolvedDir = resolve(markerDir);
-  mkdirSync(resolvedDir, { recursive: true });
+  const resolvedDir = resolveSafeAiAlphaRootDir(markerDir);
+  mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+  const realDir = realpathSync(resolvedDir);
+  if (realDir !== resolvedDir) {
+    throw new Error('UNSAFE_AI_ALPHA_PATH: 실제 경로가 일치하지 않는 Holdout 마커 디렉터리입니다.');
+  }
   const markerPath = join(resolvedDir, HOLDOUT_ONCE_MARKER_FILENAME);
+  const existing = lstatSync(markerPath, { throwIfNoEntry: false });
+  if (existing) {
+    throw new Error(
+      `HOLDOUT_ALREADY_EVALUATED: 봉인 Holdout 1회성 평가가 이미 실행되었습니다(마커 존재: ${markerPath}).`,
+    );
+  }
   const payload = JSON.stringify({
     acquiredAt: new Date().toISOString(),
     fromIso: meta.fromIso,
     toIso: meta.toIso,
     outPath: meta.outPath,
+    ...(meta.datasetDigests ? { datasetDigests: meta.datasetDigests } : {}),
     holdoutStartDate: DEFAULT_HOLDOUT_START_DATE,
   });
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number | null = null;
   try {
-    writeFileSync(markerPath, `${payload}\n`, { encoding: 'utf8', flag: 'wx' });
+    fd = openSync(
+      markerPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
+      0o600,
+    );
+    writeFileSync(fd, `${payload}\n`, { encoding: 'utf8' });
+    closeSync(fd);
+    fd = null;
   } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // 정리 오류 무시
+      }
+    }
     const code = (err as { code?: string } | null)?.code;
-    if (code === 'EEXIST') {
+    if (code === 'EEXIST' || code === 'ELOOP') {
       throw new Error(
         `HOLDOUT_ALREADY_EVALUATED: 봉인 Holdout 1회성 평가가 이미 실행되었습니다(마커 존재: ${markerPath}).`,
       );
@@ -322,6 +380,33 @@ export function acquireHoldoutOnceMarker(
     throw err;
   }
   return markerPath;
+}
+
+/**
+ * PR #508 M-2: Holdout 마커 획득 전 웨어하우스 DB 존재·심링크·필수 테이블만 사전 검증한다.
+ * (Holdout 구간 데이터 행은 절대 조회하지 않는다.)
+ */
+export function assertWarehouseDbPreflight(dbPath: string): void {
+  const abs = resolve(dbPath);
+  const st = lstatSync(abs, { throwIfNoEntry: false });
+  if (!st) {
+    throw new Error(`WAREHOUSE_DB_MISSING: 웨어하우스 SQLite 파일이 존재하지 않습니다(${abs}).`);
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`WAREHOUSE_DB_UNSAFE: 웨어하우스 SQLite는 일반 파일이어야 합니다(${abs}).`);
+  }
+  const db = new DatabaseSync(abs, { open: true, readOnly: true });
+  try {
+    const rows = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('pit_daily_bars_dual', 'pit_universe_membership')")
+      .all() as Array<{ name: string }>;
+    const names = new Set(rows.map((r) => r.name));
+    if (!names.has('pit_daily_bars_dual') || !names.has('pit_universe_membership')) {
+      throw new Error('WAREHOUSE_DB_SCHEMA_INVALID: 필수 PIT 웨어하우스 테이블이 누락되었습니다.');
+    }
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -813,28 +898,18 @@ function summarizeCombinedAB(
   };
 }
 
-function runArena(): void {
-  const args = parseCliArgs(process.argv.slice(2));
-  if (args.allowHoldoutOnce) {
-    acquireHoldoutOnceMarker(dirname(args.outPath), {
-      fromIso: args.fromIso,
-      toIso: args.toIso,
-      outPath: args.outPath,
-    });
-  }
+export function runArena(
+  argv: readonly string[] = process.argv.slice(2),
+  envAiAlphaDir: string | undefined = process.env.GON_AI_ALPHA_DIR,
+): void {
+  const args = parseCliArgs(argv, envAiAlphaDir);
   const maxDateExclusiveIso = args.allowHoldoutOnce ? '9999-12-31' : DEFAULT_HOLDOUT_START_DATE;
 
   console.log(
     `[ai-alpha-arena] 시작: 구간=${args.fromIso}..${args.toIso}, 자본=${args.capitalWon.toLocaleString()}원, Holdout봉인=${!args.allowHoldoutOnce}`,
   );
-  const tape = loadWarehouseTape(args.dbPath, maxDateExclusiveIso, {
-    toIso: args.toIso,
-    allowHoldout: args.allowHoldoutOnce,
-  });
-  console.log(
-    `[ai-alpha-arena] 웨어하우스 적재: 달력=${tape.calendarDates.length}일, 주식=${tape.stockCodes.length}종, ETF=${tape.etfCodes.length}종`,
-  );
 
+  // PR #508 M-2: 아티팩트·SHA-256·대칭 lag·WFO 메타·웨어하우스 사전 검증을 모두 통과한 뒤에만 Holdout 마커를 획득한다.
   const artifactsDir = join(args.aiAlphaDir, 'artifacts');
   const stockArtifact: AiAlphaModelArtifactV1 = loadVerifiedAiAlphaArtifact(
     readFileSync(join(artifactsDir, 'ai-alpha-v1-krx_stock_s-h10.artifact.json'), 'utf8'),
@@ -857,6 +932,29 @@ function runArena(): void {
     horizonDays: etfArtifact.horizonDays,
     datasetDigest: etfArtifact.datasetDigest,
   });
+
+  assertWarehouseDbPreflight(args.dbPath);
+
+  // PR #508 M-1: 마커를 `--out-path`가 아닌 정규 `args.aiAlphaDir` 고정 경로에 원자 생성한다.
+  if (args.allowHoldoutOnce) {
+    acquireHoldoutOnceMarker(args.aiAlphaDir, {
+      fromIso: args.fromIso,
+      toIso: args.toIso,
+      outPath: args.outPath,
+      datasetDigests: {
+        krx_stock_s: stockArtifact.datasetDigest,
+        krx_etf_e: etfArtifact.datasetDigest,
+      },
+    });
+  }
+
+  const tape = loadWarehouseTape(args.dbPath, maxDateExclusiveIso, {
+    toIso: args.toIso,
+    allowHoldout: args.allowHoldoutOnce,
+  });
+  console.log(
+    `[ai-alpha-arena] 웨어하우스 적재: 달력=${tape.calendarDates.length}일, 주식=${tape.stockCodes.length}종, ETF=${tape.etfCodes.length}종`,
+  );
 
   const evalFrom = isoToCompact(args.fromIso);
   const evalTo = isoToCompact(args.toIso);

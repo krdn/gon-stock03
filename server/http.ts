@@ -47,7 +47,10 @@ import { createDegradedResearchMount, createResearchMount, isResearchSecurityErr
 import { validateStrategyGenome } from '../shared/quant/genome.ts';
 import { AccountLeaseConflictError, AccountLeaseLostError } from './account-lease.ts';
 import { AutopilotHttpError, PaperAutopilot } from './autopilot/service.ts';
-import type { PromotedStudioCandidateInput } from './autopilot/signal-book.ts';
+import {
+  isAutopilotArmableStudioCandidate,
+  type PromotedStudioCandidateInput,
+} from './autopilot/signal-book.ts';
 import { P0AlertNotifier } from './notifier.ts';
 import { MacroQueryValidationError } from '../shared/macro-history.ts';
 import { MacroHistoryService } from './macro-history.ts';
@@ -436,9 +439,9 @@ function json(res: ServerResponse, status: number, data: unknown, method?: strin
 }
 /**
  * 격리 연구 DB(`research.sqlite`)에서 Plane P 자율 모의매매에 편입 가능한 승격 후보만 읽기 전용·Fail-Closed로 조회한다.
- * - Stage 1만 통과한 `recommended_stage = 'candidate'` 또는 `armingEligible !== true` 후보는 `eligible = 1`이어도 절대 편입하지 않는다.
- * - `recommended_stage = 'paper_probation'`이면서 `stage2RequiredForArming !== true`, `armingEligible !== false`,
- *   `forwardExecutionVerification?.passed !== false`, `backtestDataIntegrity?.passed !== false`를 충족하는 후보만 통과한다.
+ * - `server/autopilot/signal-book.ts`의 단일 공용 진입 가드(`isAutopilotArmableStudioCandidate`)를 그대로 적용하여
+ *   Stage 1 전용 `candidate`, `armingEligible !== true`(명시 시), `stage2RequiredForArming === true`,
+ *   `forwardExecutionVerification.passed !== true`, `backtestDataIntegrity.passed !== true` 및 손상된 `evidence_json`을 차단한다.
  */
 export function readPromotedStudioCandidatesFromResearchDb(
   workspaceDbPath: string,
@@ -487,7 +490,6 @@ export function readPromotedStudioCandidatesFromResearchDb(
       const out: PromotedStudioCandidateInput[] = [];
       for (const row of rows) {
         const recStage = String(row.recommended_stage ?? '');
-        if (recStage !== 'paper_probation') continue;
 
         let parsedEvidence: Record<string, unknown> | null = null;
         if (typeof row.evidence_json === 'string' && row.evidence_json.trim().length > 0) {
@@ -503,29 +505,15 @@ export function readPromotedStudioCandidatesFromResearchDb(
           }
         }
 
-        if (parsedEvidence !== null) {
-          if (parsedEvidence.stage2RequiredForArming === true) continue;
-          if ('armingEligible' in parsedEvidence && parsedEvidence.armingEligible !== true) {
-            continue;
-          }
-          if (
-            'forwardExecutionVerification' in parsedEvidence &&
-            parsedEvidence.forwardExecutionVerification !== undefined
-          ) {
-            const fwd = parsedEvidence.forwardExecutionVerification as { passed?: unknown } | null;
-            if (!fwd || typeof fwd !== 'object' || fwd.passed !== true) {
-              continue;
-            }
-          }
-          if (
-            'backtestDataIntegrity' in parsedEvidence &&
-            parsedEvidence.backtestDataIntegrity !== undefined
-          ) {
-            const bti = parsedEvidence.backtestDataIntegrity as { passed?: unknown } | null;
-            if (!bti || typeof bti !== 'object' || bti.passed !== true) {
-              continue;
-            }
-          }
+        const isEligible = Number(row.eligible) === 1;
+        if (
+          !isAutopilotArmableStudioCandidate({
+            eligible: isEligible,
+            stage: recStage,
+            evidence: parsedEvidence,
+          })
+        ) {
+          continue;
         }
 
         const parsedGenome = validateStrategyGenome(JSON.parse(String(row.genome_json ?? '{}')));
