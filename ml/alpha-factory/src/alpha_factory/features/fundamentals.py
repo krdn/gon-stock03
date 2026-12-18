@@ -30,6 +30,22 @@ FUNDAMENTAL_FEATURES: tuple[str, ...] = (
 )
 
 
+def _fiscal_period_sort_key(col: str = "fiscal_period") -> pl.Expr:
+    """`YYYYQ1/Q2/Q3/FY`를 시간순 정렬 키(`YYYY-1..YYYY-4`)로 변환한다(비표준 문자열은 원문 유지)."""
+    s = pl.col(col).cast(pl.String)
+    return (
+        pl.when(s.str.contains(r"^\d{4}Q1$"))
+        .then(s.str.slice(0, 4) + "-1")
+        .when(s.str.contains(r"^\d{4}Q2$"))
+        .then(s.str.slice(0, 4) + "-2")
+        .when(s.str.contains(r"^\d{4}Q3$"))
+        .then(s.str.slice(0, 4) + "-3")
+        .when(s.str.contains(r"^\d{4}FY$"))
+        .then(s.str.slice(0, 4) + "-4")
+        .otherwise(s)
+    )
+
+
 def compute_fundamental_base_features(
     keys: pl.DataFrame,
     fundamentals: pl.DataFrame,
@@ -37,7 +53,10 @@ def compute_fundamental_base_features(
     """`filing_date < date` 엄격 PIT as-of 조인으로 기본 재무 피처를 계산한다.
 
     동일 `(code, filing_date)`에 복수 `fiscal_period`가 존재하면
-    `fiscal_period` 오름차순 기준 마지막 행을 선택한다.
+    시간순(`YYYYQ1 < Q2 < Q3 < FY`) 마지막 행을 선택한다.
+    또한 이미 더 최신 회계기간이 공시된 이후 뒤늦게 접수된 과거 회계기간의
+    정정공시(예: `2026Q3` 공시 후 `2023FY` 정정)는 인과적 누적 최댓값 필터로
+    배제하여 최신 재무 수치가 구버전으로 되돌아가지 않게 한다.
     `fundamentals`가 비어 있으면 모든 피처를 `null`로 채워 반환한다.
     """
     base_keys = keys.select(["code", "date"]).sort(["code", "date"])
@@ -47,9 +66,13 @@ def compute_fundamental_base_features(
         )
 
     dedup = (
-        fundamentals.sort(["code", "filing_date", "fiscal_period"])
+        fundamentals.with_columns(_fiscal_period_sort_key("fiscal_period").alias("_fp_key"))
+        .sort(["code", "filing_date", "_fp_key"])
         .unique(subset=["code", "filing_date"], keep="last", maintain_order=True)
         .sort(["code", "filing_date"])
+        .with_columns(pl.col("_fp_key").cum_max().over("code").alias("_fp_cum_max"))
+        .filter(pl.col("_fp_key") >= pl.col("_fp_cum_max"))
+        .drop(["_fp_key", "_fp_cum_max"])
     )
 
     # allow_exact_matches=False: filing_date == date 및 > date 절대 배제

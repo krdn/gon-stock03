@@ -305,3 +305,54 @@ def test_etf_graph_no_retroactive_snapshot(tmp_path: Path) -> None:
     assert before["gr_etf_membership_count"].is_null().all()
     assert on_snap["gr_etf_peer_ret_1d"].is_not_null().all()
     assert (on_snap["gr_etf_membership_count"] == 1.0).all()
+
+
+def test_fundamentals_fiscal_period_order_and_stale_amendment_guard(tmp_path: Path) -> None:
+    """동일 접수일 FY>Q1 정렬과 최신 분기 이후 접수된 과거 분기 정정공시 무시(인과적)를 검증한다."""
+    db = tmp_path / "fund_amend.sqlite"
+    dates, stock_codes, _ = create_synthetic_warehouse(
+        db, n_stocks=4, n_etfs=2, n_days=60, include_fundamentals=False
+    )
+    code = stock_codes[0]
+    d1, d2, d3, d4, d5 = dates[20], dates[21], dates[25], dates[26], dates[30]
+
+    conn = sqlite3.connect(db)
+    # 동일 접수일 d1에 2024Q1과 2024FY가 공존하면 2024FY가 선택되어야 함
+    conn.execute(
+        "INSERT INTO pit_fundamentals VALUES (?, ?, '2024Q1', 20.0, 4.0, 0.05, 0.01, 0.01, 't')",
+        (code, d1),
+    )
+    conn.execute(
+        "INSERT INTO pit_fundamentals VALUES (?, ?, '2024FY', 10.0, 2.0, 0.15, 0.10, 0.05, 't')",
+        (code, d1),
+    )
+    # d3에 과거 분기(2023FY) 정정공시가 뒤늦게 접수되어도 2024FY를 덮어쓰면 안 됨
+    conn.execute(
+        "INSERT INTO pit_fundamentals VALUES (?, ?, '2023FY', 50.0, 10.0, -0.99, -0.50, -0.50, 't')",
+        (code, d3),
+    )
+    # d5에 동일 최신 분기(2024FY) 정정공시가 접수되면 다음날부터 반영되어야 함
+    conn.execute(
+        "INSERT INTO pit_fundamentals VALUES (?, ?, '2024FY', 8.0, 1.6, 0.20, 0.12, 0.06, 't')",
+        (code, d5),
+    )
+    conn.commit()
+    conn.close()
+
+    with PitWarehouseReader(db) as reader:
+        df = build_features(reader.load_all(), track="krx_stock_s", normalize="none")
+
+    sub = df.filter(pl.col("code") == code)
+    # d2 (> d1): 2024FY(roe=0.15, ey=0.10, by=0.50) 반영
+    r_d2 = sub.filter(pl.col("date").cast(pl.String) == d2)
+    assert r_d2["fn_roe"][0] == pytest.approx(0.15)
+    assert r_d2["fn_earnings_yield"][0] == pytest.approx(0.10)
+    assert r_d2["fn_book_yield"][0] == pytest.approx(0.50)
+    # d4 (> d3): 과거 2023FY(-0.99) 정정은 무시되고 2024FY(0.15) 유지
+    r_d4 = sub.filter(pl.col("date").cast(pl.String) == d4)
+    assert r_d4["fn_roe"][0] == pytest.approx(0.15)
+    # d5 (== d5): 당일 정정공시 미반영(0.15 유지), dates[31]에 반영(0.20)
+    r_d5 = sub.filter(pl.col("date").cast(pl.String) == d5)
+    assert r_d5["fn_roe"][0] == pytest.approx(0.15)
+    r_d6 = sub.filter(pl.col("date").cast(pl.String) == dates[31])
+    assert r_d6["fn_roe"][0] == pytest.approx(0.20)

@@ -1,0 +1,20 @@
+{
+  "id": "evt-pending-ai-alpha-axis5-opendart",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-19",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "feature",
+  "status": "done",
+  "affectedNodes": [
+    "engine-quant-rsi-research"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "AI Alpha 제5축 OpenDART 재무 수집기 PIT 보강·230종 5,151행 적재(복사본) 및 Round 4 정직 실측",
+    "why": "item:791 — 4축(152피처)의 DSR 한계 돌파를 위해 OpenDART 공표일 PIT 재무 피처(12종)를 추가하고 누적 n=34 기준으로 Gate 1을 재검증",
+    "impact": "collect-alpha-warehouse(64MiB CORPCODE 해제·fnlttMultiAcnt 배치·정정공시 최신 rcept_dt·CFS/OFS 분리·stockTotqySttus 시총 결합·연율화)·fundamentals.py(인과적 회계기간 단조 가드)·회귀 테스트·하드닝 보고서 Round 4 추가"
+  },
+  "before": "",
+  "after": ""
+}

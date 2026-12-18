@@ -4,9 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  extractOpenDartAccountMetrics,
   parseCollectAlphaWarehouseCliArgs,
+  parseOpenDartAmount,
   resolveLatestCompletedKrxTradingDate,
   runAlphaWarehouseCollection,
+  selectLatestPeriodicFilings,
   type WarehouseKisAdapter,
 } from '../scripts/collect-alpha-warehouse.ts';
 import {
@@ -2310,6 +2313,207 @@ test('PR-0B2 [R3 Audit Regression Major 1 & Minor 3]: 분기 중간 --from 실�
       assert.ok(naverQ4, '기존 DB에 해당 분기 행이 없던 종목은 비파괴로 신규 삽입되어야 한다');
     } finally {
       verifyMid.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Axis5 [OpenDART PIT]: parseOpenDartAmount 빈값 차단 · CFS/OFS 분리 · 정정공시 최신 rcept_dt 선택 · 연율화 및 marketCapAtFiling', async () => {
+  // 1) 빈 문자열/하이픈이 Number("")===0으로 오파싱되지 않아야 함
+  assert.equal(parseOpenDartAmount(''), null);
+  assert.equal(parseOpenDartAmount('   '), null);
+  assert.equal(parseOpenDartAmount('-'), null);
+  assert.equal(parseOpenDartAmount('—'), null);
+  assert.equal(parseOpenDartAmount(null), null);
+  assert.equal(parseOpenDartAmount('0'), 0);
+  assert.equal(parseOpenDartAmount(' 1,234,567 '), 1234567);
+
+  // 2) CFS 행이 존재하면 매출액이 없는 금융사에서도 OFS 행으로 자본총계가 덮어쓰이지 않아야 함
+  const metrics = extractOpenDartAccountMetrics([
+    { fs_div: 'CFS', account_nm: '자본총계', thstrm_amount: '50,000', rcept_no: '20250320000111' },
+    { fs_div: 'CFS', account_nm: '당기순이익(손실)', thstrm_amount: '5,000', frmtrm_amount: '4,000', thstrm_add_amount: '10,000' },
+    { fs_div: 'CFS', account_nm: '당기순이익(비지배지분)', thstrm_amount: '999,999' },
+    { fs_div: 'OFS', account_nm: '매출액', thstrm_amount: '999,000', frmtrm_amount: '888,000' },
+    { fs_div: 'OFS', account_nm: '자본총계', thstrm_amount: '1,000' },
+  ]);
+  assert.equal(metrics.revenueCurrent, null);
+  assert.equal(metrics.totalEquity, 50000);
+  assert.equal(metrics.netIncomeCurrent, 5000);
+  assert.equal(metrics.netIncomePrior, 4000);
+  assert.equal(metrics.netIncomeCumulative, 10000);
+  assert.equal(metrics.latestRceptNoDate, '20250320');
+
+  // 3) 동일 (bsnsYear, reprtCode) 정정공시 중복 시 최신 rcept_dt 1건만 선택 + 비정기보고서 제외
+  const selected = selectLatestPeriodicFilings([
+    { rcept_dt: '20240318', report_nm: '사업보고서 (2023.12)' },
+    { rcept_dt: '20240920', report_nm: '[기재정정]사업보고서 (2023.12)' },
+    { rcept_dt: '20240315', report_nm: '감사보고서제출 (2023.12)' },
+    { rcept_dt: '20240516', report_nm: '분기보고서 (2024.03)' },
+  ]);
+  assert.equal(selected.length, 2);
+  assert.deepEqual(selected[0], { rceptDt: '20240516', bsnsYear: '2024', reprtCode: '11013' });
+  assert.deepEqual(selected[1], { rceptDt: '20240920', bsnsYear: '2023', reprtCode: '11011' });
+
+  // 4) buildPitFundamentalRowFromOpenDart: netIncomeAnnualized 지정 시 roe/per에만 연율화 적용, epsGrowth는 YoY 당기 유지
+  const q1Row = buildPitFundamentalRowFromOpenDart({
+    code: '005930',
+    rceptDt: '20250515',
+    bsnsYear: '2025',
+    reprtCode: '11013',
+    netIncomeCurrent: 100,
+    netIncomeAnnualized: 400,
+    netIncomePrior: 80,
+    totalEquity: 2000,
+    marketCapAtFiling: 4000,
+  });
+  assert.ok(q1Row.roe !== null && Math.abs(q1Row.roe - 0.2) < 1e-12);
+  assert.ok(q1Row.per !== null && Math.abs(q1Row.per - 10.0) < 1e-12);
+  assert.ok(q1Row.pbr !== null && Math.abs(q1Row.pbr - 2.0) < 1e-12);
+  assert.ok(q1Row.epsGrowth !== null && Math.abs(q1Row.epsGrowth - 0.25) < 1e-12);
+
+  // 5) End-to-end: stockTotqySttus + 일봉 raw_c 결합(분할 보정 포함) 및 toDate 이후 정정공시 배제
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'gon-axis5-pit-'));
+  const dbPath = path.join(tmpDir, 'axis5.sqlite');
+  try {
+    const seedStore = new AlphaWarehouseStore({ dbPath });
+    try {
+      seedStore.upsertDailyBarsDual([
+        {
+          code: '005930',
+          date: '2025-03-10',
+          rawO: 1000,
+          rawH: 1000,
+          rawL: 1000,
+          rawC: 1000,
+          rawV: 100,
+          adjO: 500,
+          adjH: 500,
+          adjL: 500,
+          adjC: 500,
+          adjV: 200,
+          adjFactor: 0.5,
+          halted: false,
+          source: 'test',
+        },
+        {
+          code: '005930',
+          date: '2025-05-15',
+          rawO: 600,
+          rawH: 600,
+          rawL: 600,
+          rawC: 600,
+          rawV: 200,
+          adjO: 600,
+          adjH: 600,
+          adjL: 600,
+          adjC: 600,
+          adjV: 200,
+          adjFactor: 1.0,
+          halted: false,
+          source: 'test',
+        },
+      ]);
+    } finally {
+      seedStore.close();
+    }
+
+    const transport: typeof fetch = async (input) => {
+      const u = new URL(typeof input === 'string' ? input : input.toString());
+      if (u.pathname === '/api/data/master') {
+        return Response.json({
+          instruments: [{ code: '005930', name: '삼성전자', group: 'ST', kind: 'stock' }],
+          removed: [],
+        });
+      }
+      if (u.hostname === 'opendart.fss.or.kr') {
+        if (u.pathname === '/api/corpCode.xml') {
+          return new Response(
+            '<result><list><corp_code>00126380</corp_code><stock_code>005930</stock_code></list></result>',
+            { status: 200 },
+          );
+        }
+        if (u.pathname === '/api/list.json') {
+          return Response.json({
+            status: '000',
+            list: [
+              { rcept_dt: '20250310', report_nm: '사업보고서 (2024.12)' },
+              { rcept_dt: '20250515', report_nm: '분기보고서 (2025.03)' },
+              { rcept_dt: '20250814', report_nm: '반기보고서 (2025.06)' },
+            ],
+          });
+        }
+        if (u.pathname === '/api/fnlttSinglAcnt.json') {
+          const rc = u.searchParams.get('reprt_code');
+          if (rc === '11011') {
+            return Response.json({
+              status: '000',
+              list: [
+                { fs_div: 'CFS', rcept_no: '20250310000001', account_nm: '당기순이익', thstrm_amount: '100,000', frmtrm_amount: '80,000' },
+                { fs_div: 'CFS', rcept_no: '20250310000001', account_nm: '자본총계', thstrm_amount: '500,000' },
+              ],
+            });
+          }
+          if (rc === '11013') {
+            return Response.json({
+              status: '000',
+              list: [
+                { fs_div: 'CFS', rcept_no: '20250515000001', account_nm: '당기순이익', thstrm_amount: '30,000', frmtrm_amount: '25,000' },
+                { fs_div: 'CFS', rcept_no: '20250515000001', account_nm: '자본총계', thstrm_amount: '600,000' },
+              ],
+            });
+          }
+          return Response.json({
+            status: '000',
+            list: [
+              { fs_div: 'CFS', rcept_no: '20251101000001', account_nm: '당기순이익', thstrm_amount: '99,999' },
+              { fs_div: 'CFS', rcept_no: '20251101000001', account_nm: '자본총계', thstrm_amount: '600,000' },
+            ],
+          });
+        }
+        if (u.pathname === '/api/stockTotqySttus.json') {
+          return Response.json({
+            status: '000',
+            list: [{ rcept_no: '20250310000001', se: '합계', istc_totqy: '1,000' }],
+          });
+        }
+      }
+      return new Response('not_found', { status: 404 });
+    };
+
+    const cfg = parseCollectAlphaWarehouseCliArgs(
+      [
+        '--db', dbPath,
+        '--tracks', 'S',
+        '--sources', 'fundamentals',
+        '--from', '2025-01-01',
+        '--to', '2025-09-01',
+        '--delay-ms', '0',
+      ],
+      {},
+      new Date('2025-09-02T09:00:00+09:00'),
+    );
+    await runAlphaWarehouseCollection({
+      config: cfg,
+      transport,
+      now: () => new Date('2025-09-02T09:00:00+09:00'),
+      log: () => {},
+      skipKisFlock: true,
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: 'test-key', extraSecrets: [] }),
+    });
+
+    const verify = new AlphaWarehouseStore({ dbPath, readOnly: true });
+    try {
+      const rows = verify.queryFundamentalsAsOf('005930', '2026-01-01');
+      assert.equal(rows.length, 2);
+      assert.equal(rows[0]?.fiscalPeriod, '2024FY');
+      assert.ok(rows[0]?.pbr !== null && Math.abs(rows[0].pbr - 2.0) < 1e-12);
+      assert.ok(rows[0]?.per !== null && Math.abs(rows[0].per - 10.0) < 1e-12);
+      assert.equal(rows[1]?.fiscalPeriod, '2025Q1');
+      assert.ok(rows[1]?.pbr !== null && Math.abs(rows[1].pbr - 2.0) < 1e-12);
+      assert.ok(rows[1]?.per !== null && Math.abs(rows[1].per - 10.0) < 1e-12);
+    } finally {
+      verify.close();
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
