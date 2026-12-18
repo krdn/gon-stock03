@@ -350,6 +350,73 @@ test('4. requireDeterministicGain Keep/Discard 경계 및 Hard Gate·NaN/결측�
     });
     assert.equal(rGateFail.hardGatesPassed, false);
     assert.equal(rGateFail.keep, false);
+    assert.ok(
+      rGateFail.gateFailures.some((f: string) => f.startsWith('KILL_CRITERIA_MISSING_OR_FAILED')),
+    );
+
+    // M1 Fail-Closed: killCriteria 누락/null 및 overallGate1 누락/비문자열(boolean/숫자/객체) 일괄 실패
+    const killMissing = makeValidReport({
+      oosAuditSummary: { oosSharpe: 2.2, stress2xNetReturnPct: 40.0 },
+    });
+    delete (killMissing.oosAuditSummary as Record<string, unknown>).killCriteria;
+    const killInvalidCases: Array<{ name: string; report: Record<string, unknown> }> = [
+      { name: 'killCriteria-missing', report: killMissing },
+      {
+        name: 'killCriteria-null',
+        report: makeValidReport({
+          oosAuditSummary: { oosSharpe: 2.2, stress2xNetReturnPct: 40.0, killCriteria: null },
+        }),
+      },
+      {
+        name: 'overallGate1-missing',
+        report: makeValidReport({
+          oosAuditSummary: { oosSharpe: 2.2, stress2xNetReturnPct: 40.0, killCriteria: {} },
+        }),
+      },
+      {
+        name: 'overallGate1-boolean',
+        report: makeValidReport({
+          oosAuditSummary: {
+            oosSharpe: 2.2,
+            stress2xNetReturnPct: 40.0,
+            killCriteria: { overallGate1: true },
+          },
+        }),
+      },
+      {
+        name: 'overallGate1-number',
+        report: makeValidReport({
+          oosAuditSummary: {
+            oosSharpe: 2.2,
+            stress2xNetReturnPct: 40.0,
+            killCriteria: { overallGate1: 1 },
+          },
+        }),
+      },
+      {
+        name: 'overallGate1-object',
+        report: makeValidReport({
+          oosAuditSummary: {
+            oosSharpe: 2.2,
+            stress2xNetReturnPct: 40.0,
+            killCriteria: { overallGate1: { status: 'PASS' } },
+          },
+        }),
+      },
+    ];
+    for (const tc of killInvalidCases) {
+      const rKill = mod.evaluateAiAlpha({
+        report: tc.report,
+        baseline: base,
+        pinsPath: EVAL_PINS_PATH,
+      });
+      assert.equal(rKill.hardGatesPassed, false, `${tc.name}: hardGatesPassed는 false여야 합니다.`);
+      assert.equal(rKill.keep, false, `${tc.name}: keep은 false여야 합니다.`);
+      assert.ok(
+        rKill.gateFailures.some((f: string) => f.startsWith('KILL_CRITERIA_MISSING_OR_FAILED')),
+        `${tc.name}: KILL_CRITERIA_MISSING_OR_FAILED가 기록되어야 합니다.`,
+      );
+    }
 
     // NaN / Infinity / 결측 거부
     assert.throws(

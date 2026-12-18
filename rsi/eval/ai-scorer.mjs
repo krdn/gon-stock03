@@ -721,8 +721,10 @@ export function scoreSingleReport(rawReport, label = 'report', limits = DEFAULT_
     false,
   );
 
-  // 선택적 5대 Kill Criteria 확인
-  const rawKill = audit.killCriteria ?? root.killCriteria;
+  // 필수 5대 Kill Criteria 확인 (누락·비문자열·미통과 시 Fail-Closed)
+  const rawKill = Object.prototype.hasOwnProperty.call(audit, 'killCriteria')
+    ? audit.killCriteria
+    : root.killCriteria;
   /** @type {string | null} */
   let overallGate1 = null;
   if (rawKill !== undefined && rawKill !== null) {
@@ -756,8 +758,10 @@ export function scoreSingleReport(rawReport, label = 'report', limits = DEFAULT_
       `TURNOVER_OUT_OF_RANGE(${oosAnnualTurnover}, max=${limits.maxAnnualTurnover})`,
     );
   }
-  if (overallGate1 !== null && overallGate1 !== 'PASS') {
-    gateFailures.push(`KILL_CRITERIA_FAILED(overallGate1=${overallGate1})`);
+  if (overallGate1 !== 'PASS') {
+    gateFailures.push(
+      `KILL_CRITERIA_MISSING_OR_FAILED(overallGate1=${overallGate1 === null ? 'MISSING_OR_INVALID' : overallGate1})`,
+    );
   }
 
   /** @type {Record<string, number>} */
