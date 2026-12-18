@@ -985,6 +985,54 @@ export interface AiAlphaLatestScoresSnapshotV1 {
 const VALID_FORWARD_TRACK_SET = new Set<string>(AI_ALPHA_FORWARD_TRACKS);
 const VALID_BASE_TRACK_SET = new Set<string>(AI_ALPHA_TRACKS);
 const VALID_TRACK_STATUS_SET = new Set<string>(AI_ALPHA_FORWARD_TRACK_STATUSES);
+const ISO_8601_DATETIME_RE =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const FORBIDDEN_WEIGHT_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * 순수 달력·시각 정수 산술로 ISO 8601 타임스탬프(`YYYY-MM-DDTHH:MM:SS(.sss)?(Z|±HH:MM)`)를 검증한다.
+ * (`shared/quant/**` 순수 코어 경계 준수: `Date` 전역 객체 미사용)
+ */
+function assertIso8601DateTime(value: unknown, label: string): string {
+  const s = assertStrictTrimmedNonEmptyString(value, label);
+  const match = ISO_8601_DATETIME_RE.exec(s);
+  if (!match) {
+    throw new ArtifactValidationError(
+      `${label}은(는) 타임존이 포함된 유효한 ISO 8601 타임스탬프여야 합니다: ${s}`,
+    );
+  }
+  assertIsoDate(match[1], `${label}.date`);
+  const hour = Number(match[2]);
+  const minute = Number(match[3]);
+  const second = Number(match[4]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+    throw new ArtifactValidationError(`${label}의 시각 범위가 유효하지 않습니다: ${s}`);
+  }
+  if (match[6] !== 'Z') {
+    const offSign = match[7];
+    const offHour = Number(match[8]);
+    const offMinute = Number(match[9]);
+    if (offHour < 0 || offHour > 23 || offMinute < 0 || offMinute > 59) {
+      throw new ArtifactValidationError(`${label}의 타임존 오프셋이 유효하지 않습니다: ${s}`);
+    }
+    if (offSign === '-' && offHour === 0 && offMinute === 0) {
+      throw new ArtifactValidationError(`${label}에 '-00:00' 오프셋은 허용되지 않습니다: ${s}`);
+    }
+  }
+  return s;
+}
+
+function assertStrictTrimmedNonEmptyString(value: unknown, label: string): string {
+  const raw = assertNonEmptyString(value, label);
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new ArtifactValidationError(`${label}은 공백만으로 구성될 수 없습니다.`);
+  }
+  if (trimmed !== raw) {
+    throw new ArtifactValidationError(`${label}에 앞뒤 공백이 포함될 수 없습니다.`);
+  }
+  return trimmed;
+}
 
 function assertNormalizedTargetWeights(
   value: unknown,
@@ -994,8 +1042,12 @@ function assertNormalizedTargetWeights(
   const rec = assertFiniteNumberRecord(value, label);
   let sum = 0;
   for (const [code, weight] of Object.entries(rec)) {
-    if (code.trim().length === 0) {
-      throw new ArtifactValidationError(`${label}에 빈 종목 코드가 포함되어 있습니다.`);
+    const trimmed = code.trim();
+    if (trimmed.length === 0 || trimmed !== code) {
+      throw new ArtifactValidationError(`${label}에 빈 종목 코드 또는 공백 포함 키가 존재합니다.`);
+    }
+    if (FORBIDDEN_WEIGHT_KEYS.has(trimmed)) {
+      throw new ArtifactValidationError(`${label}에 허용되지 않은 키('${trimmed}')가 존재합니다.`);
     }
     if (weight < 0 || weight > 1) {
       throw new ArtifactValidationError(`${label}.${code} 비중(${weight})은 [0, 1] 범위여야 합니다.`);
@@ -1012,18 +1064,19 @@ function assertLatestScoreRows(value: unknown, label: string): readonly AiAlphaL
   if (!Array.isArray(value)) {
     throw new ArtifactValidationError(`${label}는 배열이어야 합니다.`);
   }
-  return value.map((item, idx) => {
+  let targetWeightSum = 0;
+  const rows = value.map((item, idx) => {
     const prefix = `${label}[${idx}]`;
     if (!isPlainObject(item)) {
       throw new ArtifactValidationError(`${prefix}는 객체여야 합니다.`);
     }
     const rank = assertSafeInteger(item.rank, `${prefix}.rank`, 1);
-    const code = assertNonEmptyString(item.code, `${prefix}.code`);
+    const code = assertStrictTrimmedNonEmptyString(item.code, `${prefix}.code`);
     let name: string | null = null;
     if (item.name !== null && item.name !== undefined) {
-      name = assertNonEmptyString(item.name, `${prefix}.name`);
+      name = assertStrictTrimmedNonEmptyString(item.name, `${prefix}.name`);
     }
-    const track = assertNonEmptyString(item.track, `${prefix}.track`);
+    const track = assertStrictTrimmedNonEmptyString(item.track, `${prefix}.track`);
     if (!VALID_BASE_TRACK_SET.has(track)) {
       throw new ArtifactValidationError(`${prefix}.track('${track}')가 허용되지 않습니다.`);
     }
@@ -1035,10 +1088,14 @@ function assertLatestScoreRows(value: unknown, label: string): readonly AiAlphaL
         throw new ArtifactValidationError(`${prefix}.metaWinProb(${metaWinProb})는 [0, 1] 범위여야 합니다.`);
       }
     }
-    const targetWeight = assertFiniteNumber(item.targetWeight, `${prefix}.targetWeight`);
-    if (targetWeight < 0 || targetWeight > 1) {
-      throw new ArtifactValidationError(`${prefix}.targetWeight(${targetWeight})는 [0, 1] 범위여야 합니다.`);
+    const rawTargetWeight = assertFiniteNumber(item.targetWeight, `${prefix}.targetWeight`);
+    if (rawTargetWeight < 0 || rawTargetWeight > 1) {
+      throw new ArtifactValidationError(
+        `${prefix}.targetWeight(${rawTargetWeight})는 [0, 1] 범위여야 합니다.`,
+      );
     }
+    const targetWeight = Object.is(rawTargetWeight, -0) ? 0 : rawTargetWeight;
+    targetWeightSum += targetWeight;
     return {
       rank,
       code,
@@ -1049,21 +1106,19 @@ function assertLatestScoreRows(value: unknown, label: string): readonly AiAlphaL
       targetWeight,
     };
   });
+  if (!Number.isFinite(targetWeightSum) || targetWeightSum > 1 + 1e-6) {
+    throw new ArtifactValidationError(
+      `${label}의 targetWeight 합계(${targetWeightSum})가 1.0을 초과했습니다.`,
+    );
+  }
+  return rows;
 }
 
 function assertRegimeLabels(value: unknown, label: string): readonly string[] {
   if (!Array.isArray(value)) {
     throw new ArtifactValidationError(`${label}는 문자열 배열이어야 합니다.`);
   }
-  return value.map((item, idx) => assertTrimmedNonEmptyString(item, `${label}[${idx}]`));
-}
-
-function assertTrimmedNonEmptyString(value: unknown, label: string): string {
-  const s = assertNonEmptyString(value, label).trim();
-  if (s.length === 0) {
-    throw new ArtifactValidationError(`${label}은 공백만으로 구성될 수 없습니다.`);
-  }
-  return s;
+  return value.map((item, idx) => assertStrictTrimmedNonEmptyString(item, `${label}[${idx}]`));
 }
 
 /**
@@ -1082,13 +1137,13 @@ export function validateAiAlphaLatestScoresSnapshot(
     );
   }
   const asOfDate = assertIsoDate(raw.asOfDate, 'asOfDate');
-  const generatedAt = assertTrimmedNonEmptyString(raw.generatedAt, 'generatedAt');
-  const track = assertTrimmedNonEmptyString(raw.track, 'track');
+  const generatedAt = assertIso8601DateTime(raw.generatedAt, 'generatedAt');
+  const track = assertStrictTrimmedNonEmptyString(raw.track, 'track');
   if (!VALID_FORWARD_TRACK_SET.has(track)) {
     throw new ArtifactValidationError(`track('${track}')이 허용된 전진검증 트랙이 아닙니다.`);
   }
-  const artifactId = assertTrimmedNonEmptyString(raw.artifactId, 'artifactId');
-  const datasetDigest = assertTrimmedNonEmptyString(raw.datasetDigest, 'datasetDigest');
+  const artifactId = assertStrictTrimmedNonEmptyString(raw.artifactId, 'artifactId');
+  const datasetDigest = assertStrictTrimmedNonEmptyString(raw.datasetDigest, 'datasetDigest');
   if (typeof raw.holdoutSealed !== 'boolean') {
     throw new ArtifactValidationError('holdoutSealed는 boolean이어야 합니다.');
   }
@@ -1120,14 +1175,20 @@ export function validateAiAlphaLatestScoresSnapshot(
     if (val.trackId !== key) {
       throw new ArtifactValidationError(`${prefix}.trackId가 키('${key}')와 불일치합니다.`);
     }
-    const portfolioId = assertNonEmptyString(val.portfolioId, `${prefix}.portfolioId`);
-    const tArtifactId = assertNonEmptyString(val.artifactId, `${prefix}.artifactId`);
-    const tDatasetDigest = assertNonEmptyString(val.datasetDigest, `${prefix}.datasetDigest`);
+    const portfolioId = assertStrictTrimmedNonEmptyString(
+      val.portfolioId,
+      `${prefix}.portfolioId`,
+    );
+    const tArtifactId = assertStrictTrimmedNonEmptyString(val.artifactId, `${prefix}.artifactId`);
+    const tDatasetDigest = assertStrictTrimmedNonEmptyString(
+      val.datasetDigest,
+      `${prefix}.datasetDigest`,
+    );
     const horizonDays = assertSafeInteger(val.horizonDays, `${prefix}.horizonDays`, 1);
     if (typeof val.gate1Passed !== 'boolean') {
       throw new ArtifactValidationError(`${prefix}.gate1Passed는 boolean이어야 합니다.`);
     }
-    const status = assertNonEmptyString(val.status, `${prefix}.status`);
+    const status = assertStrictTrimmedNonEmptyString(val.status, `${prefix}.status`);
     if (!VALID_TRACK_STATUS_SET.has(status)) {
       throw new ArtifactValidationError(`${prefix}.status('${status}')가 허용되지 않습니다.`);
     }
@@ -1159,18 +1220,27 @@ export function validateAiAlphaLatestScoresSnapshot(
     };
   }
 
+  if (tracks[track as AiAlphaForwardTrackId] === undefined) {
+    throw new ArtifactValidationError(
+      `최상위 track('${track}')에 대응하는 tracks.${track} 엔트리가 존재하지 않습니다.`,
+    );
+  }
+
   let ledgerRef: AiAlphaLatestScoresLedgerRefV1 | null | undefined;
   if (raw.ledgerRef !== undefined && raw.ledgerRef !== null) {
     if (!isPlainObject(raw.ledgerRef)) {
       throw new ArtifactValidationError('ledgerRef는 객체 또는 null이어야 합니다.');
     }
     ledgerRef = {
-      runId: assertNonEmptyString(raw.ledgerRef.runId, 'ledgerRef.runId'),
+      runId: assertStrictTrimmedNonEmptyString(raw.ledgerRef.runId, 'ledgerRef.runId'),
       signalDate: assertIsoDate(raw.ledgerRef.signalDate, 'ledgerRef.signalDate'),
       targetExecDate: assertIsoDate(raw.ledgerRef.targetExecDate, 'ledgerRef.targetExecDate'),
       stepIndex: assertSafeInteger(raw.ledgerRef.stepIndex, 'ledgerRef.stepIndex', 0),
-      intentSealSha256: assertNonEmptyString(raw.ledgerRef.intentSealSha256, 'ledgerRef.intentSealSha256'),
-      inputBarsSnapshotSha256: assertNonEmptyString(
+      intentSealSha256: assertSha256Hex(
+        raw.ledgerRef.intentSealSha256,
+        'ledgerRef.intentSealSha256',
+      ),
+      inputBarsSnapshotSha256: assertSha256Hex(
         raw.ledgerRef.inputBarsSnapshotSha256,
         'ledgerRef.inputBarsSnapshotSha256',
       ),

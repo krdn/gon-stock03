@@ -491,18 +491,20 @@ export function readPromotedStudioCandidatesFromResearchDb(
       for (const row of rows) {
         const recStage = String(row.recommended_stage ?? '');
 
-        let parsedEvidence: Record<string, unknown> | null = null;
-        if (typeof row.evidence_json === 'string' && row.evidence_json.trim().length > 0) {
-          try {
-            const rawEv = JSON.parse(row.evidence_json) as unknown;
-            if (!rawEv || typeof rawEv !== 'object' || Array.isArray(rawEv)) {
-              continue;
-            }
-            parsedEvidence = rawEv as Record<string, unknown>;
-          } catch {
-            // 손상된 evidence_json은 Fail-Closed로 오토파일럿 편입 차단
+        if (typeof row.evidence_json !== 'string' || row.evidence_json.trim().length === 0) {
+          // 빈/누락 evidence_json(parsedEvidence === null 유발)은 Fail-Closed로 오토파일럿 편입 차단
+          continue;
+        }
+        let parsedEvidence: Record<string, unknown>;
+        try {
+          const rawEv = JSON.parse(row.evidence_json) as unknown;
+          if (!rawEv || typeof rawEv !== 'object' || Array.isArray(rawEv)) {
             continue;
           }
+          parsedEvidence = rawEv as Record<string, unknown>;
+        } catch {
+          // 손상된 evidence_json은 Fail-Closed로 오토파일럿 편입 차단
+          continue;
         }
 
         const isEligible = Number(row.eligible) === 1;
@@ -516,7 +518,14 @@ export function readPromotedStudioCandidatesFromResearchDb(
           continue;
         }
 
-        const parsedGenome = validateStrategyGenome(JSON.parse(String(row.genome_json ?? '{}')));
+        let rawGenome: unknown;
+        try {
+          rawGenome = JSON.parse(String(row.genome_json ?? '{}'));
+        } catch {
+          // 단일 행의 손상된 genome_json이 나머지 유효 paper_probation 후보 전체를 0건으로 붕괴시키지 않도록 행 단위 격리
+          continue;
+        }
+        const parsedGenome = validateStrategyGenome(rawGenome);
         if (!parsedGenome.ok) continue;
         const evidenceDatasetSha =
           parsedEvidence &&
