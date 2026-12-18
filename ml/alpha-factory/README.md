@@ -54,3 +54,10 @@ print(len(get_feature_names()), features_s.shape, targets_s.shape)
   - `macro.py` (축 6: 거시·레짐 컨텍스트)
   - `pipeline.py` (통합 오케스트레이터·횡단면 정규화·결정론적 정렬)
 - `src/alpha_factory/labels/targets.py`: 변동성 조정 순위 타깃(`y_rank_{H}d`) 및 Triple-Barrier 메타 타깃(`y_meta_{H}d`, `y_meta_ret_{H}d`)
+- `src/alpha_factory/models/`: 4종 이종 AI 코어
+  - `ensemble.py`: LightGBM + CatBoost + Ridge/Huber 선형 앵커 및 `CompactDecisionTree` 추출
+  - `symbolic_miner.py`: 33종 엄격 인과 연산자 기반 GP 심볼릭 알파 탐색기
+  - `meta_sizer.py`: 3-상태 대각 GMM 레짐 추정기 + 로지스틱 메타 라벨러 + 5일 오버래핑 트랜치 시뮬레이터
+- `src/alpha_factory/validation/`: Expanding Purged WFO · CPCV · 봉인 Holdout · Rank IC/ICIR · 5요일 편차 · 관측 DSR · 5대 Kill Criteria
+- `src/alpha_factory/export/`: `AiAlphaModelArtifactV1` SHA-256 봉인 직렬화 · 순수 Python 참조 추론기(`_pure_infer.py`) · 골든 벡터 1,000건 생성기
+- `src/alpha_factory/cli.py`: 학습·검증·export CLI (`uv run --project ml/alpha-factory python -m alpha_factory.cli train ...`)

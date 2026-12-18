@@ -125,3 +125,18 @@ def test_microstructure_filters_non_positive_tick_count(tmp_path: Path) -> None:
         df = reader.load_microstructure()
     assert df.height == 1
     assert df["date"][0].isoformat() == "2025-01-06"
+
+
+def test_readonly_connection_blocks_attach_database(tmp_path: Path) -> None:
+    """SQLITE_LIMIT_ATTACHED=0으로 ATTACH DATABASE 우회를 차단한다."""
+    db = tmp_path / "alpha-warehouse.sqlite"
+    other = tmp_path / "other.sqlite"
+    create_synthetic_warehouse(db, n_stocks=4, n_etfs=2, n_days=20)
+    sqlite3.connect(other).close()
+
+    conn = open_readonly_sqlite(db)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute(f"ATTACH DATABASE '{other}' AS ext;")
+    finally:
+        conn.close()

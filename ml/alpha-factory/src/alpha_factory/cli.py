@@ -1,0 +1,687 @@
+"""`alpha-factory` CLI 진입점 — 학습·Purged WFO/CPCV 검증·아티팩트/골든 벡터 export."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
+import datetime as dt
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+import polars as pl
+
+from alpha_factory.data import PitWarehouseData, PitWarehouseReader, TrackName
+from alpha_factory.export.artifact_v1 import (
+    build_artifact_v1,
+    generate_golden_vectors,
+    save_json,
+    verify_artifact_id,
+)
+from alpha_factory.features._common import date_to_quarter_expr
+from alpha_factory.features.pipeline import (
+    FEATURE_SPEC_VERSION,
+    build_features,
+    get_feature_names,
+)
+from alpha_factory.labels.targets import build_targets
+from alpha_factory.models.ensemble import EnsembleConfig, fit_ensemble
+from alpha_factory.models.meta_sizer import (
+    MetaLabelerConfig,
+    PortfolioPolicyConfig,
+    RegimeGmmConfig,
+    fit_meta_sizer,
+    simulate_portfolio,
+)
+from alpha_factory.models.symbolic_miner import (
+    SymbolicMinerConfig,
+    mine_symbolic_alphas,
+)
+from alpha_factory.validation.metrics import (
+    compute_daily_rank_ic,
+    compute_dsr_observed,
+    compute_portfolio_metrics,
+    compute_weekday_dispersion,
+    evaluate_kill_criteria,
+)
+from alpha_factory.validation.splits import (
+    build_cpcv_path_assignments,
+    generate_cpcv_splits,
+    generate_purged_wfo_splits,
+    split_holdout_dates,
+)
+
+
+def _compute_benchmark_returns(
+    bars: pl.DataFrame,
+    code: str,
+    sim_dates: list[dt.date],
+    *,
+    execution_lag_days: int = 1,
+) -> np.ndarray:
+    """`sim_dates`에 정렬된 벤치마크(예: `069500`)의 `t+lag -> t+lag+1` 일간 수익률을 반환한다."""
+    if not sim_dates:
+        return np.empty(0, dtype=np.float64)
+    exec_c = pl.col("adj_c").shift(-execution_lag_days) if execution_lag_days > 0 else pl.col("adj_c")
+    exit_c = pl.col("adj_c").shift(-(execution_lag_days + 1))
+    bm = (
+        bars.filter(pl.col("code") == code)
+        .select(["date", "adj_c"])
+        .sort("date")
+        .with_columns(exec_c.alias("_exec_c"), exit_c.alias("_exit_c"))
+        .with_columns(
+            pl.when(
+                pl.col("_exec_c").is_not_null()
+                & (pl.col("_exec_c") > 0.0)
+                & pl.col("_exit_c").is_not_null()
+                & (pl.col("_exit_c") > 0.0)
+            )
+            .then(pl.col("_exit_c") / pl.col("_exec_c") - 1.0)
+            .otherwise(0.0)
+            .alias("_ret")
+        )
+        .select(["date", "_ret"])
+    )
+    ret_map = {d: float(r) for d, r in zip(bm["date"].to_list(), bm["_ret"].to_list(), strict=True)}
+    return np.asarray([ret_map.get(d, 0.0) for d in sim_dates], dtype=np.float64)
+
+
+def run_train(args: argparse.Namespace) -> dict[str, Any]:
+    """단일 트랙의 전체 학습·Purged WFO/CPCV 검증·아티팩트 export를 실행한다."""
+    track: TrackName = args.track
+    horizon: int = int(args.horizon)
+    seed: int = int(args.seed)
+    n_jobs: int = int(args.n_jobs)
+    print(f"[alpha-factory] 시작: track={track} horizon={horizon}d seed={seed} n_jobs={n_jobs}")
+    with PitWarehouseReader(args.db_path) as reader:
+        dataset = reader.load_all()
+        dataset_digest = reader.compute_dataset_digest()
+        db_path_str = str(reader.path)
+    print(f"[alpha-factory] DB 적재 완료: {db_path_str} digest={dataset_digest[:16]}...")
+    return run_train_from_dataset(dataset, dataset_digest=dataset_digest, args=args)
+
+
+def run_train_from_dataset(
+    dataset: PitWarehouseData,
+    *,
+    dataset_digest: str,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """메모리상 `PitWarehouseData`로 학습·검증·아티팩트 export를 실행한다.
+
+    `dev↔holdout` 경계에 `purge_days = horizon + 2` 갭을 강제하고,
+    `dev` 피처·타깃·시뮬레이션은 `holdout_dates[0]` 직전 거래일(`raw_dev_end`)로
+    물리 절단하여 Holdout 가격에 대한 직·간접 누수를 원천 차단한다(M1).
+    """
+    t0 = time.perf_counter()
+    track: TrackName = args.track
+    horizon: int = int(args.horizon)
+    seed: int = int(args.seed)
+    n_jobs: int = int(args.n_jobs)
+    execution_lag: int = int(getattr(args, "execution_lag_days", 1))
+    if execution_lag < 1:
+        raise ValueError(f"CLI 학습·검증은 execution_lag_days >= 1이 필수입니다: {execution_lag}")
+    purge_days = horizon + 2
+    embargo_days = 5
+    target_entry_mode = "open_t1"
+
+    y_rank_col = f"y_rank_{horizon}d"
+    y_meta_col = f"y_meta_{horizon}d"
+    feature_names = get_feature_names()
+
+    # 트랙 멤버십이 존재하는 고유 거래일 캘린더만 먼저 추출 (Holdout 가격 미참조)
+    track_mem = (
+        dataset.membership.filter(pl.col("track") == track)
+        .select(["as_of_quarter", "code"])
+        .unique()
+    )
+    all_dates: list[dt.date] = (
+        dataset.bars.select(["code", "date"])
+        .with_columns(date_to_quarter_expr("date").alias("as_of_quarter"))
+        .join(track_mem, on=["as_of_quarter", "code"], how="inner")
+        .select("date")
+        .unique()
+        .sort("date")["date"]
+        .to_list()
+    )
+    if len(all_dates) < 100:
+        raise RuntimeError(f"유효 거래일이 부족합니다: {len(all_dates)}")
+
+    dev_dates, holdout_dates = split_holdout_dates(
+        all_dates,
+        holdout_ratio=float(args.holdout_ratio),
+        min_holdout_days=int(getattr(args, "min_holdout_days", 126)),
+        purge_days=purge_days,
+        horizon_days=horizon,
+    )
+    holdout_start_idx = all_dates.index(holdout_dates[0])
+    raw_dev_end = all_dates[holdout_start_idx - 1]
+    purged_boundary_dates = all_dates[len(dev_dates) : holdout_start_idx]
+    last_label_idx = min(len(dev_dates) - 1 + horizon + 1, holdout_start_idx - 1)
+    last_label_realization_date = all_dates[last_label_idx].isoformat()
+    # trainedThroughDate = holdout_dates[0] 직전 거래일 (실제 학습 라벨 실현 최종일 포함,
+    # reference_infer는 <= trainedThroughDate를 거부하고 holdout_dates[0]부터만 허용)
+    trained_through = raw_dev_end.isoformat()
+    dev_date_set = set(dev_dates)
+
+    # dev 피처·타깃·일봉을 raw_dev_end(holdout 직전일)로 물리 절단 (결측 봉 포함 완전 격리)
+    dev_bars = dataset.bars.filter(pl.col("date") <= raw_dev_end)
+    features_df = build_features(dataset, track=track, normalize="rank", as_of_date=raw_dev_end)
+    targets_df = build_targets(
+        dev_bars,
+        dataset.membership,
+        track=track,
+        horizons=(horizon,),
+        entry_mode=target_entry_mode,
+    )
+    panel = features_df.join(
+        targets_df.select(["date", "code", y_rank_col, y_meta_col]),
+        on=["date", "code"],
+        how="left",
+    ).sort(["date", "code"])
+    print(
+        f"[alpha-factory] 분할: 전체={len(all_dates)}일, dev학습={len(dev_dates)}일 "
+        f"({dev_dates[0]}~{dev_dates[-1]}), 경계purge={len(purged_boundary_dates)}일, "
+        f"trainedThrough={trained_through}, holdout={len(holdout_dates)}일 "
+        f"({holdout_dates[0]}~{holdout_dates[-1]}, 봉인={not args.evaluate_holdout}), "
+        f"lag={execution_lag}d, entry={target_entry_mode}"
+    )
+
+    # 1. 심볼릭 알파 탐색 (첫 WFO 테스트 이전 초기 dev 구간에서만 평가 → WFO/Holdout 누수 0)
+    sym_cutoff_idx = min(int(args.min_train_days), len(dev_dates) - 1)
+    sym_warmup_dates = set(dev_dates[:sym_cutoff_idx])
+    sym_eval_start = min(120, max(0, sym_cutoff_idx // 3))
+    sym_eval_dates = dev_dates[sym_eval_start:sym_cutoff_idx]
+    sym_panel = panel.filter(pl.col("date").is_in(list(sym_warmup_dates)))
+    sym_cfg = SymbolicMinerConfig(
+        seed=seed,
+        generations=int(args.gp_generations),
+        population_size=int(args.gp_population),
+        min_daily_obs=5 if track == "krx_etf_e" else 10,
+    )
+    sym_result = mine_symbolic_alphas(
+        sym_panel,
+        feature_names,
+        y_rank_col,
+        eval_dates=sym_eval_dates,
+        config=sym_cfg,
+    )
+    print(
+        f"[alpha-factory] 심볼릭 알파: trials={sym_result.n_trials}, "
+        f"IC통과={sym_result.passed_ic_count}, 상관탈락={sym_result.rejected_corr_count}, "
+        f"최종선발={len(sym_result.selected)} "
+        f"(최고 IC={sym_result.best_oos_rank_ic:.4f}, ICIR={sym_result.best_oos_icir:.4f})"
+    )
+
+    # 2. Expanding Purged WFO
+    wfo_folds = generate_purged_wfo_splits(
+        dev_dates,
+        min_train_days=int(args.min_train_days),
+        test_days=int(args.test_days),
+        step_days=int(args.test_days),
+        purge_days=purge_days,
+        embargo_days=embargo_days,
+        horizon_days=horizon,
+    )
+    if not wfo_folds:
+        raise RuntimeError(
+            f"WFO 폴드가 생성되지 않았습니다(dev={len(dev_dates)}, min_train={args.min_train_days}, test={args.test_days})."
+        )
+    print(f"[alpha-factory] Purged WFO 폴드 수: {len(wfo_folds)} (purge={purge_days}, embargo={embargo_days})")
+
+    ens_cfg = EnsembleConfig(
+        seed=seed,
+        n_jobs=n_jobs,
+        lgb_min_child_samples=100 if track == "krx_etf_e" else 150,
+    )
+    gmm_cfg = RegimeGmmConfig(seed=seed)
+    meta_cfg = MetaLabelerConfig(seed=seed)
+    policy = replace(PortfolioPolicyConfig.for_track(track), execution_lag_days=execution_lag)
+
+    oos_parts: list[pl.DataFrame] = []
+    fold_reports: list[dict[str, Any]] = []
+
+    for fold in wfo_folds:
+        tr_set = set(fold.train_dates)
+        te_set = set(fold.test_dates)
+        tr_df = panel.filter(pl.col("date").is_in(list(tr_set)))
+        te_df = panel.filter(pl.col("date").is_in(list(te_set)))
+
+        x_tr = tr_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
+        y_tr = tr_df[y_rank_col].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
+        ym_tr = tr_df[y_meta_col].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
+
+        ens = fit_ensemble(x_tr, y_tr, feature_names, config=ens_cfg, enforce_bounds=True)
+        tr_scores = ens.predict_components(x_tr)["combined"]
+        ms = fit_meta_sizer(tr_df, tr_scores, ym_tr, gmm_config=gmm_cfg, meta_config=meta_cfg)
+
+        x_te = te_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
+        te_comp = ens.predict_components(x_te)
+        te_reg_x = (
+            te_df.select(ms.regime_features).to_numpy().astype(np.float64, copy=False)
+            if ms.regime_features
+            else np.zeros((te_df.height, 0), dtype=np.float64)
+        )
+        te_reg = ms.predict_regime_proba(te_reg_x)
+        te_meta = ms.predict_meta_proba(te_comp["combined"], te_reg)
+
+        part = pl.DataFrame(
+            {
+                "date": te_df["date"],
+                "code": te_df["code"],
+                "fold_id": [fold.fold_id] * te_df.height,
+                "score": te_comp["combined"],
+                "score_lgb": te_comp["lightgbm"],
+                "score_cb": te_comp["catboost"],
+                "score_ridge": te_comp["ridge"],
+                "meta_prob": te_meta,
+                "regime_prob_0": te_reg[:, 0],
+                "regime_prob_1": te_reg[:, 1],
+                "regime_prob_2": te_reg[:, 2],
+                y_rank_col: te_df[y_rank_col],
+            }
+        )
+        oos_parts.append(part)
+
+        fold_ic = compute_daily_rank_ic(part, score_col="score", target_col=y_rank_col)
+        fold_sim = simulate_portfolio(part, dev_bars, policy, cost_multiplier=1.0)
+        fold_pm = compute_portfolio_metrics(fold_sim.net_returns, turnover=fold_sim.turnover)
+        fold_reports.append(
+            {
+                "foldId": fold.fold_id,
+                "testStart": str(fold.test_dates[0]),
+                "testEnd": str(fold.test_dates[-1]),
+                "meanIc": fold_ic.mean_ic,
+                "icirDaily": fold_ic.icir_daily,
+                "totalReturn": fold_pm["totalReturn"],
+                "sharpe": fold_pm["sharpe"],
+            }
+        )
+
+    oos_df = pl.concat(oos_parts, how="vertical").sort(["date", "code"])
+    oos_ic = compute_daily_rank_ic(oos_df, score_col="score", target_col=y_rank_col)
+    oos_pos_fold_ratio = float(
+        np.mean([1.0 if fr["totalReturn"] > 0.0 else 0.0 for fr in fold_reports])
+    )
+
+    # 3. 포트폴리오 시뮬레이션 (1x 기본, 2x 스트레스, 069500 B&H, 20일 모멘텀 베이스라인 — 모두 dev_bars·동일 lag)
+    sim_1x = simulate_portfolio(oos_df, dev_bars, policy, cost_multiplier=1.0)
+    sim_2x = simulate_portfolio(oos_df, dev_bars, policy, cost_multiplier=2.0)
+    bm_rets = _compute_benchmark_returns(
+        dev_bars, "069500", sim_1x.dates, execution_lag_days=execution_lag
+    )
+
+    pm_1x = compute_portfolio_metrics(
+        sim_1x.net_returns, turnover=sim_1x.turnover, benchmark_returns=bm_rets
+    )
+    pm_2x = compute_portfolio_metrics(
+        sim_2x.net_returns, turnover=sim_2x.turnover, benchmark_returns=bm_rets
+    )
+    pm_bm = compute_portfolio_metrics(bm_rets)
+
+    # 단순 20일 모멘텀 베이스라인 (동일 OOS 구간·동일 트랙)
+    mom_sig = (
+        panel.filter(pl.col("date").is_in(oos_df.select("date").unique()["date"].to_list()))
+        .select(["date", "code", pl.col("pv_ret_20d").alias("score")])
+        .sort(["date", "code"])
+    )
+    sim_mom = simulate_portfolio(
+        mom_sig, dev_bars, policy, cost_multiplier=1.0, use_dynamic_exposure=False
+    )
+    pm_mom = compute_portfolio_metrics(sim_mom.net_returns, turnover=sim_mom.turnover)
+
+    # 5요일 위상 편차
+    wd_disp = compute_weekday_dispersion(oos_df, dev_bars, policy, cost_multiplier=1.0)
+
+    # 4. CPCV (C(N, k))
+    cpcv_n = int(args.cpcv_groups)
+    cpcv_k = int(args.cpcv_k)
+    cpcv_folds = generate_cpcv_splits(
+        dev_dates,
+        n_groups=cpcv_n,
+        k_test=cpcv_k,
+        purge_days=purge_days,
+        embargo_days=embargo_days,
+        horizon_days=horizon,
+    )
+    cpcv_cfg = replace(
+        ens_cfg,
+        lgb_n_estimators=120,
+        cb_iterations=120,
+    )
+    # 블록 경계
+    base_len = len(dev_dates) // cpcv_n
+    rem_len = len(dev_dates) % cpcv_n
+    group_date_sets: list[set[dt.date]] = []
+    cur = 0
+    for g in range(cpcv_n):
+        sz = base_len + (1 if g < rem_len else 0)
+        group_date_sets.append(set(dev_dates[cur : cur + sz]))
+        cur += sz
+
+    block_ic_by_split: dict[tuple[int, int], float] = {}
+    block_ret_by_split: dict[tuple[int, int], list[float]] = {}
+    split_pos_flags: list[float] = []
+
+    print(f"[alpha-factory] CPCV 실행: C({cpcv_n},{cpcv_k}) = {len(cpcv_folds)} splits")
+    for fold in cpcv_folds:
+        tr_set = set(fold.train_dates)
+        te_set = set(fold.test_dates)
+        tr_df = panel.filter(pl.col("date").is_in(list(tr_set)))
+        te_df = panel.filter(pl.col("date").is_in(list(te_set)))
+        x_tr = tr_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
+        y_tr = tr_df[y_rank_col].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
+        ens_c = fit_ensemble(
+            x_tr,
+            y_tr,
+            feature_names,
+            config=cpcv_cfg,
+            enforce_bounds=True,
+            include_catboost=not args.skip_cpcv_catboost,
+        )
+        x_te = te_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
+        sc_te = ens_c.predict_components(x_te)["combined"]
+        te_sig = pl.DataFrame(
+            {
+                "date": te_df["date"],
+                "code": te_df["code"],
+                "score": sc_te,
+                y_rank_col: te_df[y_rank_col],
+            }
+        )
+        sp_sim = simulate_portfolio(
+            te_sig, dev_bars, policy, cost_multiplier=1.0, use_dynamic_exposure=False
+        )
+        split_pos_flags.append(1.0 if float(np.sum(sp_sim.net_returns)) > 0.0 else 0.0)
+        for g in fold.test_group_ids:
+            g_dates = group_date_sets[g]
+            g_sig = te_sig.filter(pl.col("date").is_in(list(g_dates)))
+            g_ic = compute_daily_rank_ic(g_sig, score_col="score", target_col=y_rank_col)
+            block_ic_by_split[(fold.fold_id, g)] = g_ic.mean_ic
+            g_sim = simulate_portfolio(
+                g_sig, dev_bars, policy, cost_multiplier=1.0, use_dynamic_exposure=False
+            )
+            block_ret_by_split[(fold.fold_id, g)] = g_sim.net_returns.tolist()
+
+    path_assignments = build_cpcv_path_assignments(cpcv_n, cpcv_k)
+    path_sharpes: list[float] = []
+    for p_map in path_assignments:
+        rets: list[float] = []
+        for g in range(cpcv_n):
+            rets.extend(block_ret_by_split.get((p_map[g], g), []))
+        pm_p = compute_portfolio_metrics(np.asarray(rets, dtype=np.float64))
+        path_sharpes.append(pm_p["sharpe"])
+    cpcv_pos_path_ratio = float(np.mean([1.0 if s > 0.0 else 0.0 for s in path_sharpes])) if path_sharpes else 0.0
+    cpcv_pos_split_ratio = float(np.mean(split_pos_flags)) if split_pos_flags else 0.0
+
+    # 5. 전체 시행 수 합산 & 관측 전용 DSR
+    n_trials_breakdown = {
+        "symbolicMiner": int(sym_result.n_trials),
+        "baseModels": 3,  # LightGBM, CatBoost, Ridge
+        "ensemble": 1,
+        "metaSizer": 1,
+        "tuningTrials": 0,
+    }
+    n_trials_total = sum(n_trials_breakdown.values())
+    dsr_info = compute_dsr_observed(sim_1x.net_returns, n_trials=n_trials_total)
+
+    # 6. 5대 Kill Criteria 판정 (정직 판정)
+    kill = evaluate_kill_criteria(
+        mean_rank_ic=oos_ic.mean_ic,
+        icir_daily=oos_ic.icir_daily,
+        cpcv_positive_path_ratio=cpcv_pos_path_ratio,
+        stress_2x_excess_return=pm_2x["excessTotalReturn"],
+        oos_positive_fold_ratio=oos_pos_fold_ratio,
+        strategy_sharpe=pm_1x["sharpe"],
+        strategy_calmar=pm_1x["calmar"],
+        bh_069500_sharpe=pm_bm["sharpe"],
+        bh_069500_calmar=pm_bm["calmar"],
+        momentum_sharpe=pm_mom["sharpe"],
+        momentum_calmar=pm_mom["calmar"],
+        weekday_dispersion_reduction_pct=float(wd_disp["reductionPct"]),
+        dsr_observed=float(dsr_info["dsr"]),
+        holdout_evaluated=bool(args.evaluate_holdout),
+    )
+
+    # 7. 최종 아티팩트 모델 학습 (strictly dev_dates — Holdout 봉인 유지!)
+    dev_df = panel.filter(pl.col("date").is_in(list(dev_date_set)))
+    x_dev = dev_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
+    y_dev = dev_df[y_rank_col].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
+    ym_dev = dev_df[y_meta_col].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
+
+    final_ens = fit_ensemble(x_dev, y_dev, feature_names, config=ens_cfg, enforce_bounds=True)
+    dev_scores = final_ens.predict_components(x_dev)["combined"]
+    final_meta = fit_meta_sizer(dev_df, dev_scores, ym_dev, gmm_config=gmm_cfg, meta_config=meta_cfg)
+
+    oos_audit_summary = {
+        "executionLagDays": execution_lag,
+        "targetEntryMode": target_entry_mode,
+        "devHoldoutPurgeDays": len(purged_boundary_dates),
+        "devTrainEndDate": dev_dates[-1].isoformat(),
+        "lastLabelRealizationDate": last_label_realization_date,
+        "holdoutStartDate": holdout_dates[0].isoformat(),
+        "wfoFolds": len(wfo_folds),
+        "oosDays": int(pm_1x["nDays"]),
+        "oosStartDate": sim_1x.dates[0].isoformat() if sim_1x.dates else "",
+        "oosEndDate": sim_1x.dates[-1].isoformat() if sim_1x.dates else "",
+        "oosRankIc": oos_ic.mean_ic,
+        "oosRankIcStd": oos_ic.std_ic,
+        "oosRankIcHitRate": oos_ic.hit_rate,
+        "oosIcir": oos_ic.icir_daily,
+        "oosIcirDefinition": "mean(IC_daily) / std(IC_daily, ddof=1)",
+        "oosIcirAnnualized": oos_ic.icir_annualized,
+        "oosCagr": pm_1x["cagr"],
+        "oosTotalReturn": pm_1x["totalReturn"],
+        "oosSharpe": pm_1x["sharpe"],
+        "oosSortino": pm_1x["sortino"],
+        "oosCalmar": pm_1x["calmar"],
+        "oosMdd": pm_1x["mdd"],
+        "oosAnnualTurnover": pm_1x["annualTurnover"],
+        "oosPositiveFoldRatio": oos_pos_fold_ratio,
+        "stress2xNetReturnPct": pm_2x["totalReturn"] * 100.0,
+        "stress2xNetExcessReturnPct": pm_2x["excessTotalReturn"] * 100.0,
+        "weekdayDispersionReductionPct": float(wd_disp["reductionPct"]),
+        "weekdayRangeReductionPct": float(wd_disp["rangeReductionPct"]),
+        "nTrials": n_trials_total,
+        "nTrialsBreakdown": n_trials_breakdown,
+        "dsrObserved": float(dsr_info["dsr"]),
+        "psrObserved": float(dsr_info["psr"]),
+        "cpcvPositivePathRatio": cpcv_pos_path_ratio,
+        "cpcvPositiveSplitRatio": cpcv_pos_split_ratio,
+        "cpcvPathCount": len(path_sharpes),
+        "cpcvSplitCount": len(cpcv_folds),
+        "symbolicAlphasSelected": len(sym_result.selected),
+        "benchmark069500": pm_bm,
+        "baselineMomentum20d": pm_mom,
+        "holdoutSealed": not bool(args.evaluate_holdout),
+        "killCriteria": kill,
+    }
+
+    # 선택적 Holdout 1회 평가 (명시 플래그일 때만 전체 dataset으로 피처/타깃 생성!)
+    holdout_report: dict[str, Any] | None = None
+    if args.evaluate_holdout:
+        ho_set = set(holdout_dates)
+        full_features = build_features(dataset, track=track, normalize="rank")
+        full_targets = build_targets(
+            dataset.bars,
+            dataset.membership,
+            track=track,
+            horizons=(horizon,),
+            entry_mode=target_entry_mode,
+        )
+        ho_df = (
+            full_features.filter(pl.col("date").is_in(list(ho_set)))
+            .join(
+                full_targets.select(["date", "code", y_rank_col]),
+                on=["date", "code"],
+                how="left",
+            )
+            .sort(["date", "code"])
+        )
+        x_ho = ho_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
+        ho_comp = final_ens.predict_components(x_ho)
+        ho_reg_x = (
+            ho_df.select(final_meta.regime_features).to_numpy().astype(np.float64, copy=False)
+            if final_meta.regime_features
+            else np.zeros((ho_df.height, 0), dtype=np.float64)
+        )
+        ho_reg = final_meta.predict_regime_proba(ho_reg_x)
+        ho_mp = final_meta.predict_meta_proba(ho_comp["combined"], ho_reg)
+        ho_sig = pl.DataFrame(
+            {
+                "date": ho_df["date"],
+                "code": ho_df["code"],
+                "score": ho_comp["combined"],
+                "meta_prob": ho_mp,
+                "regime_prob_0": ho_reg[:, 0],
+                "regime_prob_1": ho_reg[:, 1],
+                "regime_prob_2": ho_reg[:, 2],
+                y_rank_col: ho_df[y_rank_col],
+            }
+        )
+        ho_ic = compute_daily_rank_ic(ho_sig, score_col="score", target_col=y_rank_col)
+        ho_sim = simulate_portfolio(ho_sig, dataset.bars, policy, cost_multiplier=1.0)
+        ho_bm = _compute_benchmark_returns(
+            dataset.bars, "069500", ho_sim.dates, execution_lag_days=execution_lag
+        )
+        ho_pm = compute_portfolio_metrics(ho_sim.net_returns, turnover=ho_sim.turnover, benchmark_returns=ho_bm)
+        holdout_report = {
+            "startDate": holdout_dates[0].isoformat(),
+            "endDate": holdout_dates[-1].isoformat(),
+            "rankIc": ho_ic.mean_ic,
+            "icirDaily": ho_ic.icir_daily,
+            "portfolio": ho_pm,
+        }
+
+    artifact = build_artifact_v1(
+        track=track,
+        horizon_days=horizon,
+        trained_through_date=trained_through,
+        dataset_digest=dataset_digest,
+        ensemble=final_ens,
+        meta_sizer=final_meta,
+        portfolio_policy=policy,
+        oos_audit_summary=oos_audit_summary,
+        symbolic_alphas=sym_result.selected,
+        symbolic_weight=0.0,  # 심볼릭 알파는 별도 AST로 export (앙상블 코어는 LGB/CB/Ridge 1:1 골든 검증)
+        feature_spec_version=FEATURE_SPEC_VERSION,
+    )
+    assert verify_artifact_id(artifact), "artifactId SHA-256 검증 실패"
+
+    # 골든 벡터 1,000건 생성 (최대 절대 오차 < 1e-9 검증 포함)
+    golden = generate_golden_vectors(
+        artifact,
+        x_dev,
+        ensemble=final_ens,
+        meta_sizer=final_meta,
+        n_samples=int(args.golden_samples),
+        seed=seed,
+    )
+
+    out_dir = Path(args.out_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"ai-alpha-v1-{track}-h{horizon}"
+    artifact_path = save_json(out_dir / f"{stem}.artifact.json", artifact)
+    golden_path = save_json(out_dir / f"{stem}.golden-{golden['nSamples']}.json", golden)
+
+    elapsed = time.perf_counter() - t0
+    report = {
+        "track": track,
+        "horizonDays": horizon,
+        "trainedThroughDate": trained_through,
+        "datasetDigest": dataset_digest,
+        "artifactId": artifact["artifactId"],
+        "artifactPath": str(artifact_path),
+        "goldenPath": str(golden_path),
+        "goldenSamples": golden["nSamples"],
+        "goldenNanRows": golden["nanRowCount"],
+        "goldenMaxAbsError": golden["maxAbsError"],
+        "goldenMaxAbsErrorByField": golden["maxAbsErrorByField"],
+        "elapsedSeconds": round(elapsed, 2),
+        "oosAuditSummary": oos_audit_summary,
+        "wfoFolds": fold_reports,
+        "weekdayDispersion": wd_disp,
+        "cpcvPathSharpes": path_sharpes,
+        "dsrDetail": dsr_info,
+        "symbolicMining": {
+            "nTrials": sym_result.n_trials,
+            "uniqueEvaluated": sym_result.unique_evaluated,
+            "passedIcCount": sym_result.passed_ic_count,
+            "rejectedCorrCount": sym_result.rejected_corr_count,
+            "selectedCount": len(sym_result.selected),
+            "bestOosRankIc": sym_result.best_oos_rank_ic,
+            "bestOosIcir": sym_result.best_oos_icir,
+        },
+        "holdoutReport": holdout_report,
+    }
+    report_path = save_json(out_dir / f"{stem}.report.json", report, indent=2)
+    report["reportPath"] = str(report_path)
+
+    print(
+        f"\n=== [{track} / H={horizon}d] 첫 정량 성적표 (elapsed={elapsed:.1f}s) ===\n"
+        f"  artifactId : {artifact['artifactId'][:16]}... | golden max_err={golden['maxAbsError']:.3e}\n"
+        f"  WFO 폴드   : {len(wfo_folds)}개 ({oos_audit_summary['oosStartDate']} ~ {oos_audit_summary['oosEndDate']}, {pm_1x['nDays']:.0f}일)\n"
+        f"  Rank IC    : {oos_ic.mean_ic:.4f} (std={oos_ic.std_ic:.4f}, hit={oos_ic.hit_rate:.1%})\n"
+        f"  ICIR       : daily={oos_ic.icir_daily:.4f} | annualized={oos_ic.icir_annualized:.3f}\n"
+        f"  CPCV       : 양수 경로 {cpcv_pos_path_ratio:.1%} ({len(path_sharpes)}경로) | 양수 분할 {cpcv_pos_split_ratio:.1%} ({len(cpcv_folds)}분할)\n"
+        f"  OOS 1x     : CAGR={pm_1x['cagr']:.2%} Sharpe={pm_1x['sharpe']:.3f} Sortino={pm_1x['sortino']:.3f} "
+        f"Calmar={pm_1x['calmar']:.3f} MDD={pm_1x['mdd']:.2%} Turn={pm_1x['annualTurnover']:.1f}x\n"
+        f"  OOS 2x     : 총수익={pm_2x['totalReturn']:.2%} | 순초과(vs 069500)={pm_2x['excessTotalReturn']:.2%}\n"
+        f"  OOS 양수폴드: {oos_pos_fold_ratio:.1%}\n"
+        f"  069500 B&H : CAGR={pm_bm['cagr']:.2%} Sharpe={pm_bm['sharpe']:.3f} Calmar={pm_bm['calmar']:.3f} MDD={pm_bm['mdd']:.2%}\n"
+        f"  Mom 20d    : CAGR={pm_mom['cagr']:.2%} Sharpe={pm_mom['sharpe']:.3f} Calmar={pm_mom['calmar']:.3f} MDD={pm_mom['mdd']:.2%}\n"
+        f"  5요일 편차 : 축소율(std)={wd_disp['reductionPct']:.1f}% (range={wd_disp['rangeReductionPct']:.1f}%)\n"
+        f"  DSR 관측   : {dsr_info['dsr']:.4f} (PSR={dsr_info['psr']:.4f}, n_trials={n_trials_total})\n"
+        f"  심볼릭 알파: 선발 {len(sym_result.selected)}건 (trials={sym_result.n_trials})\n"
+        f"  Gate 1 종합: {kill['overallGate1']}\n"
+        + "\n".join(
+            f"    - {k}: {v['status']} ({v['reason']})" for k, v in kill["gates"].items()
+        )
+        + f"\n  저장 경로  : {artifact_path}\n"
+    )
+    return report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m alpha_factory.cli",
+        description="gon-stock03 오프라인 AI 알파 팩토리 CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    tr = sub.add_parser("train", help="모델 학습·Purged WFO/CPCV 검증·아티팩트/골든 벡터 export")
+    tr.add_argument("--track", choices=["krx_stock_s", "krx_etf_e"], required=True)
+    tr.add_argument("--horizon", type=int, choices=[5, 10, 20], default=10)
+    tr.add_argument("--out-dir", type=str, required=True)
+    tr.add_argument("--db-path", type=str, default=None)
+    tr.add_argument("--seed", type=int, default=42)
+    tr.add_argument("--n-jobs", type=int, default=16)
+    tr.add_argument("--holdout-ratio", type=float, default=0.20)
+    tr.add_argument("--min-train-days", type=int, default=504)
+    tr.add_argument("--test-days", type=int, default=60)
+    tr.add_argument("--cpcv-groups", type=int, default=6)
+    tr.add_argument("--cpcv-k", type=int, default=2)
+    tr.add_argument("--gp-generations", type=int, default=8)
+    tr.add_argument("--gp-population", type=int, default=50)
+    tr.add_argument("--golden-samples", type=int, default=1000)
+    tr.add_argument("--skip-cpcv-catboost", action="store_true", default=False)
+    tr.add_argument("--execution-lag-days", type=int, default=1)
+    ho_grp = tr.add_mutually_exclusive_group()
+    ho_grp.add_argument("--no-holdout", dest="evaluate_holdout", action="store_false", default=False)
+    ho_grp.add_argument("--evaluate-holdout", dest="evaluate_holdout", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "train":
+        run_train(args)
+        return 0
+    parser.error(f"지원하지 않는 명령입니다: {args.command}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

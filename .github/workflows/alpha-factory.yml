@@ -1,0 +1,31 @@
+name: Alpha Factory checks
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ml/alpha-factory/**'
+      - '.github/workflows/alpha-factory.yml'
+  pull_request:
+    paths:
+      - 'ml/alpha-factory/**'
+      - '.github/workflows/alpha-factory.yml'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  pytest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: 'ml/alpha-factory/uv.lock'
+      - name: Sync dependencies and run pytest
+        run: |
+          uv sync --project ml/alpha-factory --frozen
+          uv run --project ml/alpha-factory pytest -v

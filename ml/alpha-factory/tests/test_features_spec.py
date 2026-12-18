@@ -16,6 +16,8 @@ from alpha_factory.features import (
     get_feature_axes,
     get_feature_names,
 )
+from alpha_factory.features._common import tradable_cs_rank, tradable_cs_zscore
+from alpha_factory.features.pipeline import NormalizeMode
 from tests.conftest import create_synthetic_warehouse
 
 
@@ -25,7 +27,7 @@ def test_feature_spec_count_and_uniqueness() -> None:
     axes = get_feature_axes()
 
     assert len(axes) == 6
-    assert len(names) >= 150
+    assert len(names) == 211
     assert len(names) == len(set(names)), "중복 피처명이 존재합니다."
     assert "is_delisted" not in names
 
@@ -128,13 +130,46 @@ def test_empty_optional_tables_safely_masked(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("normalize", ["rank", "zscore", "none"])
-def test_deterministic_repeated_runs(tmp_path: Path, normalize: str) -> None:
+def test_deterministic_repeated_runs(tmp_path: Path, normalize: NormalizeMode) -> None:
     db = tmp_path / "alpha-det.sqlite"
     create_synthetic_warehouse(db, n_stocks=8, n_etfs=2, n_days=120)
 
     with PitWarehouseReader(db) as reader:
         dataset = reader.load_all()
 
-    a = build_features(dataset, track="krx_stock_s", normalize=normalize)  # type: ignore[arg-type]
-    b = build_features(dataset, track="krx_stock_s", normalize=normalize)  # type: ignore[arg-type]
+    a = build_features(dataset, track="krx_stock_s", normalize=normalize)
+    b = build_features(dataset, track="krx_stock_s", normalize=normalize)
     assert a.equals(b)
+
+
+def test_halted_rows_excluded_from_cs_quantile_and_stats() -> None:
+    """거래정지(halted=1) 행의 극단값이 거래 가능 행의 분위수·Z-score에 전혀 영향을 주지 않는다."""
+    import datetime as dt
+
+    d = dt.date(2025, 1, 2)
+    base = pl.DataFrame(
+        {
+            "date": [d] * 5,
+            "code": ["A", "B", "C", "D", "H"],
+            "halted": [0, 0, 0, 0, 1],
+            "val": [1.0, 2.0, 3.0, 4.0, 5.0],
+        }
+    )
+    extreme = base.with_columns(
+        pl.when(pl.col("code") == "H").then(1e12).otherwise(pl.col("val")).alias("val")
+    )
+
+    out_base = base.with_columns(
+        tradable_cs_rank("val", winsor_low=0.1, winsor_high=0.9).alias("r"),
+        tradable_cs_zscore("val", winsor_low=0.1, winsor_high=0.9).alias("z"),
+    )
+    out_ext = extreme.with_columns(
+        tradable_cs_rank("val", winsor_low=0.1, winsor_high=0.9).alias("r"),
+        tradable_cs_zscore("val", winsor_low=0.1, winsor_high=0.9).alias("z"),
+    )
+
+    assert out_base.filter(pl.col("halted") == 0).select(["r", "z"]).equals(
+        out_ext.filter(pl.col("halted") == 0).select(["r", "z"])
+    )
+    assert out_ext.filter(pl.col("halted") == 1)["r"].is_null().all()
+    assert out_ext.filter(pl.col("halted") == 1)["z"].is_null().all()
