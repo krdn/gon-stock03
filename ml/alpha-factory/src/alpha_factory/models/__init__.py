@@ -9,11 +9,13 @@ from alpha_factory.models.ensemble import (
     fit_ensemble,
 )
 from alpha_factory.models.meta_sizer import (
+    ExecutionConvention,
     MetaLabelerConfig,
     PortfolioPolicyConfig,
     PortfolioSimResult,
     RegimeGmmConfig,
     TrainedMetaSizer,
+    VALID_EXECUTION_CONVENTIONS,
     compute_dynamic_exposure,
     fit_meta_sizer,
     simulate_portfolio,
@@ -34,6 +36,7 @@ from alpha_factory.models.symbolic_miner import (
 
 __all__ = [
     "EnsembleConfig",
+    "ExecutionConvention",
     "MetaLabelerConfig",
     "PortfolioPolicyConfig",
     "PortfolioSimResult",
@@ -46,6 +49,7 @@ __all__ = [
     "TrainedEnsemble",
     "TrainedLinearAnchor",
     "TrainedMetaSizer",
+    "VALID_EXECUTION_CONVENTIONS",
     "ast_canonical_key",
     "ast_depth",
     "ast_size",

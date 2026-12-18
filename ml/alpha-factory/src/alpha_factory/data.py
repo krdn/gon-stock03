@@ -96,8 +96,7 @@ def open_readonly_sqlite(db_path: str | os.PathLike[str] | None = None) -> sqlit
     conn = sqlite3.connect(f"file:{uri_path}?mode=ro", uri=True)
     try:
         conn.execute("PRAGMA query_only = ON;")
-        if hasattr(sqlite3, "SQLITE_LIMIT_ATTACHED"):
-            conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
     except Exception:
         conn.close()
         raise

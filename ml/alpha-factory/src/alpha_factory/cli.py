@@ -28,14 +28,17 @@ from alpha_factory.features.pipeline import (
 from alpha_factory.labels.targets import build_targets
 from alpha_factory.models.ensemble import EnsembleConfig, fit_ensemble
 from alpha_factory.models.meta_sizer import (
+    ExecutionConvention,
     MetaLabelerConfig,
     PortfolioPolicyConfig,
     RegimeGmmConfig,
+    VALID_EXECUTION_CONVENTIONS,
     fit_meta_sizer,
     simulate_portfolio,
 )
 from alpha_factory.models.symbolic_miner import (
     SymbolicMinerConfig,
+    SymbolicMiningResult,
     mine_symbolic_alphas,
 )
 from alpha_factory.validation.metrics import (
@@ -59,25 +62,31 @@ def _compute_benchmark_returns(
     sim_dates: list[dt.date],
     *,
     execution_lag_days: int = 1,
+    execution_convention: ExecutionConvention = "open_to_open_lag1",
 ) -> np.ndarray:
     """`sim_dates`에 정렬된 벤치마크(예: `069500`)의 `t+lag -> t+lag+1` 일간 수익률을 반환한다."""
     if not sim_dates:
         return np.empty(0, dtype=np.float64)
-    exec_c = pl.col("adj_c").shift(-execution_lag_days) if execution_lag_days > 0 else pl.col("adj_c")
-    exit_c = pl.col("adj_c").shift(-(execution_lag_days + 1))
+    if execution_convention not in VALID_EXECUTION_CONVENTIONS:
+        raise ValueError(f"지원하지 않는 execution_convention입니다: {execution_convention!r}")
+    price_col = "adj_o" if execution_convention == "open_to_open_lag1" else "adj_c"
+    if price_col not in bars.columns:
+        raise ValueError(f"벤치마크 수익률 계산에 {price_col!r} 컬럼이 필수입니다.")
+    exec_p = pl.col(price_col).shift(-execution_lag_days) if execution_lag_days > 0 else pl.col(price_col)
+    exit_p = pl.col(price_col).shift(-(execution_lag_days + 1))
     bm = (
         bars.filter(pl.col("code") == code)
-        .select(["date", "adj_c"])
+        .select(["date", price_col])
         .sort("date")
-        .with_columns(exec_c.alias("_exec_c"), exit_c.alias("_exit_c"))
+        .with_columns(exec_p.alias("_exec_p"), exit_p.alias("_exit_p"))
         .with_columns(
             pl.when(
-                pl.col("_exec_c").is_not_null()
-                & (pl.col("_exec_c") > 0.0)
-                & pl.col("_exit_c").is_not_null()
-                & (pl.col("_exit_c") > 0.0)
+                pl.col("_exec_p").is_not_null()
+                & (pl.col("_exec_p") > 0.0)
+                & pl.col("_exit_p").is_not_null()
+                & (pl.col("_exit_p") > 0.0)
             )
-            .then(pl.col("_exit_c") / pl.col("_exec_c") - 1.0)
+            .then(pl.col("_exit_p") / pl.col("_exec_p") - 1.0)
             .otherwise(0.0)
             .alias("_ret")
         )
@@ -85,6 +94,112 @@ def _compute_benchmark_returns(
     )
     ret_map = {d: float(r) for d, r in zip(bm["date"].to_list(), bm["_ret"].to_list(), strict=True)}
     return np.asarray([ret_map.get(d, 0.0) for d in sim_dates], dtype=np.float64)
+
+
+_OOF_SCHEMA: dict[str, pl.DataType] = {
+    "date": pl.Date,
+    "code": pl.String,
+    "_oof_score": pl.Float64,
+}
+
+
+def _empty_oof_frame() -> pl.DataFrame:
+    return pl.DataFrame(
+        {col: pl.Series(col, [], dtype=dtype) for col, dtype in _OOF_SCHEMA.items()}
+    )
+
+
+def _build_initial_oof_scores(
+    panel: pl.DataFrame,
+    train_dates: list[dt.date],
+    feature_names: list[str],
+    y_rank_col: str,
+    *,
+    ens_cfg: EnsembleConfig,
+    purge_days: int,
+    embargo_days: int,
+    horizon_days: int,
+    n_splits: int = 3,
+    include_catboost: bool = True,
+) -> pl.DataFrame:
+    """초기 학습 구간 내부의 Expanding Purged 분할로 메타 라벨러용 OOF 앙상블 점수를 산출한다(m1).
+
+    워밍업 선두 구간은 OOF 점수가 존재하지 않으므로 반환에서 제외(호출처에서 `NaN` 처리)하며,
+    인-샘플 예측치는 절대 포함하지 않는다.
+    """
+    sorted_tr = sorted(train_dates)
+    n_tr = len(sorted_tr)
+    if n_tr < purge_days + 25 or n_splits < 1:
+        return _empty_oof_frame()
+    inner_min_train = max(20, int(n_tr * 0.45))
+    rem = n_tr - inner_min_train - purge_days
+    if rem < 10:
+        return _empty_oof_frame()
+    inner_test = max(10, rem // n_splits)
+    inner_folds = generate_purged_wfo_splits(
+        sorted_tr,
+        min_train_days=inner_min_train,
+        test_days=inner_test,
+        step_days=inner_test,
+        purge_days=purge_days,
+        embargo_days=embargo_days,
+        horizon_days=horizon_days,
+    )
+    if not inner_folds:
+        return _empty_oof_frame()
+
+    inner_cfg = replace(
+        ens_cfg,
+        lgb_n_estimators=min(ens_cfg.lgb_n_estimators, 120),
+        cb_iterations=min(ens_cfg.cb_iterations, 120),
+    )
+    parts: list[pl.DataFrame] = []
+    for ifold in inner_folds:
+        itr_df = panel.filter(pl.col("date").is_in(list(set(ifold.train_dates))))
+        ite_df = panel.filter(pl.col("date").is_in(list(set(ifold.test_dates))))
+        if itr_df.height == 0 or ite_df.height == 0:
+            continue
+        ix_tr = itr_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
+        iy_tr = itr_df[y_rank_col].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
+        iens = fit_ensemble(
+            ix_tr,
+            iy_tr,
+            feature_names,
+            config=inner_cfg,
+            enforce_bounds=True,
+            include_catboost=include_catboost,
+        )
+        ix_te = ite_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
+        isc_te = iens.predict_components(ix_te)["combined"]
+        parts.append(
+            pl.DataFrame(
+                {
+                    "date": ite_df["date"],
+                    "code": ite_df["code"],
+                    "_oof_score": isc_te.astype(np.float64, copy=False),
+                },
+                schema=_OOF_SCHEMA,
+            )
+        )
+    if not parts:
+        return _empty_oof_frame()
+    return pl.concat(parts, how="vertical").unique(subset=["date", "code"], keep="last")
+
+
+def _lookup_oof_scores(target_df: pl.DataFrame, oof_pool: pl.DataFrame) -> np.ndarray:
+    """`target_df`의 `(date, code)` 행 순서를 보존해 누적 OOF 점수를 매핑한다(미매칭은 `NaN`)."""
+    if target_df.height == 0:
+        return np.empty(0, dtype=np.float64)
+    if oof_pool.height == 0:
+        return np.full(target_df.height, np.nan, dtype=np.float64)
+    dedup = oof_pool.unique(subset=["date", "code"], keep="last")
+    matched = (
+        target_df.select(["date", "code"])
+        .with_row_index("_row_idx")
+        .join(dedup, on=["date", "code"], how="left")
+        .sort("_row_idx")
+    )
+    return matched["_oof_score"].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
 
 
 def run_train(args: argparse.Namespace) -> dict[str, Any]:
@@ -122,6 +237,13 @@ def run_train_from_dataset(
     execution_lag: int = int(getattr(args, "execution_lag_days", 1))
     if execution_lag < 1:
         raise ValueError(f"CLI 학습·검증은 execution_lag_days >= 1이 필수입니다: {execution_lag}")
+    execution_convention: ExecutionConvention = getattr(
+        args, "execution_convention", "open_to_open_lag1"
+    )
+    if execution_convention not in VALID_EXECUTION_CONVENTIONS:
+        raise ValueError(f"지원하지 않는 execution_convention입니다: {execution_convention!r}")
+    delisting_haircut_bps: float = float(getattr(args, "delisting_haircut_bps", 0.0))
+    skip_symbolic: bool = bool(getattr(args, "skip_symbolic", False))
     purge_days = horizon + 2
     embargo_days = 5
     target_entry_mode = "open_t1"
@@ -185,34 +307,39 @@ def run_train_from_dataset(
         f"({dev_dates[0]}~{dev_dates[-1]}), 경계purge={len(purged_boundary_dates)}일, "
         f"trainedThrough={trained_through}, holdout={len(holdout_dates)}일 "
         f"({holdout_dates[0]}~{holdout_dates[-1]}, 봉인={not args.evaluate_holdout}), "
-        f"lag={execution_lag}d, entry={target_entry_mode}"
+        f"lag={execution_lag}d, conv={execution_convention}, entry={target_entry_mode}"
     )
 
-    # 1. 심볼릭 알파 탐색 (첫 WFO 테스트 이전 초기 dev 구간에서만 평가 → WFO/Holdout 누수 0)
-    sym_cutoff_idx = min(int(args.min_train_days), len(dev_dates) - 1)
-    sym_warmup_dates = set(dev_dates[:sym_cutoff_idx])
-    sym_eval_start = min(120, max(0, sym_cutoff_idx // 3))
-    sym_eval_dates = dev_dates[sym_eval_start:sym_cutoff_idx]
-    sym_panel = panel.filter(pl.col("date").is_in(list(sym_warmup_dates)))
-    sym_cfg = SymbolicMinerConfig(
-        seed=seed,
-        generations=int(args.gp_generations),
-        population_size=int(args.gp_population),
-        min_daily_obs=5 if track == "krx_etf_e" else 10,
-    )
-    sym_result = mine_symbolic_alphas(
-        sym_panel,
-        feature_names,
-        y_rank_col,
-        eval_dates=sym_eval_dates,
-        config=sym_cfg,
-    )
-    print(
-        f"[alpha-factory] 심볼릭 알파: trials={sym_result.n_trials}, "
-        f"IC통과={sym_result.passed_ic_count}, 상관탈락={sym_result.rejected_corr_count}, "
-        f"최종선발={len(sym_result.selected)} "
-        f"(최고 IC={sym_result.best_oos_rank_ic:.4f}, ICIR={sym_result.best_oos_icir:.4f})"
-    )
+    # 1. 심볼릭 알파 탐색 (첫 WFO 테스트 이전 dev 내부 검증 구간 `dev_val_oos`에서만 평가 → WFO/Holdout 누수 0)
+    if skip_symbolic:
+        sym_eval_dates: list[dt.date] = []
+        sym_result = SymbolicMiningResult([], 0, 0, 0, 0, 0.0, 0.0)
+        print("[alpha-factory] 심볼릭 알파(dev_val_oos): 생략 (--skip-symbolic, n_trials=0)")
+    else:
+        sym_cutoff_idx = min(int(args.min_train_days), len(dev_dates) - 1)
+        sym_warmup_dates = set(dev_dates[:sym_cutoff_idx])
+        sym_eval_start = min(120, max(0, sym_cutoff_idx // 3))
+        sym_eval_dates = dev_dates[sym_eval_start:sym_cutoff_idx]
+        sym_panel = panel.filter(pl.col("date").is_in(list(sym_warmup_dates)))
+        sym_cfg = SymbolicMinerConfig(
+            seed=seed,
+            generations=int(args.gp_generations),
+            population_size=int(args.gp_population),
+            min_daily_obs=5 if track == "krx_etf_e" else 10,
+        )
+        sym_result = mine_symbolic_alphas(
+            sym_panel,
+            feature_names,
+            y_rank_col,
+            eval_dates=sym_eval_dates,
+            config=sym_cfg,
+        )
+        print(
+            f"[alpha-factory] 심볼릭 알파(dev_val_oos): trials={sym_result.n_trials}, "
+            f"IC통과={sym_result.passed_ic_count}, 상관탈락={sym_result.rejected_corr_count}, "
+            f"최종선발={len(sym_result.selected)} "
+            f"(최고 dev_val IC={sym_result.best_oos_rank_ic:.4f}, ICIR={sym_result.best_oos_icir:.4f})"
+        )
 
     # 2. Expanding Purged WFO
     wfo_folds = generate_purged_wfo_splits(
@@ -237,7 +364,24 @@ def run_train_from_dataset(
     )
     gmm_cfg = RegimeGmmConfig(seed=seed)
     meta_cfg = MetaLabelerConfig(seed=seed)
-    policy = replace(PortfolioPolicyConfig.for_track(track), execution_lag_days=execution_lag)
+    policy = replace(
+        PortfolioPolicyConfig.for_track(track),
+        execution_lag_days=execution_lag,
+        execution_convention=execution_convention,
+        delisting_haircut_bps=delisting_haircut_bps,
+    )
+
+    # m1: 메타 라벨러는 인-샘플 앙상블 점수가 아닌 내부 Expanding Purged OOF + 직전 WFO OOS 점수로만 학습
+    oof_pool = _build_initial_oof_scores(
+        panel,
+        list(wfo_folds[0].train_dates),
+        feature_names,
+        y_rank_col,
+        ens_cfg=ens_cfg,
+        purge_days=purge_days,
+        embargo_days=embargo_days,
+        horizon_days=horizon,
+    )
 
     oos_parts: list[pl.DataFrame] = []
     fold_reports: list[dict[str, Any]] = []
@@ -253,8 +397,9 @@ def run_train_from_dataset(
         ym_tr = tr_df[y_meta_col].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
 
         ens = fit_ensemble(x_tr, y_tr, feature_names, config=ens_cfg, enforce_bounds=True)
-        tr_scores = ens.predict_components(x_tr)["combined"]
-        ms = fit_meta_sizer(tr_df, tr_scores, ym_tr, gmm_config=gmm_cfg, meta_config=meta_cfg)
+        fold_oof_pool = oof_pool.filter(pl.col("date").is_in(list(tr_set)))
+        tr_oof_scores = _lookup_oof_scores(tr_df, fold_oof_pool)
+        ms = fit_meta_sizer(tr_df, tr_oof_scores, ym_tr, gmm_config=gmm_cfg, meta_config=meta_cfg)
 
         x_te = te_df.select(feature_names).to_numpy().astype(np.float64, copy=False)
         te_comp = ens.predict_components(x_te)
@@ -283,6 +428,15 @@ def run_train_from_dataset(
             }
         )
         oos_parts.append(part)
+        oof_pool = pl.concat(
+            [
+                oof_pool,
+                part.select(
+                    ["date", "code", pl.col("score").cast(pl.Float64).alias("_oof_score")]
+                ),
+            ],
+            how="vertical",
+        )
 
         fold_ic = compute_daily_rank_ic(part, score_col="score", target_col=y_rank_col)
         fold_sim = simulate_portfolio(part, dev_bars, policy, cost_multiplier=1.0)
@@ -309,7 +463,11 @@ def run_train_from_dataset(
     sim_1x = simulate_portfolio(oos_df, dev_bars, policy, cost_multiplier=1.0)
     sim_2x = simulate_portfolio(oos_df, dev_bars, policy, cost_multiplier=2.0)
     bm_rets = _compute_benchmark_returns(
-        dev_bars, "069500", sim_1x.dates, execution_lag_days=execution_lag
+        dev_bars,
+        "069500",
+        sim_1x.dates,
+        execution_lag_days=execution_lag,
+        execution_convention=execution_convention,
     )
 
     pm_1x = compute_portfolio_metrics(
@@ -415,9 +573,9 @@ def run_train_from_dataset(
     cpcv_pos_path_ratio = float(np.mean([1.0 if s > 0.0 else 0.0 for s in path_sharpes])) if path_sharpes else 0.0
     cpcv_pos_split_ratio = float(np.mean(split_pos_flags)) if split_pos_flags else 0.0
 
-    # 5. 전체 시행 수 합산 & 관측 전용 DSR
+    # 5. 전체 시행 수 합산 & 관측 전용 DSR (`--skip-symbolic` 시 순수 3-모델 앙상블 n_trials=5)
     n_trials_breakdown = {
-        "symbolicMiner": int(sym_result.n_trials),
+        "symbolicMinerDevVal": int(sym_result.n_trials),
         "baseModels": 3,  # LightGBM, CatBoost, Ridge
         "ensemble": 1,
         "metaSizer": 1,
@@ -451,12 +609,18 @@ def run_train_from_dataset(
     ym_dev = dev_df[y_meta_col].fill_null(float("nan")).to_numpy().astype(np.float64, copy=False)
 
     final_ens = fit_ensemble(x_dev, y_dev, feature_names, config=ens_cfg, enforce_bounds=True)
-    dev_scores = final_ens.predict_components(x_dev)["combined"]
-    final_meta = fit_meta_sizer(dev_df, dev_scores, ym_dev, gmm_config=gmm_cfg, meta_config=meta_cfg)
+    dev_oof_scores = _lookup_oof_scores(dev_df, oof_pool.filter(pl.col("date").is_in(list(dev_date_set))))
+    final_meta_oof_samples = int(np.sum(np.isfinite(dev_oof_scores) & np.isfinite(ym_dev)))
+    final_meta = fit_meta_sizer(dev_df, dev_oof_scores, ym_dev, gmm_config=gmm_cfg, meta_config=meta_cfg)
 
     oos_audit_summary = {
         "executionLagDays": execution_lag,
+        "executionConvention": execution_convention,
+        "delistingHaircutBps": delisting_haircut_bps,
         "targetEntryMode": target_entry_mode,
+        "metaLabelerScoreSource": "expanding_purged_oof",
+        "metaLabelerFinalOofSamples": final_meta_oof_samples,
+        "metaLabelerFinalTotalSamples": int(dev_df.height),
         "devHoldoutPurgeDays": len(purged_boundary_dates),
         "devTrainEndDate": dev_dates[-1].isoformat(),
         "lastLabelRealizationDate": last_label_realization_date,
@@ -543,7 +707,11 @@ def run_train_from_dataset(
         ho_ic = compute_daily_rank_ic(ho_sig, score_col="score", target_col=y_rank_col)
         ho_sim = simulate_portfolio(ho_sig, dataset.bars, policy, cost_multiplier=1.0)
         ho_bm = _compute_benchmark_returns(
-            dataset.bars, "069500", ho_sim.dates, execution_lag_days=execution_lag
+            dataset.bars,
+            "069500",
+            ho_sim.dates,
+            execution_lag_days=execution_lag,
+            execution_convention=execution_convention,
         )
         ho_pm = compute_portfolio_metrics(ho_sim.net_returns, turnover=ho_sim.turnover, benchmark_returns=ho_bm)
         holdout_report = {
@@ -567,7 +735,8 @@ def run_train_from_dataset(
         symbolic_weight=0.0,  # 심볼릭 알파는 별도 AST로 export (앙상블 코어는 LGB/CB/Ridge 1:1 골든 검증)
         feature_spec_version=FEATURE_SPEC_VERSION,
     )
-    assert verify_artifact_id(artifact), "artifactId SHA-256 검증 실패"
+    if not verify_artifact_id(artifact):
+        raise ValueError("artifactId SHA-256 검증 실패")
 
     # 골든 벡터 1,000건 생성 (최대 절대 오차 < 1e-9 검증 포함)
     golden = generate_golden_vectors(
@@ -589,6 +758,7 @@ def run_train_from_dataset(
     report = {
         "track": track,
         "horizonDays": horizon,
+        "executionConvention": execution_convention,
         "trainedThroughDate": trained_through,
         "datasetDigest": dataset_digest,
         "artifactId": artifact["artifactId"],
@@ -605,13 +775,17 @@ def run_train_from_dataset(
         "cpcvPathSharpes": path_sharpes,
         "dsrDetail": dsr_info,
         "symbolicMining": {
+            "skipped": skip_symbolic,
+            "evalSplitScope": "dev_val_oos",
+            "evalStartDate": sym_eval_dates[0].isoformat() if sym_eval_dates else None,
+            "evalEndDate": sym_eval_dates[-1].isoformat() if sym_eval_dates else None,
             "nTrials": sym_result.n_trials,
             "uniqueEvaluated": sym_result.unique_evaluated,
             "passedIcCount": sym_result.passed_ic_count,
             "rejectedCorrCount": sym_result.rejected_corr_count,
             "selectedCount": len(sym_result.selected),
-            "bestOosRankIc": sym_result.best_oos_rank_ic,
-            "bestOosIcir": sym_result.best_oos_icir,
+            "bestDevValRankIc": sym_result.best_oos_rank_ic,
+            "bestDevValIcir": sym_result.best_oos_icir,
         },
         "holdoutReport": holdout_report,
     }
@@ -633,7 +807,7 @@ def run_train_from_dataset(
         f"  Mom 20d    : CAGR={pm_mom['cagr']:.2%} Sharpe={pm_mom['sharpe']:.3f} Calmar={pm_mom['calmar']:.3f} MDD={pm_mom['mdd']:.2%}\n"
         f"  5요일 편차 : 축소율(std)={wd_disp['reductionPct']:.1f}% (range={wd_disp['rangeReductionPct']:.1f}%)\n"
         f"  DSR 관측   : {dsr_info['dsr']:.4f} (PSR={dsr_info['psr']:.4f}, n_trials={n_trials_total})\n"
-        f"  심볼릭 알파: 선발 {len(sym_result.selected)}건 (trials={sym_result.n_trials})\n"
+        f"  심볼릭 알파(dev_val_oos): 선발 {len(sym_result.selected)}건 (trials={sym_result.n_trials}, skipped={skip_symbolic})\n"
         f"  Gate 1 종합: {kill['overallGate1']}\n"
         + "\n".join(
             f"    - {k}: {v['status']} ({v['reason']})" for k, v in kill["gates"].items()
@@ -666,7 +840,25 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--gp-population", type=int, default=50)
     tr.add_argument("--golden-samples", type=int, default=1000)
     tr.add_argument("--skip-cpcv-catboost", action="store_true", default=False)
+    tr.add_argument(
+        "--skip-symbolic",
+        action="store_true",
+        default=False,
+        help="심볼릭 알파 탐색 생략(n_trials=5 순수 3-모델 앙상블 DSR 비교용)",
+    )
     tr.add_argument("--execution-lag-days", type=int, default=1)
+    tr.add_argument(
+        "--execution-convention",
+        choices=list(VALID_EXECUTION_CONVENTIONS),
+        default="open_to_open_lag1",
+        help="체결 기준(open_to_open_lag1: t+1 시가→t+2 시가, close_to_close_lag1: t+1 종가→t+2 종가)",
+    )
+    tr.add_argument(
+        "--delisting-haircut-bps",
+        type=float,
+        default=0.0,
+        help="상폐·영구 소실 종목 강제 청산 시 보수적 추가 헤어컷(bps, 기본 0.0)",
+    )
     ho_grp = tr.add_mutually_exclusive_group()
     ho_grp.add_argument("--no-holdout", dest="evaluate_holdout", action="store_false", default=False)
     ho_grp.add_argument("--evaluate-holdout", dest="evaluate_holdout", action="store_true")

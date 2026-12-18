@@ -115,7 +115,9 @@ def test_cpcv_no_overlap_purge_embargo_and_paths() -> None:
 
 def test_holdout_split_disjoint_and_ordered() -> None:
     dates = _date_range(1000)
-    dev, ho = split_holdout_dates(dates, holdout_ratio=0.20, min_holdout_days=126)
+    dev, ho = split_holdout_dates(
+        dates, holdout_ratio=0.20, min_holdout_days=126, purge_days=0, allow_relaxed_for_test=True
+    )
     assert len(ho) == 200
     assert len(dev) == 800
     assert dev[-1] < ho[0]
@@ -205,11 +207,18 @@ def test_meta_sizer_rejects_large_c_and_portfolio_cost_stress() -> None:
     for d_i, d in enumerate(dates):
         for c_i, c in enumerate(codes):
             sig_rows.append((d, c, float(rng.normal())))
-            bar_rows.append((d, c, 100.0 * (1.001 ** (d_i + (c_i % 2))), 0))
+            px = 100.0 * (1.001 ** (d_i + (c_i % 2)))
+            bar_rows.append((d, c, px * 0.999, px, 0))
     sig_df = pl.DataFrame(sig_rows, schema={"date": pl.Date, "code": pl.String, "score": pl.Float64}, orient="row")
     bars_df = pl.DataFrame(
         bar_rows,
-        schema={"date": pl.Date, "code": pl.String, "adj_c": pl.Float64, "halted": pl.Int64},
+        schema={
+            "date": pl.Date,
+            "code": pl.String,
+            "adj_o": pl.Float64,
+            "adj_c": pl.Float64,
+            "halted": pl.Int64,
+        },
         orient="row",
     )
     pol = replace(PortfolioPolicyConfig.for_track("krx_stock_s"), top_k=3, max_weight=0.12)
@@ -286,6 +295,7 @@ def test_simulate_portfolio_default_lag_1_and_rejects_zero_lag() -> None:
         no_trade_buffer_bps=0.0,
         sell_tax_bps=0.0,
         roundtrip_cost_bps=0.0,
+        execution_convention="close_to_close_lag1",
     )
 
     with pytest.raises(ValueError, match="execution_lag_days"):
@@ -315,10 +325,12 @@ def test_simulate_portfolio_default_lag_1_and_rejects_zero_lag() -> None:
 
 
 def test_holdout_perturbation_bitwise_invariant_artifact_and_wfo(tmp_path: object) -> None:
-    """M1: holdout 구간 가격을 극단 교란해도 artifactId·예측치·dev WFO 성적이 0.0 오차 불변."""
+    """M1/N2: holdout 구간의 가격 및 비가격 테이블 전체를 극단 교란해도 artifactId·예측치·WFO가 0.0 오차 불변."""
     import argparse
     import json
     from pathlib import Path
+    import shutil
+    import sqlite3
 
     from alpha_factory.cli import run_train_from_dataset
     from alpha_factory.data import PitWarehouseReader
@@ -326,10 +338,13 @@ def test_holdout_perturbation_bitwise_invariant_artifact_and_wfo(tmp_path: objec
     from tests.conftest import create_synthetic_warehouse
 
     root = Path(str(tmp_path))
-    db_path = root / "synth.sqlite"
-    create_synthetic_warehouse(db_path, n_stocks=10, n_etfs=2, n_days=180, seed=19)
+    orig_db = root / "orig.sqlite"
+    pert_db = root / "pert.sqlite"
+    _, stock_codes, etf_codes = create_synthetic_warehouse(
+        orig_db, n_stocks=10, n_etfs=2, n_days=180, seed=19
+    )
 
-    with PitWarehouseReader(db_path) as reader:
+    with PitWarehouseReader(orig_db) as reader:
         ds_orig = reader.load_all()
 
     all_dates = ds_orig.bars.select("date").unique().sort("date")["date"].to_list()
@@ -337,15 +352,94 @@ def test_holdout_perturbation_bitwise_invariant_artifact_and_wfo(tmp_path: objec
         all_dates, holdout_ratio=0.20, min_holdout_days=20, purge_days=7, horizon_days=5
     )
     ho_start = ho_dates[0]
+    raw_dev_end = all_dates[all_dates.index(ho_start) - 1]
+    ho_start_iso = ho_start.isoformat()
+    cutoff_iso = raw_dev_end.isoformat()
 
-    # holdout 구간 가격·거래량을 극단값으로 교란
-    pert_bars = ds_orig.bars.with_columns(
-        pl.when(pl.col("date") >= ho_start).then(pl.col("adj_o") * 777.0).otherwise(pl.col("adj_o")).alias("adj_o"),
-        pl.when(pl.col("date") >= ho_start).then(pl.col("adj_h") * 5000.0).otherwise(pl.col("adj_h")).alias("adj_h"),
-        pl.when(pl.col("date") >= ho_start).then(pl.col("adj_l") * 0.001).otherwise(pl.col("adj_l")).alias("adj_l"),
-        pl.when(pl.col("date") >= ho_start).then(pl.col("adj_c") * 1000.0).otherwise(pl.col("adj_c")).alias("adj_c"),
-    )
-    ds_pert = replace(ds_orig, bars=pert_bars)
+    # 가격(bars) + 비가격 5개 테이블(flows/fundamentals/macro/microstructure/etf_graph) 전체의
+    # Holdout 구간(> trainedThroughDate)을 극단 교란
+    shutil.copy2(orig_db, pert_db)
+    conn = sqlite3.connect(pert_db)
+    try:
+        cur = conn.execute(
+            """
+            UPDATE pit_daily_bars_dual
+            SET raw_o = raw_o * 777.0, raw_h = raw_h * 5000.0, raw_l = raw_l * 0.001, raw_c = raw_c * 1000.0,
+                raw_v = raw_v * 999.0,
+                adj_o = adj_o * 777.0, adj_h = adj_h * 5000.0, adj_l = adj_l * 0.001, adj_c = adj_c * 1000.0,
+                adj_v = adj_v * 999.0,
+                halted = CASE WHEN halted = 0 THEN 1 ELSE 0 END
+            WHERE date > ?
+            """,
+            (cutoff_iso,),
+        )
+        assert cur.rowcount > 0
+
+        cur = conn.execute(
+            """
+            UPDATE pit_investor_flows
+            SET foreign_net_krw = -foreign_net_krw * 1000.0,
+                inst_net_krw = -inst_net_krw * 1000.0,
+                pension_net_krw = 1e15,
+                retail_net_krw = -1e15,
+                program_net_krw = -program_net_krw * 5000.0,
+                foreign_exhaust_pct = 99.99
+            WHERE date > ?
+            """,
+            (cutoff_iso,),
+        )
+        assert cur.rowcount > 0
+
+        conn.execute(
+            """
+            UPDATE pit_fundamentals
+            SET per = -9999.0, pbr = 0.0001, roe = 500.0, eps_growth = -999.0, revenue_growth = 999.0
+            WHERE filing_date >= ?
+            """,
+            (cutoff_iso,),
+        )
+        for code in stock_codes:
+            conn.execute(
+                "INSERT OR REPLACE INTO pit_fundamentals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (code, cutoff_iso, "SAME_DAY_LEAK", 0.01, 0.01, 99.0, 99.0, 99.0, "pert"),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO pit_fundamentals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (code, ho_start_iso, "HO_LEAK", -500.0, 0.001, -99.0, 500.0, -500.0, "pert"),
+            )
+
+        cur = conn.execute(
+            "UPDATE pit_macro_daily SET value = value * 1000.0 + 123456.0 WHERE available_date > ?",
+            (cutoff_iso,),
+        )
+        assert cur.rowcount > 0
+
+        cur = conn.execute(
+            """
+            UPDATE pit_microstructure_daily
+            SET open30_ret = -0.99, vwap_dev = 99.0, cttr_mean = 9999.0,
+                obi_close = -1.0, buy_volume_ratio = 0.0
+            WHERE date > ?
+            """,
+            (cutoff_iso,),
+        )
+        assert cur.rowcount > 0
+
+        conn.execute(
+            "UPDATE pit_etf_graph SET weight = weight * 50.0 + 10.0 WHERE as_of_date > ?",
+            (cutoff_iso,),
+        )
+        for idx, code in enumerate(stock_codes):
+            conn.execute(
+                "INSERT OR REPLACE INTO pit_etf_graph VALUES (?, ?, ?, ?, ?)",
+                (ho_start_iso, etf_codes[0], code, 10.0 + float(idx), "pert"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with PitWarehouseReader(pert_db) as reader:
+        ds_pert = reader.load_all()
 
     def _make_args(out_dir: Path) -> argparse.Namespace:
         return argparse.Namespace(
@@ -374,8 +468,9 @@ def test_holdout_perturbation_bitwise_invariant_artifact_and_wfo(tmp_path: objec
     rep_pert = run_train_from_dataset(ds_pert, dataset_digest=fixed_digest, args=_make_args(root / "out_pert"))
 
     assert rep_orig["artifactId"] == rep_pert["artifactId"]
-    assert rep_orig["trainedThroughDate"] == rep_pert["trainedThroughDate"]
+    assert rep_orig["trainedThroughDate"] == rep_pert["trainedThroughDate"] == cutoff_iso
     assert rep_orig["oosAuditSummary"] == rep_pert["oosAuditSummary"]
+    assert rep_orig["wfoFolds"] == rep_pert["wfoFolds"]
     assert rep_orig["oosAuditSummary"]["devHoldoutPurgeDays"] == 7
     assert rep_orig["oosAuditSummary"]["executionLagDays"] == 1
     assert rep_orig["trainedThroughDate"] < rep_orig["oosAuditSummary"]["holdoutStartDate"]
