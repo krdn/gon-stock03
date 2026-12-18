@@ -898,6 +898,8 @@ export interface OpenDartFilingAccountInput {
   revenuePrior?: number | null;
   /** 당기 지배주주순이익 또는 당기순이익 (원) */
   netIncomeCurrent?: number | null;
+  /** 연율화 순이익 (원, 선택: 분기/반기/3분기 보고서의 ROE·PER 계절성 보정용; 미제공 시 `netIncomeCurrent` 사용) */
+  netIncomeAnnualized?: number | null;
   /** 전기 당기순이익 (원) */
   netIncomePrior?: number | null;
   /** 자본총계 (원) */
@@ -937,13 +939,14 @@ export function buildPitFundamentalRowFromOpenDart(
 
   const eq = input.totalEquity ?? null;
   const niCur = input.netIncomeCurrent ?? null;
+  const niAnn = input.netIncomeAnnualized ?? niCur;
   const niPrev = input.netIncomePrior ?? null;
   const revCur = input.revenueCurrent ?? null;
   const revPrev = input.revenuePrior ?? null;
   const mcap = input.marketCapAtFiling ?? null;
 
   const roe =
-    eq !== null && eq > 0 && niCur !== null && Number.isFinite(niCur) ? niCur / eq : null;
+    eq !== null && eq > 0 && niAnn !== null && Number.isFinite(niAnn) ? niAnn / eq : null;
   const revenueGrowth =
     revPrev !== null && revPrev > 0 && revCur !== null && Number.isFinite(revCur)
       ? (revCur - revPrev) / revPrev
@@ -953,7 +956,7 @@ export function buildPitFundamentalRowFromOpenDart(
       ? (niCur - niPrev) / niPrev
       : null;
   const per =
-    mcap !== null && mcap > 0 && niCur !== null && niCur > 0 ? mcap / niCur : null;
+    mcap !== null && mcap > 0 && niAnn !== null && niAnn > 0 ? mcap / niAnn : null;
   const pbr =
     mcap !== null && mcap > 0 && eq !== null && eq > 0 ? mcap / eq : null;
 
