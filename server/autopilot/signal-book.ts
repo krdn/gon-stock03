@@ -94,8 +94,8 @@ export interface BuildSignalBookOptions {
   extraIndicators?: MorningReport['indicators'];
   /** AI Alpha Shadow 관측 입력 (절대 불변: `shadowOnly: true`, 발주 점수 기여 `0`, 반환 `PaperAutopilotSignalBook` 및 `inputsHash` 무변경). */
   aiAlphaShadow?: AiAlphaShadowAdapterParams;
-  /** AI Alpha Shadow 관측 결과 수신 콜백 (내부 예외는 `try/catch`로 완전 격리). */
-  onAiAlphaShadowObserved?: (result: AiAlphaShadowAdapterResult) => void;
+  /** AI Alpha Shadow 관측 결과 수신 콜백 (동기 throw 및 비동기 Promise rejection은 완전 격리). */
+  onAiAlphaShadowObserved?: (result: AiAlphaShadowAdapterResult) => void | Promise<unknown>;
 }
 
 function canonicalHash(value: unknown): string {
@@ -2695,15 +2695,16 @@ export async function buildAutopilotSignalBook(
   if (options.aiAlphaShadow !== undefined) {
     try {
       const shadowObs = evaluateAiAlphaShadowAdapter({
-        asOfDate: day,
         ...options.aiAlphaShadow,
+        asOfDate: options.aiAlphaShadow.asOfDate ?? day,
       });
-      if (options.onAiAlphaShadowObserved) {
-        try {
-          options.onAiAlphaShadowObserved(shadowObs);
-        } catch {
-          // 관측 콜백 예외는 자율매매 경로에 절대 전파하지 않는다.
-        }
+      const onObserved = options.onAiAlphaShadowObserved;
+      if (onObserved) {
+        void Promise.resolve()
+          .then(() => onObserved(shadowObs))
+          .catch(() => {
+            // 관측 콜백 동기/비동기 예외는 자율매매 경로에 절대 전파하지 않는다.
+          });
       }
     } catch {
       // Shadow 관측 예외 완전 격리

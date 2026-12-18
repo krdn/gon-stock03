@@ -581,6 +581,7 @@ export function makeServer(
       {
         rsiDir: process.env.GON_ORCA_RSI_DIR,
         forwardPaperDir: process.env.GON_ALPHA_FORWARD_PAPER_DIR,
+        aiAlphaDir: process.env.GON_AI_ALPHA_DIR,
         nodeEnv: process.env.NODE_ENV,
         projectRoot: process.cwd(),
         ...researchOptions,

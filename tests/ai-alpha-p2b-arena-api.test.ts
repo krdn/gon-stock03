@@ -15,12 +15,15 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { loadWarehouseTape } from '../scripts/run-ai-alpha-arena.ts';
 import {
   buildAutopilotSignalBook,
   evaluateAiAlphaShadowAdapter,
@@ -41,6 +44,7 @@ import { DEFAULT_PAPER_AUTOPILOT_POLICY } from '../shared/paper-autopilot.ts';
 import {
   ArtifactValidationError,
   LookAheadViolationError,
+  MAX_ARTIFACT_JSON_BYTES,
   buildAiAlphaMultiAssetAdapter,
   computeArtifactId,
   loadVerifiedAiAlphaArtifact,
@@ -330,20 +334,65 @@ test('multi-asset-adapter: runPortfolioSimulation B군 마찰 시뮬레이터 �
   assert.ok(res.trades.length > 0);
 });
 
-test('run-ai-alpha-arena CLI: --allow-holdout-once 없이 2025-10-13 이후 평가 시 즉시 거부', () => {
-  assert.throws(
-    () => {
-      execFileSync(
-        process.execPath,
-        ['--import', 'tsx', ARENA_SCRIPT, '--from', '2025-10-13', '--to', '2025-11-01'],
-        { encoding: 'utf8', stdio: 'pipe' },
-      );
-    },
-    (err: unknown) => {
-      const stderr = String((err as { stderr?: string })?.stderr ?? '');
-      return stderr.includes('HOLDOUT_SEALED');
-    },
-  );
+test('run-ai-alpha-arena CLI: --allow-holdout-once 없이 2025-10-13 이후 평가 시 즉시 거부 (to 단독 및 SQL 물리 절단 포함)', () => {
+  for (const [fromIso, toIso] of [
+    ['2025-10-13', '2025-11-01'],
+    ['2025-07-01', '2025-10-13'],
+    ['2025-07-01', '2025-12-01'],
+  ] as const) {
+    assert.throws(
+      () => {
+        execFileSync(
+          process.execPath,
+          ['--import', 'tsx', ARENA_SCRIPT, '--from', fromIso, '--to', toIso],
+          { encoding: 'utf8', stdio: 'pipe' },
+        );
+      },
+      (err: unknown) => {
+        const stderr = String((err as { stderr?: string })?.stderr ?? '');
+        return stderr.includes('HOLDOUT_SEALED');
+      },
+      `HOLDOUT_SEALED 거부 누락: ${fromIso}..${toIso}`,
+    );
+  }
+
+  // SQL 레벨 date < '2025-10-13' 물리 절단 회귀 테스트
+  const tmpDir = mkdtempSync(join(tmpdir(), 'ai-alpha-arena-sql-'));
+  try {
+    const dbPath = join(tmpDir, 'warehouse.sqlite');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE pit_daily_bars_dual (
+          code TEXT, date TEXT, raw_c REAL, raw_v REAL,
+          adj_o REAL, adj_h REAL, adj_l REAL, adj_c REAL, adj_v REAL, halted INTEGER
+        );
+        CREATE TABLE pit_universe_membership (
+          as_of_quarter TEXT, code TEXT, track TEXT, is_delisted INTEGER
+        );
+        CREATE TABLE pit_macro_daily (series_id TEXT, date TEXT, value REAL);
+      `);
+      db.prepare('INSERT INTO pit_universe_membership VALUES (?, ?, ?, ?)').run('2025Q4', '005930', 'krx_stock_s', 0);
+      const insBar = db.prepare('INSERT INTO pit_daily_bars_dual VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      for (const d of ['2025-10-10', '2025-10-13', '2025-10-14']) {
+        insBar.run('005930', d, 70000, 1000, 70000, 71000, 69000, 70500, 1000, 0);
+      }
+      const insMacro = db.prepare('INSERT INTO pit_macro_daily VALUES (?, ?, ?)');
+      for (const d of ['2025-10-10', '2025-10-13', '2025-10-14']) {
+        insMacro.run('SP500', d, 5000);
+      }
+    } finally {
+      db.close();
+    }
+    const tape = loadWarehouseTape(dbPath, '2025-10-13', { toIso: '2025-10-10' });
+    assert.deepEqual(tape.calendarDates, ['20251010']);
+    assert.deepEqual(
+      tape.macro.SP500.map((m) => m.date),
+      ['20251010'],
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('signal-book Shadow 어댑터: 상태 격리(unavailable/blocked_gate1/error/ok) 및 buildAutopilotSignalBook 발주 영향 0 회귀', async () => {
@@ -487,35 +536,87 @@ test('signal-book Shadow 어댑터: 상태 격리(unavailable/blocked_gate1/erro
       connection,
     };
 
-    const withoutShadow = await buildAutopilotSignalBook(baseOpts);
-    let captured: AiAlphaShadowAdapterResult | null = null;
-    const withShadow = await buildAutopilotSignalBook({
-      ...baseOpts,
-      aiAlphaShadow: {
+    const deepFreeze = <T,>(obj: T): T => {
+      if (obj && typeof obj === 'object' && !Object.isFrozen(obj)) {
+        Object.freeze(obj);
+        for (const val of Object.values(obj as Record<string, unknown>)) {
+          deepFreeze(val);
+        }
+      }
+      return obj;
+    };
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const withoutShadow = await buildAutopilotSignalBook(baseOpts);
+      let captured: AiAlphaShadowAdapterResult | null = null;
+      const frozenShadowInput = deepFreeze({
         artifact: gate1Artifact,
         precomputedScoresBySymbol: {
           '005930': { alphaScore: 999.0, metaWinProb: 0.99, regimeProbs: [1, 0, 0] },
           '000660': { alphaScore: -999.0, metaWinProb: 0.01, regimeProbs: [0, 0, 1] },
         },
-      },
-      onAiAlphaShadowObserved: (res) => {
-        captured = res;
-      },
-    });
-    const withThrowingShadow = await buildAutopilotSignalBook({
-      ...baseOpts,
-      aiAlphaShadow: { artifact: gate1Artifact, featuresBySymbol: { '005930': [0.1] } },
-      onAiAlphaShadowObserved: () => {
-        throw new Error('shadow callback boom');
-      },
-    });
+      });
+      const withShadow = await buildAutopilotSignalBook({
+        ...baseOpts,
+        aiAlphaShadow: frozenShadowInput,
+        onAiAlphaShadowObserved: (res) => {
+          captured = res;
+        },
+      });
+      const withThrowingShadow = await buildAutopilotSignalBook({
+        ...baseOpts,
+        aiAlphaShadow: { artifact: gate1Artifact, featuresBySymbol: { '005930': [0.1] } },
+        onAiAlphaShadowObserved: () => {
+          throw new Error('shadow callback boom');
+        },
+      });
+      const withAsyncRejectingShadow = await buildAutopilotSignalBook({
+        ...baseOpts,
+        aiAlphaShadow: frozenShadowInput,
+        onAiAlphaShadowObserved: async () => {
+          await Promise.resolve();
+          throw new Error('async shadow callback boom');
+        },
+      });
+      let capturedUndefinedDate: AiAlphaShadowAdapterResult | null = null;
+      const withUndefinedAsOfDate = await buildAutopilotSignalBook({
+        ...baseOpts,
+        aiAlphaShadow: {
+          asOfDate: undefined,
+          artifact: gate1Artifact,
+          precomputedScoresBySymbol: {
+            '005930': { alphaScore: 1.5, metaWinProb: 0.7, regimeProbs: [0.6, 0.3, 0.1] },
+          },
+        },
+        onAiAlphaShadowObserved: (res) => {
+          capturedUndefinedDate = res;
+        },
+      });
 
-    assert.ok(captured !== null);
-    assert.equal((captured as AiAlphaShadowAdapterResult).status, 'ok');
-    assert.equal((captured as AiAlphaShadowAdapterResult).scoreContribution, 0);
-    assert.deepEqual(withShadow, withoutShadow);
-    assert.deepEqual(withThrowingShadow, withoutShadow);
-    assert.equal(JSON.stringify(withShadow), JSON.stringify(withoutShadow));
+      await new Promise((r) => setImmediate(r));
+
+      assert.equal(unhandled.length, 0, `unhandledRejection 발생: ${String(unhandled[0])}`);
+      assert.ok(captured !== null);
+      assert.equal((captured as AiAlphaShadowAdapterResult).status, 'ok');
+      assert.equal((captured as AiAlphaShadowAdapterResult).scoreContribution, 0);
+      assert.ok(capturedUndefinedDate !== null);
+      assert.equal((capturedUndefinedDate as AiAlphaShadowAdapterResult).status, 'ok');
+      assert.equal((capturedUndefinedDate as AiAlphaShadowAdapterResult).asOfDate, '2026-12-03');
+      assert.deepEqual(withShadow, withoutShadow);
+      assert.deepEqual(withThrowingShadow, withoutShadow);
+      assert.deepEqual(withAsyncRejectingShadow, withoutShadow);
+      assert.deepEqual(withUndefinedAsOfDate, withoutShadow);
+      assert.equal(JSON.stringify(withShadow), JSON.stringify(withoutShadow));
+      assert.equal(JSON.stringify(withAsyncRejectingShadow), JSON.stringify(withoutShadow));
+      assert.equal(JSON.stringify(withUndefinedAsOfDate), JSON.stringify(withoutShadow));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   } finally {
     store.close();
     rmSync(tmpDir, { recursive: true, force: true });
@@ -530,43 +631,52 @@ test('읽기 전용 AI Alpha API 3종: GET 전용·405·경로 탐색·심링크
   const researchDbPath = join(rootDir, 'research.sqlite');
   const workspaceDbPath = join(rootDir, 'workspace.sqlite');
 
-  // 스토어 단위 보안 검증: 경로 탐색 / 라이브 DB / 심볼릭 링크 루트
-  assert.throws(() => resolveSafeAiAlphaRootDir(`${aiDir}/../etc`), AiAlphaStorePathError);
-  assert.throws(() => resolveSafeAiAlphaRootDir(workspaceDbPath), AiAlphaStorePathError);
-  assert.throws(() => resolveSafeAiAlphaRootDir(researchDbPath), AiAlphaStorePathError);
-  assert.throws(() => resolveSafeAiAlphaRootDir(join(rootDir, 'alpha-warehouse.sqlite')), AiAlphaStorePathError);
-  const symRoot = join(rootDir, 'sym-ai');
-  symlinkSync(aiDir, symRoot);
-  assert.throws(() => readAiAlphaArtifactsView(symRoot), AiAlphaStorePathError);
-
-  const mount = createResearchMount(
-    {
-      getRiskHalted: () => false,
-      getWorkspaceDbPath: () => workspaceDbPath,
-    },
-    {
-      researchDbPath,
-      workspaceDbPath,
-      aiAlphaDir: aiDir,
-    },
-  );
-  const server = createServer((req, res) => {
-    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
-    void mount.handle(req, res, pathname);
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const addr = server.address();
-  assert.ok(addr && typeof addr === 'object');
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
-
+  let mount: ReturnType<typeof createResearchMount> | null = null;
+  let server: Server | null = null;
   try {
-    // 1) 미생성 디렉터리: 200 available:false & research.sqlite 미생성
+    // 스토어 단위 보안 검증: 경로 탐색 / 라이브 DB / 심볼릭 링크 루트
+    assert.throws(() => resolveSafeAiAlphaRootDir(`${aiDir}/../etc`), AiAlphaStorePathError);
+    assert.throws(() => resolveSafeAiAlphaRootDir(workspaceDbPath), AiAlphaStorePathError);
+    assert.throws(() => resolveSafeAiAlphaRootDir(researchDbPath), AiAlphaStorePathError);
+    assert.throws(() => resolveSafeAiAlphaRootDir(join(rootDir, 'alpha-warehouse.sqlite')), AiAlphaStorePathError);
+    const symRoot = join(rootDir, 'sym-ai');
+    symlinkSync(aiDir, symRoot);
+    assert.throws(() => readAiAlphaArtifactsView(symRoot), AiAlphaStorePathError);
+
+    mount = createResearchMount(
+      {
+        getRiskHalted: () => false,
+        getWorkspaceDbPath: () => workspaceDbPath,
+      },
+      {
+        researchDbPath,
+        workspaceDbPath,
+        aiAlphaDir: aiDir,
+      },
+    );
+    const activeMount = mount;
+    server = createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      void activeMount.handle(req, res, pathname);
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // 1) 미생성 디렉터리: 200 available:false & research.sqlite/workspace.sqlite 미생성
     const rArt0 = await fetch(`${baseUrl}/api/research/ai-alpha/artifacts`);
     assert.equal(rArt0.status, 200);
-    const jArt0 = (await rArt0.json()) as { available: boolean; count: number; artifacts: unknown[] };
+    const jArt0 = (await rArt0.json()) as {
+      available: boolean;
+      count: number;
+      truncated: boolean;
+      artifacts: unknown[];
+    };
     assert.equal(jArt0.available, false);
     assert.equal(jArt0.count, 0);
+    assert.equal(jArt0.truncated, false);
 
     const rH2h0 = await fetch(`${baseUrl}/api/research/ai-alpha/head-to-head`);
     assert.equal(rH2h0.status, 200);
@@ -576,6 +686,7 @@ test('읽기 전용 AI Alpha API 3종: GET 전용·405·경로 탐색·심링크
     assert.equal(rSc0.status, 200);
     assert.equal(((await rSc0.json()) as { available: boolean }).available, false);
     assert.equal(existsSync(researchDbPath), false, 'research.sqlite가 생성되면 안 됩니다.');
+    assert.equal(existsSync(workspaceDbPath), false, 'workspace.sqlite가 생성되면 안 됩니다.');
 
     // 2) 비-GET 메서드 405 차단
     for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
@@ -636,10 +747,12 @@ test('읽기 전용 AI Alpha API 3종: GET 전용·405·경로 탐색·심링크
     const jArt1 = JSON.parse(textArt1) as {
       available: boolean;
       count: number;
+      truncated: boolean;
       artifacts: { fileName: string; verified: boolean; wfoFolds: unknown[]; gbdtBundles: unknown[] }[];
     };
     assert.equal(jArt1.available, true);
     assert.equal(jArt1.count, 3);
+    assert.equal(jArt1.truncated, false);
     const validEntry = jArt1.artifacts.find((a) => a.fileName === 'valid.artifact.json')!;
     assert.equal(validEntry.verified, true);
     assert.equal(validEntry.wfoFolds.length, 1);
@@ -662,9 +775,45 @@ test('읽기 전용 AI Alpha API 3종: GET 전용·405·경로 탐색·심링크
     assert.equal(jSc1.available, true);
     assert.equal(jSc1.snapshot.asOfDate, '2025-07-21');
     assert.equal(existsSync(researchDbPath), false, '조회 후에도 research.sqlite는 생성되면 안 됩니다.');
+    assert.equal(existsSync(workspaceDbPath), false, '조회 후에도 workspace.sqlite는 생성되면 안 됩니다.');
+
+    // 5) 라우트 레벨 400 UNSAFE_AI_ALPHA_PATH (심볼릭 링크 탈출, 크기 상한 초과, 심링크 루트)
+    rmSync(join(aiDir, 'head-to-head-latest.json'));
+    symlinkSync(outsideSecret, join(aiDir, 'head-to-head-latest.json'));
+    const rSymH2h = await fetch(`${baseUrl}/api/research/ai-alpha/head-to-head`);
+    assert.equal(rSymH2h.status, 400);
+    assert.equal(((await rSymH2h.json()) as { code?: string }).code, 'UNSAFE_AI_ALPHA_PATH');
+
+    const scoresPath = join(aiDir, 'latest-scores.json');
+    writeFileSync(scoresPath, '{}', 'utf8');
+    truncateSync(scoresPath, MAX_ARTIFACT_JSON_BYTES + 1);
+    const rBigSc = await fetch(`${baseUrl}/api/research/ai-alpha/latest-scores`);
+    assert.equal(rBigSc.status, 400);
+    assert.equal(((await rBigSc.json()) as { code?: string }).code, 'UNSAFE_AI_ALPHA_PATH');
+
+    const symMount = createResearchMount(
+      { getRiskHalted: () => false, getWorkspaceDbPath: () => workspaceDbPath },
+      { researchDbPath, workspaceDbPath, aiAlphaDir: symRoot },
+    );
+    const symServer = createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      void symMount.handle(req, res, pathname);
+    });
+    symServer.listen(0, '127.0.0.1');
+    await once(symServer, 'listening');
+    try {
+      const sAddr = symServer.address();
+      assert.ok(sAddr && typeof sAddr === 'object');
+      const rSymRoot = await fetch(`http://127.0.0.1:${sAddr.port}/api/research/ai-alpha/artifacts`);
+      assert.equal(rSymRoot.status, 400);
+      assert.equal(((await rSymRoot.json()) as { code?: string }).code, 'UNSAFE_AI_ALPHA_PATH');
+    } finally {
+      symServer.close();
+      await symMount.close();
+    }
   } finally {
-    server.close();
-    await mount.close();
+    server?.close();
+    if (mount) await mount.close();
     rmSync(rootDir, { recursive: true, force: true });
   }
 });
