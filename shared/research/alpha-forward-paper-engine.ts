@@ -1755,6 +1755,8 @@ export interface BootstrapForwardPaperRunParams {
   readonly aiAlphaIntents?: Readonly<
     Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>
   >;
+  /** PR #510 MJ-1: 전달된 AI Alpha 스냅샷의 기준일(`YYYY-MM-DD`). 지정 시 `startedDate`와 일치해야 한다. */
+  readonly aiAlphaAsOfDate?: string;
   readonly corporateActions?: ForwardCorporateActionBundle;
   readonly exchangeNotice?: ExchangeNotice;
   readonly allowHistoricalReplayYears?: boolean;
@@ -1831,6 +1833,7 @@ export function bootstrapForwardPaperRun(
       exchangeNotice: params.exchangeNotice,
       allowHistoricalReplayYears: params.allowHistoricalReplayYears,
       ...(params.aiAlphaIntents ? { aiAlphaIntents: params.aiAlphaIntents } : {}),
+      ...(params.aiAlphaAsOfDate !== undefined ? { aiAlphaAsOfDate: params.aiAlphaAsOfDate } : {}),
     });
     if (stepRes.status === 'CORP_ACTION_PENDING') {
       throw new ForwardPaperError(
@@ -1890,6 +1893,8 @@ export interface StepForwardPaperDayParams {
   readonly aiAlphaIntents?: Readonly<
     Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>
   >;
+  /** PR #510 MJ-1: 전달된 AI Alpha 스냅샷의 기준일(`YYYY-MM-DD`). 지정 시 `evalDate`와 일치해야 한다. */
+  readonly aiAlphaAsOfDate?: string;
 }
 
 export interface StepForwardPaperDayResult {
@@ -2043,7 +2048,12 @@ export function stepForwardPaperDay(
   const prevalidatedAiAlphaIntents =
     params.skipIntentSeal === true
       ? undefined
-      : validateAndNormalizeAiAlphaIntentsForSeal(cfg.aiAlphaTracks, params.aiAlphaIntents);
+      : validateAndNormalizeAiAlphaIntentsForSeal(
+          cfg.aiAlphaTracks,
+          params.aiAlphaIntents,
+          evalIso,
+          params.aiAlphaAsOfDate,
+        );
   const clock = computeForwardKrxStepClock({
     t0Date: state.startedDate,
     signalDate: evalIso,
@@ -4979,6 +4989,7 @@ export function catchUpForwardPaperThroughDate(
       witnessOutcome: shouldSkipIntent ? undefined : params.witnessOutcome,
       // B-1: 누락 중간 거래일에는 사후 소급 AI 인텐트를 절대 주입하지 않는다.
       aiAlphaIntents: shouldSkipIntent ? undefined : params.aiAlphaIntents,
+      aiAlphaAsOfDate: shouldSkipIntent ? undefined : params.aiAlphaAsOfDate,
     });
     steps.push(stepRes);
     if (isIntermediateMissedDay) {
@@ -5144,7 +5155,26 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
   rawIntents:
     | Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>>
     | undefined,
+  signalDateIso: string,
+  expectedAsOfDate?: string,
 ): Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>> | undefined {
+  const assertAsOfMatchesSignalDate = (rawDate: string, label: string): string => {
+    const normalized = toIsoCalendarDate(rawDate, label);
+    const cmp = compareAsciiLex(normalized, signalDateIso);
+    if (cmp !== 0) {
+      const relation = cmp < 0 ? '과거(stale)' : '미래(look-ahead)';
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        `AI_ALPHA_AS_OF_DATE_MISMATCH: ${label}(${normalized})이 봉인 signalDate(${signalDateIso})와 불일치합니다(${relation}).`,
+      );
+    }
+    return normalized;
+  };
+
+  if (expectedAsOfDate !== undefined) {
+    assertAsOfMatchesSignalDate(expectedAsOfDate, 'aiAlphaAsOfDate');
+  }
+
   const tracks: readonly FrozenForwardAiAlphaTrackRegistration[] = registeredTracks ?? [];
   const inputKeys = rawIntents
     ? (Object.keys(rawIntents).filter(
@@ -5221,6 +5251,10 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
           `AI Alpha 트랙(${trackId})의 artifactId/datasetDigest가 동결 등록 정보와 불일치합니다.`,
         );
       }
+      const normalizedAsOfDate =
+        supplied.asOfDate !== undefined
+          ? assertAsOfMatchesSignalDate(supplied.asOfDate, `aiAlphaIntents.${trackId}.asOfDate`)
+          : undefined;
       if (supplied.regimeProbs !== undefined) {
         for (let i = 0; i < supplied.regimeProbs.length; i += 1) {
           const p = supplied.regimeProbs[i]!;
@@ -5244,6 +5278,7 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
         status: reg.status,
         gate1Passed: reg.gate1Passed,
         shadowOnly: true as const,
+        ...(normalizedAsOfDate !== undefined ? { asOfDate: normalizedAsOfDate } : {}),
         targetWeights: normWeights,
         ...(supplied.regimeProbs ? { regimeProbs: Object.freeze([...supplied.regimeProbs]) } : {}),
         ...(supplied.regimeLabels
@@ -5259,6 +5294,8 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
         reg.weightShareA ?? 0.5,
         reg.weightShareB ?? 0.5,
       );
+      const derivedAsOfDate =
+        out.krx_stock_s?.asOfDate ?? out.krx_etf_e?.asOfDate ?? (expectedAsOfDate ? signalDateIso : undefined);
       out.dual_ab = Object.freeze({
         trackId: 'dual_ab',
         portfolioId: reg.portfolioId,
@@ -5267,6 +5304,7 @@ function validateAndNormalizeAiAlphaIntentsForSeal(
         status: reg.status,
         gate1Passed: reg.gate1Passed,
         shadowOnly: true as const,
+        ...(derivedAsOfDate !== undefined ? { asOfDate: derivedAsOfDate } : {}),
         targetWeights: derived,
       });
     } else {

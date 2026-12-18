@@ -111,6 +111,8 @@ export interface ForwardAiAlphaTrackIntent {
   readonly status: ForwardAiAlphaTrackStatus;
   readonly gate1Passed: boolean;
   readonly shadowOnly: true;
+  /** PR #510 MJ-1: 스냅샷 기준일(`YYYY-MM-DD`). 지정 시 봉인 `signalDate`와 정확히 일치해야 한다. */
+  readonly asOfDate?: string;
   /** `null`이면 비리밸런싱 보유 유지, `{}`이면 전량 현금, 그 외 종목별 목표 비중(`0..1`, 합 `<= 1`). */
   readonly targetWeights: Readonly<Record<string, number>> | null;
   readonly regimeProbs?: readonly number[];
@@ -1255,6 +1257,13 @@ export function freezeAlphaForwardPaperConfig(
           `AI Alpha 트랙(${rawTrack.trackId})의 gate1Passed는 boolean이어야 합니다.`,
         );
       }
+      // PR #510 MN-5: gate1Passed !== true일 때 모순된 승격 상태(candidate/paper_probation) 동결 차단
+      if (rawTrack.gate1Passed !== true && rawTrack.status !== 'research_only') {
+        throw new ForwardPaperError(
+          'ENGINE_INVARIANT_BUG_OR_TAMPER',
+          `AI Alpha 트랙(${rawTrack.trackId})은 gate1Passed !== true일 때 status='research_only'만 허용됩니다(현재: ${rawTrack.status}).`,
+        );
+      }
       const defaultCap =
         rawTrack.trackId === 'krx_stock_s'
           ? sleeveACap
@@ -1370,6 +1379,7 @@ export function normalizeAiAlphaTargetWeights(
   }
   const keys = Object.keys(weights).sort(compareAsciiLex);
   const out: Record<string, number> = {};
+  const seenTrimmed = new Set<string>();
   let sum = 0;
   for (const code of keys) {
     const trimmed = code.trim();
@@ -1379,6 +1389,20 @@ export function normalizeAiAlphaTargetWeights(
         `${label}에 빈 종목 코드가 포함되어 있습니다.`,
       );
     }
+    if (trimmed === '__proto__' || trimmed === 'constructor' || trimmed === 'prototype') {
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        `${label}에 허용되지 않은 속성 키('${trimmed}')가 포함되어 있습니다.`,
+      );
+    }
+    // PR #510 MN-7: trim() 후 중복 종목코드 덮어쓰기 차단
+    if (seenTrimmed.has(trimmed)) {
+      throw new ForwardPaperError(
+        'ENGINE_INVARIANT_BUG_OR_TAMPER',
+        `${label}에 공백 제거 후 중복된 종목 코드('${trimmed}')가 포함되어 있습니다.`,
+      );
+    }
+    seenTrimmed.add(trimmed);
     const w = weights[code]!;
     if (typeof w !== 'number' || !Number.isFinite(w) || w < 0 || w > 1) {
       throw new ForwardPaperError(

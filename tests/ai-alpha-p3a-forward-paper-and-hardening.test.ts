@@ -38,6 +38,9 @@ import {
   runArena,
 } from '../scripts/run-ai-alpha-arena.ts';
 import {
+  ForwardDailyBatchError,
+  assertAiAlphaSnapshotMatchesSignalDate,
+  buildLatestScoresLedgerRefForIntent,
   extractAiAlphaIntentsFromSnapshot,
   loadAiAlphaLatestScoresInputFile,
   parseAlphaForwardPaperDailyCliArgs,
@@ -428,29 +431,101 @@ test('A-1: AI Alpha 3트랙 해시체인 등록·research_only 허용·dual_ab �
     assert.equal(sealedAi.krx_stock_s?.shadowOnly, true);
     assert.deepEqual(sealedAi.dual_ab?.targetWeights, { '005930': 0.25, '069500': 0.4 });
 
-    // T_1: 미일치 artifactId Fail-Closed
-    assert.throws(
-      () =>
-        stepForwardPaperDay({
-          ledgerDir: tmpDir,
-          evalDate: u.t1Iso,
-          recordedAtIso: `${u.t1Iso}T18:20:00+09:00`,
-          symbolsByCode: u.sliceUpTo(u.evalStartIdx + 1),
-          aiAlphaIntents: {
-            krx_stock_s: {
-              trackId: 'krx_stock_s',
-              portfolioId: FORWARD_AI_ALPHA_PORTFOLIO_IDS.krx_stock_s,
-              artifactId: 'wrong-artifact-id',
-              datasetDigest: 'digest-20261217-s',
-              status: 'research_only',
-              gate1Passed: false,
-              shadowOnly: true,
-              targetWeights: {},
-            },
+    // T_1: Phase 0 사전 검증 부정 케이스 모두 원장 체인 길이 불변(0줄 추가) 검증 (MN-8 / MJ-1)
+    const chainPath = join(tmpDir, FORWARD_CHAIN_FILENAME);
+    const countChainLines = () =>
+      readFileSync(chainPath, 'utf8')
+        .split('\n')
+        .filter((line) => line.length > 0).length;
+    const linesBeforeRejections = countChainLines();
+
+    const phase0InvalidCases: Array<{
+      readonly label: string;
+      readonly aiAlphaAsOfDate?: string;
+      readonly aiAlphaIntents?: Parameters<typeof stepForwardPaperDay>[0]['aiAlphaIntents'];
+    }> = [
+      {
+        label: 'artifactId 불일치',
+        aiAlphaIntents: {
+          krx_stock_s: {
+            trackId: 'krx_stock_s',
+            portfolioId: FORWARD_AI_ALPHA_PORTFOLIO_IDS.krx_stock_s,
+            artifactId: 'wrong-artifact-id',
+            datasetDigest: 'digest-20261217-s',
+            status: 'research_only',
+            gate1Passed: false,
+            shadowOnly: true,
+            targetWeights: {},
           },
-        }),
-      ForwardPaperError,
-    );
+        },
+      },
+      {
+        label: 'shadowOnly=false',
+        aiAlphaIntents: {
+          krx_stock_s: {
+            trackId: 'krx_stock_s',
+            portfolioId: FORWARD_AI_ALPHA_PORTFOLIO_IDS.krx_stock_s,
+            artifactId: 'art-stock-v1-sha256',
+            datasetDigest: 'digest-20261217-s',
+            status: 'research_only',
+            gate1Passed: false,
+            shadowOnly: false as unknown as true,
+            targetWeights: {},
+          },
+        },
+      },
+      {
+        label: 'NaN 비중',
+        aiAlphaIntents: {
+          krx_stock_s: {
+            trackId: 'krx_stock_s',
+            portfolioId: FORWARD_AI_ALPHA_PORTFOLIO_IDS.krx_stock_s,
+            artifactId: 'art-stock-v1-sha256',
+            datasetDigest: 'digest-20261217-s',
+            status: 'research_only',
+            gate1Passed: false,
+            shadowOnly: true,
+            targetWeights: { '005930': Number.NaN },
+          },
+        },
+      },
+      {
+        label: '과거 asOfDate(stale)',
+        aiAlphaAsOfDate: u.t0Iso,
+      },
+      {
+        label: '미래 asOfDate(look-ahead)',
+        aiAlphaIntents: {
+          krx_stock_s: {
+            trackId: 'krx_stock_s',
+            portfolioId: FORWARD_AI_ALPHA_PORTFOLIO_IDS.krx_stock_s,
+            artifactId: 'art-stock-v1-sha256',
+            datasetDigest: 'digest-20261217-s',
+            status: 'research_only',
+            gate1Passed: false,
+            shadowOnly: true,
+            asOfDate: u.t2Iso,
+            targetWeights: {},
+          },
+        },
+      },
+    ];
+    for (const tc of phase0InvalidCases) {
+      assert.throws(
+        () =>
+          stepForwardPaperDay({
+            ledgerDir: tmpDir,
+            evalDate: u.t1Iso,
+            recordedAtIso: `${u.t1Iso}T18:20:00+09:00`,
+            symbolsByCode: u.sliceUpTo(u.evalStartIdx + 1),
+            aiAlphaAsOfDate: tc.aiAlphaAsOfDate,
+            aiAlphaIntents: tc.aiAlphaIntents,
+          }),
+        ForwardPaperError,
+        `${tc.label} 거부 실패`,
+      );
+      assert.equal(countChainLines(), linesBeforeRejections, `${tc.label} 거부 후 체인 길이가 변함`);
+    }
 
     // T_1: 정상 raw 시가 정산 + 전량 현금 인텐트 봉인
     const r1 = stepForwardPaperDay({
@@ -515,13 +590,51 @@ test('A-1: AI Alpha 3트랙 해시체인 등록·research_only 허용·dual_ab �
     assert.ok(verifiedOk.state?.aiAlphaPortfolios10bp?.krx_stock_s);
     assert.ok(verifiedOk.state?.aiAlphaPortfolios10bp?.dual_ab);
 
-    // aiAlphaIntents 1바이트 변조 시 HASH_TAMPER_DETECTED
-    const chainPath = join(tmpDir, FORWARD_CHAIN_FILENAME);
-    const tampered = readFileSync(chainPath, 'utf8').replace('art-stock-v1-sha256', 'art-stock-v1-sha25X');
-    writeFileSync(chainPath, tampered, 'utf8');
-    const verifiedBad = verifyForwardPaperChain(tmpDir);
-    assert.equal(verifiedBad.valid, false);
-    assert.equal(verifiedBad.errorCode, 'HASH_TAMPER_DETECTED');
+    // PR #510 MN-8: RUN_BOOTSTRAPPED가 아닌 실제 INTENT_SEALED / SETTLEMENT_SEALED 라인을 특정 변조해 HASH_TAMPER_DETECTED 직접 증명
+    const originalChainRaw = readFileSync(chainPath, 'utf8');
+    const originalLines = originalChainRaw.trimEnd().split('\n');
+    const intentLineIdx = originalLines.findIndex(
+      (line) => JSON.parse(line).recordType === 'INTENT_SEALED',
+    );
+    const settlementLineIdx = originalLines.findIndex(
+      (line) => JSON.parse(line).recordType === 'SETTLEMENT_SEALED',
+    );
+    assert.ok(intentLineIdx > 0, 'INTENT_SEALED 라인 존재 필요');
+    assert.ok(settlementLineIdx > 0, 'SETTLEMENT_SEALED 라인 존재 필요');
+
+    // (1) INTENT_SEALED.aiAlphaIntents 변조
+    const intentObj = JSON.parse(originalLines[intentLineIdx]!) as {
+      seq: number;
+      payload: { aiAlphaIntents: { krx_stock_s: { artifactId: string } } };
+    };
+    const tamperedIntentLines = [...originalLines];
+    tamperedIntentLines[intentLineIdx] = originalLines[intentLineIdx]!.replace(
+      intentObj.payload.aiAlphaIntents.krx_stock_s.artifactId,
+      'art-stock-v1-sha25X',
+    );
+    assert.notEqual(tamperedIntentLines[intentLineIdx], originalLines[intentLineIdx]);
+    writeFileSync(chainPath, `${tamperedIntentLines.join('\n')}\n`, 'utf8');
+    const verifiedBadIntent = verifyForwardPaperChain(tmpDir);
+    assert.equal(verifiedBadIntent.valid, false);
+    assert.equal(verifiedBadIntent.errorCode, 'HASH_TAMPER_DETECTED');
+    assert.equal(verifiedBadIntent.tamperedSeq, intentObj.seq);
+
+    // (2) SETTLEMENT_SEALED.aiAlphaSettlements 변조
+    const settObj = JSON.parse(originalLines[settlementLineIdx]!) as {
+      seq: number;
+      payload: { aiAlphaSettlements: { krx_stock_s: { artifactId: string } } };
+    };
+    const tamperedSettLines = [...originalLines];
+    tamperedSettLines[settlementLineIdx] = originalLines[settlementLineIdx]!.replace(
+      settObj.payload.aiAlphaSettlements.krx_stock_s.artifactId,
+      'art-stock-v1-sha25Y',
+    );
+    assert.notEqual(tamperedSettLines[settlementLineIdx], originalLines[settlementLineIdx]);
+    writeFileSync(chainPath, `${tamperedSettLines.join('\n')}\n`, 'utf8');
+    const verifiedBadSett = verifyForwardPaperChain(tmpDir);
+    assert.equal(verifiedBadSett.valid, false);
+    assert.equal(verifiedBadSett.errorCode, 'HASH_TAMPER_DETECTED');
+    assert.equal(verifiedBadSett.tamperedSeq, settObj.seq);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -818,13 +931,21 @@ test('B (M-4): GON_AI_ALPHA_DIR 빈 문자열·공백 문자열 해석 단일 �
   assert.throws(() => parseCliArgs([], '   '), AiAlphaStorePathError);
   assert.throws(() => parseCliArgs(['--ai-alpha-dir', '']), AiAlphaStorePathError);
 
-  // Forward-paper daily CLI
+  // Forward-paper daily CLI (PR #510 MN-2: AI Alpha 미사용 시 env 빈/공백 문자열로 하드 실패하지 않고 null 반환)
   const parsedEmpty = parseAlphaForwardPaperDailyCliArgs(['--ai-alpha-dir', '']);
   assert.equal(parsedEmpty.options.aiAlphaDir, '');
   assert.throws(() => resolveBatchAiAlphaDir(parsedEmpty.options), AiAlphaStorePathError);
-  assert.throws(() => resolveBatchAiAlphaDir({}, ''), AiAlphaStorePathError);
-  assert.throws(() => resolveBatchAiAlphaDir({}, '   '), AiAlphaStorePathError);
+  assert.equal(resolveBatchAiAlphaDir({}, ''), null);
+  assert.equal(resolveBatchAiAlphaDir({}, '   '), null);
   assert.equal(resolveBatchAiAlphaDir({}, undefined), null);
+  // AI Alpha 활성화 시에는 빈/공백 env Fail-Closed 유지
+  assert.throws(() => resolveBatchAiAlphaDir({ emitLatestScores: true }, ''), AiAlphaStorePathError);
+  assert.throws(() => resolveBatchAiAlphaDir({ emitLatestScores: true }, '   '), AiAlphaStorePathError);
+  assert.throws(
+    () => resolveBatchAiAlphaDir({ configInput: { aiAlphaTracks: makeSampleTracks() } }, ''),
+    AiAlphaStorePathError,
+  );
+  assert.throws(() => resolveBatchAiAlphaDir({}, '', true), AiAlphaStorePathError);
 
   // Server store (routes.ts에서 AiAlphaStorePathError -> HTTP 400 UNSAFE_AI_ALPHA_PATH 매핑)
   assert.throws(() => readAiAlphaLatestScoresView(''), AiAlphaStorePathError);
@@ -957,5 +1078,111 @@ test('C-2 (PR #497): http.ts ↔ signal-book.ts 단일 후보 진입 가드(isAu
       },
     }),
     true,
+  );
+});
+
+test('R2 감사 회귀 (MJ-1 · MN-1 · MN-5 · MN-7): asOfDate↔signalDate 결속·미등록 ledgerRef null·gate1/status 정합·trim 중복 거부', () => {
+  // MJ-1: 과거(stale) / 미래(look-ahead) asOfDate 거부, 동일 일자 허용
+  const snap = makeValidLatestScoresSnapshot('2026-07-24');
+  assert.doesNotThrow(() => assertAiAlphaSnapshotMatchesSignalDate(snap, '2026-07-24'));
+  assert.throws(
+    () => assertAiAlphaSnapshotMatchesSignalDate(snap, '2026-07-27'),
+    (err: unknown) =>
+      err instanceof ForwardDailyBatchError &&
+      err.code === 'AI_ALPHA_SCORES_DATE_MISMATCH' &&
+      err.message.includes('과거'),
+  );
+  assert.throws(
+    () => assertAiAlphaSnapshotMatchesSignalDate(snap, '2026-07-23'),
+    (err: unknown) =>
+      err instanceof ForwardDailyBatchError &&
+      err.code === 'AI_ALPHA_SCORES_DATE_MISMATCH' &&
+      err.message.includes('미래'),
+  );
+  assert.throws(
+    () => extractAiAlphaIntentsFromSnapshot(snap, '2026-07-27'),
+    ForwardDailyBatchError,
+  );
+  const extracted = extractAiAlphaIntentsFromSnapshot(snap, '2026-07-24');
+  assert.equal(extracted.krx_stock_s?.asOfDate, '2026-07-24');
+
+  // MN-1: aiAlphaTracks 미등록 시 ledgerRef: null 반환, 등록 + aiAlphaIntents 존재 시에만 ledgerRef 생성
+  const fakeIntentRec = {
+    seq: 2,
+    runId: 'run-mn1',
+    recordType: 'INTENT_SEALED',
+    recordedAtIso: '2026-07-24T18:20:00+09:00',
+    configFreezeSha256: 'a'.repeat(64),
+    prevRecordSha256: 'b'.repeat(64),
+    recordSha256: 'c'.repeat(64),
+    payload: {
+      stepIndex: 0,
+      signalDate: '2026-07-24',
+      targetExecDate: '2026-07-27',
+      isRebalanceDay: true,
+      kospiBullGate: true,
+      inputBarsSnapshotSha256: 'd'.repeat(64),
+      rebalanceBandAbs: 0.05,
+      targets: {
+        sleeveA: null,
+        sleeveBPension: null,
+        shadowBFull: null,
+        shadowIrp70: null,
+        shadowATop3: null,
+      },
+      pendingExits5bp: {} as never,
+      pendingExits10bp: {} as never,
+      aiAlphaIntents: extracted,
+    },
+  } as Parameters<typeof buildLatestScoresLedgerRefForIntent>[1];
+
+  assert.equal(buildLatestScoresLedgerRefForIntent('run-mn1', fakeIntentRec, false, '2026-07-24'), null);
+  assert.equal(buildLatestScoresLedgerRefForIntent('run-mn1', null, true, '2026-07-24'), null);
+  const linkedRef = buildLatestScoresLedgerRefForIntent('run-mn1', fakeIntentRec, true, '2026-07-24');
+  assert.equal(linkedRef?.intentSealSha256, 'c'.repeat(64));
+  assert.equal(linkedRef?.signalDate, '2026-07-24');
+  assert.throws(
+    () => buildLatestScoresLedgerRefForIntent('run-mn1', fakeIntentRec, true, '2026-07-23'),
+    ForwardDailyBatchError,
+  );
+
+  // MN-5: gate1Passed !== true일 때 candidate/paper_probation 동결 거부
+  const baseTrack = makeSampleTracks()[0]!;
+  assert.throws(
+    () =>
+      freezeAlphaForwardPaperConfig({
+        aiAlphaTracks: [{ ...baseTrack, gate1Passed: false, status: 'candidate' }],
+      }),
+    ForwardPaperError,
+  );
+  assert.throws(
+    () =>
+      freezeAlphaForwardPaperConfig({
+        aiAlphaTracks: [{ ...baseTrack, gate1Passed: false, status: 'paper_probation' }],
+      }),
+    ForwardPaperError,
+  );
+  assert.doesNotThrow(() =>
+    freezeAlphaForwardPaperConfig({
+      aiAlphaTracks: [{ ...baseTrack, gate1Passed: true, status: 'candidate' }],
+    }),
+  );
+
+  // MN-7: 종목코드 trim() 중복 덮어쓰기 및 프로토타입 키 거부
+  assert.throws(
+    () => normalizeAiAlphaTargetWeights({ '005930': 0.3, ' 005930': 0.3 }, 'w'),
+    ForwardPaperError,
+  );
+  assert.throws(
+    () => normalizeAiAlphaTargetWeights({ '005930': 0, ' 005930 ': 0.5 }, 'w'),
+    ForwardPaperError,
+  );
+  assert.throws(
+    () => normalizeAiAlphaTargetWeights(JSON.parse('{"__proto__": 0.1}') as Record<string, number>, 'w'),
+    ForwardPaperError,
+  );
+  assert.throws(
+    () => normalizeAiAlphaTargetWeights({ constructor: 0.1 } as unknown as Record<string, number>, 'w'),
+    ForwardPaperError,
   );
 });
