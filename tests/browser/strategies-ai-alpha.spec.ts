@@ -418,3 +418,237 @@ test('AI Alpha Lab 탭 API 500 오류: 에러 상태 배너 표시 및 다른 �
 
   expect(pageErrors).toEqual([]);
 });
+
+test('AI Alpha Lab 탭 부분 API 실패: 실패 섹션만 오류 표시하고 정상 패널과 M1~M3 계약을 렌더링한다', async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  await page.route('**/api/research/ai-alpha/artifacts', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ...MOCK_ARTIFACTS_OK,
+        artifacts: [
+          MOCK_ARTIFACTS_OK.artifacts[0],
+          {
+            ...MOCK_ARTIFACTS_OK.artifacts[1],
+            gate1Passed: null,
+            oosAuditSummary: {
+              holdoutSealed: true,
+              oosRankIc: 0.011,
+            },
+          },
+        ],
+      }),
+    });
+  });
+
+  // head-to-head 1종만 HTTP 500 실패
+  await page.route('**/api/research/ai-alpha/head-to-head', async route => {
+    await route.fulfill({
+      status: 500,
+      contentType: 'application/json',
+      body: JSON.stringify({ code: 'INTERNAL_ERROR', error: '스코어카드 부분 장애 테스트' }),
+    });
+  });
+
+  // latest-scores는 V1(dual_ab + tracks + ledgerRef) 및 무효 regimeProbs 포함
+  await page.route('**/api/research/ai-alpha/latest-scores', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        schemaVersion: 'ai-alpha-latest-scores-view/1',
+        available: true,
+        snapshot: {
+          schemaVersion: 'ai-alpha-latest-scores/1',
+          asOfDate: '2026-12-17',
+          generatedAt: '2026-12-17T09:20:00.000Z',
+          track: 'dual_ab',
+          artifactId: FULL_STOCK_ARTIFACT_ID,
+          datasetDigest: 'digest-dual-01',
+          holdoutSealed: true,
+          shadowOnly: true,
+          regimeProbs: [0.6, null, 0.25],
+          regimeLabels: ['상승', '횡보', '하락'],
+          scores: [
+            {
+              rank: 1,
+              code: '005930',
+              name: '삼성전자',
+              track: 'krx_stock_s',
+              alphaScore: 0.9123,
+              metaWinProb: 0.72,
+              targetWeight: 0.15,
+            },
+          ],
+          tracks: {
+            krx_etf_e: {
+              trackId: 'krx_etf_e',
+              portfolioId: 'ai_alpha_krx_etf_e',
+              artifactId: FULL_ETF_ARTIFACT_ID,
+              datasetDigest: 'digest-etf-01',
+              horizonDays: 10,
+              gate1Passed: false,
+              status: 'research_only',
+              shadowOnly: true,
+              regimeProbs: [0.2, 0.8],
+              regimeLabels: ['위험선호', '방어'],
+              targetWeights: {},
+              scores: [],
+            },
+          },
+          ledgerRef: {
+            runId: 'run-20261217-01',
+            signalDate: '2026-12-17',
+            targetExecDate: '2026-12-18',
+            stepIndex: 4,
+            intentSealSha256: 'deadbeef0123456789abcdef',
+            inputBarsSnapshotSha256: 'cafebabe0123456789abcdef',
+          },
+        },
+      }),
+    });
+  });
+
+  await page.goto('/strategies?tab=ai-alpha');
+
+  // 상단 배너 및 스코어카드 섹션에만 오류 표시
+  const errorBanner = page.getByTestId('ai-alpha-error-banner');
+  await expect(errorBanner).toBeVisible();
+  await expect(errorBanner).toContainText('스코어카드 부분 장애 테스트');
+  await expect(errorBanner).not.toContainText('아티팩트:');
+  await expect(errorBanner).not.toContainText('최신 스코어:');
+
+  await expect(page.getByTestId('ai-alpha-h2h-error')).toBeVisible();
+  await expect(page.getByTestId('ai-alpha-h2h-error')).toHaveAttribute('role', 'alert');
+
+  // 아티팩트 패널 정상 렌더링 + M3(verified=true, gate1Passed=null -> 미확인 중립 배지)
+  await expect(page.getByTestId('ai-alpha-artifacts-list')).toBeVisible();
+  const gateBadges = page.getByTestId('ai-alpha-artifact-gate1-badge');
+  await expect(gateBadges.nth(0)).toContainText('Gate 1: PASS');
+  await expect(gateBadges.nth(1)).toContainText('Gate 1: 미확인');
+  await expect(gateBadges.nth(1)).toHaveClass(/neutral/);
+  await expect(gateBadges.nth(1)).toHaveAttribute('aria-label', /미확인/);
+
+  // 최신 스코어 패널 정상 렌더링 + M1(Shadow/Holdout/ledgerRef) + M2(인덱스 보존)
+  const scoresContent = page.getByTestId('ai-alpha-scores-content');
+  await expect(scoresContent).toBeVisible();
+  await expect(scoresContent).toContainText('Shadow 전용');
+  await expect(scoresContent).toContainText('Holdout 봉인');
+  await expect(page.getByTestId('ai-alpha-ledger-ref')).toContainText('신호일 2026-12-17');
+  await expect(page.getByTestId('ai-alpha-ledger-ref')).toContainText('step #4');
+
+  await expect(page.getByTestId('ai-alpha-regime-row-0')).toContainText('상승');
+  await expect(page.getByTestId('ai-alpha-regime-row-0')).toContainText('60.0%');
+  await expect(page.getByTestId('ai-alpha-regime-row-1')).toContainText('횡보');
+  await expect(page.getByTestId('ai-alpha-regime-row-1')).toContainText('미확인');
+  await expect(page.getByTestId('ai-alpha-regime-row-1')).toHaveClass(/is-missing/);
+  await expect(page.getByTestId('ai-alpha-regime-row-2')).toContainText('하락');
+  await expect(page.getByTestId('ai-alpha-regime-row-2')).toContainText('25.0%');
+
+  // 트랙 선택 전환(krx_etf_e: targetWeights={} -> 전량 현금)
+  const etfBtn = page.getByTestId('ai-alpha-score-track-toggle').getByRole('button', { name: 'krx_etf_e' });
+  await etfBtn.click();
+  await expect(etfBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(scoresContent).toContainText('전량 현금');
+  await expect(scoresContent).toContainText('Gate 1: FAIL');
+
+  expect(pageErrors).toEqual([]);
+});
+
+test('AI Alpha Lab 탭 빠른 전환 레이스: 지연된 구 응답이 최신 탭 화면을 덮어쓰지 않는다', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  let latestScoresCalls = 0;
+  let releaseFirstRequest: (() => void) | null = null;
+  const firstRequestGate = new Promise<void>(resolve => {
+    releaseFirstRequest = resolve;
+  });
+
+  await page.route('**/api/research/ai-alpha/artifacts', async route => {
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(MOCK_ARTIFACTS_OK) });
+  });
+  await page.route('**/api/research/ai-alpha/head-to-head', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(MOCK_HEAD_TO_HEAD_OK),
+    });
+  });
+  await page.route('**/api/research/ai-alpha/latest-scores', async route => {
+    latestScoresCalls += 1;
+    if (latestScoresCalls === 1) {
+      await firstRequestGate;
+      try {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            schemaVersion: 'ai-alpha-latest-scores-view/1',
+            available: true,
+            snapshot: {
+              asOfDate: '2020-01-01',
+              track: 'krx_stock_s',
+              regimeProbs: [0.99, 0.01],
+              regimeLabels: ['구형레짐A', '구형레짐B'],
+              scores: [{ rank: 1, code: '999999', name: '구형지연종목', alphaScore: 0.1, targetWeight: 0.05 }],
+            },
+          }),
+        });
+      } catch {
+        // AbortController에 의해 이미 중단된 요청은 정상 무시
+      }
+      return;
+    }
+
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        schemaVersion: 'ai-alpha-latest-scores-view/1',
+        available: true,
+        snapshot: {
+          asOfDate: '2026-12-18',
+          track: 'krx_stock_s',
+          regimeProbs: [0.5, 0.5],
+          regimeLabels: ['최신레짐A', '최신레짐B'],
+          scores: [{ rank: 1, code: '005930', name: '최신응답종목', alphaScore: 0.95, targetWeight: 0.2 }],
+        },
+      }),
+    });
+  });
+
+  await page.goto('/strategies?tab=overview');
+  const aiTab = page.getByRole('tab', { name: 'AI Alpha Lab', exact: true });
+  const overviewTab = page.getByRole('tab', { name: '개요', exact: true });
+
+  // 1차 진입: 구 요청이 진행 중인 상태에서 즉시 개요 탭으로 이탈 후 재진입
+  await aiTab.click();
+  await expect.poll(() => latestScoresCalls).toBe(1);
+
+  await overviewTab.click();
+  await expect(page.locator('#sv2-panel-overview')).toBeVisible();
+
+  await aiTab.click();
+  const scoresContent = page.getByTestId('ai-alpha-scores-content');
+  await expect(scoresContent).toContainText('2026-12-18');
+  await expect(scoresContent).toContainText('최신응답종목');
+
+  // 지연된 1차 응답을 뒤늦게 해제해도 최신 화면이 덮어쓰이지 않아야 한다
+  if (releaseFirstRequest) {
+    (releaseFirstRequest as () => void)();
+  }
+  await page.waitForTimeout(150);
+
+  await expect(scoresContent).toContainText('2026-12-18');
+  await expect(scoresContent).toContainText('최신응답종목');
+  await expect(scoresContent).not.toContainText('2020-01-01');
+  await expect(scoresContent).not.toContainText('구형지연종목');
+
+  expect(pageErrors).toEqual([]);
+});

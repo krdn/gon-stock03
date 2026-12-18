@@ -1136,7 +1136,7 @@ export interface AiAlphaArtifactMetaEntry {
   readonly gbdtBundles: readonly AiAlphaGbdtBundleSummary[];
   readonly ensembleComponents: readonly AiAlphaEnsembleComponentSummary[];
   readonly portfolioPolicy: PortfolioPolicyV1 | null;
-  readonly gate1Passed: boolean;
+  readonly gate1Passed?: boolean | null;
   readonly oosAuditSummary: Readonly<Record<string, unknown>> | null;
   readonly wfoFolds: readonly Readonly<Record<string, unknown>>[];
   readonly weekdayDispersion: Readonly<Record<string, unknown>> | null;
@@ -1231,12 +1231,26 @@ export interface AiAlphaHeadToHeadView {
   readonly snapshot?: AiAlphaHeadToHeadSnapshot;
 }
 
+export {
+  AI_ALPHA_LATEST_SCORES_SCHEMA_VERSION,
+  AI_ALPHA_LATEST_SCORES_TRACKS,
+} from './ai-alpha-helpers';
+export type {
+  AiAlphaLatestScoreRowTrack,
+  AiAlphaLatestScoreRowV1,
+  AiAlphaLatestScoresLedgerRefV1,
+  AiAlphaLatestScoresSnapshotV1,
+  AiAlphaLatestScoresTrack,
+  AiAlphaLatestTrackSnapshotV1,
+  AiAlphaLatestTrackStatus,
+} from './ai-alpha-helpers';
+
 /** `GET /api/research/ai-alpha/latest-scores` 응답. */
 export interface AiAlphaLatestScoresView {
   readonly schemaVersion: 'ai-alpha-latest-scores-view/1' | string;
   readonly available: boolean;
   readonly reason?: string;
-  readonly snapshot?: Readonly<Record<string, unknown>>;
+  readonly snapshot?: import('./ai-alpha-helpers').AiAlphaLatestScoresSnapshotV1 | Readonly<Record<string, unknown>>;
 }
 
 /** 등록된 AI Alpha 아티팩트 목록·무결성·OOS 요약을 조회한다 (`GET /api/research/ai-alpha/artifacts`). */
