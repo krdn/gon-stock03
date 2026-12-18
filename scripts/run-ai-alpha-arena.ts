@@ -12,6 +12,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import type { MacroObservation } from '../shared/macro-history.ts';
 import {
   DEFAULT_HOLDOUT_START_DATE,
@@ -65,6 +66,10 @@ const TAX_MODES: readonly TaxAccountingMode[] = [
   'isa_9_9',
 ];
 const ARENA_SCHEMA_VERSION = 'ai-alpha-head-to-head/1' as const;
+/** `--allow-holdout-once` 영속 1회성 실행 마커 파일명. */
+export const HOLDOUT_ONCE_MARKER_FILENAME = '.holdout-evaluated.lock' as const;
+/** 베이스라인(T-1 종가 -> T 시가) 및 AI 대칭 집행 지연 거래일 수. */
+export const BASELINE_EXECUTION_LAG_DAYS = 1 as const;
 
 interface CliArgs {
   dbPath: string;
@@ -148,7 +153,7 @@ function isoToCompact(iso: string): string {
   return iso.replaceAll('-', '');
 }
 
-function parseCliArgs(argv: readonly string[]): CliArgs {
+export function parseCliArgs(argv: readonly string[]): CliArgs {
   const defaultAiDir =
     process.env.GON_AI_ALPHA_DIR?.trim() ||
     join(homedir(), '.local', 'share', 'gon-stock03', 'ai-alpha');
@@ -287,21 +292,93 @@ interface LoadedWarehouseTape {
   readonly membershipByQuarterTrack: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
-function isoDateToQuarter(iso: string): string {
+/**
+ * `--allow-holdout-once` 영속 1회성 마커 파일을 `wx` 플래그로 원자 생성한다.
+ * 이미 마커가 존재하면 `HOLDOUT_ALREADY_EVALUATED` 오류를 던져 재평가를 차단한다.
+ */
+export function acquireHoldoutOnceMarker(
+  markerDir: string,
+  meta: { readonly fromIso: string; readonly toIso: string; readonly outPath: string },
+): string {
+  const resolvedDir = resolve(markerDir);
+  mkdirSync(resolvedDir, { recursive: true });
+  const markerPath = join(resolvedDir, HOLDOUT_ONCE_MARKER_FILENAME);
+  const payload = JSON.stringify({
+    acquiredAt: new Date().toISOString(),
+    fromIso: meta.fromIso,
+    toIso: meta.toIso,
+    outPath: meta.outPath,
+    holdoutStartDate: DEFAULT_HOLDOUT_START_DATE,
+  });
+  try {
+    writeFileSync(markerPath, `${payload}\n`, { encoding: 'utf8', flag: 'wx' });
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code === 'EEXIST') {
+      throw new Error(
+        `HOLDOUT_ALREADY_EVALUATED: 봉인 Holdout 1회성 평가가 이미 실행되었습니다(마커 존재: ${markerPath}).`,
+      );
+    }
+    throw err;
+  }
+  return markerPath;
+}
+
+/**
+ * 베이스라인과 각 AI 아티팩트의 `executionLagDays` 대칭성을 검증한다.
+ */
+export function assertSymmetricExecutionLagDays(
+  artifacts: readonly { readonly track: AiAlphaTrack; readonly executionLagDays: number }[],
+  baselineLagDays: number = BASELINE_EXECUTION_LAG_DAYS,
+): number {
+  for (const item of artifacts) {
+    if (item.executionLagDays !== baselineLagDays) {
+      throw new Error(
+        `EXECUTION_LAG_MISMATCH: ${item.track} executionLagDays(${item.executionLagDays}) !== baseline(${baselineLagDays}).`,
+      );
+    }
+  }
+  return baselineLagDays;
+}
+
+function prevIsoDate(iso: string): string {
+  const [y, m, d] = iso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d - 1));
+  return dt.toISOString().slice(0, 10);
+}
+
+export function isoDateToQuarter(iso: string): string {
   const y = iso.slice(0, 4);
   const m = Number(iso.slice(5, 7));
   const q = Math.floor((m - 1) / 3) + 1;
   return `${y}Q${q}`;
 }
 
-function loadWarehouseTape(dbPath: string, maxDateExclusiveIso: string): LoadedWarehouseTape {
+export function loadWarehouseTape(
+  dbPath: string,
+  maxDateExclusiveIso: string,
+  options?: { readonly toIso?: string; readonly allowHoldout?: boolean },
+): LoadedWarehouseTape {
+  const normalizedMaxExclusive = assertIsoDate(maxDateExclusiveIso, 'maxDateExclusiveIso');
+  const allowHoldout = options?.allowHoldout === true;
+  if (!allowHoldout && normalizedMaxExclusive > DEFAULT_HOLDOUT_START_DATE) {
+    throw new Error(
+      `HOLDOUT_SEALED: 조회 상한(${normalizedMaxExclusive})이 봉인 Holdout 시작일(${DEFAULT_HOLDOUT_START_DATE})을 초과합니다.`,
+    );
+  }
+  const prevExclusiveIso = prevIsoDate(normalizedMaxExclusive);
+  const normalizedToIso =
+    options?.toIso !== undefined ? assertIsoDate(options.toIso, 'toIso') : prevExclusiveIso;
+  const effectiveCutoffIso = normalizedToIso < prevExclusiveIso ? normalizedToIso : prevExclusiveIso;
+  const maxQuarterInclusive = isoDateToQuarter(effectiveCutoffIso);
+
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const calRows = db
       .prepare(
         `SELECT DISTINCT date FROM pit_daily_bars_dual WHERE date < ? ORDER BY date ASC`,
       )
-      .all(maxDateExclusiveIso) as { date: string }[];
+      .all(normalizedMaxExclusive) as { date: string }[];
     const calendarDates = calRows.map((r) => isoToCompact(r.date));
     const dateToIdx = new Map<string, number>();
     for (let i = 0; i < calendarDates.length; i += 1) {
@@ -309,8 +386,13 @@ function loadWarehouseTape(dbPath: string, maxDateExclusiveIso: string): LoadedW
     }
 
     const memRows = db
-      .prepare(`SELECT as_of_quarter, code, track FROM pit_universe_membership WHERE is_delisted = 0`)
-      .all() as { as_of_quarter: string; code: string; track: AiAlphaTrack }[];
+      .prepare(
+        `SELECT as_of_quarter, code, track
+         FROM pit_universe_membership
+         WHERE is_delisted = 0 AND as_of_quarter <= ?
+         ORDER BY as_of_quarter ASC, code ASC`,
+      )
+      .all(maxQuarterInclusive) as { as_of_quarter: string; code: string; track: AiAlphaTrack }[];
     const codeTrack = new Map<string, AiAlphaTrack>();
     const membershipByQuarterTrack = new Map<string, Set<string>>();
     for (const r of memRows) {
@@ -331,7 +413,7 @@ function loadWarehouseTape(dbPath: string, maxDateExclusiveIso: string): LoadedW
          WHERE date < ? AND halted = 0 AND adj_o > 0 AND adj_c > 0
          ORDER BY code ASC, date ASC`,
       )
-      .all(maxDateExclusiveIso) as {
+      .all(normalizedMaxExclusive) as {
       code: string;
       date: string;
       raw_c: number | null;
@@ -422,7 +504,7 @@ function loadWarehouseTape(dbPath: string, maxDateExclusiveIso: string): LoadedW
       .prepare(
         `SELECT series_id, date, value FROM pit_macro_daily WHERE date < ? ORDER BY series_id ASC, date ASC`,
       )
-      .all(maxDateExclusiveIso) as { series_id: string; date: string; value: number }[];
+      .all(normalizedMaxExclusive) as { series_id: string; date: string; value: number }[];
     const macroBuckets: Record<'SP500' | 'NASDAQCOM' | 'VIXCLS' | 'DGS10', MacroObservation[]> = {
       SP500: [],
       NASDAQCOM: [],
@@ -453,8 +535,50 @@ function loadWarehouseTape(dbPath: string, maxDateExclusiveIso: string): LoadedW
   }
 }
 
-function loadFoldOosScores(filePath: string): AiAlphaFoldOosScoresInput {
-  const raw = JSON.parse(readFileSync(filePath, 'utf8')) as RawWfoScoresFile;
+export interface ExpectedWfoScoresMeta {
+  readonly track: AiAlphaTrack;
+  readonly horizonDays: number;
+  readonly datasetDigest: string;
+}
+
+export function loadFoldOosScores(
+  filePath: string,
+  expected: ExpectedWfoScoresMeta,
+): AiAlphaFoldOosScoresInput {
+  const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`WFO_SCORES_META_MISMATCH: WFO OOS 스코어 파일 형식이 올바르지 않습니다(${filePath}).`);
+  }
+  const raw = parsed as Partial<RawWfoScoresFile>;
+  if (raw.track !== expected.track) {
+    throw new Error(
+      `WFO_SCORES_META_MISMATCH: track 불일치(expected=${expected.track}, actual=${String(raw.track)}).`,
+    );
+  }
+  if (raw.horizonDays !== expected.horizonDays) {
+    throw new Error(
+      `WFO_SCORES_META_MISMATCH: horizonDays 불일치(expected=${expected.horizonDays}, actual=${String(raw.horizonDays)}).`,
+    );
+  }
+  if (raw.datasetDigest !== expected.datasetDigest) {
+    throw new Error(
+      `WFO_SCORES_META_MISMATCH: datasetDigest 불일치(expected=${expected.datasetDigest}, actual=${String(raw.datasetDigest)}).`,
+    );
+  }
+  if (raw.holdoutSealed !== true) {
+    throw new Error(
+      `WFO_SCORES_HOLDOUT_UNSEALED: holdoutSealed가 true가 아닌 WFO OOS 스코어 파일은 거부됩니다(actual=${String(raw.holdoutSealed)}).`,
+    );
+  }
+  if (
+    !Array.isArray(raw.folds) ||
+    typeof raw.foldIdByDate !== 'object' ||
+    raw.foldIdByDate === null ||
+    typeof raw.scoresByDate !== 'object' ||
+    raw.scoresByDate === null
+  ) {
+    throw new Error(`WFO_SCORES_META_MISMATCH: folds/foldIdByDate/scoresByDate 필드가 누락되었습니다(${filePath}).`);
+  }
   const scoresByDate: Record<string, Record<string, AiAlphaScoreEntry>> = {};
   for (const [dateIso, dayMap] of Object.entries(raw.scoresByDate)) {
     const outDay: Record<string, AiAlphaScoreEntry> = {};
@@ -475,7 +599,7 @@ function loadFoldOosScores(filePath: string): AiAlphaFoldOosScoresInput {
   };
 }
 
-function buildBaselineMomentum20dStrategy(
+export function buildBaselineMomentum20dStrategy(
   track: AiAlphaTrack,
   topK: number,
   maxWeight: number,
@@ -500,10 +624,13 @@ function buildBaselineMomentum20dStrategy(
         const prevIso = normalizeAdapterIsoDate(ctx.prevDate, 'ctx.prevDate');
         const quarterKey = `${isoDateToQuarter(prevIso)}|${track}`;
         const activeMembers = membershipByQuarterTrack.get(quarterKey);
+        if (!activeMembers || activeMembers.size === 0) {
+          return { openTargetWeights: null };
+        }
 
         const entries: { code: string; score: number }[] = [];
         for (const code of ctx.eligibleCodes) {
-          if (activeMembers && !activeMembers.has(code)) continue;
+          if (!activeMembers.has(code)) continue;
           const h = ctx.history(code);
           const ret20 = h?.returnPct(20) ?? null;
           if (ret20 !== null && Number.isFinite(ret20)) {
@@ -688,12 +815,22 @@ function summarizeCombinedAB(
 
 function runArena(): void {
   const args = parseCliArgs(process.argv.slice(2));
+  if (args.allowHoldoutOnce) {
+    acquireHoldoutOnceMarker(dirname(args.outPath), {
+      fromIso: args.fromIso,
+      toIso: args.toIso,
+      outPath: args.outPath,
+    });
+  }
   const maxDateExclusiveIso = args.allowHoldoutOnce ? '9999-12-31' : DEFAULT_HOLDOUT_START_DATE;
 
   console.log(
     `[ai-alpha-arena] 시작: 구간=${args.fromIso}..${args.toIso}, 자본=${args.capitalWon.toLocaleString()}원, Holdout봉인=${!args.allowHoldoutOnce}`,
   );
-  const tape = loadWarehouseTape(args.dbPath, maxDateExclusiveIso);
+  const tape = loadWarehouseTape(args.dbPath, maxDateExclusiveIso, {
+    toIso: args.toIso,
+    allowHoldout: args.allowHoldoutOnce,
+  });
   console.log(
     `[ai-alpha-arena] 웨어하우스 적재: 달력=${tape.calendarDates.length}일, 주식=${tape.stockCodes.length}종, ETF=${tape.etfCodes.length}종`,
   );
@@ -705,9 +842,21 @@ function runArena(): void {
   const etfArtifact: AiAlphaModelArtifactV1 = loadVerifiedAiAlphaArtifact(
     readFileSync(join(artifactsDir, 'ai-alpha-v1-krx_etf_e-h10.artifact.json'), 'utf8'),
   );
+  const executionLagDays = assertSymmetricExecutionLagDays([
+    { track: stockArtifact.track, executionLagDays: stockArtifact.portfolioPolicy.executionLagDays },
+    { track: etfArtifact.track, executionLagDays: etfArtifact.portfolioPolicy.executionLagDays },
+  ]);
 
-  const stockScores = loadFoldOosScores(join(args.aiAlphaDir, 'wfo-oos-scores-krx_stock_s-h10.json'));
-  const etfScores = loadFoldOosScores(join(args.aiAlphaDir, 'wfo-oos-scores-krx_etf_e-h10.json'));
+  const stockScores = loadFoldOosScores(join(args.aiAlphaDir, 'wfo-oos-scores-krx_stock_s-h10.json'), {
+    track: stockArtifact.track,
+    horizonDays: stockArtifact.horizonDays,
+    datasetDigest: stockArtifact.datasetDigest,
+  });
+  const etfScores = loadFoldOosScores(join(args.aiAlphaDir, 'wfo-oos-scores-krx_etf_e-h10.json'), {
+    track: etfArtifact.track,
+    horizonDays: etfArtifact.horizonDays,
+    datasetDigest: etfArtifact.datasetDigest,
+  });
 
   const evalFrom = isoToCompact(args.fromIso);
   const evalTo = isoToCompact(args.toIso);
@@ -1041,6 +1190,7 @@ function runArena(): void {
       adverseKrxTickRounding: true,
       maxOrderPctOf20dMedianAdv: 1.0,
       minEntry60dMedianAdvWon: 2_000_000_000,
+      executionLagDays,
     },
     artifacts: {
       krx_stock_s: {
@@ -1093,4 +1243,9 @@ function runArena(): void {
   }
 }
 
-runArena();
+if (
+  typeof process.argv[1] === 'string' &&
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+) {
+  runArena();
+}

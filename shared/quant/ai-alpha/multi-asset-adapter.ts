@@ -77,6 +77,7 @@ export interface AiAlphaAdapterOptions {
   readonly useDynamicExposure?: boolean;
   /** 기본 `false` — `true`는 봉인 Holdout 1회 평가 CLI 플래그(`--allow-holdout-once`) 전용. */
   readonly allowHoldout?: boolean;
+  /** 기본 `DEFAULT_HOLDOUT_START_DATE` (`2025-10-13`). `allowHoldout !== true`일 때 이보다 늦은 날짜로의 완화는 차단된다. */
   readonly holdoutStartDate?: string;
   /** 기본 `artifact.portfolioPolicy.executionLagDays` (`>= 1`). */
   readonly executionLagDays?: number;
@@ -366,6 +367,11 @@ export function buildAiAlphaMultiAssetAdapter(
     'options.holdoutStartDate',
   );
   const allowHoldout = options.allowHoldout === true;
+  if (!allowHoldout && holdoutStart > DEFAULT_HOLDOUT_START_DATE) {
+    throw new LookAheadViolationError(
+      `봉인 Holdout 시작일 완화 차단: holdoutStartDate(${holdoutStart}) > 기본 봉인일(${DEFAULT_HOLDOUT_START_DATE})`,
+    );
+  }
 
   const trancheCount = options.tranches ?? artifact.portfolioPolicy.tranches;
   if (!Number.isSafeInteger(trancheCount) || trancheCount < 1) {

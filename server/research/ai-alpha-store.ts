@@ -34,6 +34,7 @@ export const AI_ALPHA_HEAD_TO_HEAD_VIEW_SCHEMA = 'ai-alpha-head-to-head-view/1' 
 export const AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA = 'ai-alpha-latest-scores-view/1' as const;
 
 const MAX_ARTIFACT_DIR_ENTRIES = 64;
+const MAX_FILE_CACHE_ENTRIES = 64;
 const MAX_SNAPSHOT_JSON_BYTES = MAX_ARTIFACT_JSON_BYTES;
 const MAX_REPORT_JSON_BYTES = 4 * 1024 * 1024;
 const SAFE_ARTIFACT_FILENAME_RE = /^[A-Za-z0-9._-]{1,120}\.artifact\.json$/;
@@ -83,6 +84,7 @@ export interface AiAlphaArtifactsView {
   readonly schemaVersion: typeof AI_ALPHA_ARTIFACTS_VIEW_SCHEMA;
   readonly available: boolean;
   readonly count: number;
+  readonly truncated: boolean;
   readonly artifacts: readonly AiAlphaArtifactMetaEntry[];
 }
 
@@ -179,15 +181,43 @@ function isStrictlyInsideDir(targetPath: string, baseDir: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-/**
- * 단일 파일 디스크립터(`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`)로 UTF-8 텍스트를 안전하게 읽는다.
- * 파일이 없으면 `null`을 반환하고, 심볼릭 링크·비정규 파일·크기 초과·경로 이탈은 `AiAlphaStorePathError`를 던진다.
- */
-function readSafeRegularFileUtf8(
+const fileCache = new Map<string, unknown>();
+let fileCacheHits = 0;
+let fileCacheMisses = 0;
+
+/** 테스트·진단용 AI Alpha 스토어 인메모리 캐시 통계를 반환한다. */
+export function getAiAlphaStoreCacheStats(): {
+  readonly size: number;
+  readonly hits: number;
+  readonly misses: number;
+} {
+  return { size: fileCache.size, hits: fileCacheHits, misses: fileCacheMisses };
+}
+
+/** 테스트·진단용 AI Alpha 스토어 인메모리 캐시를 초기화한다. */
+export function clearAiAlphaStoreCache(): void {
+  fileCache.clear();
+  fileCacheHits = 0;
+  fileCacheMisses = 0;
+}
+
+function setFileCacheEntry(key: string, value: unknown): void {
+  if (fileCache.has(key)) {
+    fileCache.delete(key);
+  } else if (fileCache.size >= MAX_FILE_CACHE_ENTRIES) {
+    const oldest = fileCache.keys().next().value;
+    if (oldest !== undefined) {
+      fileCache.delete(oldest);
+    }
+  }
+  fileCache.set(key, value);
+}
+
+function statSafeRegularFile(
   baseDir: string,
   fileName: string,
   maxBytes: number,
-): string | null {
+): { readonly candidate: string; readonly size: number; readonly mtimeMs: number } | null {
   if (
     fileName.length === 0 ||
     fileName.includes('/') ||
@@ -214,7 +244,17 @@ function readSafeRegularFileUtf8(
   if (st.size > maxBytes) {
     throw new AiAlphaStorePathError(`파일 크기가 상한(${maxBytes} bytes)을 초과했습니다.`);
   }
+  return { candidate, size: st.size, mtimeMs: st.mtimeMs };
+}
 
+/**
+ * 단일 파일 디스크립터(`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`)로 UTF-8 텍스트와 `fstat` 메타를 안전하게 읽는다.
+ * 파일이 없으면 `null`을 반환하고, 심볼릭 링크·비정규 파일·크기 초과·경로 이탈은 `AiAlphaStorePathError`를 던진다.
+ */
+function readSafeRegularFileUtf8WithStat(
+  candidate: string,
+  maxBytes: number,
+): { readonly content: string; readonly size: number; readonly mtimeMs: number } | null {
   const noFollow = fsConstants.O_NOFOLLOW ?? 0;
   const nonBlock = fsConstants.O_NONBLOCK ?? 0;
   const flags = fsConstants.O_RDONLY | noFollow | nonBlock;
@@ -251,10 +291,43 @@ function readSafeRegularFileUtf8(
     if (extra > 0 && offset >= maxBytes) {
       throw new AiAlphaStorePathError(`파일 크기가 상한(${maxBytes} bytes)을 초과했습니다.`);
     }
-    return buf.subarray(0, offset).toString('utf8');
+    return {
+      content: buf.subarray(0, offset).toString('utf8'),
+      size: fst.size,
+      mtimeMs: fst.mtimeMs,
+    };
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * 경로 + `size` + `mtimeMs` 기반 LRU 캐시(상한 64엔트리)를 거쳐 안전하게 파일을 읽고 파싱한다.
+ * 캐시 조회 전 매번 `lstatSync`로 심볼릭 링크·비정규 파일·크기 상한을 검증한다.
+ */
+function readCachedSafeRegularFile<T>(
+  kind: string,
+  baseDir: string,
+  fileName: string,
+  maxBytes: number,
+  parse: (raw: string) => T,
+): T | null {
+  const st = statSafeRegularFile(baseDir, fileName, maxBytes);
+  if (!st) return null;
+  const statKey = `${kind}\0${st.candidate}\0${st.size}\0${st.mtimeMs}`;
+  if (fileCache.has(statKey)) {
+    const cached = fileCache.get(statKey) as T;
+    setFileCacheEntry(statKey, cached);
+    fileCacheHits += 1;
+    return cached;
+  }
+  fileCacheMisses += 1;
+  const loaded = readSafeRegularFileUtf8WithStat(st.candidate, maxBytes);
+  if (!loaded) return null;
+  const parsed = parse(loaded.content);
+  const fdKey = `${kind}\0${st.candidate}\0${loaded.size}\0${loaded.mtimeMs}`;
+  setFileCacheEntry(fdKey, parsed);
+  return parsed;
 }
 
 function sanitizeJsonValue(value: unknown, extraDirs: readonly string[], depth = 0): unknown {
@@ -299,32 +372,38 @@ function readSiblingReportSummary(
   dsrDetail: Readonly<Record<string, unknown>> | null;
 } {
   const reportFileName = artifactFileName.replace(/\.artifact\.json$/, '.report.json');
+  const empty = { wfoFolds: [], weekdayDispersion: null, cpcvPathSharpes: [], dsrDetail: null };
   try {
-    const raw = readSafeRegularFileUtf8(artifactsDir, reportFileName, MAX_REPORT_JSON_BYTES);
-    if (!raw) {
-      return { wfoFolds: [], weekdayDispersion: null, cpcvPathSharpes: [], dsrDetail: null };
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (!isPlainRecord(parsed)) {
-      return { wfoFolds: [], weekdayDispersion: null, cpcvPathSharpes: [], dsrDetail: null };
-    }
-    const wfoFolds = Array.isArray(parsed.wfoFolds)
-      ? parsed.wfoFolds
-          .filter((item): item is Record<string, unknown> => isPlainRecord(item))
-          .map((item) => sanitizeJsonValue(item, extraDirs) as Readonly<Record<string, unknown>>)
-      : [];
-    const weekdayDispersion = isPlainRecord(parsed.weekdayDispersion)
-      ? (sanitizeJsonValue(parsed.weekdayDispersion, extraDirs) as Readonly<Record<string, unknown>>)
-      : null;
-    const cpcvPathSharpes = Array.isArray(parsed.cpcvPathSharpes)
-      ? parsed.cpcvPathSharpes.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
-      : [];
-    const dsrDetail = isPlainRecord(parsed.dsrDetail)
-      ? (sanitizeJsonValue(parsed.dsrDetail, extraDirs) as Readonly<Record<string, unknown>>)
-      : null;
-    return { wfoFolds, weekdayDispersion, cpcvPathSharpes, dsrDetail };
+    const cached = readCachedSafeRegularFile(
+      'report',
+      artifactsDir,
+      reportFileName,
+      MAX_REPORT_JSON_BYTES,
+      (raw) => {
+        const parsed: unknown = JSON.parse(raw);
+        if (!isPlainRecord(parsed)) {
+          return empty;
+        }
+        const wfoFolds = Array.isArray(parsed.wfoFolds)
+          ? parsed.wfoFolds
+              .filter((item): item is Record<string, unknown> => isPlainRecord(item))
+              .map((item) => sanitizeJsonValue(item, extraDirs) as Readonly<Record<string, unknown>>)
+          : [];
+        const weekdayDispersion = isPlainRecord(parsed.weekdayDispersion)
+          ? (sanitizeJsonValue(parsed.weekdayDispersion, extraDirs) as Readonly<Record<string, unknown>>)
+          : null;
+        const cpcvPathSharpes = Array.isArray(parsed.cpcvPathSharpes)
+          ? parsed.cpcvPathSharpes.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+          : [];
+        const dsrDetail = isPlainRecord(parsed.dsrDetail)
+          ? (sanitizeJsonValue(parsed.dsrDetail, extraDirs) as Readonly<Record<string, unknown>>)
+          : null;
+        return { wfoFolds, weekdayDispersion, cpcvPathSharpes, dsrDetail };
+      },
+    );
+    return cached ?? empty;
   } catch {
-    return { wfoFolds: [], weekdayDispersion: null, cpcvPathSharpes: [], dsrDetail: null };
+    return empty;
   }
 }
 
@@ -340,7 +419,13 @@ export function readAiAlphaArtifactsView(overrideDir?: string): AiAlphaArtifacts
   }
   const st = lstatSync(artifactsDir, { throwIfNoEntry: false });
   if (!st) {
-    return { schemaVersion: AI_ALPHA_ARTIFACTS_VIEW_SCHEMA, available: false, count: 0, artifacts: [] };
+    return {
+      schemaVersion: AI_ALPHA_ARTIFACTS_VIEW_SCHEMA,
+      available: false,
+      count: 0,
+      truncated: false,
+      artifacts: [],
+    };
   }
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new AiAlphaStorePathError('artifacts 경로는 심볼릭 링크가 아닌 일반 디렉터리여야 합니다.');
@@ -349,10 +434,15 @@ export function readAiAlphaArtifactsView(overrideDir?: string): AiAlphaArtifacts
   const fileNames: string[] = [];
   const dir = opendirSync(artifactsDir);
   let enumerated = 0;
+  let truncated = false;
   try {
-    while (enumerated < MAX_ARTIFACT_DIR_ENTRIES) {
+    while (true) {
       const entry = dir.readSync();
       if (!entry) break;
+      if (enumerated >= MAX_ARTIFACT_DIR_ENTRIES) {
+        truncated = true;
+        break;
+      }
       enumerated += 1;
       if (SAFE_ARTIFACT_FILENAME_RE.test(entry.name)) {
         fileNames.push(entry.name);
@@ -368,36 +458,46 @@ export function readAiAlphaArtifactsView(overrideDir?: string): AiAlphaArtifacts
 
   for (const fileName of fileNames) {
     try {
-      const raw = readSafeRegularFileUtf8(artifactsDir, fileName, MAX_ARTIFACT_JSON_BYTES);
-      if (raw === null) continue;
-      const artifact = loadVerifiedAiAlphaArtifact(raw);
+      const core = readCachedSafeRegularFile(
+        'artifact',
+        artifactsDir,
+        fileName,
+        MAX_ARTIFACT_JSON_BYTES,
+        (raw) => {
+          const artifact = loadVerifiedAiAlphaArtifact(raw);
+          return {
+            fileName,
+            verified: true as const,
+            verificationError: null,
+            schemaVersion: artifact.schemaVersion,
+            artifactId: artifact.artifactId,
+            track: artifact.track,
+            horizonDays: artifact.horizonDays,
+            trainedThroughDate: artifact.trainedThroughDate,
+            datasetDigest: artifact.datasetDigest,
+            featureSpecVersion: artifact.featureSpecVersion,
+            featureCount: artifact.featureNames.length,
+            gbdtBundles: artifact.gbdtTrees.map((b) => ({
+              name: b.name,
+              kind: b.kind,
+              treeCount: b.trees.length,
+            })),
+            ensembleComponents: artifact.ensemblePolicy.components.map((c) => ({
+              name: c.name,
+              weight: c.weight,
+            })),
+            portfolioPolicy: artifact.portfolioPolicy,
+            gate1Passed: extractGate1Passed(artifact),
+            oosAuditSummary: sanitizeJsonValue(artifact.oosAuditSummary, extraDirs) as Readonly<
+              Record<string, unknown>
+            >,
+          };
+        },
+      );
+      if (core === null) continue;
       const sibling = readSiblingReportSummary(artifactsDir, fileName, extraDirs);
       entries.push({
-        fileName,
-        verified: true,
-        verificationError: null,
-        schemaVersion: artifact.schemaVersion,
-        artifactId: artifact.artifactId,
-        track: artifact.track,
-        horizonDays: artifact.horizonDays,
-        trainedThroughDate: artifact.trainedThroughDate,
-        datasetDigest: artifact.datasetDigest,
-        featureSpecVersion: artifact.featureSpecVersion,
-        featureCount: artifact.featureNames.length,
-        gbdtBundles: artifact.gbdtTrees.map((b) => ({
-          name: b.name,
-          kind: b.kind,
-          treeCount: b.trees.length,
-        })),
-        ensembleComponents: artifact.ensemblePolicy.components.map((c) => ({
-          name: c.name,
-          weight: c.weight,
-        })),
-        portfolioPolicy: artifact.portfolioPolicy,
-        gate1Passed: extractGate1Passed(artifact),
-        oosAuditSummary: sanitizeJsonValue(artifact.oosAuditSummary, extraDirs) as Readonly<
-          Record<string, unknown>
-        >,
+        ...core,
         wfoFolds: sibling.wfoFolds,
         weekdayDispersion: sibling.weekdayDispersion,
         cpcvPathSharpes: sibling.cpcvPathSharpes,
@@ -460,6 +560,7 @@ export function readAiAlphaArtifactsView(overrideDir?: string): AiAlphaArtifacts
     schemaVersion: AI_ALPHA_ARTIFACTS_VIEW_SCHEMA,
     available: entries.length > 0,
     count: entries.length,
+    truncated,
     artifacts: entries,
   };
 }
@@ -469,17 +570,31 @@ export function readAiAlphaArtifactsView(overrideDir?: string): AiAlphaArtifacts
  */
 export function readAiAlphaHeadToHeadView(overrideDir?: string): AiAlphaHeadToHeadView {
   const rootDir = resolveSafeAiAlphaRootDir(overrideDir);
-  const raw = readSafeRegularFileUtf8(rootDir, 'head-to-head-latest.json', MAX_SNAPSHOT_JSON_BYTES);
-  if (raw === null) {
-    return {
-      schemaVersion: AI_ALPHA_HEAD_TO_HEAD_VIEW_SCHEMA,
-      available: false,
-      reason: 'head-to-head-latest.json이 아직 생성되지 않았습니다.',
-    };
-  }
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!isPlainRecord(parsed)) {
+    const snapshot = readCachedSafeRegularFile(
+      'head-to-head',
+      rootDir,
+      'head-to-head-latest.json',
+      MAX_SNAPSHOT_JSON_BYTES,
+      (raw) => {
+        const parsed: unknown = JSON.parse(raw);
+        if (!isPlainRecord(parsed)) {
+          return { invalid: true as const };
+        }
+        return {
+          invalid: false as const,
+          value: sanitizeJsonValue(parsed, [rootDir]) as Readonly<Record<string, unknown>>,
+        };
+      },
+    );
+    if (snapshot === null) {
+      return {
+        schemaVersion: AI_ALPHA_HEAD_TO_HEAD_VIEW_SCHEMA,
+        available: false,
+        reason: 'head-to-head-latest.json이 아직 생성되지 않았습니다.',
+      };
+    }
+    if (snapshot.invalid) {
       return {
         schemaVersion: AI_ALPHA_HEAD_TO_HEAD_VIEW_SCHEMA,
         available: false,
@@ -489,9 +604,10 @@ export function readAiAlphaHeadToHeadView(overrideDir?: string): AiAlphaHeadToHe
     return {
       schemaVersion: AI_ALPHA_HEAD_TO_HEAD_VIEW_SCHEMA,
       available: true,
-      snapshot: sanitizeJsonValue(parsed, [rootDir]) as Readonly<Record<string, unknown>>,
+      snapshot: snapshot.value,
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof AiAlphaStorePathError) throw err;
     return {
       schemaVersion: AI_ALPHA_HEAD_TO_HEAD_VIEW_SCHEMA,
       available: false,
@@ -505,17 +621,31 @@ export function readAiAlphaHeadToHeadView(overrideDir?: string): AiAlphaHeadToHe
  */
 export function readAiAlphaLatestScoresView(overrideDir?: string): AiAlphaLatestScoresView {
   const rootDir = resolveSafeAiAlphaRootDir(overrideDir);
-  const raw = readSafeRegularFileUtf8(rootDir, 'latest-scores.json', MAX_SNAPSHOT_JSON_BYTES);
-  if (raw === null) {
-    return {
-      schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
-      available: false,
-      reason: 'latest-scores.json이 아직 생성되지 않았습니다.',
-    };
-  }
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!isPlainRecord(parsed)) {
+    const snapshot = readCachedSafeRegularFile(
+      'latest-scores',
+      rootDir,
+      'latest-scores.json',
+      MAX_SNAPSHOT_JSON_BYTES,
+      (raw) => {
+        const parsed: unknown = JSON.parse(raw);
+        if (!isPlainRecord(parsed)) {
+          return { invalid: true as const };
+        }
+        return {
+          invalid: false as const,
+          value: sanitizeJsonValue(parsed, [rootDir]) as Readonly<Record<string, unknown>>,
+        };
+      },
+    );
+    if (snapshot === null) {
+      return {
+        schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
+        available: false,
+        reason: 'latest-scores.json이 아직 생성되지 않았습니다.',
+      };
+    }
+    if (snapshot.invalid) {
       return {
         schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
         available: false,
@@ -525,9 +655,10 @@ export function readAiAlphaLatestScoresView(overrideDir?: string): AiAlphaLatest
     return {
       schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
       available: true,
-      snapshot: sanitizeJsonValue(parsed, [rootDir]) as Readonly<Record<string, unknown>>,
+      snapshot: snapshot.value,
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof AiAlphaStorePathError) throw err;
     return {
       schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
       available: false,
