@@ -51,6 +51,7 @@ import {
   type AlphaWarehouseStats,
   type AlphaWarehouseTrack,
   type PitDailyBarDualRow,
+  type PitFundamentalRow,
   type WarehouseCollectionRunInput,
   type WarehouseCollectionSource,
 } from '../server/research/alpha-warehouse-store.ts';
@@ -1067,6 +1068,155 @@ function toIsoDateFromYmd(ymd: string): string {
   return `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`;
 }
 
+function reprtCodeToPeriodSuffix(reprtCode: string): 'FY' | 'Q1' | 'Q2' | 'Q3' {
+  switch (reprtCode) {
+    case '11011':
+      return 'FY';
+    case '11013':
+      return 'Q1';
+    case '11012':
+      return 'Q2';
+    case '11014':
+      return 'Q3';
+    default:
+      return 'FY';
+  }
+}
+
+function computeAnnualizedOpenDartNetIncome(
+  reprtCode: string,
+  metrics: OpenDartParsedAccountMetrics,
+): number | null {
+  if (reprtCode === '11011') return metrics.netIncomeCurrent;
+  if (reprtCode === '11013') {
+    return metrics.netIncomeCurrent !== null ? metrics.netIncomeCurrent * 4 : null;
+  }
+  if (reprtCode === '11012') {
+    if (metrics.netIncomeCumulative !== null) return metrics.netIncomeCumulative * 2;
+    return metrics.netIncomeCurrent !== null ? metrics.netIncomeCurrent * 4 : null;
+  }
+  if (metrics.netIncomeCumulative !== null) return (metrics.netIncomeCumulative * 4) / 3;
+  return metrics.netIncomeCurrent !== null ? metrics.netIncomeCurrent * 4 : null;
+}
+
+/**
+ * 요청 시작 시각을 최소 `minIntervalMs` 간격으로 직렬화해 동시 워커 버스트를 방지한다(`n4`).
+ */
+export function createSerialRatePacer(
+  minIntervalMs: number,
+  options: { nowMs?: () => number; sleep?: (ms: number) => Promise<void> } = {},
+): {
+  acquire: () => Promise<void>;
+  cooldown: (extraMs: number) => void;
+} {
+  const interval = Math.max(0, Math.floor(minIntervalMs));
+  const nowMs = options.nowMs ?? (() => Date.now());
+  const sleep = options.sleep ?? sleepMs;
+  let nextAllowedMs = 0;
+  let chain: Promise<void> = Promise.resolve();
+
+  return {
+    acquire: async () => {
+      if (interval <= 0 && nextAllowedMs <= 0) return;
+      const ticket = chain.then(async () => {
+        const now = nowMs();
+        const waitMs = Math.max(0, nextAllowedMs - now);
+        if (waitMs > 0) {
+          await sleep(waitMs);
+        }
+        nextAllowedMs = Math.max(nowMs(), nextAllowedMs) + interval;
+      });
+      chain = ticket.catch(() => {});
+      await ticket;
+    },
+    cooldown: (extraMs: number) => {
+      if (extraMs <= 0) return;
+      nextAllowedMs = Math.max(nextAllowedMs, nowMs() + Math.floor(extraMs));
+    },
+  };
+}
+
+/**
+ * `--resume` 모드에서 종목의 `stockTotqySttus` 재조회를 생략해도 안전한지 판정한다(`m1`).
+ * `pbr` 1행 보유만으로 스킵하면 부분 실패 시 결손이 영구 고착되므로,
+ * 사업/반기(11011/11012) 및 이후 분기 공시 중 시총 결합 가능한 모든 행의 `per`/`pbr` 충족 여부를 검증한다.
+ */
+export function shouldSkipStockShareQueriesOnResume(params: {
+  existingRows: readonly PitFundamentalRow[];
+  filings: readonly PeriodicFilingEntry[];
+  corpCode: string;
+  endDe: string;
+  accountsByCorpPeriod: ReadonlyMap<string, Record<string, unknown>[]>;
+  hasBarOnOrBefore: (isoDate: string) => boolean;
+}): boolean {
+  if (params.existingRows.length === 0) return false;
+
+  const existingByKey = new Map<string, PitFundamentalRow>();
+  for (const row of params.existingRows) {
+    existingByKey.set(`${row.filingDate}|${row.fiscalPeriod}`, row);
+  }
+
+  let earliestShareRceptDt: string | null = null;
+  const resolvedFilings: Array<{
+    filing: PeriodicFilingEntry;
+    effectiveRceptDt: string;
+    metrics: OpenDartParsedAccountMetrics;
+  }> = [];
+
+  for (const filing of params.filings) {
+    const acntRows = params.accountsByCorpPeriod.get(
+      `${params.corpCode}:${filing.bsnsYear}:${filing.reprtCode}`,
+    );
+    if (!acntRows || acntRows.length === 0) continue;
+    const metrics = extractOpenDartAccountMetrics(acntRows);
+    const effectiveRceptDt =
+      metrics.latestRceptNoDate !== null && metrics.latestRceptNoDate > filing.rceptDt
+        ? metrics.latestRceptNoDate
+        : filing.rceptDt;
+    if (effectiveRceptDt > params.endDe) continue;
+
+    if (filing.reprtCode === '11011' || filing.reprtCode === '11012') {
+      if (earliestShareRceptDt === null || effectiveRceptDt < earliestShareRceptDt) {
+        earliestShareRceptDt = effectiveRceptDt;
+      }
+    }
+    resolvedFilings.push({ filing, effectiveRceptDt, metrics });
+  }
+
+  if (earliestShareRceptDt === null) return false;
+
+  let checkedCount = 0;
+  for (const item of resolvedFilings) {
+    const isSharePeriod =
+      item.filing.reprtCode === '11011' || item.filing.reprtCode === '11012';
+    if (!isSharePeriod && item.effectiveRceptDt < earliestShareRceptDt) {
+      continue;
+    }
+
+    const niAnn = computeAnnualizedOpenDartNetIncome(item.filing.reprtCode, item.metrics);
+    const needsPbr = item.metrics.totalEquity !== null && item.metrics.totalEquity > 0;
+    const needsPer = niAnn !== null && niAnn > 0;
+    if (!needsPbr && !needsPer) continue;
+
+    const filingIso = toIsoDateFromYmd(item.effectiveRceptDt);
+    const fiscalPeriod = `${item.filing.bsnsYear}${reprtCodeToPeriodSuffix(item.filing.reprtCode)}`;
+    const existing = existingByKey.get(`${filingIso}|${fiscalPeriod}`);
+    const satisfied =
+      existing !== undefined &&
+      (!needsPbr || existing.pbr !== null) &&
+      (!needsPer || existing.per !== null);
+
+    if (!satisfied) {
+      // 공시일 이전 일봉이 없는 상장 전 공시는 시총 계산이 구조적으로 불가하므로 결손으로 보지 않는다.
+      if (!params.hasBarOnOrBefore(filingIso)) continue;
+      return false;
+    }
+    checkedCount += 1;
+  }
+
+  return checkedCount > 0;
+}
+
 async function collectOpenDartFundamentals(params: {
   store: AlphaWarehouseStore;
   transport: typeof fetch;
@@ -1348,18 +1498,37 @@ async function collectOpenDartFundamentals(params: {
     rceptDt: string;
     issuedShares: number;
   }
+  const barFromDate = addPitCalendarDays(params.fromDate, -30);
   const sharesByCode = new Map<string, ShareSnapshot[]>();
   const shareTasks: Array<{ code: string; corpCode: string; filing: PeriodicFilingEntry }> = [];
   const skipShareCodes = new Set<string>();
   if (params.resume) {
     for (const plan of plannedByCode.values()) {
       const existing = params.store.queryFundamentalsAsOf(plan.sym.code, '9999-12-31');
-      if (existing.some((r) => r.pbr !== null)) {
+      let cachedBars: PitDailyBarDualRow[] | null = null;
+      const isComplete = shouldSkipStockShareQueriesOnResume({
+        existingRows: existing,
+        filings: plan.filings,
+        corpCode: plan.corpCode,
+        endDe,
+        accountsByCorpPeriod,
+        hasBarOnOrBefore: (isoDate) => {
+          if (cachedBars === null) {
+            cachedBars = params.store.queryDailyBarsAsOf(plan.sym.code, params.toDate, {
+              fromDate: barFromDate,
+            });
+          }
+          return findLatestBarOnOrBefore(cachedBars, isoDate) !== null;
+        },
+      });
+      if (isComplete) {
         skipShareCodes.add(plan.sym.code);
       }
     }
     if (skipShareCodes.size > 0) {
-      log(`[fundamentals] resume: 기존 PBR 보유 ${skipShareCodes.size}종목 stockTotqySttus 스킵`);
+      log(
+        `[fundamentals] resume: 전체 시총 대상 공시 PER/PBR 충족 ${skipShareCodes.size}종목 stockTotqySttus 스킵`,
+      );
     }
   }
   for (const plan of plannedByCode.values()) {
@@ -1378,65 +1547,81 @@ async function collectOpenDartFundamentals(params: {
     let shareHits = 0;
     let consecutiveShareErrors = 0;
     let shareStoppedByErrors = false;
-    const shareDelayMs = shareTasks.length > 10 ? Math.max(delayMs, 150) : delayMs;
+    // OpenDART 분당 버스트(~1,000 req/min) ECONNRESET 방지를 위해 요청 시작 간격을 직렬화(250ms ≈ 240 req/min)
+    const shareDelayMs = shareTasks.length > 10 ? Math.max(delayMs, 250) : delayMs;
+    const sharePacer = createSerialRatePacer(shareDelayMs);
+    const shareMaxRetries = 2;
+    const shareBackoffBaseMs = shareDelayMs > 0 ? 1500 : 0;
     await runWithConcurrency(shareTasks, stockConcurrency, async (task) => {
       if (globalAbort !== null || shareStoppedByErrors) return;
       const stUrl =
         `https://opendart.fss.or.kr/api/stockTotqySttus.json?crtfc_key=${encodeURIComponent(params.openDartApiKey)}` +
         `&corp_code=${task.corpCode}&bsns_year=${task.filing.bsnsYear}&reprt_code=${task.filing.reprtCode}`;
       try {
-        const stJson = (await fetchJsonWithTimeout(params.transport, stUrl)) as Record<
-          string,
-          unknown
-        >;
-        consecutiveShareErrors = 0;
-        const stStatus = classifyOpenDartResponseStatus(stJson, 'stockTotqySttus.json');
-        if (stStatus.kind === 'abort_source') {
-          globalAbort = stStatus;
-          return;
-        }
-        if (stStatus.kind === 'ok' && Array.isArray(stJson.list)) {
-          let totalShares: number | null = null;
-          let commonShares: number | null = null;
-          let latestDt = task.filing.rceptDt;
-          for (const rawRow of stJson.list) {
-            if (typeof rawRow !== 'object' || rawRow === null) continue;
-            const rec = rawRow as Record<string, unknown>;
-            const se = typeof rec.se === 'string' ? rec.se.trim() : '';
-            const rceptNo = typeof rec.rcept_no === 'string' ? rec.rcept_no.trim() : '';
-            if (/^\d{8}/.test(rceptNo) && rceptNo.slice(0, 8) > latestDt) {
-              latestDt = rceptNo.slice(0, 8);
+        for (let attempt = 0; attempt <= shareMaxRetries; attempt += 1) {
+          if (globalAbort !== null || shareStoppedByErrors) return;
+          await sharePacer.acquire();
+          try {
+            const stJson = (await fetchJsonWithTimeout(params.transport, stUrl)) as Record<
+              string,
+              unknown
+            >;
+            consecutiveShareErrors = 0;
+            const stStatus = classifyOpenDartResponseStatus(stJson, 'stockTotqySttus.json');
+            if (stStatus.kind === 'abort_source') {
+              globalAbort = stStatus;
+              return;
             }
-            const qty = parseOpenDartAmount(rec.istc_totqy);
-            if (qty !== null && qty > 0) {
-              if (se === '합계' && totalShares === null) totalShares = qty;
-              if (se === '보통주' && commonShares === null) commonShares = qty;
+            if (stStatus.kind === 'ok' && Array.isArray(stJson.list)) {
+              let totalShares: number | null = null;
+              let commonShares: number | null = null;
+              let latestDt = task.filing.rceptDt;
+              for (const rawRow of stJson.list) {
+                if (typeof rawRow !== 'object' || rawRow === null) continue;
+                const rec = rawRow as Record<string, unknown>;
+                const se = typeof rec.se === 'string' ? rec.se.trim() : '';
+                const rceptNo = typeof rec.rcept_no === 'string' ? rec.rcept_no.trim() : '';
+                if (/^\d{8}/.test(rceptNo) && rceptNo.slice(0, 8) > latestDt) {
+                  latestDt = rceptNo.slice(0, 8);
+                }
+                const qty = parseOpenDartAmount(rec.istc_totqy);
+                if (qty !== null && qty > 0) {
+                  if (se === '합계' && totalShares === null) totalShares = qty;
+                  if (se === '보통주' && commonShares === null) commonShares = qty;
+                }
+              }
+              const chosen = totalShares ?? commonShares;
+              if (chosen !== null && latestDt <= endDe) {
+                const list = sharesByCode.get(task.code) ?? [];
+                list.push({ rceptDt: latestDt, issuedShares: chosen });
+                sharesByCode.set(task.code, list);
+                shareHits += 1;
+              }
+            }
+            break;
+          } catch (err) {
+            if (attempt < shareMaxRetries) {
+              const backoffMs = shareBackoffBaseMs * (2 ** attempt);
+              sharePacer.cooldown(backoffMs);
+              log(
+                `[fundamentals] stockTotqySttus 일시 오류 재시도(${attempt + 1}/${shareMaxRetries}, ${task.code} ${task.filing.bsnsYear}:${task.filing.reprtCode}, backoff=${backoffMs}ms): ${params.safeRedact(err instanceof Error ? err.message : String(err))}`,
+              );
+              continue;
+            }
+            consecutiveShareErrors += 1;
+            if (consecutiveShareErrors >= 5 && !shareStoppedByErrors) {
+              shareStoppedByErrors = true;
+              log(
+                `[fundamentals] stockTotqySttus 연속 전송 오류(${consecutiveShareErrors}회)로 중단: ${params.safeRedact(err instanceof Error ? err.message : String(err))}`,
+              );
             }
           }
-          const chosen = totalShares ?? commonShares;
-          if (chosen !== null && latestDt <= endDe) {
-            const list = sharesByCode.get(task.code) ?? [];
-            list.push({ rceptDt: latestDt, issuedShares: chosen });
-            sharesByCode.set(task.code, list);
-            shareHits += 1;
-          }
-        }
-      } catch (err) {
-        consecutiveShareErrors += 1;
-        if (consecutiveShareErrors >= 5 && !shareStoppedByErrors) {
-          shareStoppedByErrors = true;
-          log(
-            `[fundamentals] stockTotqySttus 연속 전송 오류(${consecutiveShareErrors}회)로 중단: ${params.safeRedact(err instanceof Error ? err.message : String(err))}`,
-          );
         }
       } finally {
         shareDone += 1;
         if (shareDone % 250 === 0 || shareDone === shareTasks.length) {
           log(`[fundamentals] stockTotqySttus 진행 ${shareDone}/${shareTasks.length} (확보=${shareHits})`);
         }
-      }
-      if (shareDelayMs > 0) {
-        await sleepMs(shareDelayMs);
       }
     });
   }
@@ -1447,7 +1632,6 @@ async function collectOpenDartFundamentals(params: {
 
   // 5) PIT 행 조립 및 업서트
   let totalWritten = 0;
-  const barFromDate = addPitCalendarDays(params.fromDate, -30);
 
   for (const plan of plannedByCode.values()) {
     const { sym, corpCode, startedAt, filings } = plan;
@@ -1509,24 +1693,7 @@ async function collectOpenDartFundamentals(params: {
         }
       }
 
-      const netIncomeAnnualized =
-        filing.reprtCode === '11011'
-          ? metrics.netIncomeCurrent
-          : filing.reprtCode === '11013'
-            ? metrics.netIncomeCurrent !== null
-              ? metrics.netIncomeCurrent * 4
-              : null
-            : filing.reprtCode === '11012'
-              ? metrics.netIncomeCumulative !== null
-                ? metrics.netIncomeCumulative * 2
-                : metrics.netIncomeCurrent !== null
-                  ? metrics.netIncomeCurrent * 4
-                  : null
-              : metrics.netIncomeCumulative !== null
-                ? (metrics.netIncomeCumulative * 4) / 3
-                : metrics.netIncomeCurrent !== null
-                  ? metrics.netIncomeCurrent * 4
-                  : null;
+      const netIncomeAnnualized = computeAnnualizedOpenDartNetIncome(filing.reprtCode, metrics);
 
       const candidateRow = buildPitFundamentalRowFromOpenDart({
         code: sym.code,

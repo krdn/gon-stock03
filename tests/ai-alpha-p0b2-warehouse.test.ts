@@ -4,12 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  createSerialRatePacer,
   extractOpenDartAccountMetrics,
   parseCollectAlphaWarehouseCliArgs,
   parseOpenDartAmount,
   resolveLatestCompletedKrxTradingDate,
   runAlphaWarehouseCollection,
   selectLatestPeriodicFilings,
+  shouldSkipStockShareQueriesOnResume,
   type WarehouseKisAdapter,
 } from '../scripts/collect-alpha-warehouse.ts';
 import {
@@ -2512,6 +2514,344 @@ test('Axis5 [OpenDART PIT]: parseOpenDartAmount 빈값 차단 · CFS/OFS 분리 
       assert.equal(rows[1]?.fiscalPeriod, '2025Q1');
       assert.ok(rows[1]?.pbr !== null && Math.abs(rows[1].pbr - 2.0) < 1e-12);
       assert.ok(rows[1]?.per !== null && Math.abs(rows[1].per - 10.0) < 1e-12);
+    } finally {
+      verify.close();
+    }
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Axis5 [OpenDART PIT m1/n4]: 직렬 레이트 페이서 · 부분 PBR 결손 --resume 재수집 · 일시 오류 백오프 복구', async () => {
+  // 1) n4: createSerialRatePacer는 동시 호출 시에도 요청 시작 간격을 직렬화하고 cooldown을 반영한다
+  let virtualNow = 1000;
+  const startTimes: number[] = [];
+  const sleepWaits: number[] = [];
+  const pacer = createSerialRatePacer(250, {
+    nowMs: () => virtualNow,
+    sleep: async (ms) => {
+      sleepWaits.push(ms);
+      await new Promise((r) => setImmediate(r));
+      virtualNow += ms;
+    },
+  });
+  await Promise.all([
+    pacer.acquire().then(() => {
+      startTimes.push(virtualNow);
+    }),
+    pacer.acquire().then(() => {
+      startTimes.push(virtualNow);
+    }),
+    pacer.acquire().then(() => {
+      startTimes.push(virtualNow);
+    }),
+  ]);
+  assert.deepEqual(startTimes, [1000, 1250, 1500]);
+  assert.deepEqual(sleepWaits, [250, 250]);
+  pacer.cooldown(1000);
+  await pacer.acquire();
+  assert.equal(virtualNow, 2500);
+  assert.deepEqual(sleepWaits, [250, 250, 1000]);
+
+  // 2) m1 단위 판정: 1행만 pbr 보유(부분 결손)면 스킵 금지, 모든 대상 공시 충족 시 스킵 허용
+  const accountsByCorpPeriod = new Map<string, Record<string, unknown>[]>([
+    [
+      '00126380:2024:11011',
+      [
+        { fs_div: 'CFS', rcept_no: '20250310000001', account_nm: '당기순이익', thstrm_amount: '100,000' },
+        { fs_div: 'CFS', rcept_no: '20250310000001', account_nm: '자본총계', thstrm_amount: '500,000' },
+      ],
+    ],
+    [
+      '00126380:2025:11012',
+      [
+        { fs_div: 'CFS', rcept_no: '20250814000001', account_nm: '당기순이익', thstrm_amount: '60,000', thstrm_add_amount: '120,000' },
+        { fs_div: 'CFS', rcept_no: '20250814000001', account_nm: '자본총계', thstrm_amount: '600,000' },
+      ],
+    ],
+  ]);
+  const filings = [
+    { rceptDt: '20250310', bsnsYear: '2024', reprtCode: '11011' },
+    { rceptDt: '20250814', bsnsYear: '2025', reprtCode: '11012' },
+  ];
+  assert.equal(
+    shouldSkipStockShareQueriesOnResume({
+      existingRows: [
+        {
+          code: '005930',
+          filingDate: '2025-03-10',
+          fiscalPeriod: '2024FY',
+          per: 10,
+          pbr: 2,
+          roe: 0.2,
+          epsGrowth: null,
+          revenueGrowth: null,
+          source: 'opendart_pit_rcept_dt',
+        },
+        {
+          code: '005930',
+          filingDate: '2025-08-14',
+          fiscalPeriod: '2025Q2',
+          per: null,
+          pbr: null,
+          roe: 0.2,
+          epsGrowth: null,
+          revenueGrowth: null,
+          source: 'opendart_pit_rcept_dt',
+        },
+      ],
+      filings,
+      corpCode: '00126380',
+      endDe: '20250901',
+      accountsByCorpPeriod,
+      hasBarOnOrBefore: () => true,
+    }),
+    false,
+    '부분 PBR 결손 종목은 --resume에서 스킵되면 안 된다',
+  );
+  assert.equal(
+    shouldSkipStockShareQueriesOnResume({
+      existingRows: [
+        {
+          code: '005930',
+          filingDate: '2025-03-10',
+          fiscalPeriod: '2024FY',
+          per: 10,
+          pbr: 2,
+          roe: 0.2,
+          epsGrowth: null,
+          revenueGrowth: null,
+          source: 'opendart_pit_rcept_dt',
+        },
+        {
+          code: '005930',
+          filingDate: '2025-08-14',
+          fiscalPeriod: '2025Q2',
+          per: 8,
+          pbr: 1.5,
+          roe: 0.2,
+          epsGrowth: null,
+          revenueGrowth: null,
+          source: 'opendart_pit_rcept_dt',
+        },
+      ],
+      filings,
+      corpCode: '00126380',
+      endDe: '20250901',
+      accountsByCorpPeriod,
+      hasBarOnOrBefore: () => true,
+    }),
+    true,
+    '모든 대상 공시의 PER/PBR이 충족된 종목은 --resume에서 스킵되어야 한다',
+  );
+
+  // 3) End-to-end: 부분 결손 종목은 --resume 시 stockTotqySttus 재조회 + 일시 ECONNRESET 1회 재시도 복구, 완전 종목은 스킵
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'gon-axis5-m1n4-'));
+  const dbPath = path.join(tmpDir, 'axis5-m1n4.sqlite');
+  try {
+    const seedStore = new AlphaWarehouseStore({ dbPath });
+    try {
+      for (const code of ['005930', '000660']) {
+        seedStore.upsertDailyBarsDual([
+          {
+            code,
+            date: '2025-03-10',
+            rawO: 1000,
+            rawH: 1000,
+            rawL: 1000,
+            rawC: 1000,
+            rawV: 100,
+            adjO: 1000,
+            adjH: 1000,
+            adjL: 1000,
+            adjC: 1000,
+            adjV: 100,
+            adjFactor: 1.0,
+            halted: false,
+            source: 'test',
+          },
+          {
+            code,
+            date: '2025-08-14',
+            rawO: 1200,
+            rawH: 1200,
+            rawL: 1200,
+            rawC: 1200,
+            rawV: 100,
+            adjO: 1200,
+            adjH: 1200,
+            adjL: 1200,
+            adjC: 1200,
+            adjV: 100,
+            adjFactor: 1.0,
+            halted: false,
+            source: 'test',
+          },
+        ]);
+      }
+      // 005930: 2024FY만 PBR 존재, 2025Q2는 PBR/PER 누락(부분 실패 상태)
+      // 000660: 2024FY, 2025Q2 모두 PBR/PER 충족(완전 상태)
+      seedStore.upsertFundamentals([
+        {
+          code: '005930',
+          filingDate: '2025-03-10',
+          fiscalPeriod: '2024FY',
+          per: 10.0,
+          pbr: 2.0,
+          roe: 0.2,
+          epsGrowth: null,
+          revenueGrowth: null,
+          source: 'opendart_pit_rcept_dt',
+        },
+        {
+          code: '005930',
+          filingDate: '2025-08-14',
+          fiscalPeriod: '2025Q2',
+          per: null,
+          pbr: null,
+          roe: 0.4,
+          epsGrowth: null,
+          revenueGrowth: null,
+          source: 'opendart_pit_rcept_dt',
+        },
+        {
+          code: '000660',
+          filingDate: '2025-03-10',
+          fiscalPeriod: '2024FY',
+          per: 10.0,
+          pbr: 2.0,
+          roe: 0.2,
+          epsGrowth: null,
+          revenueGrowth: null,
+          source: 'opendart_pit_rcept_dt',
+        },
+        {
+          code: '000660',
+          filingDate: '2025-08-14',
+          fiscalPeriod: '2025Q2',
+          per: 5.0,
+          pbr: 2.0,
+          roe: 0.4,
+          epsGrowth: null,
+          revenueGrowth: null,
+          source: 'opendart_pit_rcept_dt',
+        },
+      ]);
+    } finally {
+      seedStore.close();
+    }
+
+    const shareCalledCorps: string[] = [];
+    let transientResetRemaining = 1;
+    const transport: typeof fetch = async (input) => {
+      const u = new URL(typeof input === 'string' ? input : input.toString());
+      if (u.pathname === '/api/data/master') {
+        return Response.json({
+          instruments: [
+            { code: '005930', name: '삼성전자', group: 'ST', kind: 'stock' },
+            { code: '000660', name: 'SK하이닉스', group: 'ST', kind: 'stock' },
+          ],
+          removed: [],
+        });
+      }
+      if (u.hostname === 'opendart.fss.or.kr') {
+        if (u.pathname === '/api/corpCode.xml') {
+          return new Response(
+            '<result>' +
+              '<list><corp_code>00126380</corp_code><stock_code>005930</stock_code></list>' +
+              '<list><corp_code>00164779</corp_code><stock_code>000660</stock_code></list>' +
+              '</result>',
+            { status: 200 },
+          );
+        }
+        if (u.pathname === '/api/list.json') {
+          return Response.json({
+            status: '000',
+            list: [
+              { rcept_dt: '20250310', report_nm: '사업보고서 (2024.12)' },
+              { rcept_dt: '20250814', report_nm: '반기보고서 (2025.06)' },
+            ],
+          });
+        }
+        if (u.pathname === '/api/fnlttMultiAcnt.json') {
+          const rc = u.searchParams.get('reprt_code');
+          if (rc === '11011') {
+            return Response.json({
+              status: '000',
+              list: [
+                { corp_code: '00126380', fs_div: 'CFS', rcept_no: '20250310000001', account_nm: '당기순이익', thstrm_amount: '100,000' },
+                { corp_code: '00126380', fs_div: 'CFS', rcept_no: '20250310000001', account_nm: '자본총계', thstrm_amount: '500,000' },
+                { corp_code: '00164779', fs_div: 'CFS', rcept_no: '20250310000001', account_nm: '당기순이익', thstrm_amount: '100,000' },
+                { corp_code: '00164779', fs_div: 'CFS', rcept_no: '20250310000001', account_nm: '자본총계', thstrm_amount: '500,000' },
+              ],
+            });
+          }
+          return Response.json({
+            status: '000',
+            list: [
+              { corp_code: '00126380', fs_div: 'CFS', rcept_no: '20250814000001', account_nm: '당기순이익', thstrm_amount: '60,000', thstrm_add_amount: '120,000' },
+              { corp_code: '00126380', fs_div: 'CFS', rcept_no: '20250814000001', account_nm: '자본총계', thstrm_amount: '600,000' },
+              { corp_code: '00164779', fs_div: 'CFS', rcept_no: '20250814000001', account_nm: '당기순이익', thstrm_amount: '60,000', thstrm_add_amount: '120,000' },
+              { corp_code: '00164779', fs_div: 'CFS', rcept_no: '20250814000001', account_nm: '자본총계', thstrm_amount: '600,000' },
+            ],
+          });
+        }
+        if (u.pathname === '/api/stockTotqySttus.json') {
+          const corp = u.searchParams.get('corp_code') ?? '';
+          const rc = u.searchParams.get('reprt_code') ?? '';
+          shareCalledCorps.push(`${corp}:${rc}`);
+          if (rc === '11012' && transientResetRemaining > 0) {
+            transientResetRemaining -= 1;
+            throw new Error('fetch failed: read ECONNRESET');
+          }
+          return Response.json({
+            status: '000',
+            list: [
+              {
+                rcept_no: rc === '11011' ? '20250310000001' : '20250814000001',
+                se: '합계',
+                istc_totqy: '1,000',
+              },
+            ],
+          });
+        }
+      }
+      return new Response('not_found', { status: 404 });
+    };
+
+    const cfg = parseCollectAlphaWarehouseCliArgs(
+      [
+        '--db', dbPath,
+        '--tracks', 'S',
+        '--sources', 'fundamentals',
+        '--from', '2025-01-01',
+        '--to', '2025-09-01',
+        '--resume',
+        '--delay-ms', '0',
+      ],
+      {},
+      new Date('2025-09-02T09:00:00+09:00'),
+    );
+    await runAlphaWarehouseCollection({
+      config: cfg,
+      transport,
+      now: () => new Date('2025-09-02T09:00:00+09:00'),
+      log: () => {},
+      skipKisFlock: true,
+      resolveSecretsFn: async () => ({ kisCredentials: null, openDartApiKey: 'test-key', extraSecrets: [] }),
+    });
+
+    // 000660(00164779)은 완전 충족이므로 스킵, 005930(00126380)만 호출되고 11012 1회 ECONNRESET 후 재시도 성공
+    assert.ok(shareCalledCorps.every((entry) => entry.startsWith('00126380:')));
+    assert.equal(shareCalledCorps.filter((entry) => entry === '00126380:11012').length, 2);
+
+    const verify = new AlphaWarehouseStore({ dbPath, readOnly: true });
+    try {
+      const rows = verify.queryFundamentalsAsOf('005930', '2026-01-01');
+      assert.equal(rows.length, 2);
+      const q2 = rows.find((r) => r.fiscalPeriod === '2025Q2');
+      assert.ok(q2 && q2.pbr !== null && Math.abs(q2.pbr - 2.0) < 1e-12);
+      assert.ok(q2 && q2.per !== null && Math.abs(q2.per - 5.0) < 1e-12);
     } finally {
       verify.close();
     }

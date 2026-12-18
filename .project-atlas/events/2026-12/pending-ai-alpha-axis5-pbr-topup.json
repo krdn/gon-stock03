@@ -1,0 +1,20 @@
+{
+  "id": "evt-pending-ai-alpha-axis5-pbr-topup",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-19",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "feature",
+  "status": "done",
+  "affectedNodes": [
+    "engine-quant-rsi-research"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "AI Alpha 제5축 OpenDART 잔여 125종목 PER/PBR 전수 보충(230/230종) · 수집기 m1/n4 보강 및 Round 4B 재실측",
+    "why": "item:791 후속 — PR #519의 종목코드 순 PBR/PER 부분 결손(105/230종)을 해소하고 직렬 페이싱·--resume 결손 고착 방지를 반영해 누적 n=36 기준으로 공정 재검증",
+    "impact": "collect-alpha-warehouse(createSerialRatePacer 직렬 페이싱·지수 백오프·shouldSkipStockShareQueriesOnResume 부분 PBR 검증)·회귀 테스트·하드닝 보고서 Round 4B 및 n5 경로 정리"
+  },
+  "before": "",
+  "after": ""
+}
