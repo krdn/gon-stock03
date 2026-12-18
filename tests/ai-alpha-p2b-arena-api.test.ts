@@ -838,3 +838,73 @@ test('읽기 전용 AI Alpha API 3종: GET 전용·405·경로 탐색·심링크
     rmSync(rootDir, { recursive: true, force: true });
   }
 });
+
+test('calibrated_vol_target 동적 노출도 패리티 및 Gate 1/보류 트랙 상수 검증', async () => {
+  const {
+    AI_ALPHA_GATE1A_MIN_ICIR_DAILY,
+    AI_ALPHA_GATE1C_PIT_ADV20_MIN_WON,
+    AI_ALPHA_SUSPENDED_TRACKS,
+    computeAiAlphaDynamicExposure,
+  } = await import('../shared/quant/ai-alpha/index.ts');
+  assert.equal(AI_ALPHA_GATE1A_MIN_ICIR_DAILY, 0.30);
+  assert.equal(AI_ALPHA_GATE1C_PIT_ADV20_MIN_WON, 5_000_000_000);
+  assert.deepEqual([...AI_ALPHA_SUSPENDED_TRACKS], ['krx_etf_e']);
+
+  // Python meta_sizer.compute_dynamic_exposure와 동일한 경계·연속성
+  // rp=[0.7,0.2,0.1], rw=[1.0,0.85,0.55] => regimeMult=0.925
+  // p=0.48, thr=0.48 => kellyMult=0.80; vol=0.12, target=0.18 => volScalar=1.50; dd=-0.05/0.15 => ddThrottle=0.75
+  const exp = computeAiAlphaDynamicExposure({
+    regimeProbs: [0.7, 0.2, 0.1],
+    meanMetaProb: 0.48,
+    realizedAnnualVol: 0.12,
+    currentDrawdown: -0.05,
+    regimeWeights: [1.0, 0.85, 0.55],
+    thresholdProb: 0.48,
+    targetAnnualVol: 0.18,
+    maxDdThrottle: 0.15,
+    sizingMode: 'calibrated_vol_target',
+  });
+  const expected = Math.min(1.0, 0.925 * 0.8 * 1.5 * 0.75);
+  assert.ok(Math.abs(exp - expected) < 1e-12, `exp=${exp} expected=${expected}`);
+
+  // 아티팩트 sizingMode 파싱 및 잘못된 값 거부
+  const fixture = loadFixture();
+  const obj = JSON.parse(fixture.artifactRawJson) as Record<string, any>;
+  obj.metaLabeler = { ...obj.metaLabeler, sizingMode: 'calibrated_vol_target' };
+  obj.portfolioPolicy = { ...obj.portfolioPolicy, minEntry60dMedianAdvWon: 2_000_000_000 };
+  const parsed = parseAiAlphaArtifactV1(obj);
+  assert.equal(parsed.metaLabeler.sizingMode, 'calibrated_vol_target');
+  assert.equal(parsed.portfolioPolicy.minEntry60dMedianAdvWon, 2_000_000_000);
+
+  obj.metaLabeler = { ...obj.metaLabeler, sizingMode: 'invalid_mode' };
+  assert.throws(() => parseAiAlphaArtifactV1(obj), ArtifactValidationError);
+
+  // oosAuditSummary 신규·PR#509 정수 필드가 원문/객체 양 경로 SHA-256 검증을 통과해야 한다
+  const objInt = JSON.parse(fixture.artifactRawJson) as Record<string, any>;
+  objInt.oosAuditSummary = {
+    ...(objInt.oosAuditSummary ?? {}),
+    activeFeatureCount: 152,
+    advBlockedEntries: 3830,
+    delistedLiquidations: 0,
+    metaLabelerFinalOofSamples: 168688,
+    metaLabelerFinalTotalSamples: 226541,
+    foldOofCounts: [{ fold_id: 0, meta_oof_samples: 54944, test_samples: 12992, train_samples: 107410 }],
+    nTrialsBreakdown: {
+      baseModels: 3,
+      ensemble: 1,
+      metaSizer: 1,
+      symbolicMinerDevVal: 0,
+      tuningTrials: 23,
+    },
+  };
+  objInt.artifactId = computeArtifactId(objInt);
+  const { canonicalizeArtifactBody } = await import('../shared/quant/ai-alpha/index.ts');
+  const body = canonicalizeArtifactBody(objInt);
+  // Python json.dumps와 동일한 정규 JSON에 artifactId만 삽입해 원문/객체 양 경로 검증
+  assert.ok(body.includes('"activeFeatureCount":152,'));
+  assert.ok(body.includes('"advBlockedEntries":3830,'));
+  assert.ok(body.includes('"symbolicMinerDevVal":0,'));
+  const rawIntJson = `{"artifactId":"${objInt.artifactId}",${body.slice(1)}`;
+  const verified = loadVerifiedAiAlphaArtifact(rawIntJson);
+  assert.equal(verified.artifactId, objInt.artifactId);
+});

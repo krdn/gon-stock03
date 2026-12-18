@@ -191,6 +191,7 @@ export function computeAiAlphaDynamicExposure(params: {
   readonly thresholdProb: number;
   readonly targetAnnualVol: number;
   readonly maxDdThrottle: number;
+  readonly sizingMode?: 'legacy_kelly' | 'calibrated_vol_target';
 }): number {
   const {
     regimeProbs,
@@ -201,6 +202,7 @@ export function computeAiAlphaDynamicExposure(params: {
     thresholdProb,
     targetAnnualVol,
     maxDdThrottle,
+    sizingMode = 'legacy_kelly',
   } = params;
 
   const rLen = Math.min(regimeProbs.length, regimeWeights.length);
@@ -214,19 +216,25 @@ export function computeAiAlphaDynamicExposure(params: {
   }
 
   const p = Number.isFinite(meanMetaProb) ? Math.max(0.0, Math.min(1.0, meanMetaProb)) : 0.5;
-  let kellyMult: number;
-  if (p < thresholdProb) {
-    kellyMult = 0.25 * (p / Math.max(thresholdProb, 1e-6));
-  } else {
-    const halfKelly = Math.max(0.0, (2.0 * p - 1.0) * 0.5);
-    kellyMult = Math.min(1.0, 0.35 + halfKelly * 2.0);
-  }
-
   const vol =
     Number.isFinite(realizedAnnualVol) && realizedAnnualVol > 0.0
       ? realizedAnnualVol
       : targetAnnualVol;
-  const volScalar = Math.max(0.25, Math.min(1.5, targetAnnualVol / Math.max(vol, 0.05)));
+
+  let kellyMult: number;
+  let volScalar: number;
+  if (sizingMode === 'calibrated_vol_target') {
+    kellyMult = Math.max(0.5, Math.min(1.15, 0.8 + 3.0 * (p - thresholdProb)));
+    volScalar = Math.max(0.35, Math.min(2.0, targetAnnualVol / Math.max(vol, 0.05)));
+  } else {
+    if (p < thresholdProb) {
+      kellyMult = 0.25 * (p / Math.max(thresholdProb, 1e-6));
+    } else {
+      const halfKelly = Math.max(0.0, (2.0 * p - 1.0) * 0.5);
+      kellyMult = Math.min(1.0, 0.35 + halfKelly * 2.0);
+    }
+    volScalar = Math.max(0.25, Math.min(1.5, targetAnnualVol / Math.max(vol, 0.05)));
+  }
 
   const dd = Number.isFinite(currentDrawdown) ? Math.min(0.0, currentDrawdown) : 0.0;
   const ddRatio = Math.min(1.0, Math.abs(dd) / Math.max(maxDdThrottle, 1e-6));
@@ -409,6 +417,7 @@ export function buildAiAlphaMultiAssetAdapter(
   const scoresByDate = foldMode ? precomputedScores.scoresByDate : precomputedScores;
 
   const { regimeWeights, thresholdProb, targetAnnualVol, drawdownThrottleMaxDd } = artifact.metaLabeler;
+  const sizingMode = artifact.metaLabeler.sizingMode ?? 'legacy_kelly';
   const id = options.id ?? `ai-alpha-${artifact.track}-h${artifact.horizonDays}`;
   const label = options.label ?? `AI Alpha (${artifact.track}, h=${artifact.horizonDays}d, buf=${noTradeBufferBps}bp)`;
   const axis: 'expB_stock_hybrid' | 'expA_etf_master' =
@@ -551,6 +560,7 @@ export function buildAiAlphaMultiAssetAdapter(
             thresholdProb,
             targetAnnualVol,
             maxDdThrottle: drawdownThrottleMaxDd,
+            sizingMode,
           });
         }
 

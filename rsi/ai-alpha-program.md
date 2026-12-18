@@ -127,6 +127,7 @@
 - `server/autopilot/*` (자율 실행·주문 제어 엔진)
 - `server/kis.ts` (한국투자증권 API 어댑터)
 - Holdout 봉인 날짜(`2025-10-13~`, 292거래일) 및 `holdoutSealed`·`--evaluate-holdout` 마커 로직
+- **공식 보류 트랙(`krx_etf_e`, 소유자 `item:783`, `2026-12-18`)**: `krx_etf_e`(ETF 98종)는 유동성 구조 미달로 승격·Keep·Holdout 대상에서 공식 제외되며, `rsi/eval/ai-scorer.mjs`가 `TRACK_SUSPENDED(krx_etf_e)` Hard Gate 실패로 차단한다.
 - 승격 게이트 상한: 무인 탐색 결과의 최대 승격 단계는 **`paper_probation`**이며, 실거래(Plane L) 전환은 영구 잠금이다.
 
 ## 4. Keep / Discard 결정 기준

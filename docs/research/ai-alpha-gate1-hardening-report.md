@@ -220,3 +220,120 @@
 3. **Python 시뮬레이터 유동성 패리티**: `simulate_portfolio`에 `minEntry60dMedianAdvWon`과 `ADV20 ≤ 1%` 제약을 반영해 ML 내부 평가와 Node 24 B군 마찰 엔진 간의 괴리를 제거한다.
 4. **Gate 1A `ICIR_daily` 및 Gate 1C 베이스라인 정의 검토(소유자 승인 전 변경 금지)**: `ICIR_daily ≥ 0.45`(연율 `7.14`)는 매우 엄격하며, `Mom20d`는 잔존 생존편향 풀에서 비대칭적으로 유리하다. `PIT ADV20 ≥ 50억` 동반 베이스라인 병기 및 전수 상폐 아카이브 보강 후 기준 재확정을 권장한다.
 5. **트랙 E (ETF) 보류**: 2023Q1 유동 ETF가 31종에 불과하므로 ETF 유니버스 유동성 기준/확충 전까지 18:15 전진검증·Holdout 소진 대상에서 제외한다.
+
+---
+
+## 9. Round 3 (슬라이스 A) — 소유자 기준선 보정 · `meta_sizer` 캘리브레이션 · 유동성 패리티 (`2026-12-18`)
+
+> 기준선: `krdn/gon-stock03` `origin/main` (`3802148d403614871726873e6500869b3dc4331e`) · 원천 승인: 소유자 `생성봇` `item:783` (`2026-12-18`)
+> **Holdout 봉인**: 292거래일(`2025-10-13 ~ 2026-12-17`) **미실행 · 미조회 · `.holdout*` 미생성** (`gon-stock03-alpha-forward-paper.timer`: `not-found` / `inactive`).
+
+### 9.1 핵심 결론
+
+1. **트랙 S (`krx_stock_s`) 최종 판정: `Gate 1A · 1B · 1C` `PASS`, `Gate 1D` `FAIL` → 종합 `FAIL` (Holdout 봉인 유지).**
+   - Round 3 최우수 후보 **`S-M6-P100-cal18`**(시행 `#40`, `h=20`, 활성 152피처, `strong_reg`, Ridge 비중 강화 `0.20/0.15/0.65`, `calibrated_vol_target`, `buf=100bp`, `minEntry60dMedianAdvWon=20억`)은 Python 공식 CLI 기준 `Rank IC=0.0631`, `ICIR_daily=0.3880`(연율 `6.160`), `CPCV 양수경로=100%`(5/5), `1x 수익=+109.6%`(CAGR `36.46%`), `Sharpe=1.848`, `Calmar=2.604`, `MDD=-14.01%`, `Turn=9.9x`, `평균노출=0.62`, `2x 초과=+49.95%`, `양수폴드=80%`, `5요일 편차 축소=91.2%`로 **`Gate 1A·1B·1C`를 모두 통과**했다.
+   - **그러나** `Gate 1D`(`dsrObserved ≥ 0.95`, `default_conservative var = 0.8²/252 = 0.0025397`, `T=600`)는 단일 실행(`n=5`) **`0.9154`**(격차 `-0.0346`), 트랙 S 누적(`n=28`) **`0.6280`**(격차 **`-0.3220`**), 양 트랙 합산(`n=46`) **`0.5324`**(격차 `-0.4176`)로 **정직하게 미달(`FAIL`)**했다.
+   - **수학적 한계 정량 근거**: `S-M6-P100-cal18`의 수익률 분포(`T=600, skew=+0.0442, kurt=4.1501`)에서 `DSR(n=28) ≥ 0.95`를 통과하려면 연율 샤프 **`≥ 2.711`**(현재 `1.848` 대비 **`+0.863`** 추가 필요)이 요구된다. 이는 4축(가격·일부 수급·거시) + `meta_sizer` 캘리브레이션 + 유동성 패리티만으로는 `DSR ≥ 0.95` 돌파가 구조적으로 불가능하며, **제5축 OpenDART 재무 피처(`pit_fundamentals`) 등 신규 직교 알파 축 확보가 필수적**임을 정량적으로 입증한다.
+2. **소유자 확정 Gate 1 기준선 보정 반영 (`item:783`)**:
+   - **`Gate 1A` 정정**: `ICIR_daily ≥ 0.30` (연율화 `4.76+`, 기존 `0.45` 정정).
+   - **`Gate 1C` 보강**: 생존편향 보정 **`PIT ADV20 ≥ 50억`** 모멘텀 기준선을 정식 비교 기준으로 반영하고, 기존 무필터 기준선은 `survivorshipCaveat: true` 참고치로 보존.
+   - **트랙 E (`krx_etf_e`, ETF 98종) 공식 보류**: `metrics.py`(`SUSPENDED_TRACKS`), `cli.py`(`--evaluate-holdout` 즉시 거부 `TRACK_SUSPENDED`), `rsi/eval/ai-scorer.mjs`(`TRACK_SUSPENDED(krx_etf_e)` Hard Gate 차단 + `eval-pins.json` SHA-256 갱신), `shared/quant/ai-alpha/types.ts`, `scripts/run-ai-alpha-arena.ts`, `rsi/ai-alpha-program.md`에 반영.
+   - **절대 불변 기준선 유지**: `dsrObserved ≥ 0.95`, `비용 2× 초과수익 > 0%`, `CPCV 양수 경로 ≥ 70%`, `OOS 양수 폴드 ≥ 65%`, Holdout 292일 봉인은 일절 완화하지 않았다.
+3. **데이터 감사 및 추가 결함 수정**:
+   - **실효 활성 피처 152개 규명**: `dev(<= 2025-10-10)` 구간에서 211개 피처 중 `fn_*` 12개, `ms_*` 20개 외에도 `fl_pension_*`/`fl_program_*` 17개(`pit_investor_flows` 비결측 0건)와 `gr_etf_*` 10개(`pit_etf_graph` 전량 `as_of_date=2026-12-17`)가 100% 결측이었다(`--drop-all-null-features` 추가, `dev` 내부에서만 판정).
+   - **`canonical-json.ts` 정수 경로 패리티 결함 수정**: 공식 CLI 아티팩트를 Node 24 `loadVerifiedAiAlphaArtifact`로 검증하던 중, PR #509에서 추가된 `oosAuditSummary` 정수 8개 경로(`delistedLiquidations`, `foldOofCounts[].{fold_id,meta_oof_samples,test_samples,train_samples}`, `metaLabelerFinalOofSamples`, `metaLabelerFinalTotalSamples`, `nTrialsBreakdown.symbolicMinerDevVal`)와 신규 2개(`activeFeatureCount`, `advBlockedEntries`)가 `AI_ALPHA_V1_INT_PATHS`에 누락되어 파싱 객체 재검증이 실패하던 문제를 발견·수정했다. 수정 후 `golden-1000` Node 24 교차 추론 최대 절대 오차 **`8.88e-16`**.
+
+### 9.2 PR #509 OOF `meta_sizer` 과소 노출(`0.27~0.42`) 원인 규명 및 개선
+
+`S-M5` 10개 WFO 폴드(600 OOS 거래일)의 `compute_dynamic_exposure` 분해 실측 결과:
+- **기본 승률 < 0.50**: Triple-Barrier 왕복 비용(35bp) 차감으로 학습 폴드 `y_meta_20d` 기본 승률(`ym_base`)이 **`0.462~0.487`**에 머무르며 `clf_intercept = -0.156 ~ -0.053`이다.
+- **정직한 OOF 확률 압축**: `alpha_score` 표준화 계수가 **`0.025~0.050`**으로 작아, 상위 15종목 평균 `meta_prob`가 `mean=0.4775`, `std=0.0503`, `p50=0.4676`, `p90=0.5472`로 좁게 분포하며 **전체 거래일의 `75.0%`가 `0.50` 미만**이다.
+- **불연속 절벽 + 삼중 감쇠**: 기존 `legacy_kelly`는 `p < 0.50`에서 `kelly_mult`가 `0.35 → 0.25*(p/0.50)`으로 급락(`mean=0.2819, p50=0.2338`)하고, 여기에 `regime_mult`(`mean=0.7757`)가 곱해져 `prod(regime_mult × kelly_mult) = 0.1971`까지 눌린다. 이미 축소된 수익률 변동성으로 `vol_scalar`가 상한 `1.50`에 조기 포화되면서 최종 노출도가 `0.30~0.38`에 고착되었다.
+- **개선(`calibrated_vol_target`, Look-ahead `0.0`, Python↔TS 동치)**:
+  - `threshold_prob` 중심 연속·무절벽 배수: `kelly_mult = clip(0.80 + 3.0 * (p - threshold_prob), 0.50, 1.15)` (사전 이론 상수 `threshold_prob=0.48`).
+  - 변동성 타깃팅 상한 완화: `vol_scalar = clip(target_annual_vol / max(vol, 0.05), 0.35, 2.00)` (최종 `E_t ∈ [0, 1]` 무레버리지 불변 유지).
+  - 기존 아티팩트 하위 호환을 위해 기본값은 `legacy_kelly`로 유지하고 `metaLabeler.sizingMode` 선택 필드로 직렬화.
+
+### 9.3 사전 등록 Round 3 시행 로그 (신규 8건 `#35~#42`, Python · `h=20` · `buf=100bp`)
+
+모든 Round 3 시행은 사전 등록된 8건(실패 포함 전수 누적)으로 제한해 불필요한 `n` 팽창을 방지했다.
+
+| 분모 정의 | PR #513 | Round 3 누적 | 산식 | `DSR ≥ 0.95` 필요 샤프 (`S-M6-P100-cal18` 기준) |
+|---|---:|---:|---|---:|
+| `n_run` (단일 실행) | `5` | `5` | `baseModels(3) + ensemble(1) + metaSizer(1)` | `2.025` |
+| `n_grid_track` (트랙 S 누적, **주 판정**) | `20` | **`28`** | `20 + 8` | **`2.711`** |
+| `n_grid_all` (양 트랙 합산) | `38` | **`46`** | `38 + 8` | `2.872` |
+| `n_strict_x5` (모델×5 + 정책×1) | `36` | **`56`** | `36 + (3×5 + 5)` | `2.932` |
+| `n_with_prior_p2` (Phase 2 심볼릭 334 포함) | `354` | `362` | `334 + 28` | `3.445` |
+
+| # | Trial ID | 피처/모델 | sizing | adv60 | Rank IC | ICIR_d | 1× 수익 | Sharpe | Calmar | MDD | 연회전율 | 평균노출 | ADV차단 | 2× 초과 | 양수폴드 | DSR(5) | DSR(28) | DSR(46) | Gate1(cum) |
+|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| REF | `S-M3-P100 (adv0)` | 179 · 기본 | legacy | 0억 | 0.0564 | 0.3416 | +60.9% | 1.882 | 2.373 | -9.3% | 3.3x | 0.38 | 0 | +17.2% | 90% | 0.9204 | 0.6458 | 0.5526 | FAIL |
+| REF | `S-M3-P100 (adv20)` | 179 · 기본 | legacy | 20억 | 0.0564 | 0.3416 | +43.4% | 1.669 | 1.936 | -8.4% | 2.8x | 0.30 | 3,552 | +0.2% | 80% | 0.8623 | 0.5205 | 0.4239 | FAIL |
+| 35 | `S-M5-P100-leg-adv0` | 152 · 기본 | legacy | 0억 | 0.0543 | 0.3268 | +67.7% | 2.029 | 2.573 | -9.4% | 3.2x | 0.38 | 0 | +24.5% | 90% | 0.9486 | 0.7247 | 0.6387 | FAIL |
+| 36 | `S-M5-P100-leg` | 152 · 기본 | legacy | 20억 | 0.0543 | 0.3268 | +48.9% | 1.827 | 2.228 | -8.2% | 2.8x | 0.30 | 3,557 | +7.5% | 80% | 0.9078 | 0.6144 | 0.5193 | FAIL |
+| 37 | `S-M5-P100-cal18` | 152 · 기본 | cal18 | 20억 | 0.0543 | 0.3268 | +102.6% | 1.768 | 2.416 | -14.3% | 9.0x | 0.57 | 3,595 | +49.7% | 70% | 0.8937 | 0.5803 | 0.4835 | FAIL |
+| 38 | `S-M5-P100-cal22` | 152 · 기본 | cal22 | 20억 | 0.0543 | 0.3268 | +109.5% | 1.710 | 2.332 | -15.6% | 10.0x | 0.61 | 3,580 | +58.4% | 80% | 0.8767 | 0.5453 | 0.4481 | FAIL |
+| 39 | `S-M6-P100-leg` | 152 · R0.65 | legacy | 20억 | 0.0631 | 0.3880 | +45.9% | 1.782 | 2.018 | -8.5% | 3.0x | 0.30 | 3,864 | +1.3% | 80% | 0.8983 | 0.5890 | 0.4920 | FAIL |
+| **40** | **`S-M6-P100-cal18`** | **152 · R0.65** | **cal18** | **20억** | **0.0631** | **0.3880** | **+109.6%** | **1.848** | **2.604** | **-14.0%** | **9.9x** | **0.62** | **3,830** | **+50.0%** | **80%** | **0.9154** | **0.6280** | **0.5324** | **FAIL** |
+| 41 | `S-M6-P100-cal22` | 152 · R0.65 | cal22 | 20억 | 0.0631 | 0.3880 | +96.3% | 1.583 | 2.025 | -16.2% | 10.6x | 0.66 | 3,854 | +42.2% | 80% | 0.8323 | 0.4678 | 0.3726 | FAIL |
+| 42 | `S-M7-P100-cal18` | 152 · R1.00 | cal18 | 20억 | 0.0643 | 0.4291 | +95.9% | 1.733 | 2.052 | -15.9% | 10.1x | 0.60 | 4,165 | +39.3% | 80% | 0.8834 | 0.5590 | 0.4619 | FAIL |
+
+> `cal18`: `threshold_prob=0.48, target_annual_vol=0.18, regime_weights=(1.0, 0.85, 0.55)`. `cal22`: `0.48, 0.22, (1.0, 0.90, 0.65)`. `R0.65`: `(0.20, 0.15, 0.65)`, `R1.00`: `(0.0, 0.0, 1.0)`.
+> Python `adv60=20억` 동일 구간 기준선: `069500 B&H` (`+40.3%, Sh 0.917, Cal 0.741, MDD -20.6%`), `Mom20d 무필터` (`+261.5%, Sh 1.709, Cal 2.569, MDD -27.9%`), `Mom20d PIT ADV20>=50억(일별 롤링 20일)` (`+239.4%, Sh 1.600, Cal 2.355, MDD -28.5%`).
+
+### 9.4 Node 24 동일 테이프 B군 마찰 교차 실측 (`2023-02-17 ~ 2025-08-04`, `pretax`, 1억 원)
+
+엔진: `scripts/run-ai-alpha-arena.ts` (`fee=2bp, slip=5bp, 주식매도세=20bp, KRX 불리 호가, ADV20 ≤ 1%, minEntry60dMedianAdvWon = 20억, executionLagDays=1`, **ADV>1% 위반 전 전략 0건**).
+
+| 전략 | 1× 수익 | Sharpe | Calmar | MDD | 연회전율 | 평균노출 | 2× 수익 | 2× 초과(vs 069500) | DSR(5) | DSR(28) | DSR(46) | 비고 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `069500 B&H` | +40.03% | 0.842 | 0.678 | 21.60% | 0.19x | 1.00 | +39.85% | +0.00% | 0.4332 | — | — | 벤치마크 |
+| `Mom20d 무필터 (buf=100)` | +219.84% | 1.726 | 2.276 | 26.49% | 18.01x | — | +206.86% | +167.02% | — | — | — | 생존편향 참고 |
+| `Mom20d PIT ADV20≥50억 (일별 롤링)` | +224.17% | 1.657 | 2.232 | 27.40% | 19.83x | — | +209.83% | +169.99% | — | — | — | 일별 20일 중앙값 |
+| `Mom20d PIT ADV20≥50억 (분기초, PR#513)` | +167.29% | 1.372 | 1.644 | 29.83% | 22.22x | 0.97 | +153.99% | +114.14% | 0.7371 | — | — | 분기초 멤버십 스냅샷 |
+| `S-M3-P100` (PR#513 기준선) | +53.88% | 1.873 | 1.950 | 9.80% | 3.21x | 0.34 | +52.73% | +12.88% | 0.9089 | — | — | `n=20`: `0.6956` |
+| `S-M6-P100-leg` (`legacy_kelly`) | +51.70% | 1.849 | 2.074 | 8.89% | — | 0.325 | +50.64% | +10.79% | 0.9074 | 0.6244 | 0.5323 | Python 대비 패리티 우수 |
+| **`S-M6-P100-cal18`** (`calibrated`) | **+89.78%** | **1.654** | **2.001** | **14.84%** | **9.50x** | **0.579** | **+86.03%** | **+46.18%** | **0.8553** | **0.5116** | **0.4161** | `n=56`: `0.3810` |
+
+> **패리티 검증**: `minEntry60dMedianAdvWon=20억` 도입 후 `S-M6-P100-leg`는 Python(`+45.9%, Sh 1.782, Cal 2.018, Exp 0.30`) vs Node 24(`+51.70%, Sh 1.849, Cal 2.074, Exp 0.325`), `S-M6-P100-cal18`은 Python(`+109.6%, MDD -14.0%, Turn 9.9x, 2xEx +50.0%, Exp 0.62`) vs Node 24(`+89.78%, MDD 14.84%, Turn 9.50x, 2xEx +46.18%, Exp 0.579`)로 수렴했다(PR #513 무필터 전액 노출 시 `-157%p` 괴리 대비 대폭 축소; 잔여 차이는 정수 주수 절사·KRX 불리 호가·수수료 구조 차이).
+> **참고(일별 롤링 vs 분기초 `PIT ADV20≥50억`)**: Arena의 `baseline_mom20d_krx_stock_s_adv50`은 매 거래일 직전 20일 중앙값(`medianTradingValue(20)`)을 사용하므로 분기 중 거래대금이 50억을 돌파한 급등주가 즉시 편입되어 PR #513의 분기초 고정 스냅샷(`+167.29%, Sh 1.372, Cal 1.644`)보다 높게(`+224.17%, Sh 1.657, Cal 2.232`) 집계된다. 두 정의 모두 `survivorshipCaveat` 잔존 풀 한계를 공유하므로 병기해 해석한다.
+
+---
+
+## 10. 축 1 — `OPENDART_API_KEY` 부재 대안 점검 (조사·보고)
+
+### 10.1 기존 OpenDART `pit_fundamentals` 계약 및 즉시 실행 절차
+
+- **테이블 스키마** (`server/research/alpha-warehouse-store.ts:596-609`):
+  - `pit_fundamentals(code, filing_date, fiscal_period, per, pbr, roe, eps_growth, revenue_growth, source)` · PK `(code, filing_date, fiscal_period)` · 인덱스 `idx_pit_fundamentals_lookup`.
+  - 현재 적재: **`0행`**. `OPENDART_API_KEY`는 환경변수 또는 Infisical Machine Auth에서 해석(`scripts/collect-alpha-warehouse.ts:474-526`).
+- **Look-ahead 검증**:
+  - 저장 시 회계기말이 아닌 실제 접수일 `rcept_dt`만 `filing_date`로 저장(`server/research/alpha-warehouse-adapters.ts:928-970`).
+  - 피처 생성 시 `allow_exact_matches=False`로 `filing_date < date` 엄격 PIT as-of 조인(`ml/alpha-factory/src/alpha_factory/features/fundamentals.py:56-64`).
+- **등록 시 즉시 실행 명령**:
+  ```bash
+  # Infisical dev 환경에 OPENDART_API_KEY 등록 후 (값 출력 금지)
+  tsx scripts/collect-alpha-warehouse.ts --sources fundamentals --from 2021-01-01 --to 2026-12-17
+  ```
+  - **예상 호출·소요**: `corpCode.xml` 1회 + `list.json` 230회 + `fnlttSinglAcnt.json` ≈ `230 × 24 ≈ 5,520`회 (총 **~5,750회**, OpenDART 일 10,000~20,000건 한도 내; 순차 HTTP 기준 약 **15~30분**).
+- **코드 점검에서 발견한 2가지 보강 과제(후속 PR 대상)**:
+  1. `scripts/collect-alpha-warehouse.ts:1113`에서 `buildPitFundamentalRowFromOpenDart` 호출 시 `marketCapAtFiling`을 전달하지 않아 **`per`·`pbr`이 `null`로 적재**된다(`roe`, `eps_growth`(=순이익 증가율 대용치), `revenue_growth`만 채워짐). `fn_earnings_yield`·`fn_book_yield` 활성화를 위해 공시일 시가총액(`pit_daily_bars_dual` 종가 × 상장주식수) 결합이 필요하다.
+  2. `fnlttSinglAcnt.json`은 `(bsns_year, reprt_code)`의 **최신 정정 반영본**을 반환하므로, 과거 원공시 `rcept_dt`에 정정 수치가 매핑될 수 있는 미세한 Look-ahead 위험이 있다(정정공시 필터링 또는 최초 접수분 구분 필요).
+
+### 10.2 대안 비교: OpenDART vs 대안 A (KRX 공개) vs 대안 B (KIS `FHKST01010100`)
+
+| 항목 | 1순위: OpenDART (공식 API) | 대안 A: 무인증 KRX (`data.krx.co.kr`) | 대안 B: KIS `FHKST01010100` |
+|---|---|---|---|
+| **접근성(실측)** | API 키 발급 필요(무료, 일 1만~2만건) | **차단/로그인 요구** — `2026-12-18` `MDCSTAT03501` POST 1건 실측 결과 **`HTTP 400`, 본문 `LOGOUT`(6B)** 반환(우회 금지, 즉시 중단) | 기존 KIS 클라이언트에 이미 파싱 개방(`server/kis.ts:2711-2739`) |
+| **제공 필드** | `roe`, `eps_growth`, `revenue_growth` (+ 시총 결합 시 `per`, `pbr`) | `PER`, `PBR`, `EPS`, `BPS`, `DIV` | `per`, `pbr`, `eps`, `bps`, `marketCapEok` 등 |
+| **과거 3년+ 히스토리** | **가능** (`2015~`, 2021~2026 약 5,750콜) | 무인증 세션 불가(공식 `openapi.krx.co.kr` 별도 키·승인 필요) | **불가 — 당일 현재가 스냅샷 전용** |
+| **`alpha-warehouse.sqlite` 적재** | 구현 완료(`upsertFundamentals`, 키만 필요) | 미구현 | **미적재**(`loadQuote`는 인메모리 15초 캐시 전용) |
+| **PIT / Look-ahead 위험** | **낮음** (`rcept_dt` 기반 `filing_date < T`; 정정본 주의) | **중~높음** (일별 PER/PBR의 분모 재무 반영 시점이 KRX 내부 정정/결산 지연과 혼재, `filing_date` 부재) | **장후 누적 시 낮음**(과거 소급 불가) |
+| **권장 역할** | **주 원천 (백테스트·WFO 핵심)** | **비권장** (무인증 불가; 필요 시 공식 KRX Open API 인증으로 `PER/PBR/상장주식수`만 보조) | **실시간/장후 일별 스냅샷 누적 보조 전용** |
+
+### 10.3 권장 우선순위 결론
+
+1. **1순위 — `OPENDART_API_KEY` 등록 및 기존 수집기 실행** (Infisical 등록 후 `--sources fundamentals` 즉시 실행; 후속 PR에서 `marketCapAtFiling` 연동으로 `per`/`pbr` 활성화 및 정정공시 PIT 분리 보강).
+2. **2순위 — KIS `FHKST01010100`은 백테스트 대안 불가**: 당일 스냅샷 전용이므로 과거 2021~2025 WFO 학습에 사용할 수 없다. 향후 실시간 전진검증 단계에서 일별 밸류에이션 보조 스냅샷으로만 고려한다.
+3. **3순위 — 무인증 `data.krx.co.kr` 배제**: `HTTP 400 LOGOUT`으로 무인증 조회가 차단되어 있으며, 우회 시도는 정책 위반이다. 시가총액·상장주식수·공식 PER/PBR이 필요하면 공식 인증 API(`openapi.krx.co.kr`)를 별도 신청해 OpenDART와 결합한다.
