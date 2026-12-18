@@ -81,6 +81,7 @@ import {
   parseStudioTabFromSearch,
   type StudioTabId,
 } from './research-helpers';
+import { AiAlphaLabTab } from './AiAlphaLabTab';
 import { ResearchHelpPanel } from './ResearchHelpPanel';
 import { StrategyCard } from './StrategyCard';
 import { StrategyEditor } from './StrategyEditor';
@@ -388,7 +389,7 @@ export function Strategies() {
 
   // 연구 전용 탭 진입 시 전체 카탈로그·라운드·아레나·후보 데이터 동기화
   useEffect(() => {
-    if (activeTab === 'overview' || activeTab === 'operations') return;
+    if (activeTab === 'overview' || activeTab === 'operations' || activeTab === 'ai-alpha') return;
     void loadDetailedResearch();
     return () => {
       detailedAbortRef.current?.abort();
@@ -582,7 +583,7 @@ export function Strategies() {
 
       {helpOpen && <ResearchHelpPanel panelId={helpPanelId} onClose={closeHelp} />}
 
-      {/* 7개 탭 내비게이션 바 (WAI-ARIA roving tabindex) */}
+      {/* 8개 탭 내비게이션 바 (WAI-ARIA roving tabindex) */}
       <div className="sv2-tablist-wrap sv2-research-scope">
         <div className="sv2-tablist" role="tablist" aria-label="전략 스튜디오 영역">
           {STUDIO_TABS.map((tab, idx) => {
@@ -610,7 +611,7 @@ export function Strategies() {
         </div>
       </div>
 
-      {/* 나머지 6개 탭: 작업 진행과정·수동 가이드 콤팩트 1줄 리본 */}
+      {/* 나머지 7개 탭: 작업 진행과정·수동 가이드 콤팩트 1줄 리본 */}
       {activeTab !== 'overview' && (
         <PlaybookMiniBar
           overview={overview}
@@ -621,7 +622,7 @@ export function Strategies() {
         />
       )}
 
-      {/* 7개 탭패널 (모든 aria-controls 대상이 DOM에 상시 존재하며 비활성 6개는 hidden) */}
+      {/* 8개 탭패널 (모든 aria-controls 대상이 DOM에 상시 존재하며 비활성 7개는 hidden) */}
       {STUDIO_TABS.map(tab => {
         const isCurrent = activeTab === tab.id;
         return (
@@ -727,6 +728,12 @@ export function Strategies() {
                   isRiskHalted={isRiskHalted}
                   onDataMutated={handleDataMutated}
                 />
+              </div>
+            )}
+
+            {isCurrent && tab.id === 'ai-alpha' && (
+              <div className="sv2-research-scope">
+                <AiAlphaLabTab />
               </div>
             )}
 
