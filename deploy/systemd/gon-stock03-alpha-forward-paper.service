@@ -25,7 +25,10 @@ InaccessiblePaths=-%h/srv/gon-stock03/data
 InaccessiblePaths=-%h/.local/state/gon-stock03/backups
 InaccessiblePaths=-%h/.local/state/gon-stock03/account-leases
 
-# 선택 0600 외부 증인 설정 파일 (FORWARD_WITNESS_MODE, FORWARD_WITNESS_API_URL, FORWARD_WITNESS_GITHUB_TOKEN)
+# 선택 0600 외부 증인 및 AI Alpha 트랙 S 전진검증 설정 파일
+# (FORWARD_WITNESS_MODE, FORWARD_WITNESS_API_URL, FORWARD_WITNESS_GITHUB_TOKEN, 선택 FORWARD_AI_ALPHA_SCORES_FILE / FORWARD_AI_ALPHA_TRACKS)
+# 소유자 결정(item:783): 트랙 E(krx_etf_e, ETF 98종) 공식 보류에 따라 기본 활성 트랙은 트랙 S 단독(krx_stock_s)으로 고정합니다.
+Environment=FORWARD_AI_ALPHA_TRACKS=krx_stock_s
 EnvironmentFile=-%h/.config/gon-stock03/alpha-forward-paper.env
 Environment=NODE_ENV=production
 Environment=TZ=Asia/Seoul

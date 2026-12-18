@@ -25,6 +25,10 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  AI_ALPHA_LATEST_SCORES_FILENAME,
+  resolveAiAlphaDirInput,
+} from '../server/research/ai-alpha-store.ts';
 import { compareAsciiLex, type CorporateActionEventRecord } from '../shared/quant/corporate-actions.ts';
 import {
   bootstrapForwardPaperRun,
@@ -36,7 +40,9 @@ import {
   rebuildForwardPaperSqliteView,
   recoverForwardPaperTruncatedTails,
   resolveSafeForwardLedgerPaths,
+  verifyAiAlphaLatestScoresAgainstForwardChain,
   verifyForwardPaperChain,
+  type AiAlphaLatestScoresChainVerificationResult,
   type ForwardChainVerificationReport,
   type RebuildSqliteResult,
   type TailRecoveryResult,
@@ -77,6 +83,8 @@ export interface ParsedForwardPaperCliArgs {
   strictDualSeries: boolean;
   quarantineTail: boolean;
   buildSqlite: boolean;
+  aiAlphaDir?: string;
+  latestScoresFile?: string;
   json: boolean;
 }
 
@@ -143,6 +151,8 @@ export function parseForwardPaperCliArgs(
   let strictDualSeries = false;
   let quarantineTail = false;
   let buildSqlite = true;
+  let aiAlphaDir: string | undefined;
+  let latestScoresFile: string | undefined;
   let json = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -199,6 +209,10 @@ export function parseForwardPaperCliArgs(
       quarantineTail = true;
     } else if (arg === '--no-sqlite') {
       buildSqlite = false;
+    } else if (arg === '--ai-alpha-dir') {
+      aiAlphaDir = nextVal();
+    } else if (arg === '--latest-scores-file') {
+      latestScoresFile = nextVal();
     } else if (arg === '--json') {
       json = true;
     } else {
@@ -238,6 +252,8 @@ export function parseForwardPaperCliArgs(
     strictDualSeries,
     quarantineTail,
     buildSqlite,
+    ...(aiAlphaDir !== undefined ? { aiAlphaDir } : {}),
+    ...(latestScoresFile !== undefined ? { latestScoresFile } : {}),
     json,
   };
 }
@@ -505,14 +521,34 @@ export function runForwardPaperCli(
         expectedConfigFreezeSha256: args.expectedConfigSha256,
         quarantineTruncatedTail: args.quarantineTail,
       });
+      let latestScoresVerification: AiAlphaLatestScoresChainVerificationResult | null = null;
+      if (args.latestScoresFile !== undefined || args.aiAlphaDir !== undefined) {
+        const scoresPath =
+          args.latestScoresFile !== undefined
+            ? resolve(args.latestScoresFile)
+            : join(resolveAiAlphaDirInput(args.aiAlphaDir), AI_ALPHA_LATEST_SCORES_FILENAME);
+        latestScoresVerification = verifyAiAlphaLatestScoresAgainstForwardChain({
+          ledgerDir: args.ledgerDir,
+          latestScoresFilePath: scoresPath,
+        });
+      }
+      const overallValid =
+        report.valid && (latestScoresVerification === null || latestScoresVerification.valid);
       if (args.json) {
         writeLine(
           JSON.stringify({
             command: args.command,
-            valid: report.valid,
-            errorCode: report.errorCode,
+            valid: overallValid,
+            errorCode:
+              report.errorCode ??
+              (latestScoresVerification && !latestScoresVerification.valid
+                ? latestScoresVerification.errorCode
+                : null),
             tamperedSeq: report.tamperedSeq,
-            detail: report.detail,
+            detail:
+              latestScoresVerification && !latestScoresVerification.valid
+                ? `${report.detail} | ${latestScoresVerification.detail}`
+                : report.detail,
             recordCount: report.recordCount,
             headSha256: report.headSha256,
             configFreezeSha256: report.configFreezeSha256,
@@ -529,14 +565,19 @@ export function runForwardPaperCli(
               : [],
             orphanPreSettlementWarnings: report.state?.orphanPreSettlementWarnings ?? [],
             latestGateSummary: report.state?.latestGateSummary ?? null,
+            ...(latestScoresVerification !== null ? { latestScoresVerification } : {}),
           }),
         );
       } else {
+        const scoresSuffix =
+          latestScoresVerification !== null
+            ? ` latestScoresValid=${latestScoresVerification.valid} latestScoresSha=${latestScoresVerification.recomputedSnapshotSha256?.slice(0, 12) ?? 'none'}`
+            : '';
         writeLine(
-          `[${args.command}] valid=${report.valid} records=${report.recordCount} status=${report.state?.status ?? 'empty'} step=${report.state?.latestStepIndex ?? -1} settledDays=${report.state?.settledTradingDays ?? 0} corruptTails=${report.corruptTailFiles.length} detail=${report.detail}`,
+          `[${args.command}] valid=${overallValid} records=${report.recordCount} status=${report.state?.status ?? 'empty'} step=${report.state?.latestStepIndex ?? -1} settledDays=${report.state?.settledTradingDays ?? 0} corruptTails=${report.corruptTailFiles.length}${scoresSuffix} detail=${report.detail}`,
         );
       }
-      return { exitCode: report.valid ? 0 : 1, result: report };
+      return { exitCode: overallValid ? 0 : 1, result: report };
     } finally {
       maybeLock?.release();
     }
@@ -631,6 +672,7 @@ export function runForwardPaperCli(
     ? '주의(M-2): 오프라인 백테스트 수정주가(adjusted) 단일 캐시를 raw/adjusted 겸용으로 리플레이했습니다(C1 ② adj/raw 괴리 탐지 비가시 및 역산 반올림 1호가 허용 오차 적용; 실전 Slice 3에서는 반드시 원시+수정 이중 스냅샷을 수집함).'
     : null;
 
+  const hasOfflineAiTracks = Boolean(configInput?.aiAlphaTracks?.length);
   const t0Symbols = sliceSymbolBundlesUpToDate(fullSymbols, startedDate);
   const boot = bootstrapForwardPaperRun({
     ledgerDir: args.ledgerDir,
@@ -641,6 +683,9 @@ export function runForwardPaperCli(
     initialSymbolsByCode: t0Symbols,
     corporateActions,
     allowHistoricalReplayYears: allowHist,
+    ...(hasOfflineAiTracks
+      ? { aiAlphaQuarantineReason: 'OFFLINE_REPLAY_NO_AI_SNAPSHOT' }
+      : {}),
   });
 
   let lastProcessedDate = startedDate;
@@ -662,6 +707,9 @@ export function runForwardPaperCli(
       expectedConfig: boot.frozenConfig,
       allowHistoricalReplayYears: allowHist,
       adjustedConflatedReplayTolerance: rawAdjustedConflated,
+      ...(hasOfflineAiTracks
+        ? { aiAlphaQuarantineReason: 'OFFLINE_REPLAY_NO_AI_SNAPSHOT' }
+        : {}),
     });
     const stepRes = catchUpRes.finalStep;
 

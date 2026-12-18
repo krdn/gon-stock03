@@ -27,6 +27,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import {
+  AI_ALPHA_LATEST_SCORES_SCHEMA,
   MAX_ARTIFACT_JSON_BYTES,
   loadVerifiedAiAlphaArtifact,
   validateAiAlphaLatestScoresSnapshot,
@@ -35,6 +36,11 @@ import {
   type AiAlphaTrack,
   type PortfolioPolicyV1,
 } from '../../shared/quant/ai-alpha/index.ts';
+import {
+  resolveSafeForwardLedgerPaths,
+  verifyAiAlphaLatestScoresAgainstForwardChain,
+} from '../../shared/research/alpha-forward-paper-ledger.ts';
+import { ForwardPaperError } from '../../shared/research/alpha-forward-paper-types.ts';
 import { redactSecretsAndHostPaths } from './rsi-runs-reader.ts';
 
 export const AI_ALPHA_ARTIFACTS_VIEW_SCHEMA = 'ai-alpha-artifacts-view/1' as const;
@@ -645,6 +651,9 @@ export function readAiAlphaHeadToHeadView(overrideDir?: string): AiAlphaHeadToHe
     });
   } catch (err) {
     if (err instanceof AiAlphaStorePathError) throw err;
+    if (err instanceof ForwardPaperError && err.code === 'UNSAFE_LEDGER_PATH') {
+      throw new AiAlphaStorePathError(err.message);
+    }
     return {
       schemaVersion: AI_ALPHA_HEAD_TO_HEAD_VIEW_SCHEMA,
       available: false,
@@ -655,8 +664,14 @@ export function readAiAlphaHeadToHeadView(overrideDir?: string): AiAlphaHeadToHe
 
 /**
  * 최신 장후 기준 AI 스코어(`latest-scores.json`)를 읽기 전용으로 반환한다.
+ * - PR #512 M2: V1(`ai-alpha-latest-scores/1`) 스냅샷은 스키마 검증을 강제하며,
+ *   `forwardPaperDir`가 전달되고 `ledgerRef` 및 정본 해시체인(`alpha-ab-v1-chain.jsonl`)이 존재할 때는
+ *   디스크 재해시(`snapshotSha256`)와 체인 봉인 인텐트 레코드를 교차 검증해 변조 시 Fail-Closed 차단한다.
  */
-export function readAiAlphaLatestScoresView(overrideDir?: string): AiAlphaLatestScoresView {
+export function readAiAlphaLatestScoresView(
+  overrideDir?: string,
+  forwardPaperDir?: string,
+): AiAlphaLatestScoresView {
   const rootDir = resolveSafeAiAlphaRootDir(overrideDir);
   try {
     const snapshot = readCachedSafeRegularFile(
@@ -669,8 +684,18 @@ export function readAiAlphaLatestScoresView(overrideDir?: string): AiAlphaLatest
         if (!isPlainRecord(parsed)) {
           return { invalid: true as const };
         }
+        let hasLedgerRef = false;
+        if (parsed.schemaVersion === AI_ALPHA_LATEST_SCORES_SCHEMA) {
+          try {
+            const validated = validateAiAlphaLatestScoresSnapshot(parsed);
+            hasLedgerRef = validated.ledgerRef !== undefined && validated.ledgerRef !== null;
+          } catch {
+            return { invalid: true as const };
+          }
+        }
         return {
           invalid: false as const,
+          hasLedgerRef,
           value: sanitizeJsonValue(parsed, [rootDir]) as Readonly<Record<string, unknown>>,
         };
       },
@@ -689,6 +714,28 @@ export function readAiAlphaLatestScoresView(overrideDir?: string): AiAlphaLatest
         reason: 'latest-scores.json 형식이 올바르지 않습니다.',
       };
     }
+    if (
+      snapshot.hasLedgerRef &&
+      typeof forwardPaperDir === 'string' &&
+      forwardPaperDir.trim().length > 0
+    ) {
+      const ledgerPaths = resolveSafeForwardLedgerPaths(forwardPaperDir, { ensureDir: false });
+      const chainStat = lstatSync(ledgerPaths.chainPath, { throwIfNoEntry: false });
+      if (chainStat && !chainStat.isSymbolicLink() && chainStat.isFile()) {
+        const verifyRes = verifyAiAlphaLatestScoresAgainstForwardChain({
+          ledgerDir: forwardPaperDir,
+          latestScoresFilePath: path.resolve(rootDir, AI_ALPHA_LATEST_SCORES_FILENAME),
+        });
+        if (!verifyRes.valid) {
+          return {
+            schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
+            available: false,
+            reason:
+              'latest-scores.json 해시(snapshotSha256) 또는 원장 참조(ledgerRef)가 전진검증 해시체인과 일치하지 않습니다.',
+          };
+        }
+      }
+    }
     return deepFreeze({
       schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
       available: true,
@@ -696,6 +743,9 @@ export function readAiAlphaLatestScoresView(overrideDir?: string): AiAlphaLatest
     });
   } catch (err) {
     if (err instanceof AiAlphaStorePathError) throw err;
+    if (err instanceof ForwardPaperError && err.code === 'UNSAFE_LEDGER_PATH') {
+      throw new AiAlphaStorePathError(err.message);
+    }
     return {
       schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
       available: false,

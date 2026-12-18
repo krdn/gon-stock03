@@ -44,12 +44,18 @@ import {
 import { addDays } from '../shared/market-data.ts';
 import {
   AI_ALPHA_FORWARD_TRACKS,
+  DEFAULT_AI_ALPHA_ACTIVE_FORWARD_TRACKS,
   validateAiAlphaLatestScoresSnapshot,
   type AiAlphaLatestScoresLedgerRefV1,
   type AiAlphaLatestScoresSnapshotV1,
 } from '../shared/quant/ai-alpha/index.ts';
+import { compareAsciiLex } from '../shared/quant/corporate-actions.ts';
 import type { ExchangeNotice } from '../shared/trading-policy.ts';
 import type { ResearchDailyBar } from '../shared/research/alpha-2024-2026-types.ts';
+import {
+  ALPHA_2024_2026_CANDIDATE_SPECS,
+  type ResearchInstrumentKind,
+} from '../shared/research/alpha-2024-2026-universe.ts';
 import {
   DEFAULT_FORWARD_DUAL_WARMUP_BARS,
   DEFAULT_FULL_RESYNC_CALENDAR_DAYS,
@@ -76,28 +82,35 @@ import {
 import {
   DEFAULT_FORWARD_BACKUP_RETENTION_COUNT,
   appendForwardWitnessReceipt,
+  computeAiAlphaLatestScoresSnapshotSha256,
   createForwardPaperRollingBackup,
   loadMergedForwardCorporateActionsReadOnly,
   readDualSymbolBarCache,
   rebuildForwardPaperSqliteView,
   resolveDefaultForwardPaperLedgerDir,
   resolveSafeForwardLedgerPaths,
+  verifyAiAlphaLatestScoresAgainstForwardChain,
   verifyForwardPaperChain,
   writeDualSymbolBarCacheAtomic,
+  type AiAlphaLatestScoresChainVerificationResult,
   type ForwardRollingBackupResult,
   type ReconstructedForwardChainState,
 } from '../shared/research/alpha-forward-paper-ledger.ts';
 import {
+  DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS,
   FORWARD_ACTUAL_PORTFOLIO_IDS,
+  FORWARD_AI_ALPHA_PORTFOLIO_IDS,
   FORWARD_AI_ALPHA_TRACK_IDS,
+  FROZEN_2022_TOP40_STOCK_SPECS,
+  FROZEN_FULL_1X_110_ETF_SPECS,
   ForwardPaperError,
   buildDualAbTargetWeights,
-  canonicalJsonSha256,
   freezeAlphaForwardPaperConfig,
   type AlphaForwardPaperConfigInput,
   type DualAbHeldSleeveFallback,
   type ForwardAiAlphaTrackId,
   type ForwardAiAlphaTrackIntent,
+  type ForwardAiAlphaTrackRegistration,
   type ForwardChainRecord,
   type ForwardSymbolBarBundle,
   type ForwardWitnessChannelKind,
@@ -117,9 +130,14 @@ import {
 } from './collect-alpha-2024-2026-cache.ts';
 
 export {
+  DEFAULT_AI_ALPHA_ACTIVE_FORWARD_TRACKS,
+  DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS,
   ForwardLedgerWriterBusyError,
   acquireNonBlockingLedgerWriterFlockSync,
+  computeAiAlphaLatestScoresSnapshotSha256,
+  verifyAiAlphaLatestScoresAgainstForwardChain,
   type AcquiredLedgerWriterFlock,
+  type AiAlphaLatestScoresChainVerificationResult,
 };
 
 export const DEFAULT_KIS_FLOCK_PATH = '/tmp/gon-stock03-kis.lock';
@@ -1039,25 +1057,232 @@ export function findUnanchoredLatestIntentDigest(params: {
   };
 }
 
-function collectExtraHeldSpecsFromState(
+const SIX_DIGIT_KRX_CODE_RE = /^\d{6}$/;
+
+const KNOWN_COLLECTOR_SPEC_BY_CODE: ReadonlyMap<string, ForwardCollectorSymbolSpec> = (() => {
+  const map = new Map<string, ForwardCollectorSymbolSpec>();
+  for (const s of FROZEN_2022_TOP40_STOCK_SPECS) {
+    map.set(s.code, Object.freeze({ code: s.code, name: s.name, instrumentKind: 'stock' }));
+  }
+  for (const s of FROZEN_FULL_1X_110_ETF_SPECS) {
+    if (!map.has(s.code)) {
+      map.set(s.code, Object.freeze({ code: s.code, name: s.name, instrumentKind: 'etf' }));
+    }
+  }
+  for (const s of ALPHA_2024_2026_CANDIDATE_SPECS) {
+    if (!map.has(s.code)) {
+      const kind: ResearchInstrumentKind =
+        s.instrumentKind ?? (s.tier === 'STOCK' ? 'stock' : 'etf');
+      map.set(s.code, Object.freeze({ code: s.code, name: s.expectedName, instrumentKind: kind }));
+    }
+  }
+  return map;
+})();
+
+function normalizeSixDigitKrxCode(rawCode: unknown): string | null {
+  if (typeof rawCode !== 'string') return null;
+  const trimmed = rawCode.trim();
+  return SIX_DIGIT_KRX_CODE_RE.test(trimmed) ? trimmed : null;
+}
+
+export interface CollectExtraHeldSpecsOptions {
+  /** 당일 봉인 예정(사전 검증 완료된) AI 트랙별 인텐트 맵(격리/스킵 시 null/undefined). */
+  readonly aiAlphaIntents?: Readonly<
+    Partial<Record<ForwardAiAlphaTrackId, Pick<ForwardAiAlphaTrackIntent, 'trackId' | 'targetWeights'>>>
+  > | null;
+  /** 당일 검증된 AI 스코어 스냅샷(목표 종목 및 종목명/트랙 메타 보강용, 격리/스킵 시 null/undefined). */
+  readonly aiAlphaSnapshot?: AiAlphaLatestScoresSnapshotV1 | null;
+  /** 로컬 이중 일봉 캐시(`dual-bars/<code>.json`)에서 기존 `instrumentKind`를 보조 조회할 원장 경로(선택). */
+  readonly ledgerDir?: string;
+}
+
+/**
+ * PR #512 M1: 동결 유니버스 외에 일일 이중 시세(`raw` + `adjusted`) 수집 및 `MN-4` 미검증 기업행위 탐지에
+ * 반드시 포함해야 할 추가 종목 스펙을 결정론적·Null-Safe로 수집한다.
+ *
+ * 수집 대상(수량 > 0 또는 비중 > 0만 포함, 중복 제거 및 6자리 종목코드 정규화):
+ * 1. 기준 8/10종 포지션(`state.portfolios5bp` / `state.portfolios10bp`)
+ * 2. AI 그림자 원장 포지션(`state.aiAlphaPortfolios5bp` / `state.aiAlphaPortfolios10bp` — 트랙 E 보류·미등록 여부와 무관하게 잔존/이월 포지션 전수 포함)
+ * 3. 전일 봉인 미정산 AI 인텐트(`state.latestUnsettledIntent.payload.aiAlphaIntents`) 목표 종목
+ * 4. 당일 유효 AI 인텐트/스냅샷(`options.aiAlphaIntents` / `options.aiAlphaSnapshot`) 목표 종목(격리/미제공 시에도 기존 보유분 수집 유지)
+ */
+export function collectExtraHeldSpecsFromState(
   state: ReconstructedForwardChainState | null,
+  options?: CollectExtraHeldSpecsOptions | null,
 ): ForwardCollectorSymbolSpec[] {
-  if (!state) return [];
   const seen = new Map<string, ForwardCollectorSymbolSpec>();
-  for (const pid of FORWARD_ACTUAL_PORTFOLIO_IDS) {
-    for (const ledger of [state.portfolios5bp[pid], state.portfolios10bp[pid]]) {
-      for (const pos of Object.values(ledger.positions)) {
-        if (pos.qty > 0 && !seen.has(pos.code)) {
-          seen.set(pos.code, {
-            code: pos.code,
-            name: pos.code,
-            instrumentKind: pos.instrumentKind,
-          });
+  const snapshotMetaByCode = new Map<
+    string,
+    { readonly instrumentKind: ResearchInstrumentKind; readonly name: string }
+  >();
+
+  const snap = options?.aiAlphaSnapshot;
+  if (snap && typeof snap === 'object') {
+    const ingestScoreRows = (rows: unknown): void => {
+      if (!Array.isArray(rows)) return;
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        const r = row as { code?: unknown; name?: unknown; track?: unknown };
+        const code = normalizeSixDigitKrxCode(r.code);
+        if (!code || snapshotMetaByCode.has(code)) continue;
+        const kind: ResearchInstrumentKind = r.track === 'krx_etf_e' ? 'etf' : 'stock';
+        const name =
+          typeof r.name === 'string' && r.name.trim().length > 0 ? r.name.trim() : code;
+        snapshotMetaByCode.set(code, { instrumentKind: kind, name });
+      }
+    };
+    ingestScoreRows(snap.scores);
+    if (snap.tracks && typeof snap.tracks === 'object') {
+      for (const trackSnap of Object.values(snap.tracks)) {
+        if (trackSnap && typeof trackSnap === 'object') {
+          ingestScoreRows((trackSnap as { scores?: unknown }).scores);
         }
       }
     }
   }
-  return Array.from(seen.values());
+
+  const resolveSpecForCode = (
+    code: string,
+    explicitKind?: ResearchInstrumentKind,
+    trackHint?: string,
+  ): ForwardCollectorSymbolSpec => {
+    if (explicitKind === 'stock' || explicitKind === 'etf') {
+      return {
+        code,
+        name: KNOWN_COLLECTOR_SPEC_BY_CODE.get(code)?.name ?? code,
+        instrumentKind: explicitKind,
+      };
+    }
+    const known = KNOWN_COLLECTOR_SPEC_BY_CODE.get(code);
+    if (known) {
+      return { code, name: known.name, instrumentKind: known.instrumentKind };
+    }
+    const snapMeta = snapshotMetaByCode.get(code);
+    if (snapMeta) {
+      return { code, name: snapMeta.name, instrumentKind: snapMeta.instrumentKind };
+    }
+    if (options?.ledgerDir && options.ledgerDir.trim().length > 0) {
+      try {
+        const cached = readDualSymbolBarCache(options.ledgerDir, code);
+        if (cached && (cached.instrumentKind === 'stock' || cached.instrumentKind === 'etf')) {
+          const cachedName =
+            typeof cached.name === 'string' && cached.name.trim().length > 0
+              ? cached.name.trim()
+              : code;
+          return { code, name: cachedName, instrumentKind: cached.instrumentKind };
+        }
+      } catch {
+        // 캐시 경로 미생성·접근 불가 시 안전 폴백 유지
+      }
+    }
+    const inferredKind: ResearchInstrumentKind =
+      trackHint === 'krx_etf_e' ? 'etf' : 'stock';
+    return {
+      code,
+      name: code,
+      instrumentKind: inferredKind,
+    };
+  };
+
+  const registerCode = (
+    rawCode: unknown,
+    explicitKind?: ResearchInstrumentKind,
+    trackHint?: string,
+  ): void => {
+    const code = normalizeSixDigitKrxCode(rawCode);
+    if (!code || seen.has(code)) return;
+    seen.set(code, resolveSpecForCode(code, explicitKind, trackHint));
+  };
+
+  const ingestTargetWeightsMap = (weights: unknown, trackHint?: string): void => {
+    if (!weights || typeof weights !== 'object' || Array.isArray(weights)) return;
+    for (const [rawCode, rawWeight] of Object.entries(weights as Record<string, unknown>)) {
+      if (typeof rawWeight === 'number' && Number.isFinite(rawWeight) && rawWeight > 0) {
+        registerCode(rawCode, undefined, trackHint);
+      }
+    }
+  };
+
+  if (state) {
+    // 1) 기준 8/10종 활성 보유 포지션 (qty > 0)
+    for (const pid of FORWARD_ACTUAL_PORTFOLIO_IDS) {
+      for (const ledger of [state.portfolios5bp?.[pid], state.portfolios10bp?.[pid]]) {
+        if (!ledger || !ledger.positions) continue;
+        for (const [keyCode, pos] of Object.entries(ledger.positions)) {
+          if (pos && Number.isFinite(pos.qty) && pos.qty > 0) {
+            registerCode(pos.code ?? keyCode, pos.instrumentKind);
+          }
+        }
+      }
+    }
+
+    // 2) AI 그림자 원장 활성 보유 포지션 (5bp / 10bp, 트랙 E 보류·이월 여부와 무관하게 전체 트랙 키 전수 수집)
+    for (const aiMap of [state.aiAlphaPortfolios5bp, state.aiAlphaPortfolios10bp]) {
+      if (!aiMap || typeof aiMap !== 'object') continue;
+      for (const [trackKey, aiLedger] of Object.entries(aiMap)) {
+        if (!aiLedger || !aiLedger.positions || typeof aiLedger.positions !== 'object') continue;
+        for (const [keyCode, pos] of Object.entries(aiLedger.positions)) {
+          if (pos && Number.isFinite(pos.qty) && pos.qty > 0) {
+            registerCode(pos.code ?? keyCode, undefined, aiLedger.trackId ?? trackKey);
+          }
+        }
+      }
+    }
+
+    // 3) 전일 봉인되어 당일 시가 정산 예정인 미결 AI 인텐트 목표 종목 (weight > 0)
+    const pendingAiIntents = state.latestUnsettledIntent?.payload?.aiAlphaIntents;
+    if (pendingAiIntents && typeof pendingAiIntents === 'object') {
+      for (const [trackKey, intent] of Object.entries(pendingAiIntents)) {
+        if (!intent || typeof intent !== 'object') continue;
+        ingestTargetWeightsMap(intent.targetWeights, intent.trackId ?? trackKey);
+      }
+    }
+  }
+
+  // 4) 당일 봉인 예정 AI 인텐트 목표 종목 (weight > 0)
+  const todayIntents = options?.aiAlphaIntents;
+  if (todayIntents && typeof todayIntents === 'object') {
+    for (const [trackKey, intent] of Object.entries(todayIntents)) {
+      if (!intent || typeof intent !== 'object') continue;
+      ingestTargetWeightsMap(intent.targetWeights, intent.trackId ?? trackKey);
+    }
+  }
+
+  // 5) 당일 AI 스코어 스냅샷 직접 전달 시 목표 종목 (aiAlphaIntents 미전달 호출에서도 등록 트랙 또는 기본 트랙 S 기준으로 안전 수집)
+  if (!todayIntents && snap && typeof snap === 'object') {
+    const registeredIds = state?.frozenConfig?.aiAlphaTracks?.map((t) => t.trackId);
+    const allowedSnapTracks = new Set<string>(
+      registeredIds && registeredIds.length > 0
+        ? registeredIds
+        : DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS,
+    );
+    if (snap.tracks && typeof snap.tracks === 'object') {
+      for (const [trackKey, trackSnap] of Object.entries(snap.tracks)) {
+        if (!allowedSnapTracks.has(trackKey)) continue;
+        if (!trackSnap || typeof trackSnap !== 'object') continue;
+        ingestTargetWeightsMap(
+          (trackSnap as { targetWeights?: unknown }).targetWeights,
+          trackKey,
+        );
+      }
+    }
+    if (Array.isArray(snap.scores)) {
+      for (const row of snap.scores) {
+        if (!row || typeof row !== 'object') continue;
+        const r = row as { code?: unknown; track?: unknown; targetWeight?: unknown };
+        if (typeof r.track === 'string' && !allowedSnapTracks.has(r.track)) continue;
+        if (
+          typeof r.targetWeight === 'number' &&
+          Number.isFinite(r.targetWeight) &&
+          r.targetWeight > 0
+        ) {
+          registerCode(r.code, undefined, typeof r.track === 'string' ? r.track : undefined);
+        }
+      }
+    }
+  }
+
+  return Array.from(seen.values()).sort((a, b) => compareAsciiLex(a.code, b.code));
 }
 
 // ============================================================================
@@ -1086,10 +1311,15 @@ export interface RunAlphaForwardPaperDailyOptions {
   readonly aiAlphaDir?: string;
   /** `INTENT_SEALED` 직후 `latest-scores.json` 원자적 출력 활성화 여부. */
   readonly emitLatestScores?: boolean;
-  /** 사전 산출된 `ai-alpha-latest-scores/1` JSON 입력 파일 경로(심링크·비정규 파일 거부). */
+  /** 사전 산출된 `ai-alpha-latest-scores/1` JSON 입력 파일 경로(심링크·비정규 파일 거부; 미지정 시 `FORWARD_AI_ALPHA_SCORES_FILE` 참조). */
   readonly aiAlphaScoresFile?: string;
   /** 프로그래밍 호출용 AI Alpha 최신 스코어 스냅샷(테스트/파이프라인 주입). */
   readonly aiAlphaScoresSnapshot?: AiAlphaLatestScoresSnapshotV1;
+  /**
+   * 18:15 전진검증 활성 AI Alpha 트랙 목록 (`item:783`: 미지정 시 기본값 `DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS` = `['krx_stock_s']` 단독).
+   * 트랙 E(`krx_etf_e`) 또는 `dual_ab`는 명시적 opt-in(`--ai-alpha-tracks` 등) 시에만 허용된다.
+   */
+  readonly aiAlphaActiveTracks?: readonly ForwardAiAlphaTrackId[];
 }
 
 export interface RunAlphaForwardPaperDailyDeps {
@@ -1224,34 +1454,112 @@ export function buildLatestScoresLedgerRefForIntent(
   };
 }
 
+const VALID_FORWARD_AI_TRACK_ID_SET: ReadonlySet<string> = new Set<string>(
+  FORWARD_AI_ALPHA_TRACK_IDS,
+);
+
 /**
- * PR #512 MN-1b: 검증된 `latest-scores.json` 스냅샷의 전체 내용(`ledgerRef` 사후 역참조 제외 정본)에 대해
- * 해시 체인 규약(`canonicalJsonSha256`)과 동일한 64자리 소문자 SHA-256 해시를 산출한다.
+ * CLI `--ai-alpha-tracks` 또는 환경변수 `FORWARD_AI_ALPHA_TRACKS` 입력을 파싱·검증한다.
+ * 미지정(`undefined`) 시 소유자 결정(`item:783`, 트랙 E 보류)에 따라 트랙 S 단독(`['krx_stock_s']`)을 기본 반환한다.
  */
-export function computeAiAlphaLatestScoresSnapshotSha256(
+export function parseForwardAiAlphaTrackIds(
+  raw: string | readonly string[] | undefined,
+): readonly ForwardAiAlphaTrackId[] {
+  if (raw === undefined) {
+    return DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS;
+  }
+  const tokens: string[] =
+    typeof raw === 'string'
+      ? raw.split(',').map((s) => s.trim())
+      : Array.isArray(raw)
+        ? raw.map((s) => (typeof s === 'string' ? s.trim() : String(s)))
+        : [];
+  if (tokens.length === 0 || tokens.some((t) => t.length === 0)) {
+    throw new ForwardDailyBatchError(
+      'AI_ALPHA_TRACKS_INVALID',
+      'AI Alpha 활성 트랙 목록이 비어 있거나 공백 항목을 포함하고 있습니다.',
+    );
+  }
+  const deduped: ForwardAiAlphaTrackId[] = [];
+  const seen = new Set<ForwardAiAlphaTrackId>();
+  for (const tok of tokens) {
+    if (!VALID_FORWARD_AI_TRACK_ID_SET.has(tok)) {
+      throw new ForwardDailyBatchError(
+        'AI_ALPHA_TRACKS_INVALID',
+        `허용되지 않은 AI Alpha 전진검증 트랙 식별자입니다('${tok}'; 허용: ${FORWARD_AI_ALPHA_TRACK_IDS.join(', ')}).`,
+      );
+    }
+    const tid = tok as ForwardAiAlphaTrackId;
+    if (!seen.has(tid)) {
+      seen.add(tid);
+      deduped.push(tid);
+    }
+  }
+  return Object.freeze(deduped);
+}
+
+/**
+ * 검증된 `ai-alpha-latest-scores/1` 스냅샷으로부터 부트스트랩 동결용 `ForwardAiAlphaTrackRegistration[]`을 도출한다.
+ * - 기본 활성 트랙은 트랙 S 단독(`DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS` = `['krx_stock_s']`)이므로,
+ *   스냅샷에 `krx_etf_e`나 `dual_ab`가 없어도 정상 도출되며 스냅샷에 `krx_etf_e`가 포함되어 있어도 기본 구성에서는 제외한다.
+ */
+export function deriveForwardAiAlphaTracksFromSnapshot(
   snapshot: AiAlphaLatestScoresSnapshotV1,
-): string {
+  activeTrackIds: readonly ForwardAiAlphaTrackId[] = DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS,
+): readonly ForwardAiAlphaTrackRegistration[] {
   const validated = validateAiAlphaLatestScoresSnapshot(snapshot);
-  const { ledgerRef: _ignoredLedgerRef, ...producerPayload } = validated;
-  return canonicalJsonSha256(producerPayload);
+  const normalizedIds = parseForwardAiAlphaTrackIds(activeTrackIds);
+  const registrations: ForwardAiAlphaTrackRegistration[] = [];
+
+  for (const tid of normalizedIds) {
+    const trackSnap = validated.tracks[tid];
+    if (!trackSnap) {
+      throw new ForwardDailyBatchError(
+        'AI_ALPHA_TRACK_MISSING_IN_SNAPSHOT',
+        `스냅샷에 요청된 활성 AI Alpha 트랙('${tid}') 엔트리가 존재하지 않습니다.`,
+      );
+    }
+    registrations.push(
+      Object.freeze({
+        trackId: tid,
+        portfolioId: trackSnap.portfolioId || FORWARD_AI_ALPHA_PORTFOLIO_IDS[tid],
+        artifactId: trackSnap.artifactId,
+        datasetDigest: trackSnap.datasetDigest,
+        horizonDays: trackSnap.horizonDays,
+        gate1Passed: trackSnap.gate1Passed,
+        status: trackSnap.status,
+        shadowOnly: true as const,
+        ...(tid === 'dual_ab' ? { weightShareA: 0.5, weightShareB: 0.5 } : {}),
+      }),
+    );
+  }
+
+  return Object.freeze(registrations);
 }
 
 /**
  * 사전 산출된 `ai-alpha-latest-scores/1` 스냅샷에서 해시체인 봉인용 `ForwardAiAlphaTrackIntent` 맵을 추출한다.
  * `expectedSignalDate`가 전달되면 `asOfDate === expectedSignalDate` 불일치 시 `ForwardDailyBatchError`로 차단한다.
+ * `activeTrackIds`가 전달되면 해당 활성 트랙만 추출한다.
  * PR #512 MN-1b: 스냅샷 전체 내용 해시(`snapshotSha256`)를 각 트랙 인텐트에 함께 기록한다.
  */
 export function extractAiAlphaIntentsFromSnapshot(
   snapshot: AiAlphaLatestScoresSnapshotV1,
   expectedSignalDate?: string,
+  activeTrackIds?: readonly ForwardAiAlphaTrackId[],
 ): Readonly<Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>> {
   const validated = validateAiAlphaLatestScoresSnapshot(snapshot);
   if (expectedSignalDate !== undefined) {
     assertAiAlphaSnapshotMatchesSignalDate(validated, expectedSignalDate);
   }
+  const allowedSet =
+    activeTrackIds !== undefined
+      ? new Set<ForwardAiAlphaTrackId>(parseForwardAiAlphaTrackIds(activeTrackIds))
+      : null;
   const snapshotSha256 = computeAiAlphaLatestScoresSnapshotSha256(validated);
   const out: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>> = {};
   for (const trackId of AI_ALPHA_FORWARD_TRACKS) {
+    if (allowedSet && !allowedSet.has(trackId)) continue;
     const t = validated.tracks[trackId];
     if (!t) continue;
     out[trackId] = {
@@ -1521,7 +1829,11 @@ function prepareIsolatedAiAlphaSealForBatch(params: {
   }
 
   const snapshotSha256 = computeAiAlphaLatestScoresSnapshotSha256(validatedSnapshot);
-  const extractedIntents = extractAiAlphaIntentsFromSnapshot(validatedSnapshot, evalDate);
+  const extractedIntents = extractAiAlphaIntentsFromSnapshot(
+    validatedSnapshot,
+    evalDate,
+    options.aiAlphaActiveTracks,
+  );
   const shouldEmitLatestScores = options.emitLatestScores === true || hasExplicitSnapshotInput;
 
   if (!hasRegisteredAiTracks) {
@@ -1616,12 +1928,89 @@ function prepareIsolatedAiAlphaSealForBatch(params: {
 }
 
 /**
+ * PR #512 M1: KIS 이중 시세 수집(`collectDualUniverseBarsReadOnly`) 직전에 호출되어,
+ * 당일 AI 스냅샷이 유효하고 `asOfDate === evalDate` 및 동결 설정과 정합할 때만 목표 종목 추출 입력을 반환한다.
+ * 스냅샷 미제공·누락·스키마 오류·날짜 불일치 등 격리 대상일 때는 예외나 중복 경고 없이 `null`을 반환해(Fail-Closed · Null-Safe),
+ * 기준 8/10종 및 기존 `aiAlphaPortfolios5bp/10bp` 보유 종목 수집이 절대 중단되지 않도록 보장한다.
+ */
+function previewValidAiAlphaTargetsForCollection(params: {
+  readonly options: RunAlphaForwardPaperDailyOptions;
+  readonly evalDate: string;
+  readonly registeredTracks: readonly FrozenForwardAiAlphaTrackRegistration[] | undefined;
+}): {
+  readonly aiAlphaIntents: Readonly<
+    Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>>
+  >;
+  readonly aiAlphaSnapshot: AiAlphaLatestScoresSnapshotV1;
+} | null {
+  const { options, evalDate, registeredTracks } = params;
+  const tracks = registeredTracks ?? [];
+  if (tracks.length === 0) return null;
+  if (options.aiAlphaScoresSnapshot === undefined && options.aiAlphaScoresFile === undefined) {
+    return null;
+  }
+
+  let validatedSnapshot: AiAlphaLatestScoresSnapshotV1;
+  try {
+    validatedSnapshot =
+      options.aiAlphaScoresSnapshot !== undefined
+        ? validateAiAlphaLatestScoresSnapshot(options.aiAlphaScoresSnapshot)
+        : loadAiAlphaLatestScoresInputFile(options.aiAlphaScoresFile!);
+    assertAiAlphaSnapshotMatchesSignalDate(validatedSnapshot, evalDate);
+  } catch {
+    return null;
+  }
+
+  const extractedIntents = extractAiAlphaIntentsFromSnapshot(
+    validatedSnapshot,
+    evalDate,
+    options.aiAlphaActiveTracks,
+  );
+  const regById = new Map<ForwardAiAlphaTrackId, FrozenForwardAiAlphaTrackRegistration>();
+  for (const reg of tracks) {
+    regById.set(reg.trackId, reg);
+  }
+  const filteredIntents: Partial<Record<ForwardAiAlphaTrackId, ForwardAiAlphaTrackIntent>> = {};
+  for (const tid of FORWARD_AI_ALPHA_TRACK_IDS) {
+    const reg = regById.get(tid);
+    const intent = extractedIntents[tid];
+    if (!reg || !intent) continue;
+    if (intent.artifactId !== reg.artifactId || intent.datasetDigest !== reg.datasetDigest) {
+      return null;
+    }
+    filteredIntents[tid] = intent;
+  }
+  if (Object.keys(filteredIntents).length === 0) {
+    return null;
+  }
+  return {
+    aiAlphaIntents: filteredIntents,
+    aiAlphaSnapshot: validatedSnapshot,
+  };
+}
+
+/**
  * 모의 전진 검증 Slice 3 장후 일일 배치 오케스트레이터를 실행한다.
  */
 export async function runAlphaForwardPaperDailyBatch(
-  options: RunAlphaForwardPaperDailyOptions,
+  rawOptions: RunAlphaForwardPaperDailyOptions,
   deps: RunAlphaForwardPaperDailyDeps = {},
 ): Promise<AlphaForwardPaperDailyBatchResult> {
+  const envScoresFile = process.env.FORWARD_AI_ALPHA_SCORES_FILE?.trim();
+  const envActiveTracksRaw = process.env.FORWARD_AI_ALPHA_TRACKS?.trim();
+  const hasExplicitCallerAiTracksOption = rawOptions.aiAlphaActiveTracks !== undefined;
+  const explicitActiveTracks =
+    rawOptions.aiAlphaActiveTracks ??
+    (envActiveTracksRaw ? parseForwardAiAlphaTrackIds(envActiveTracksRaw) : undefined);
+  const options: RunAlphaForwardPaperDailyOptions = {
+    ...rawOptions,
+    ...(rawOptions.aiAlphaScoresFile === undefined && envScoresFile
+      ? { aiAlphaScoresFile: envScoresFile }
+      : {}),
+    ...(explicitActiveTracks !== undefined
+      ? { aiAlphaActiveTracks: parseForwardAiAlphaTrackIds(explicitActiveTracks) }
+      : {}),
+  };
   const ledgerDir = resolve(
     options.ledgerDir && options.ledgerDir.trim().length > 0
       ? options.ledgerDir.trim()
@@ -1667,6 +2056,18 @@ export async function runAlphaForwardPaperDailyBatch(
         ...prepared.validatedSnapshot,
         ledgerRef,
       });
+      if (aiTracksRegistered && ledgerRef !== null) {
+        const diskCheck = verifyAiAlphaLatestScoresAgainstForwardChain({
+          ledgerDir,
+          latestScoresFilePath: written.filePath,
+        });
+        if (!diskCheck.valid) {
+          throw new ForwardDailyBatchError(
+            diskCheck.errorCode ?? 'LATEST_SCORES_SNAPSHOT_SHA256_MISMATCH',
+            diskCheck.detail,
+          );
+        }
+      }
       return { filePath: written.filePath, report: prepared.report };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1967,14 +2368,50 @@ export async function runAlphaForwardPaperDailyBatch(
         };
       }
 
+      const hasExplicitBootSnapshot =
+        options.aiAlphaScoresSnapshot !== undefined || options.aiAlphaScoresFile !== undefined;
+      let autoDerivedBootAiTracks: readonly ForwardAiAlphaTrackRegistration[] | undefined;
+      if (
+        options.configInput?.aiAlphaTracks === undefined &&
+        (hasExplicitBootSnapshot || hasExplicitCallerAiTracksOption)
+      ) {
+        if (!hasExplicitBootSnapshot) {
+          throw new ForwardDailyBatchError(
+            'AI_ALPHA_SCORES_NOT_PROVIDED',
+            'AI Alpha 트랙 기본 구성 부트스트랩에는 --ai-alpha-scores-file(또는 configInput.aiAlphaTracks)이 필요합니다.',
+          );
+        }
+        const bootSnap =
+          options.aiAlphaScoresSnapshot !== undefined
+            ? validateAiAlphaLatestScoresSnapshot(options.aiAlphaScoresSnapshot)
+            : loadAiAlphaLatestScoresInputFile(options.aiAlphaScoresFile!);
+        assertAiAlphaSnapshotMatchesSignalDate(bootSnap, evalDate);
+        autoDerivedBootAiTracks = deriveForwardAiAlphaTracksFromSnapshot(
+          bootSnap,
+          options.aiAlphaActiveTracks ?? DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS,
+        );
+      }
+
       const mergedConfigInput: AlphaForwardPaperConfigInput = {
         ...options.configInput,
         ...(bootstrapWhitelistCodes !== undefined
           ? { pensionEligibleWhitelist: bootstrapWhitelistCodes }
           : {}),
+        ...(autoDerivedBootAiTracks !== undefined
+          ? { aiAlphaTracks: autoDerivedBootAiTracks }
+          : {}),
       };
       const previewFrozen = freezeAlphaForwardPaperConfig(mergedConfigInput).config;
-      const universeSpecs = resolveForwardCollectorUniverseSpecs(previewFrozen);
+      const bootAiTargetPreview = previewValidAiAlphaTargetsForCollection({
+        options,
+        evalDate,
+        registeredTracks: previewFrozen.aiAlphaTracks,
+      });
+      const bootExtraSpecs = collectExtraHeldSpecsFromState(null, {
+        ...(bootAiTargetPreview ?? {}),
+        ledgerDir: paths.ledgerDir,
+      });
+      const universeSpecs = resolveForwardCollectorUniverseSpecs(previewFrozen, bootExtraSpecs);
 
       const creds = await (deps.resolveKisCredentials ?? resolveReadOnlyKisCredentials)();
       let collected: DualBarCollectionReport;
@@ -2586,7 +3023,15 @@ export async function runAlphaForwardPaperDailyBatch(
     // C. 청크 단위 `flock` 획득·양보(`S3-m3`)로 이중 시세(`raw` + `adjusted`) 수집
     // ========================================================================
     const frozenConfig: FrozenAlphaForwardPaperConfig = state.frozenConfig;
-    const extraHeldSpecs = collectExtraHeldSpecsFromState(state);
+    const runAiTargetPreview = previewValidAiAlphaTargetsForCollection({
+      options,
+      evalDate,
+      registeredTracks: frozenConfig.aiAlphaTracks,
+    });
+    const extraHeldSpecs = collectExtraHeldSpecsFromState(state, {
+      ...(runAiTargetPreview ?? {}),
+      ledgerDir: paths.ledgerDir,
+    });
     const universeSpecs = resolveForwardCollectorUniverseSpecs(
       frozenConfig,
       extraHeldSpecs,
@@ -2938,6 +3383,7 @@ export function parseAlphaForwardPaperDailyCliArgs(
   let aiAlphaDir: string | undefined;
   let emitLatestScores = false;
   let aiAlphaScoresFile: string | undefined;
+  let aiAlphaActiveTracks: readonly ForwardAiAlphaTrackId[] | undefined;
   let json = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -3014,6 +3460,8 @@ export function parseAlphaForwardPaperDailyCliArgs(
       emitLatestScores = true;
     } else if (arg === '--ai-alpha-scores-file') {
       aiAlphaScoresFile = nextVal();
+    } else if (arg === '--ai-alpha-tracks') {
+      aiAlphaActiveTracks = parseForwardAiAlphaTrackIds(nextVal());
     } else if (arg === '--json') {
       json = true;
     } else {
@@ -3040,6 +3488,7 @@ export function parseAlphaForwardPaperDailyCliArgs(
       ...(aiAlphaDir !== undefined ? { aiAlphaDir } : {}),
       ...(emitLatestScores ? { emitLatestScores } : {}),
       ...(aiAlphaScoresFile !== undefined ? { aiAlphaScoresFile } : {}),
+      ...(aiAlphaActiveTracks !== undefined ? { aiAlphaActiveTracks } : {}),
     },
     json,
   };

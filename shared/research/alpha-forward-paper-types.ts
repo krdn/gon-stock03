@@ -58,6 +58,12 @@ export type ForwardPortfolioId = (typeof FORWARD_PORTFOLIO_IDS)[number];
 export const FORWARD_AI_ALPHA_TRACK_IDS = ['krx_stock_s', 'krx_etf_e', 'dual_ab'] as const;
 export type ForwardAiAlphaTrackId = (typeof FORWARD_AI_ALPHA_TRACK_IDS)[number];
 
+/**
+ * 18:15 무주문 전진검증 기본 활성 AI Alpha 트랙 (`item:783`: 트랙 E `krx_etf_e` 공식 보류에 따라 트랙 S 단독 `krx_stock_s` 고정).
+ */
+export const DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS: readonly ForwardAiAlphaTrackId[] =
+  Object.freeze(['krx_stock_s']);
+
 /** AI Alpha 전진검증 트랙별 고정 포트폴리오 식별자(기존 8/10종과 별도 네임스페이스 유지). */
 export const FORWARD_AI_ALPHA_PORTFOLIO_IDS: Readonly<Record<ForwardAiAlphaTrackId, string>> =
   Object.freeze({

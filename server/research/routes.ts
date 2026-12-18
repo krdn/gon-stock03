@@ -841,7 +841,14 @@ export function createResearchMount(
               return;
             }
             if (sub === 'latest-scores') {
-              sendJson(res, 200, readAiAlphaLatestScoresView(mergedOptions.aiAlphaDir));
+              sendJson(
+                res,
+                200,
+                readAiAlphaLatestScoresView(
+                  mergedOptions.aiAlphaDir,
+                  mergedOptions.forwardPaperDir,
+                ),
+              );
               return;
             }
             throw new ResearchHttpError(404, 'NOT_FOUND', '존재하지 않는 AI Alpha 조회 경로입니다.');

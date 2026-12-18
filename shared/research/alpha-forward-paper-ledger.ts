@@ -44,6 +44,12 @@ import {
   type CorporateActionEventType,
   type CorporateActionSourceKind,
 } from '../quant/corporate-actions.ts';
+import {
+  ArtifactValidationError,
+  MAX_ARTIFACT_JSON_BYTES,
+  validateAiAlphaLatestScoresSnapshot,
+  type AiAlphaLatestScoresSnapshotV1,
+} from '../quant/ai-alpha/index.ts';
 import type { ResearchDailyBar } from './alpha-2024-2026-types.ts';
 import type { ResearchInstrumentKind } from './alpha-2024-2026-universe.ts';
 import type { ForwardWitnessDigestPayload } from './alpha-forward-paper-batch.ts';
@@ -2649,4 +2655,253 @@ export function createForwardPaperRollingBackup(params: {
       rmSync(stagingDir, { recursive: true, force: true });
     }
   }
+}
+
+// ============================================================================
+// PR #512 MN-1b & M2: 디스크 `latest-scores.json` 재해시(`snapshotSha256`) ↔ 해시체인 교차 검증
+// ============================================================================
+
+/**
+ * 검증된 `latest-scores.json` 스냅샷의 전체 내용(`ledgerRef` 사후 역참조 제외 정본)에 대해
+ * 해시 체인 규약(`canonicalJsonSha256`)과 동일한 64자리 소문자 SHA-256 해시를 산출한다.
+ */
+export function computeAiAlphaLatestScoresSnapshotSha256(
+  snapshot: AiAlphaLatestScoresSnapshotV1,
+): string {
+  const validated = validateAiAlphaLatestScoresSnapshot(snapshot);
+  const { ledgerRef: _ignoredLedgerRef, ...producerPayload } = validated;
+  return canonicalJsonSha256(producerPayload);
+}
+
+export type AiAlphaLatestScoresVerificationErrorCode =
+  | ForwardPaperError['code']
+  | 'LATEST_SCORES_PATH_INVALID'
+  | 'LATEST_SCORES_SCHEMA_INVALID'
+  | 'LATEST_SCORES_DATE_MISMATCH'
+  | 'LATEST_SCORES_LEDGER_REF_MISSING'
+  | 'LATEST_SCORES_INTENT_SEAL_NOT_FOUND'
+  | 'LATEST_SCORES_LEDGER_REF_MISMATCH'
+  | 'LATEST_SCORES_SNAPSHOT_SHA256_MISMATCH';
+
+export interface AiAlphaLatestScoresChainVerificationResult {
+  readonly valid: boolean;
+  readonly linked: boolean;
+  readonly filePath: string;
+  readonly asOfDate: string | null;
+  readonly recomputedSnapshotSha256: string | null;
+  readonly sealedSnapshotSha256: string | null;
+  readonly matchedIntentSeq: number | null;
+  readonly errorCode: AiAlphaLatestScoresVerificationErrorCode | null;
+  readonly detail: string;
+}
+
+/**
+ * PR #512 M2: 디스크의 `latest-scores.json`을 실제로 읽어 스키마 검증 및 `snapshotSha256` 재해시를 수행하고,
+ * 전진검증 정본 해시체인(`INTENT_SEALED`)의 `aiAlphaSnapshotSha256`·트랙별 `snapshotSha256`·`ledgerRef`와 양방향 교차 검증한다.
+ */
+export function verifyAiAlphaLatestScoresAgainstForwardChain(params: {
+  readonly ledgerDir: string;
+  readonly latestScoresFilePath: string;
+}): AiAlphaLatestScoresChainVerificationResult {
+  const rawFile = typeof params.latestScoresFilePath === 'string' ? params.latestScoresFilePath.trim() : '';
+  if (rawFile.length === 0 || rawFile.includes('\0')) {
+    return {
+      valid: false,
+      linked: false,
+      filePath: rawFile,
+      asOfDate: null,
+      recomputedSnapshotSha256: null,
+      sealedSnapshotSha256: null,
+      matchedIntentSeq: null,
+      errorCode: 'LATEST_SCORES_PATH_INVALID',
+      detail: 'latest-scores.json 파일 경로가 비어 있거나 유효하지 않습니다.',
+    };
+  }
+  const absFile = resolve(rawFile);
+  const st = lstatSync(absFile, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile() || st.size > MAX_ARTIFACT_JSON_BYTES) {
+    return {
+      valid: false,
+      linked: false,
+      filePath: absFile,
+      asOfDate: null,
+      recomputedSnapshotSha256: null,
+      sealedSnapshotSha256: null,
+      matchedIntentSeq: null,
+      errorCode: 'LATEST_SCORES_PATH_INVALID',
+      detail: `latest-scores.json 대상이 크기 상한 이하의 일반 파일이 아닙니다(${absFile}).`,
+    };
+  }
+
+  let validated: AiAlphaLatestScoresSnapshotV1;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(absFile, 'utf8'));
+    validated = validateAiAlphaLatestScoresSnapshot(parsed);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const code: AiAlphaLatestScoresVerificationErrorCode =
+      err instanceof ArtifactValidationError
+        ? 'LATEST_SCORES_SCHEMA_INVALID'
+        : 'LATEST_SCORES_SCHEMA_INVALID';
+    return {
+      valid: false,
+      linked: false,
+      filePath: absFile,
+      asOfDate: null,
+      recomputedSnapshotSha256: null,
+      sealedSnapshotSha256: null,
+      matchedIntentSeq: null,
+      errorCode: code,
+      detail: `latest-scores.json 스키마 검증 실패: ${msg}`,
+    };
+  }
+
+  const recomputedSha = computeAiAlphaLatestScoresSnapshotSha256(validated);
+  const chainReport = verifyForwardPaperChain(params.ledgerDir);
+  if (!chainReport.valid) {
+    return {
+      valid: false,
+      linked: false,
+      filePath: absFile,
+      asOfDate: validated.asOfDate,
+      recomputedSnapshotSha256: recomputedSha,
+      sealedSnapshotSha256: null,
+      matchedIntentSeq: null,
+      errorCode: chainReport.errorCode ?? 'HASH_TAMPER_DETECTED',
+      detail: `전진검증 해시체인 무결성 검증 실패: ${chainReport.detail}`,
+    };
+  }
+
+  const ref = validated.ledgerRef ?? null;
+  if (ref === null) {
+    const hasSealedAiSnapshotInChain = chainReport.records.some(
+      (r) =>
+        r.recordType === 'INTENT_SEALED' &&
+        typeof (r.payload as IntentSealedPayload).aiAlphaSnapshotSha256 === 'string',
+    );
+    if (hasSealedAiSnapshotInChain) {
+      return {
+        valid: false,
+        linked: false,
+        filePath: absFile,
+        asOfDate: validated.asOfDate,
+        recomputedSnapshotSha256: recomputedSha,
+        sealedSnapshotSha256: null,
+        matchedIntentSeq: null,
+        errorCode: 'LATEST_SCORES_LEDGER_REF_MISSING',
+        detail:
+          '전진검증 체인에 봉인된 AI 스냅샷 해시가 존재하나 디스크 latest-scores.json에 ledgerRef 역참조가 누락되었습니다.',
+      };
+    }
+    return {
+      valid: true,
+      linked: false,
+      filePath: absFile,
+      asOfDate: validated.asOfDate,
+      recomputedSnapshotSha256: recomputedSha,
+      sealedSnapshotSha256: null,
+      matchedIntentSeq: null,
+      errorCode: null,
+      detail: 'AI 트랙 미등록 원장이므로 스냅샷 정본 해시만 검증되었습니다(ledgerRef=null).',
+    };
+  }
+
+  if (ref.signalDate !== validated.asOfDate) {
+    return {
+      valid: false,
+      linked: false,
+      filePath: absFile,
+      asOfDate: validated.asOfDate,
+      recomputedSnapshotSha256: recomputedSha,
+      sealedSnapshotSha256: null,
+      matchedIntentSeq: null,
+      errorCode: 'LATEST_SCORES_DATE_MISMATCH',
+      detail: `latest-scores asOfDate(${validated.asOfDate})와 ledgerRef.signalDate(${ref.signalDate})가 불일치합니다.`,
+    };
+  }
+
+  const matchedIntent = chainReport.records.find(
+    (r): r is ForwardChainRecord<'INTENT_SEALED'> =>
+      r.recordType === 'INTENT_SEALED' && r.recordSha256 === ref.intentSealSha256,
+  );
+  if (!matchedIntent) {
+    return {
+      valid: false,
+      linked: false,
+      filePath: absFile,
+      asOfDate: validated.asOfDate,
+      recomputedSnapshotSha256: recomputedSha,
+      sealedSnapshotSha256: null,
+      matchedIntentSeq: null,
+      errorCode: 'LATEST_SCORES_INTENT_SEAL_NOT_FOUND',
+      detail: `체인에서 ledgerRef.intentSealSha256(${ref.intentSealSha256})에 해당하는 INTENT_SEALED 레코드를 찾을 수 없습니다.`,
+    };
+  }
+
+  const p = matchedIntent.payload;
+  if (
+    matchedIntent.runId !== ref.runId ||
+    p.signalDate !== ref.signalDate ||
+    p.targetExecDate !== ref.targetExecDate ||
+    p.stepIndex !== ref.stepIndex ||
+    p.inputBarsSnapshotSha256 !== ref.inputBarsSnapshotSha256
+  ) {
+    return {
+      valid: false,
+      linked: false,
+      filePath: absFile,
+      asOfDate: validated.asOfDate,
+      recomputedSnapshotSha256: recomputedSha,
+      sealedSnapshotSha256: p.aiAlphaSnapshotSha256 ?? null,
+      matchedIntentSeq: matchedIntent.seq,
+      errorCode: 'LATEST_SCORES_LEDGER_REF_MISMATCH',
+      detail: `ledgerRef 메타데이터(runId/signalDate/targetExecDate/stepIndex/inputBarsSnapshotSha256)가 INTENT_SEALED(seq=${matchedIntent.seq})와 불일치합니다.`,
+    };
+  }
+
+  const sealedTopSha = p.aiAlphaSnapshotSha256 ?? null;
+  if (!sealedTopSha || sealedTopSha !== recomputedSha) {
+    return {
+      valid: false,
+      linked: true,
+      filePath: absFile,
+      asOfDate: validated.asOfDate,
+      recomputedSnapshotSha256: recomputedSha,
+      sealedSnapshotSha256: sealedTopSha,
+      matchedIntentSeq: matchedIntent.seq,
+      errorCode: 'LATEST_SCORES_SNAPSHOT_SHA256_MISMATCH',
+      detail: `디스크 latest-scores.json 재해시(${recomputedSha})가 INTENT_SEALED(seq=${matchedIntent.seq})의 봉인 해시(${String(sealedTopSha)})와 불일치합니다.`,
+    };
+  }
+
+  if (p.aiAlphaIntents) {
+    for (const [tid, trackIntent] of Object.entries(p.aiAlphaIntents)) {
+      if (!trackIntent) continue;
+      if (trackIntent.snapshotSha256 !== recomputedSha) {
+        return {
+          valid: false,
+          linked: true,
+          filePath: absFile,
+          asOfDate: validated.asOfDate,
+          recomputedSnapshotSha256: recomputedSha,
+          sealedSnapshotSha256: trackIntent.snapshotSha256 ?? null,
+          matchedIntentSeq: matchedIntent.seq,
+          errorCode: 'LATEST_SCORES_SNAPSHOT_SHA256_MISMATCH',
+          detail: `트랙(${tid}) 인텐트의 봉인 snapshotSha256(${String(trackIntent.snapshotSha256)})이 디스크 재해시(${recomputedSha})와 불일치합니다.`,
+        };
+      }
+    }
+  }
+
+  return {
+    valid: true,
+    linked: true,
+    filePath: absFile,
+    asOfDate: validated.asOfDate,
+    recomputedSnapshotSha256: recomputedSha,
+    sealedSnapshotSha256: sealedTopSha,
+    matchedIntentSeq: matchedIntent.seq,
+    errorCode: null,
+    detail: `latest-scores.json 재해시(${recomputedSha.slice(0, 12)})가 INTENT_SEALED(seq=${matchedIntent.seq})와 일치합니다.`,
+  };
 }

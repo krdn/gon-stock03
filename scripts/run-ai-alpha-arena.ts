@@ -375,6 +375,9 @@ const TOLERATED_DIR_FSYNC_ERROR_CODES = new Set<string>([
  * - 이미 `aiAlphaDir`(또는 별도 출력 디렉터리 `dirname(outPath)`)에 마커가 존재하면 `HOLDOUT_ALREADY_EVALUATED`로 차단한다.
  * - 심볼릭 링크·경로 탐색·빈 경로·디렉터리 증발(`ENOENT`/`ELOOP`/`ENOTDIR`)은 Fail-Closed 거부하며,
  *   일부 파일시스템의 디렉터리 `fsync` 미지원(`EINVAL`/`ENOTSUP` 등)은 안전하게 허용한다.
+ * - 범위 한계(`M4`): 본 마커는 정규화된 단일 `aiAlphaDir`(및 별도 `dirname(outPath)`) 디렉터리 범위에서 동작한다.
+ *   숨김 파일(`.holdout-evaluated.lock`)을 제외하고 아티팩트·스코어를 새 `--ai-alpha-dir`로 수동 복제하면 파일시스템 마커만으로
+ *   이전 소진 이력을 알 수 없으므로, 운영 규율상 Holdout 해금은 반드시 정본 단일 경로(`~/.local/share/gon-stock03/ai-alpha`)에서만 수행하고 복제를 금지한다.
  */
 export function acquireHoldoutOnceMarker(
   markerDir: string,
