@@ -11,7 +11,7 @@
 1. **트랙 E(`krx_etf_e`, ETF 98종) 공식 보류**: 소유자 결정(`item:783`, `2026-12-18`)에 따라 트랙 E는 승격 및 Holdout 대상에서 공식 보류한다.
 2. **18:15 전진검증 기본 활성 트랙**:
    - 기본 활성 트랙 상수(`DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS` / `DEFAULT_AI_ALPHA_ACTIVE_FORWARD_TRACKS`)는 **트랙 S 단독(`['krx_stock_s']`)**으로 고정한다.
-   - `deploy/systemd/gon-stock03-alpha-forward-paper.service` 역시 `Environment=FORWARD_AI_ALPHA_TRACKS=krx_stock_s`를 기본값으로 선언한다.
+   - `deploy/systemd/gon-stock03-alpha-forward-paper.service` 역시 `Environment=FORWARD_AI_ALPHA_TRACKS=krx_stock_s`를 기본값으로 선언한다(`FORWARD_AI_ALPHA_TRACKS` 환경변수는 `--bootstrap` 기본 트랙 도출 전용이며, 이미 동결된 원장의 `--run`에서는 `CONFIG_FROZEN`의 `frozenConfig.aiAlphaTracks` 정본 계약을 그대로 따른다).
    - `scripts/run-alpha-forward-paper-daily.ts --bootstrap`에서 `configInput.aiAlphaTracks`를 별도 지정하지 않고 `--ai-alpha-scores-file`(또는 `aiAlphaScoresSnapshot`)을 전달하면, 스냅샷에 `krx_etf_e`나 `dual_ab`가 없어도 `krx_stock_s` 단독으로 정상 동결·봉인된다. 반대로 스냅샷에 `krx_etf_e`가 포함되어 있어도 기본 구성에서는 동결 등록에서 제외된다.
    - 다중 트랙(`krx_stock_s,krx_etf_e,dual_ab`)은 오직 명시적 opt-in 플래그(`--ai-alpha-tracks`) 또는 프로그래밍 `configInput.aiAlphaTracks` 지정 시에만 활성화된다.
 

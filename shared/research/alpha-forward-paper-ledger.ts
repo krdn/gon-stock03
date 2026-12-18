@@ -2774,12 +2774,17 @@ export function verifyAiAlphaLatestScoresAgainstForwardChain(params: {
 
   const ref = validated.ledgerRef ?? null;
   if (ref === null) {
+    const hasRegisteredAiTracksInChain = Boolean(
+      chainReport.state?.frozenConfig.aiAlphaTracks &&
+        chainReport.state.frozenConfig.aiAlphaTracks.length > 0,
+    );
     const hasSealedAiSnapshotInChain = chainReport.records.some(
       (r) =>
         r.recordType === 'INTENT_SEALED' &&
-        typeof (r.payload as IntentSealedPayload).aiAlphaSnapshotSha256 === 'string',
+        (typeof (r.payload as IntentSealedPayload).aiAlphaSnapshotSha256 === 'string' ||
+          (r.payload as IntentSealedPayload).aiAlphaIntents !== undefined),
     );
-    if (hasSealedAiSnapshotInChain) {
+    if (hasRegisteredAiTracksInChain || hasSealedAiSnapshotInChain) {
       return {
         valid: false,
         linked: false,
@@ -2790,7 +2795,7 @@ export function verifyAiAlphaLatestScoresAgainstForwardChain(params: {
         matchedIntentSeq: null,
         errorCode: 'LATEST_SCORES_LEDGER_REF_MISSING',
         detail:
-          '전진검증 체인에 봉인된 AI 스냅샷 해시가 존재하나 디스크 latest-scores.json에 ledgerRef 역참조가 누락되었습니다.',
+          '전진검증 체인에 AI Alpha 트랙 또는 봉인 스냅샷이 존재하나 디스크 latest-scores.json에 ledgerRef 역참조가 누락되었습니다.',
       };
     }
     return {

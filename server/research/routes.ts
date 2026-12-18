@@ -841,6 +841,7 @@ export function createResearchMount(
               return;
             }
             if (sub === 'latest-scores') {
+              // forwardPaperDir 미지정 시 대시보드 조회(routes.ts:801)와 동일하게 기본 원장 경로로 읽기 전용 교차 검증한다.
               sendJson(
                 res,
                 200,
@@ -858,6 +859,13 @@ export function createResearchMount(
                 400,
                 'UNSAFE_AI_ALPHA_PATH',
                 '안전하지 않은 AI Alpha 경로가 거부되었습니다.',
+              );
+            }
+            if (aiErr instanceof ForwardPaperError && aiErr.code === 'UNSAFE_LEDGER_PATH') {
+              throw new ResearchHttpError(
+                400,
+                'UNSAFE_LEDGER_PATH',
+                '안전하지 않은 모의 전진 검증 원장 경로가 거부되었습니다.',
               );
             }
             throw aiErr;

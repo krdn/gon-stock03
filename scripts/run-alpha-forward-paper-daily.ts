@@ -1683,6 +1683,7 @@ function prepareIsolatedAiAlphaSealForBatch(params: {
   readonly registeredTracks: readonly FrozenForwardAiAlphaTrackRegistration[] | undefined;
   readonly prevRecords: readonly ForwardChainRecord[];
   readonly emitIsolationWarning: (event: AiAlphaIsolationLogEvent) => void;
+  readonly preloadedSnapshotError?: unknown;
 }): PreparedIsolatedAiAlphaSeal {
   const {
     mode,
@@ -1693,6 +1694,7 @@ function prepareIsolatedAiAlphaSealForBatch(params: {
     registeredTracks,
     prevRecords,
     emitIsolationWarning,
+    preloadedSnapshotError,
   } = params;
   const tracks = registeredTracks ?? [];
   const hasRegisteredAiTracks = tracks.length > 0;
@@ -1804,6 +1806,9 @@ function prepareIsolatedAiAlphaSealForBatch(params: {
 
   let validatedSnapshot: AiAlphaLatestScoresSnapshotV1;
   try {
+    if (preloadedSnapshotError !== undefined && preloadedSnapshotError !== null) {
+      throw preloadedSnapshotError;
+    }
     validatedSnapshot =
       options.aiAlphaScoresSnapshot !== undefined
         ? validateAiAlphaLatestScoresSnapshot(options.aiAlphaScoresSnapshot)
@@ -1999,17 +2004,38 @@ export async function runAlphaForwardPaperDailyBatch(
   const envScoresFile = process.env.FORWARD_AI_ALPHA_SCORES_FILE?.trim();
   const envActiveTracksRaw = process.env.FORWARD_AI_ALPHA_TRACKS?.trim();
   const hasExplicitCallerAiTracksOption = rawOptions.aiAlphaActiveTracks !== undefined;
-  const explicitActiveTracks =
-    rawOptions.aiAlphaActiveTracks ??
-    (envActiveTracksRaw ? parseForwardAiAlphaTrackIds(envActiveTracksRaw) : undefined);
+  // R2 m2 & m3:
+  // - FORWARD_AI_ALPHA_TRACKS 환경변수는 --bootstrap 기본 트랙 도출 시에만 지연 파싱하여,
+  //   AI 미사용 기준 8/10종 배치가 환경변수 오타로 중단되거나 기동결 3트랙 원장의 --run이 무단 축소·격리되는 것을 차단한다.
   const options: RunAlphaForwardPaperDailyOptions = {
     ...rawOptions,
     ...(rawOptions.aiAlphaScoresFile === undefined && envScoresFile
       ? { aiAlphaScoresFile: envScoresFile }
       : {}),
-    ...(explicitActiveTracks !== undefined
-      ? { aiAlphaActiveTracks: parseForwardAiAlphaTrackIds(explicitActiveTracks) }
+    ...(hasExplicitCallerAiTracksOption
+      ? { aiAlphaActiveTracks: parseForwardAiAlphaTrackIds(rawOptions.aiAlphaActiveTracks) }
       : {}),
+  };
+
+  // R2 m1: 시세 수집 전 프리뷰와 수집 후 봉인 간 디스크 스코어 파일 TOCTOU를 막기 위해 파일 입력을 단 1회만 읽어 고정한다.
+  const pinSnapshotInputOnce = (
+    baseOpts: RunAlphaForwardPaperDailyOptions,
+  ): {
+    readonly pinnedOptions: RunAlphaForwardPaperDailyOptions;
+    readonly preloadError: unknown;
+  } => {
+    if (baseOpts.aiAlphaScoresSnapshot !== undefined || baseOpts.aiAlphaScoresFile === undefined) {
+      return { pinnedOptions: baseOpts, preloadError: null };
+    }
+    try {
+      const loaded = loadAiAlphaLatestScoresInputFile(baseOpts.aiAlphaScoresFile);
+      return {
+        pinnedOptions: { ...baseOpts, aiAlphaScoresSnapshot: loaded },
+        preloadError: null,
+      };
+    } catch (err) {
+      return { pinnedOptions: baseOpts, preloadError: err };
+    }
   };
   const ledgerDir = resolve(
     options.ledgerDir && options.ledgerDir.trim().length > 0
@@ -2368,11 +2394,14 @@ export async function runAlphaForwardPaperDailyBatch(
         };
       }
 
+      const bootPinned = pinSnapshotInputOnce(options);
+      const bootEffectiveOptions = bootPinned.pinnedOptions;
       const hasExplicitBootSnapshot =
-        options.aiAlphaScoresSnapshot !== undefined || options.aiAlphaScoresFile !== undefined;
+        bootEffectiveOptions.aiAlphaScoresSnapshot !== undefined ||
+        bootEffectiveOptions.aiAlphaScoresFile !== undefined;
       let autoDerivedBootAiTracks: readonly ForwardAiAlphaTrackRegistration[] | undefined;
       if (
-        options.configInput?.aiAlphaTracks === undefined &&
+        bootEffectiveOptions.configInput?.aiAlphaTracks === undefined &&
         (hasExplicitBootSnapshot || hasExplicitCallerAiTracksOption)
       ) {
         if (!hasExplicitBootSnapshot) {
@@ -2381,19 +2410,26 @@ export async function runAlphaForwardPaperDailyBatch(
             'AI Alpha 트랙 기본 구성 부트스트랩에는 --ai-alpha-scores-file(또는 configInput.aiAlphaTracks)이 필요합니다.',
           );
         }
-        const bootSnap =
-          options.aiAlphaScoresSnapshot !== undefined
-            ? validateAiAlphaLatestScoresSnapshot(options.aiAlphaScoresSnapshot)
-            : loadAiAlphaLatestScoresInputFile(options.aiAlphaScoresFile!);
+        if (bootPinned.preloadError !== null) {
+          throw bootPinned.preloadError;
+        }
+        const bootSnap = validateAiAlphaLatestScoresSnapshot(
+          bootEffectiveOptions.aiAlphaScoresSnapshot!,
+        );
         assertAiAlphaSnapshotMatchesSignalDate(bootSnap, evalDate);
+        const bootActiveTrackIds =
+          bootEffectiveOptions.aiAlphaActiveTracks ??
+          (envActiveTracksRaw
+            ? parseForwardAiAlphaTrackIds(envActiveTracksRaw)
+            : DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS);
         autoDerivedBootAiTracks = deriveForwardAiAlphaTracksFromSnapshot(
           bootSnap,
-          options.aiAlphaActiveTracks ?? DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS,
+          bootActiveTrackIds,
         );
       }
 
       const mergedConfigInput: AlphaForwardPaperConfigInput = {
-        ...options.configInput,
+        ...bootEffectiveOptions.configInput,
         ...(bootstrapWhitelistCodes !== undefined
           ? { pensionEligibleWhitelist: bootstrapWhitelistCodes }
           : {}),
@@ -2402,11 +2438,14 @@ export async function runAlphaForwardPaperDailyBatch(
           : {}),
       };
       const previewFrozen = freezeAlphaForwardPaperConfig(mergedConfigInput).config;
-      const bootAiTargetPreview = previewValidAiAlphaTargetsForCollection({
-        options,
-        evalDate,
-        registeredTracks: previewFrozen.aiAlphaTracks,
-      });
+      const bootAiTargetPreview =
+        bootPinned.preloadError !== null
+          ? null
+          : previewValidAiAlphaTargetsForCollection({
+              options: bootEffectiveOptions,
+              evalDate,
+              registeredTracks: previewFrozen.aiAlphaTracks,
+            });
       const bootExtraSpecs = collectExtraHeldSpecsFromState(null, {
         ...(bootAiTargetPreview ?? {}),
         ledgerDir: paths.ledgerDir,
@@ -2517,13 +2556,14 @@ export async function runAlphaForwardPaperDailyBatch(
       const bootHasAiTracks = Boolean(bootFrozenPreview.aiAlphaTracks?.length);
       const bootPreparedAi = prepareIsolatedAiAlphaSealForBatch({
         mode: 'bootstrap',
-        options,
+        options: bootEffectiveOptions,
         evalDate,
         recordedAtKstIso: preSealKst.normalizedKstIso,
         sealDeadlineExceeded: false,
         registeredTracks: bootFrozenPreview.aiAlphaTracks,
         prevRecords: [],
         emitIsolationWarning: emitAiIsolationWarning,
+        preloadedSnapshotError: bootPinned.preloadError,
       });
       const boot = bootstrapForwardPaperRun({
         ledgerDir: paths.ledgerDir,
@@ -3023,11 +3063,16 @@ export async function runAlphaForwardPaperDailyBatch(
     // C. 청크 단위 `flock` 획득·양보(`S3-m3`)로 이중 시세(`raw` + `adjusted`) 수집
     // ========================================================================
     const frozenConfig: FrozenAlphaForwardPaperConfig = state.frozenConfig;
-    const runAiTargetPreview = previewValidAiAlphaTargetsForCollection({
-      options,
-      evalDate,
-      registeredTracks: frozenConfig.aiAlphaTracks,
-    });
+    const runPinned = pinSnapshotInputOnce(options);
+    const runEffectiveOptions = runPinned.pinnedOptions;
+    const runAiTargetPreview =
+      runPinned.preloadError !== null
+        ? null
+        : previewValidAiAlphaTargetsForCollection({
+            options: runEffectiveOptions,
+            evalDate,
+            registeredTracks: frozenConfig.aiAlphaTracks,
+          });
     const extraHeldSpecs = collectExtraHeldSpecsFromState(state, {
       ...(runAiTargetPreview ?? {}),
       ledgerDir: paths.ledgerDir,
@@ -3118,13 +3163,14 @@ export async function runAlphaForwardPaperDailyBatch(
     const runHasAiTracks = Boolean(frozenConfig.aiAlphaTracks?.length);
     const runPreparedAi = prepareIsolatedAiAlphaSealForBatch({
       mode: 'run',
-      options,
+      options: runEffectiveOptions,
       evalDate,
       recordedAtKstIso: preSealKst.normalizedKstIso,
       sealDeadlineExceeded,
       registeredTracks: frozenConfig.aiAlphaTracks,
       prevRecords: verified.records,
       emitIsolationWarning: emitAiIsolationWarning,
+      preloadedSnapshotError: runPinned.preloadError,
     });
     const catchUpRes = catchUpForwardPaperThroughDate({
       ledgerDir: paths.ledgerDir,

@@ -21,6 +21,7 @@ import {
   fstatSync,
   fsyncSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -29,6 +30,8 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -58,6 +61,7 @@ import {
   clearAiAlphaStoreCache,
   readAiAlphaLatestScoresView,
 } from '../server/research/ai-alpha-store.ts';
+import { createResearchMount } from '../server/research/routes.ts';
 import { krxTradingDates } from '../shared/krx-calendar.ts';
 import {
   AI_ALPHA_LATEST_SCORES_SCHEMA,
@@ -1597,7 +1601,66 @@ test('PR #514 후속 M1 (단위): collectExtraHeldSpecsFromState가 5bp 단독·
   }
 });
 
-test('PR #514 후속 M1 + MN-4 (배치 통합): 동결 유니버스 외 AI 단독 보유(5bp/10bp) 및 당일 AI 단독 목표 종목에 미검증 기업행위 발생 시 CORP_ACTION_PENDING 보류', async () => {
+const ISOLATED_AI_ALPHA_ENV_KEYS = [
+  'FORWARD_AI_ALPHA_TRACKS',
+  'FORWARD_AI_ALPHA_SCORES_FILE',
+  'FORWARD_PAPER_LEDGER_DIR',
+  'GON_AI_ALPHA_DIR',
+  'GON_ALPHA_FORWARD_PAPER_DIR',
+  'HOME',
+] as const;
+
+async function withIsolatedForwardAiAlphaEnv<T>(
+  overrides: Readonly<Partial<Record<(typeof ISOLATED_AI_ALPHA_ENV_KEYS)[number], string | undefined>>>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const saved = new Map<string, string | undefined>();
+  for (const key of ISOLATED_AI_ALPHA_ENV_KEYS) {
+    saved.set(key, process.env[key]);
+  }
+  try {
+    for (const key of ISOLATED_AI_ALPHA_ENV_KEYS) {
+      if (key !== 'HOME') {
+        delete process.env[key];
+      }
+    }
+    for (const [key, val] of Object.entries(overrides)) {
+      if (val === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = val;
+      }
+    }
+    return await fn();
+  } finally {
+    for (const [key, val] of saved.entries()) {
+      if (val === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = val;
+      }
+    }
+  }
+}
+
+function listenEphemeralServer(server: Server): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address() as AddressInfo;
+      resolvePort(addr.port);
+    });
+  });
+}
+
+function closeEphemeralServer(server: Server): Promise<void> {
+  return new Promise((resolveClose) => {
+    server.close(() => resolveClose());
+  });
+}
+
+test('PR #514 후속 M1 + MN-4 (배치 통합): 동결 유니버스 외 AI 단독 보유(5bp/10bp) 및 당일 AI 단독 목표 종목에 미검증 기업행위 발생 시 CORP_ACTION_PENDING 보류', async () =>
+  withIsolatedForwardAiAlphaEnv({}, async () => {
   const all2026Dates = krxTradingDates('2026-01-02', '2026-12-30');
   // T_0=2026-12-07, T_1=2026-12-08, T_2=2026-12-09
   const createSplitAwareMockTransport = (splitRule: {
@@ -1839,9 +1902,10 @@ test('PR #514 후속 M1 + MN-4 (배치 통합): 동결 유니버스 외 AI 단�
   } finally {
     rmSync(tmpTargetOnly, { recursive: true, force: true });
   }
-});
+  }));
 
-test('소유자 결정 item:783: 18:15 전진검증 기본 구성이 트랙 S 단독(krx_stock_s)으로 동작하며 krx_etf_e 스냅샷 없이도 정상 부트스트랩·정산·봉인되고 M2 디스크 재해시 검증이 변조를 차단', async () => {
+test('소유자 결정 item:783: 18:15 전진검증 기본 구성이 트랙 S 단독(krx_stock_s)으로 동작하며 krx_etf_e 스냅샷 없이도 정상 부트스트랩·정산·봉인되고 M2 디스크 재해시 검증이 변조를 차단', async () =>
+  withIsolatedForwardAiAlphaEnv({}, async () => {
   // 1) 상수 · 파서 · systemd 유닛 기본값 정합 검증
   assert.deepEqual(DEFAULT_AI_ALPHA_ACTIVE_FORWARD_TRACKS, ['krx_stock_s']);
   assert.deepEqual(DEFAULT_FORWARD_AI_ALPHA_ACTIVE_TRACK_IDS, ['krx_stock_s']);
@@ -2003,6 +2067,290 @@ test('소유자 결정 item:783: 18:15 전진검증 기본 구성이 트랙 S �
     assert.ok(storeViewBad.reason?.includes('snapshotSha256'));
   } finally {
     clearAiAlphaStoreCache();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  }));
+
+test('PR #518 R2 감사 회귀 (M-1 · m1 · m2 · m3): HTTP latest-scores 기본 원장 경로 대체·우회 3종(ledgerRef 삭제·비-V1 schemaVersion·체인 부재) Fail-Closed 차단 및 환경변수/단일 판독 격리 검증', async () => {
+  const tmp = makeTempDir('issue518-r2-m1-');
+  const prevSnapshotEnv = new Map<string, string | undefined>();
+  for (const key of ISOLATED_AI_ALPHA_ENV_KEYS) {
+    prevSnapshotEnv.set(key, process.env[key]);
+  }
+  try {
+    const fakeHome = join(tmp, 'fake-home');
+    mkdirSync(fakeHome, { recursive: true, mode: 0o700 });
+    const defaultLedgerDir = join(fakeHome, '.local', 'share', 'gon-stock03', 'paper-forward');
+    const defaultAiAlphaDir = join(fakeHome, '.local', 'share', 'gon-stock03', 'ai-alpha');
+    const lockFile = join(tmp, 'kis.lock');
+    const all2026Dates = krxTradingDates('2026-01-02', '2026-12-30');
+    const mockTransport = createMockKisTransportForDates(all2026Dates);
+    const baseDeps = {
+      resolveKisCredentials: async () => ({
+        key: 'FAKE_KIS_KEY_R2',
+        secret: 'FAKE_KIS_SECRET_R2',
+        account: '50123456',
+        product: '01',
+      }),
+      baseKisTransport: mockTransport,
+      kisSpacingMs: 0,
+      minWarmupBars: 140,
+      fullLookbackCalendarDays: 260,
+      resolveGitCommitSha: () => 'f852b8d7903ca9b1973a4289026b982f1b7e1495',
+      onAiAlphaIsolationWarning: () => {},
+    };
+
+    // =========================================================================
+    // 1) [M-1] forwardPaperDir 미지정(undefined / "") 시 HOME 기반 기본 원장 경로 대체 및 우회 차단 검증
+    // =========================================================================
+    await withIsolatedForwardAiAlphaEnv({ HOME: fakeHome }, async () => {
+      clearAiAlphaStoreCache();
+
+      // (1-a) 체인 파일도 없고 ledgerRef도 없는 초기 V1 파일 -> available: true 유지
+      mkdirSync(defaultAiAlphaDir, { recursive: true, mode: 0o700 });
+      const scoresPath = join(defaultAiAlphaDir, AI_ALPHA_LATEST_SCORES_FILENAME);
+      const unsealedInitialSnap = makeTrackSOnlySnapshot('2026-12-07', { '005930': 0.5 });
+      writeFileSync(scoresPath, `${JSON.stringify(unsealedInitialSnap, null, 2)}\n`, 'utf8');
+      assert.equal(readAiAlphaLatestScoresView(undefined, undefined).available, true);
+
+      // (1-b) ledgerRef가 존재하는데 기본 원장에 체인 파일이 부재 -> Fail-Closed(available: false)!
+      clearAiAlphaStoreCache();
+      const orphanRefSnap: AiAlphaLatestScoresSnapshotV1 = {
+        ...unsealedInitialSnap,
+        ledgerRef: {
+          runId: 'orphan-run',
+          signalDate: '2026-12-07',
+          targetExecDate: '2026-12-08',
+          stepIndex: 0,
+          intentSealSha256: 'a'.repeat(64),
+          inputBarsSnapshotSha256: 'b'.repeat(64),
+        },
+      };
+      writeFileSync(scoresPath, `${JSON.stringify(orphanRefSnap, null, 2)}\n`, 'utf8');
+      const noChainWithRefView = readAiAlphaLatestScoresView(undefined, undefined);
+      assert.equal(noChainWithRefView.available, false);
+      assert.ok(noChainWithRefView.reason?.includes('해시체인 파일을 찾을 수 없습니다'));
+
+      // (1-c) 실제 기본 원장(fakeHome/.local/share/gon-stock03/paper-forward) 부트스트랩 + 정본 봉인 latest-scores.json 생성
+      const bootRes = await runAlphaForwardPaperDailyBatch(
+        {
+          mode: 'bootstrap',
+          t0Date: '2026-12-07',
+          kisLockFile: lockFile,
+          witnessMode: 'local-only',
+          configInput: {
+            stock2022Top40Codes: ['005930', '000660'],
+            etfFull1x110Codes: ['069500', '360750'],
+            pensionEligibleSpot98Codes: ['069500', '360750'],
+            slippageTiersBps: [10],
+          },
+          aiAlphaScoresSnapshot: unsealedInitialSnap,
+        },
+        { ...baseDeps, nowKstFn: () => '2026-12-07T18:20:00+09:00' },
+      );
+      assert.equal(bootRes.ok, true);
+      assert.equal(bootRes.ledgerDir, defaultLedgerDir);
+      const validSealedRaw = readFileSync(scoresPath, 'utf8');
+
+      // forwardPaperDir가 undefined인 HTTP createResearchMount(server/http.ts 기본 상태 재현) 기동
+      const wsDbPath = join(tmp, 'ws.sqlite');
+      const resDbPath = join(tmp, 'res.sqlite');
+      const mount = createResearchMount(
+        { getRiskHalted: () => false, getWorkspaceDbPath: () => wsDbPath },
+        {
+          workspaceDbPath: wsDbPath,
+          researchDbPath: resDbPath,
+          // aiAlphaDir 및 forwardPaperDir를 생략해 기본 경로 대체(resolveDefaultForwardPaperLedgerDir) 실증
+          forwardPaperDir: undefined,
+        },
+      );
+      const server = createServer((req, res) => {
+        const url = req.url ?? '/';
+        if (url.startsWith('/api/research')) {
+          void mount.handle(req, res, url.slice('/api/research'.length) || '/');
+          return;
+        }
+        res.statusCode = 404;
+        res.end();
+      });
+      const port = await listenEphemeralServer(server);
+      const endpoint = `http://127.0.0.1:${port}/api/research/ai-alpha/latest-scores`;
+
+      try {
+        // 정본 봉인 파일 -> HTTP 200 & available: true
+        clearAiAlphaStoreCache();
+        const okHttp = await fetch(endpoint);
+        assert.equal(okHttp.status, 200);
+        const okBody = (await okHttp.json()) as { available: boolean };
+        assert.equal(okBody.available, true);
+        // 빈 문자열("") forwardPaperDir 전달 시에도 동일하게 기본 원장 경로로 대체되어 검증 통과
+        assert.equal(readAiAlphaLatestScoresView(undefined, '   ').available, true);
+
+        // 우회 시도 1: 체인이 존재하는 상태에서 ledgerRef 키만 삭제(본문 변조 포함) -> LATEST_SCORES_LEDGER_REF_MISSING 차단!
+        const strippedRefObj = JSON.parse(validSealedRaw) as Record<string, unknown>;
+        delete strippedRefObj.ledgerRef;
+        writeFileSync(scoresPath, `${JSON.stringify(strippedRefObj, null, 2)}\n`, 'utf8');
+        clearAiAlphaStoreCache();
+        const strippedRes = await fetch(endpoint);
+        const strippedJson = (await strippedRes.json()) as { available: boolean; reason?: string };
+        assert.equal(strippedJson.available, false);
+        assert.ok(strippedJson.reason?.includes('LATEST_SCORES_LEDGER_REF_MISSING'));
+
+        // 우회 시도 2: schemaVersion을 비-V1('ai-alpha-latest-scores/2')로 변조 -> Fail-Closed 차단!
+        const nonV1Obj = JSON.parse(validSealedRaw) as Record<string, unknown>;
+        nonV1Obj.schemaVersion = 'ai-alpha-latest-scores/2';
+        writeFileSync(scoresPath, `${JSON.stringify(nonV1Obj, null, 2)}\n`, 'utf8');
+        clearAiAlphaStoreCache();
+        const nonV1Res = await fetch(endpoint);
+        const nonV1Json = (await nonV1Res.json()) as { available: boolean; reason?: string };
+        assert.equal(nonV1Json.available, false);
+        assert.ok(nonV1Json.reason?.includes('schemaVersion'));
+
+        // 우회 시도 3: 체인이 존재하는 상태에서 schemaVersion 키와 ledgerRef 키를 모두 삭제해 레거시로 위장 -> Fail-Closed 차단!
+        const unversionedDisguise = JSON.parse(validSealedRaw) as Record<string, unknown>;
+        delete unversionedDisguise.schemaVersion;
+        delete unversionedDisguise.ledgerRef;
+        writeFileSync(scoresPath, `${JSON.stringify(unversionedDisguise, null, 2)}\n`, 'utf8');
+        clearAiAlphaStoreCache();
+        const disguiseRes = await fetch(endpoint);
+        const disguiseJson = (await disguiseRes.json()) as { available: boolean; reason?: string };
+        assert.equal(disguiseJson.available, false);
+        assert.ok(disguiseJson.reason?.includes('정본 스키마 검증이 필수'));
+
+        // 정본 복원 시 다시 available: true 복구 확인
+        writeFileSync(scoresPath, validSealedRaw, 'utf8');
+        clearAiAlphaStoreCache();
+        const restoredJson = (await (await fetch(endpoint)).json()) as { available: boolean };
+        assert.equal(restoredJson.available, true);
+      } finally {
+        await closeEphemeralServer(server);
+        await mount.close();
+      }
+    });
+
+    // =========================================================================
+    // 2) [m3] FORWARD_AI_ALPHA_TRACKS 오타가 있어도 AI 미사용 기준 8/10종 배치는 중단되지 않음
+    // =========================================================================
+    await withIsolatedForwardAiAlphaEnv(
+      { FORWARD_AI_ALPHA_TRACKS: 'typo_nonexistent_track' },
+      async () => {
+        const baselineLedgerDir = join(tmp, 'baseline-only-ledger');
+        const boot8 = await runAlphaForwardPaperDailyBatch(
+          {
+            mode: 'bootstrap',
+            t0Date: '2026-12-07',
+            ledgerDir: baselineLedgerDir,
+            kisLockFile: lockFile,
+            witnessMode: 'disabled',
+            configInput: {
+              stock2022Top40Codes: ['005930', '000660'],
+              etfFull1x110Codes: ['069500', '360750'],
+              pensionEligibleSpot98Codes: ['069500', '360750'],
+              slippageTiersBps: [10],
+            },
+          },
+          { ...baseDeps, nowKstFn: () => '2026-12-07T18:20:00+09:00' },
+        );
+        assert.equal(boot8.ok, true);
+        assert.equal(boot8.code, 'BOOTSTRAPPED_AND_SEALED');
+
+        const run8 = await runAlphaForwardPaperDailyBatch(
+          {
+            mode: 'run',
+            ledgerDir: baselineLedgerDir,
+            kisLockFile: lockFile,
+            witnessMode: 'disabled',
+          },
+          { ...baseDeps, nowKstFn: () => '2026-12-08T18:20:00+09:00' },
+        );
+        assert.equal(run8.ok, true);
+        assert.equal(run8.code, 'SETTLED_AND_SEALED');
+      },
+    );
+
+    // =========================================================================
+    // 3) [m2 & m1] 기동결 3트랙 원장의 --run은 FORWARD_AI_ALPHA_TRACKS=krx_stock_s env로 축소·격리되지 않으며,
+    //    KIS 시세 수집 도중 디스크 스코어 파일이 덮어쓰여도 진입 시점 단일 판독 스냅샷으로 일관 봉인(TOCTOU 차단)
+    // =========================================================================
+    await withIsolatedForwardAiAlphaEnv(
+      { FORWARD_AI_ALPHA_TRACKS: 'krx_stock_s' },
+      async () => {
+        const threeTrackLedger = join(tmp, 'three-track-ledger');
+        const threeTrackAiDir = join(tmp, 'three-track-ai');
+        mkdirSync(threeTrackAiDir, { recursive: true, mode: 0o700 });
+
+        const boot3 = await runAlphaForwardPaperDailyBatch(
+          {
+            mode: 'bootstrap',
+            t0Date: '2026-12-07',
+            ledgerDir: threeTrackLedger,
+            aiAlphaDir: threeTrackAiDir,
+            kisLockFile: lockFile,
+            witnessMode: 'disabled',
+            configInput: {
+              stock2022Top40Codes: ['005930', '000660'],
+              etfFull1x110Codes: ['069500', '360750'],
+              pensionEligibleSpot98Codes: ['069500', '360750'],
+              slippageTiersBps: [10],
+              aiAlphaTracks: makeSampleAiTracks(),
+            },
+            aiAlphaScoresSnapshot: makeValidSnapshot('2026-12-07'),
+          },
+          { ...baseDeps, nowKstFn: () => '2026-12-07T18:20:00+09:00' },
+        );
+        assert.equal(boot3.ok, true);
+        assert.equal(boot3.aiAlphaIsolation?.status, 'sealed');
+
+        const inputScoresFile = join(tmp, 't1-input-scores.json');
+        const originalT1Snap = makeValidSnapshot('2026-12-08');
+        const originalT1Sha = computeAiAlphaLatestScoresSnapshotSha256(originalT1Snap);
+        writeFileSync(inputScoresFile, `${JSON.stringify(originalT1Snap, null, 2)}\n`, 'utf8');
+
+        let mutatedMidCollection = false;
+        const run3 = await runAlphaForwardPaperDailyBatch(
+          {
+            mode: 'run',
+            ledgerDir: threeTrackLedger,
+            aiAlphaDir: threeTrackAiDir,
+            kisLockFile: lockFile,
+            witnessMode: 'disabled',
+            aiAlphaScoresFile: inputScoresFile,
+          },
+          {
+            ...baseDeps,
+            kisLockChunkSize: 1,
+            onBetweenKisLockChunks: () => {
+              if (!mutatedMidCollection) {
+                mutatedMidCollection = true;
+                // 시세 수집 도중 외부 프로세스가 디스크 파일을 다른 날짜/내용으로 덮어쓰는 TOCTOU 공격 모사
+                writeFileSync(
+                  inputScoresFile,
+                  `${JSON.stringify(makeValidSnapshot('2026-12-01'), null, 2)}\n`,
+                  'utf8',
+                );
+              }
+            },
+            nowKstFn: () => '2026-12-08T18:20:00+09:00',
+          },
+        );
+        assert.equal(mutatedMidCollection, true);
+        assert.equal(run3.ok, true);
+        assert.equal(run3.code, 'SETTLED_AND_SEALED');
+        // m2: FORWARD_AI_ALPHA_TRACKS=krx_stock_s env에도 불구하고 기동결 3트랙이 격리 없이 전부 정상 봉인됨
+        // m1: 수집 도중 파일 변조에도 불구하고 진입 시 단일 판독한 originalT1Sha로 봉인됨
+        assert.equal(run3.aiAlphaIsolation?.status, 'sealed');
+        assert.equal(run3.aiAlphaIsolation?.snapshotSha256, originalT1Sha);
+      },
+    );
+  } finally {
+    clearAiAlphaStoreCache();
+    for (const [key, val] of prevSnapshotEnv.entries()) {
+      if (val === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = val;
+      }
+    }
     rmSync(tmp, { recursive: true, force: true });
   }
 });

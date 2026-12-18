@@ -37,6 +37,7 @@ import {
   type PortfolioPolicyV1,
 } from '../../shared/quant/ai-alpha/index.ts';
 import {
+  resolveDefaultForwardPaperLedgerDir,
   resolveSafeForwardLedgerPaths,
   verifyAiAlphaLatestScoresAgainstForwardChain,
 } from '../../shared/research/alpha-forward-paper-ledger.ts';
@@ -664,17 +665,40 @@ export function readAiAlphaHeadToHeadView(overrideDir?: string): AiAlphaHeadToHe
 
 /**
  * 최신 장후 기준 AI 스코어(`latest-scores.json`)를 읽기 전용으로 반환한다.
- * - PR #512 M2: V1(`ai-alpha-latest-scores/1`) 스냅샷은 스키마 검증을 강제하며,
- *   `forwardPaperDir`가 전달되고 `ledgerRef` 및 정본 해시체인(`alpha-ab-v1-chain.jsonl`)이 존재할 때는
- *   디스크 재해시(`snapshotSha256`)와 체인 봉인 인텐트 레코드를 교차 검증해 변조 시 Fail-Closed 차단한다.
+ * - PR #512 M2 / PR #518 R2 M-1:
+ *   1. `forwardPaperDir` 미지정(`undefined`/공백) 시 대시보드 조회(`readAlphaForwardPaperDashboardView`)와 동일하게
+ *      `resolveDefaultForwardPaperLedgerDir()`를 읽기 전용 기본 원장 경로로 사용한다(디렉터리·파일 생성 0건).
+ *   2. 비-V1 `schemaVersion` 명시 변조는 항상 Fail-Closed 차단하며, 원장 체인이 존재하거나 `ledgerRef`가 존재하는 환경에서는
+ *      `schemaVersion` 누락(무버전 레거시 위장) 또한 Fail-Closed 차단한다.
+ *   3. 체인 파일이 존재하면 `hasLedgerRef` 여부와 무관하게 모든 V1 파일에 `verifyAiAlphaLatestScoresAgainstForwardChain`을 실행해
+ *      `ledgerRef` 키 삭제 우회(`LATEST_SCORES_LEDGER_REF_MISSING`)와 본문 해시 불일치(`LATEST_SCORES_SNAPSHOT_SHA256_MISMATCH`)를 차단한다.
+ *   4. `ledgerRef`가 존재하는데 대상 원장 체인 파일이 부재한 경우에도 Fail-Closed(`available: false`)로 차단한다.
  */
 export function readAiAlphaLatestScoresView(
   overrideDir?: string,
   forwardPaperDir?: string,
 ): AiAlphaLatestScoresView {
   const rootDir = resolveSafeAiAlphaRootDir(overrideDir);
+  const effectiveForwardPaperDir =
+    typeof forwardPaperDir === 'string' && forwardPaperDir.trim().length > 0
+      ? forwardPaperDir.trim()
+      : resolveDefaultForwardPaperLedgerDir();
+
   try {
-    const snapshot = readCachedSafeRegularFile(
+    type CachedLatestScoresParseResult =
+      | { readonly kind: 'invalid'; readonly reason: string }
+      | {
+          readonly kind: 'v1';
+          readonly hasLedgerRef: boolean;
+          readonly value: Readonly<Record<string, unknown>>;
+        }
+      | {
+          readonly kind: 'legacy_unversioned';
+          readonly hasLedgerRef: boolean;
+          readonly value: Readonly<Record<string, unknown>>;
+        };
+
+    const snapshot = readCachedSafeRegularFile<CachedLatestScoresParseResult>(
       'latest-scores',
       rootDir,
       'latest-scores.json',
@@ -682,20 +706,35 @@ export function readAiAlphaLatestScoresView(
       (raw) => {
         const parsed: unknown = JSON.parse(raw);
         if (!isPlainRecord(parsed)) {
-          return { invalid: true as const };
+          return {
+            kind: 'invalid',
+            reason: 'latest-scores.json 형식이 올바르지 않습니다.',
+          };
         }
-        let hasLedgerRef = false;
-        if (parsed.schemaVersion === AI_ALPHA_LATEST_SCORES_SCHEMA) {
+        if (parsed.schemaVersion !== undefined) {
+          if (parsed.schemaVersion !== AI_ALPHA_LATEST_SCORES_SCHEMA) {
+            return {
+              kind: 'invalid',
+              reason: `latest-scores.json schemaVersion이 '${AI_ALPHA_LATEST_SCORES_SCHEMA}'과 일치하지 않습니다.`,
+            };
+          }
           try {
             const validated = validateAiAlphaLatestScoresSnapshot(parsed);
-            hasLedgerRef = validated.ledgerRef !== undefined && validated.ledgerRef !== null;
+            return {
+              kind: 'v1',
+              hasLedgerRef: validated.ledgerRef !== undefined && validated.ledgerRef !== null,
+              value: sanitizeJsonValue(parsed, [rootDir]) as Readonly<Record<string, unknown>>,
+            };
           } catch {
-            return { invalid: true as const };
+            return {
+              kind: 'invalid',
+              reason: 'latest-scores.json 형식이 올바르지 않습니다.',
+            };
           }
         }
         return {
-          invalid: false as const,
-          hasLedgerRef,
+          kind: 'legacy_unversioned',
+          hasLedgerRef: parsed.ledgerRef !== undefined && parsed.ledgerRef !== null,
           value: sanitizeJsonValue(parsed, [rootDir]) as Readonly<Record<string, unknown>>,
         };
       },
@@ -707,35 +746,59 @@ export function readAiAlphaLatestScoresView(
         reason: 'latest-scores.json이 아직 생성되지 않았습니다.',
       };
     }
-    if (snapshot.invalid) {
+    if (snapshot.kind === 'invalid') {
       return {
         schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
         available: false,
-        reason: 'latest-scores.json 형식이 올바르지 않습니다.',
+        reason: snapshot.reason,
       };
     }
-    if (
-      snapshot.hasLedgerRef &&
-      typeof forwardPaperDir === 'string' &&
-      forwardPaperDir.trim().length > 0
-    ) {
-      const ledgerPaths = resolveSafeForwardLedgerPaths(forwardPaperDir, { ensureDir: false });
-      const chainStat = lstatSync(ledgerPaths.chainPath, { throwIfNoEntry: false });
-      if (chainStat && !chainStat.isSymbolicLink() && chainStat.isFile()) {
-        const verifyRes = verifyAiAlphaLatestScoresAgainstForwardChain({
-          ledgerDir: forwardPaperDir,
-          latestScoresFilePath: path.resolve(rootDir, AI_ALPHA_LATEST_SCORES_FILENAME),
-        });
-        if (!verifyRes.valid) {
-          return {
-            schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
-            available: false,
-            reason:
-              'latest-scores.json 해시(snapshotSha256) 또는 원장 참조(ledgerRef)가 전진검증 해시체인과 일치하지 않습니다.',
-          };
-        }
-      }
+
+    const ledgerPaths = resolveSafeForwardLedgerPaths(effectiveForwardPaperDir, {
+      ensureDir: false,
+    });
+    const chainStat = lstatSync(ledgerPaths.chainPath, { throwIfNoEntry: false });
+    if (chainStat && (chainStat.isSymbolicLink() || !chainStat.isFile())) {
+      throw new AiAlphaStorePathError('전진검증 해시체인 파일이 일반 파일이 아닙니다.');
     }
+    const chainExists = Boolean(chainStat);
+
+    if (snapshot.kind === 'legacy_unversioned') {
+      if (chainExists || snapshot.hasLedgerRef) {
+        return {
+          schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
+          available: false,
+          reason: `전진검증 해시체인 또는 원장 참조(ledgerRef)가 존재하는 환경에서는 '${AI_ALPHA_LATEST_SCORES_SCHEMA}' 정본 스키마 검증이 필수입니다.`,
+        };
+      }
+      return deepFreeze({
+        schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
+        available: true,
+        snapshot: snapshot.value,
+      });
+    }
+
+    if (chainExists) {
+      const verifyRes = verifyAiAlphaLatestScoresAgainstForwardChain({
+        ledgerDir: effectiveForwardPaperDir,
+        latestScoresFilePath: path.resolve(rootDir, AI_ALPHA_LATEST_SCORES_FILENAME),
+      });
+      if (!verifyRes.valid) {
+        return {
+          schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
+          available: false,
+          reason: `latest-scores.json 해시(snapshotSha256) 또는 원장 참조(ledgerRef)가 전진검증 해시체인과 일치하지 않습니다(${verifyRes.errorCode ?? 'CHAIN_MISMATCH'}).`,
+        };
+      }
+    } else if (snapshot.hasLedgerRef) {
+      return {
+        schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
+        available: false,
+        reason:
+          'latest-scores.json에 원장 참조(ledgerRef)가 존재하나 전진검증 해시체인 파일을 찾을 수 없습니다.',
+      };
+    }
+
     return deepFreeze({
       schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
       available: true,
