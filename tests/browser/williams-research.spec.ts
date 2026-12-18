@@ -677,6 +677,12 @@ test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+
   const assertAllModeTabAriaControlsValid = async (
     expectedActiveId: 'basic' | 'exante' | 'forward-paper',
   ) => {
+    // setSearchParams(React Router v7)는 비동기 transition으로 커밋되므로
+    // DOM 스냅샷(evaluate) 직전에 대상 탭의 aria-selected 반영을 먼저 대기한다.
+    await expect(modeTablist.locator(`#wr-mode-tab-${expectedActiveId}`)).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
     const controlsCheck = await modeTablist.evaluate(tablistEl => {
       const tabEls = Array.from(tablistEl.querySelectorAll<HTMLElement>('[role="tab"]'));
       return tabEls.map(tabEl => {
@@ -817,6 +823,7 @@ test('장전 사전정보 조건부 알파 실험실 모드 전환, 3종 일봉+
   ).toBe(true);
 
   await basicTab.click();
+  await expect(basicTab).toHaveAttribute('aria-selected', 'true');
   await assertAllModeTabAriaControlsValid('basic');
   await expect(page.getByRole('status', { name: '수익성 종합 판정' })).toBeVisible();
   await expect(
