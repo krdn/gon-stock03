@@ -730,6 +730,8 @@ export function scoreSingleReport(rawReport, label = 'report', limits = DEFAULT_
     : root.killCriteria;
   /** @type {string | null} */
   let overallGate1 = null;
+  /** @type {string | null} */
+  let killTrackStatus = null;
   if (rawKill !== undefined && rawKill !== null) {
     if (typeof rawKill !== 'object' || Array.isArray(rawKill)) {
       throw new AiScorerError('INVALID_REPORT', `${label}.killCriteria는 객체여야 합니다.`);
@@ -737,6 +739,9 @@ export function scoreSingleReport(rawReport, label = 'report', limits = DEFAULT_
     const killObj = /** @type {Record<string, unknown>} */ (rawKill);
     if (typeof killObj.overallGate1 === 'string') {
       overallGate1 = killObj.overallGate1;
+    }
+    if (typeof killObj.trackStatus === 'string') {
+      killTrackStatus = killObj.trackStatus.trim();
     }
   }
 
@@ -746,12 +751,13 @@ export function scoreSingleReport(rawReport, label = 'report', limits = DEFAULT_
       : typeof audit.track === 'string'
         ? audit.track.trim()
         : null;
-  const trackSuspended = rawTrack !== null && SUSPENDED_TRACKS.has(rawTrack);
+  const trackSuspended =
+    (rawTrack !== null && SUSPENDED_TRACKS.has(rawTrack)) || killTrackStatus === 'SUSPENDED';
 
   /** @type {string[]} */
   const gateFailures = [];
   if (trackSuspended) {
-    gateFailures.push(`TRACK_SUSPENDED(${rawTrack})`);
+    gateFailures.push(`TRACK_SUSPENDED(${rawTrack ?? 'status=SUSPENDED'})`);
   }
   if (dsrObserved < limits.minDsrObserved) {
     gateFailures.push(`DSR_BELOW_MIN(${dsrObserved}<${limits.minDsrObserved})`);

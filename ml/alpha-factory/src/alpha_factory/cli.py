@@ -994,7 +994,7 @@ def run_train_from_dataset(
             }
         )
         ho_ic = compute_daily_rank_ic(ho_sig, score_col="score", target_col=y_rank_col)
-        ho_sim = simulate_portfolio(ho_sig, dataset.bars, policy, cost_multiplier=1.0)
+        ho_sim = simulate_portfolio(ho_sig, dataset.bars, policy, cost_multiplier=1.0, **sim_meta_kwargs)
         ho_bm = _compute_benchmark_returns(
             dataset.bars,
             "069500",

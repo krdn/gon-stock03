@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import datetime as dt
 import math
 from typing import Any, Literal
+import warnings
 
 import numpy as np
 import polars as pl
@@ -555,6 +556,13 @@ def simulate_portfolio(
         raise ValueError(
             "min_entry_60d_median_adv_won > 0에는 bars_df의 거래대금 산출 컬럼(raw_c/raw_v 또는 adj_c/adj_v)이 필요합니다."
         )
+    if raw_min_adv60 > 0.0 and not (has_raw_tv or has_adj_tv):
+        warnings.warn(
+            f"bars_df에 거래대금 컬럼(raw_c/raw_v 또는 adj_c/adj_v)이 없어 정책 기본 "
+            f"min_entry_60d_median_adv_won={raw_min_adv60:.0f}원 필터를 비활성화합니다(경량 합성 픽스처 호환).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     min_adv60_won = raw_min_adv60 if (has_raw_tv or has_adj_tv) else 0.0
 
     if signals_df.height == 0 or bars_df.height == 0:
@@ -592,8 +600,8 @@ def simulate_portfolio(
         if has_raw_tv and has_adj_tv:
             tv_expr = (
                 pl.when(
-                    pl.col("raw_c").is_not_null()
-                    & pl.col("raw_v").is_not_null()
+                    pl.col("raw_c").cast(pl.Float64).is_finite()
+                    & pl.col("raw_v").cast(pl.Float64).is_finite()
                     & (pl.col("raw_c") > 0.0)
                     & (pl.col("raw_v") > 0.0)
                 )
@@ -604,7 +612,9 @@ def simulate_portfolio(
             tv_expr = pl.col("raw_c").cast(pl.Float64) * pl.col("raw_v").cast(pl.Float64)
         else:
             tv_expr = pl.col("adj_c").cast(pl.Float64) * pl.col("adj_v").cast(pl.Float64)
-        ret_base = ret_base.with_columns(tv_expr.fill_null(0.0).alias("_tv"))
+        ret_base = ret_base.with_columns(
+            tv_expr.cast(pl.Float64).fill_nan(None).fill_null(0.0).alias("_tv")
+        )
         adv60_raw = pl.col("_tv").rolling_median(window_size=60, min_samples=1).over("code")
         # 체결일 t+lag 직전 봉(strictly < t+lag)까지의 중앙값: lag=1이면 t일 기준(<= t)
         if lag == 0:
@@ -613,7 +623,9 @@ def simulate_portfolio(
             adv60_expr = adv60_raw
         else:
             adv60_expr = adv60_raw.shift(-(lag - 1)).over("code")
-        ret_base = ret_base.with_columns(adv60_expr.fill_null(0.0).alias("_adv60_won"))
+        ret_base = ret_base.with_columns(
+            adv60_expr.cast(pl.Float64).fill_nan(None).fill_null(0.0).alias("_adv60_won")
+        )
     else:
         ret_base = ret_base.with_columns(pl.lit(float("inf")).alias("_adv60_won"))
 
@@ -671,7 +683,7 @@ def simulate_portfolio(
         pl.col("halted").fill_null(1).cast(pl.Int64),
         pl.col("_next_ret").fill_null(0.0).cast(pl.Float64),
         pl.col("_has_exit").fill_null(False).cast(pl.Boolean),
-        pl.col("_adv60_won").fill_null(0.0).cast(pl.Float64),
+        pl.col("_adv60_won").cast(pl.Float64).fill_nan(None).fill_null(0.0),
     )
 
     # 매수/매도 편도 비용 (왕복 = roundtrip_cost_bps)
@@ -818,8 +830,10 @@ def simulate_portfolio(
                     tr.pop(c, None)
             elif c in halted_set:
                 new_w = prev_w
-            elif min_adv60_won > 0.0 and tgt_w > prev_w and adv60_map.get(c, 0.0) < min_adv60_won:
-                # Node 24 executeBuyWithBudget과 동일: 60일 중앙값 거래대금 하한 미달 시 진입/증액만 차단(보유·매도 허용)
+            elif min_adv60_won > 0.0 and tgt_w > prev_w and (
+                (not math.isfinite(adv60_map.get(c, 0.0))) or adv60_map.get(c, 0.0) < min_adv60_won
+            ):
+                # Node 24 executeBuyWithBudget과 동일: 60일 중앙값 거래대금 하한 미달·NaN 시 진입/증액만 차단(보유·매도 허용)
                 new_w = prev_w
                 adv_blocked_entries += 1
             elif abs(tgt_w - prev_w) < buffer:

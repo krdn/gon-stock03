@@ -591,6 +591,31 @@ test('7. 공식 보류 트랙(krx_etf_e)은 모든 정량 지표를 통과해도
         res.json.gateFailures.includes('TRACK_SUSPENDED(krx_etf_e)'),
       `예상 gateFailures 누락: ${JSON.stringify(res.json.gateFailures)}`,
     );
+
+    // track 필드를 누락해도 killCriteria.trackStatus === 'SUSPENDED'이면 동일하게 차단
+    const omittedTrack = makeValidReport({ oosAuditSummary: { oosSharpe: 2.5, dsrObserved: 0.99 } });
+    delete (omittedTrack as Record<string, unknown>).track;
+    (omittedTrack.oosAuditSummary as Record<string, any>).killCriteria.trackStatus = 'SUSPENDED';
+    const omittedPath = writeJson(path.join(tmp, 'candidate_omitted.json'), omittedTrack);
+    const resOmitted = runScorerCli([
+      '--report',
+      omittedPath,
+      '--baseline',
+      baselinePath,
+      '--pins',
+      EVAL_PINS_PATH,
+      '--split',
+      'train',
+      '--dry-run',
+    ]);
+    assert.equal(resOmitted.status, 0, `stderr=${resOmitted.stderr}`);
+    assert.equal(resOmitted.json.hardGatesPassed, false);
+    assert.equal(resOmitted.json.decision, 'DISCARD');
+    assert.ok(
+      Array.isArray(resOmitted.json.gateFailures) &&
+        resOmitted.json.gateFailures.includes('TRACK_SUSPENDED(status=SUSPENDED)'),
+      `track 누락 시 trackStatus 차단 누락: ${JSON.stringify(resOmitted.json.gateFailures)}`,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

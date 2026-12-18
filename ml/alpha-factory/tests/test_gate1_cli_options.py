@@ -298,3 +298,134 @@ def test_calibrated_meta_sizer_and_adv60_parity() -> None:
             dataset_digest="0" * 64,
             args=_make_args(Path("/tmp/unused"), track="krx_etf_e", evaluate_holdout=True),
         )
+
+
+def test_adv60_nan_sell_ex_ante_and_missing_volume_warning() -> None:
+    """ADV60의 NaN 차단, 보유 종목 매도 허용, ex-ante 엄격성(strictly < t+lag), 거래대금 컬럼 부재 경고를 검증한다."""
+    import warnings
+    from alpha_factory.models.meta_sizer import PortfolioPolicyConfig, simulate_portfolio
+
+    pol = PortfolioPolicyConfig(
+        tranches=1, top_k=1, max_weight=1.0, no_trade_buffer_bps=0.0, min_entry_60d_median_adv_won=2_000_000_000.0
+    )
+    dates = [dt.date(2025, 2, 3) + dt.timedelta(days=i) for i in range(6)]
+
+    # 1) NaN 거래대금은 통과(NaN < 20억 == False)하지 않고 차단되어야 한다
+    bars_nan = pl.DataFrame(
+        {
+            "code": ["NAN_S"] * 6,
+            "date": dates,
+            "raw_c": [10_000.0] * 6,
+            "raw_v": [float("nan")] * 6,
+            "adj_o": [10_000.0] * 6,
+            "adj_c": [10_000.0] * 6,
+            "adj_v": [float("nan")] * 6,
+            "halted": [0] * 6,
+        }
+    )
+    sigs_nan = pl.DataFrame({"date": dates, "code": ["NAN_S"] * 6, "score": [1.0] * 6})
+    sim_nan = simulate_portfolio(sigs_nan, bars_nan, pol, use_dynamic_exposure=False)
+    assert sim_nan.adv_blocked_entries > 0
+    assert float(sim_nan.exposure.max()) == 0.0
+
+    # 2) 보유 종목은 이후 ADV60이 20억 미만으로 떨어져도 매도(청산)가 허용되어야 한다
+    # A: day0 50억(진입 허용), day1~5 1억(중앙값 급락). day1에 score가 NaN(목표 비중 0)이면 매도되어야 함.
+    bars_sell = pl.DataFrame(
+        {
+            "code": ["A"] * 6,
+            "date": dates,
+            "raw_c": [10_000.0] * 6,
+            "raw_v": [500_000.0, 10_000.0, 10_000.0, 10_000.0, 10_000.0, 10_000.0],
+            "adj_o": [10_000.0] * 6,
+            "adj_c": [10_000.0] * 6,
+            "adj_v": [500_000.0, 10_000.0, 10_000.0, 10_000.0, 10_000.0, 10_000.0],
+            "halted": [0] * 6,
+        }
+    )
+    sigs_sell = pl.DataFrame(
+        {
+            "date": dates,
+            "code": ["A"] * 6,
+            "score": [1.0, 1.0, 1.0, float("nan"), float("nan"), float("nan")],
+        }
+    )
+    sim_sell = simulate_portfolio(sigs_sell, bars_sell, pol, use_dynamic_exposure=False)
+    assert sim_sell.exposure[0] == pytest.approx(1.0)
+    # day3 시점에 A의 4일 중앙값 ADV60 = 1억 < 20억이지만 매도는 허용되어 노출 0.0으로 복귀
+    assert sim_sell.exposure[3] == pytest.approx(0.0)
+
+    # 3) ex-ante 엄격성(lag=1): 신호일 t(day0) 거래대금이 5억이고 체결일 t+1(day1)에 500억이어도 day0 진입은 차단
+    bars_ex = pl.DataFrame(
+        {
+            "code": ["JUMP"] * 6,
+            "date": dates,
+            "raw_c": [10_000.0] * 6,
+            "raw_v": [50_000.0, 5_000_000.0, 5_000_000.0, 5_000_000.0, 5_000_000.0, 5_000_000.0],
+            "adj_o": [10_000.0] * 6,
+            "adj_c": [10_000.0] * 6,
+            "adj_v": [50_000.0, 5_000_000.0, 5_000_000.0, 5_000_000.0, 5_000_000.0, 5_000_000.0],
+            "halted": [0] * 6,
+        }
+    )
+    sigs_ex = pl.DataFrame({"date": dates, "code": ["JUMP"] * 6, "score": [1.0] * 6})
+    sim_ex = simulate_portfolio(sigs_ex, bars_ex, pol, execution_lag_days=1, use_dynamic_exposure=False)
+    assert sim_ex.exposure[0] == pytest.approx(0.0)
+    assert sim_ex.exposure[1] == pytest.approx(1.0)
+
+    # 4) 거래대금 컬럼 부재 시: 정책 기본 경로는 RuntimeWarning, 명시 인자는 ValueError
+    bars_novol = bars_ex.drop(["raw_c", "raw_v", "adj_v"])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        simulate_portfolio(sigs_ex, bars_novol, pol, use_dynamic_exposure=False)
+    assert any(issubclass(w.category, RuntimeWarning) for w in caught)
+
+    with pytest.raises(ValueError, match="min_entry_60d_median_adv_won"):
+        simulate_portfolio(
+            sigs_ex, bars_novol, pol, use_dynamic_exposure=False, min_entry_60d_median_adv_won=2_000_000_000.0
+        )
+
+
+def test_cli_evaluate_holdout_forwards_sim_meta_kwargs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """합성 데이터에서 evaluate_holdout=True 경로가 simulate_portfolio에 sim_meta_kwargs를 전달하는지 검증한다."""
+    import numpy as np
+    from alpha_factory.models.meta_sizer import PortfolioSimResult
+
+    db = tmp_path / "synth_ho.sqlite"
+    create_synthetic_warehouse(db, n_stocks=8, n_etfs=2, n_days=140, seed=19)
+    with PitWarehouseReader(db) as reader:
+        ds = reader.load_all()
+
+    real_sim = cli.simulate_portfolio
+    holdout_calls: list[dict[str, object]] = []
+
+    def spy_sim(signals_df: pl.DataFrame, bars_df: pl.DataFrame, policy: object, **kwargs: object) -> PortfolioSimResult:
+        if bars_df.height == ds.bars.height:
+            holdout_calls.append(dict(kwargs))
+            empty = np.empty(0, dtype=np.float64)
+            return PortfolioSimResult([], empty, empty, empty, empty, empty)
+        return real_sim(signals_df, bars_df, policy, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "simulate_portfolio", spy_sim)
+
+    cli.run_train_from_dataset(
+        ds,
+        dataset_digest="e" * 64,
+        args=_make_args(
+            tmp_path / "out_ho",
+            evaluate_holdout=True,
+            meta_sizing_mode="calibrated_vol_target",
+            meta_threshold_prob=0.48,
+            meta_target_annual_vol=0.20,
+            meta_regime_weights="1.0,0.85,0.55",
+        ),
+    )
+
+    assert len(holdout_calls) == 1
+    kw = holdout_calls[0]
+    assert kw["sizing_mode"] == "calibrated_vol_target"
+    assert kw["threshold_prob"] == pytest.approx(0.48)
+    assert kw["target_annual_vol"] == pytest.approx(0.20)
+    assert kw["regime_weights"] == (1.0, 0.85, 0.55)
+    assert "max_dd_throttle" in kw
