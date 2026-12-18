@@ -8,21 +8,29 @@
  *   접근을 원천 거부한다.
  * - 아티팩트 검증은 반드시 PR #504 M7 단일 진입점 `loadVerifiedAiAlphaArtifact`를 사용한다.
  */
+import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   constants as fsConstants,
   fstatSync,
+  fsyncSync,
   lstatSync,
+  mkdirSync,
   opendirSync,
   openSync,
   readSync,
   realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   MAX_ARTIFACT_JSON_BYTES,
   loadVerifiedAiAlphaArtifact,
+  validateAiAlphaLatestScoresSnapshot,
+  type AiAlphaLatestScoresSnapshotV1,
   type AiAlphaModelArtifactV1,
   type AiAlphaTrack,
   type PortfolioPolicyV1,
@@ -32,6 +40,7 @@ import { redactSecretsAndHostPaths } from './rsi-runs-reader.ts';
 export const AI_ALPHA_ARTIFACTS_VIEW_SCHEMA = 'ai-alpha-artifacts-view/1' as const;
 export const AI_ALPHA_HEAD_TO_HEAD_VIEW_SCHEMA = 'ai-alpha-head-to-head-view/1' as const;
 export const AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA = 'ai-alpha-latest-scores-view/1' as const;
+export const AI_ALPHA_LATEST_SCORES_FILENAME = 'latest-scores.json' as const;
 
 const MAX_ARTIFACT_DIR_ENTRIES = 64;
 const MAX_FILE_CACHE_ENTRIES = 64;
@@ -108,6 +117,24 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+/** PR #508 M-3: 캐시·응답 객체의 외부 변이를 차단하기 위해 중첩 객체·배열을 재귀 동결한다. */
+function deepFreeze<T>(value: T, seen: WeakSet<object> = new WeakSet()): T {
+  if (typeof value !== 'object' || value === null) return value;
+  const obj = value as unknown as object;
+  if (seen.has(obj) || Object.isFrozen(obj)) return value;
+  seen.add(obj);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      deepFreeze(value[i], seen);
+    }
+  } else {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key], seen);
+    }
+  }
+  return Object.freeze(value);
+}
+
 function hasForbiddenDbSegment(targetPath: string): boolean {
   const parts = targetPath.split(/[\\/]+/);
   for (const part of parts) {
@@ -144,6 +171,16 @@ function assertNoSymlinkOnExistingAncestors(absPath: string): void {
 /** 기본 AI Alpha 데이터 디렉터리 경로를 반환한다. */
 export function resolveDefaultAiAlphaDir(): string {
   return path.join(os.homedir(), '.local', 'share', 'gon-stock03', 'ai-alpha');
+}
+
+/**
+ * PR #508 M-4: 서버(`server/http.ts`)와 CLI 스크립트 간 `GON_AI_ALPHA_DIR` 해석 단일 공용 헬퍼.
+ * - `explicitDir`가 전달되면 `explicitDir`를, 아니면 `envDir`를 우선 사용한다.
+ * - 빈 문자열(`""`)·공백 문자열(`"   "`)은 기본값으로 폴백하지 않고 `AiAlphaStorePathError`로 Fail-Closed 거부한다.
+ * - 둘 다 `undefined`일 때만 `resolveDefaultAiAlphaDir()`를 반환한다.
+ */
+export function resolveAiAlphaDirInput(explicitDir?: string, envDir?: string): string {
+  return resolveSafeAiAlphaRootDir(explicitDir !== undefined ? explicitDir : envDir);
 }
 
 /**
@@ -324,7 +361,7 @@ function readCachedSafeRegularFile<T>(
   fileCacheMisses += 1;
   const loaded = readSafeRegularFileUtf8WithStat(st.candidate, maxBytes);
   if (!loaded) return null;
-  const parsed = parse(loaded.content);
+  const parsed = deepFreeze(parse(loaded.content));
   const fdKey = `${kind}\0${st.candidate}\0${loaded.size}\0${loaded.mtimeMs}`;
   setFileCacheEntry(fdKey, parsed);
   return parsed;
@@ -372,7 +409,7 @@ function readSiblingReportSummary(
   dsrDetail: Readonly<Record<string, unknown>> | null;
 } {
   const reportFileName = artifactFileName.replace(/\.artifact\.json$/, '.report.json');
-  const empty = { wfoFolds: [], weekdayDispersion: null, cpcvPathSharpes: [], dsrDetail: null };
+  const empty = EMPTY_REPORT_SUMMARY;
   try {
     const cached = readCachedSafeRegularFile(
       'report',
@@ -556,13 +593,13 @@ export function readAiAlphaArtifactsView(overrideDir?: string): AiAlphaArtifacts
     }
   }
 
-  return {
+  return deepFreeze({
     schemaVersion: AI_ALPHA_ARTIFACTS_VIEW_SCHEMA,
     available: entries.length > 0,
     count: entries.length,
     truncated,
     artifacts: entries,
-  };
+  });
 }
 
 /**
@@ -601,11 +638,11 @@ export function readAiAlphaHeadToHeadView(overrideDir?: string): AiAlphaHeadToHe
         reason: 'head-to-head-latest.json 형식이 올바르지 않습니다.',
       };
     }
-    return {
+    return deepFreeze({
       schemaVersion: AI_ALPHA_HEAD_TO_HEAD_VIEW_SCHEMA,
       available: true,
       snapshot: snapshot.value,
-    };
+    });
   } catch (err) {
     if (err instanceof AiAlphaStorePathError) throw err;
     return {
@@ -652,11 +689,11 @@ export function readAiAlphaLatestScoresView(overrideDir?: string): AiAlphaLatest
         reason: 'latest-scores.json 형식이 올바르지 않습니다.',
       };
     }
-    return {
+    return deepFreeze({
       schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
       available: true,
       snapshot: snapshot.value,
-    };
+    });
   } catch (err) {
     if (err instanceof AiAlphaStorePathError) throw err;
     return {
@@ -665,4 +702,75 @@ export function readAiAlphaLatestScoresView(overrideDir?: string): AiAlphaLatest
       reason: 'latest-scores.json 파싱에 실패했습니다.',
     };
   }
+}
+
+const EMPTY_REPORT_SUMMARY = deepFreeze({
+  wfoFolds: [] as readonly Readonly<Record<string, unknown>>[],
+  weekdayDispersion: null as Readonly<Record<string, unknown>> | null,
+  cpcvPathSharpes: [] as readonly number[],
+  dsrDetail: null as Readonly<Record<string, unknown>> | null,
+});
+
+/**
+ * 확정된 `latest-scores.json` 스냅샷(`ai-alpha-latest-scores/1`)을 검증 후 원자적(temp + fsync + rename)으로 기록한다.
+ * - 심볼릭 링크·경로 탐색(`..`)·빈 경로·라이브 DB 경로·비정규 대상 파일을 거부한다.
+ * - `NaN`/`Infinity`, 비중 합 초과, `shadowOnly !== true`, 필수 메타데이터 누락 시 Fail-Closed 예외를 던진다.
+ */
+export function writeAiAlphaLatestScoresAtomic(
+  overrideDir: string | undefined,
+  snapshot: AiAlphaLatestScoresSnapshotV1,
+): { readonly filePath: string; readonly bytes: number; readonly snapshot: AiAlphaLatestScoresSnapshotV1 } {
+  const validated = validateAiAlphaLatestScoresSnapshot(snapshot);
+  const rootDir = resolveSafeAiAlphaRootDir(overrideDir);
+  mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+  const realRoot = realpathSync(rootDir);
+  if (realRoot !== rootDir) {
+    throw new AiAlphaStorePathError('실제 경로가 일치하지 않는 AI Alpha 루트는 거부됩니다.');
+  }
+
+  const targetPath = path.resolve(rootDir, AI_ALPHA_LATEST_SCORES_FILENAME);
+  if (!isStrictlyInsideDir(targetPath, rootDir)) {
+    throw new AiAlphaStorePathError('latest-scores.json 경로가 AI Alpha 루트를 벗어났습니다.');
+  }
+  const existing = lstatSync(targetPath, { throwIfNoEntry: false });
+  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+    throw new AiAlphaStorePathError('심볼릭 링크 또는 비정규 latest-scores.json에는 쓸 수 없습니다.');
+  }
+
+  const serialized = `${JSON.stringify(validated, null, 2)}\n`;
+  const bytes = Buffer.byteLength(serialized, 'utf8');
+  if (bytes > MAX_SNAPSHOT_JSON_BYTES) {
+    throw new AiAlphaStorePathError(
+      `latest-scores.json 크기가 상한(${MAX_SNAPSHOT_JSON_BYTES} bytes)을 초과했습니다.`,
+    );
+  }
+
+  const tmpName = `.${AI_ALPHA_LATEST_SCORES_FILENAME}.${randomBytes(8).toString('hex')}.tmp`;
+  const tmpPath = path.resolve(rootDir, tmpName);
+  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let fd: number | null = null;
+  try {
+    fd = openSync(tmpPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow, 0o600);
+    writeFileSync(fd, serialized, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // 정리 오류 무시
+      }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // 임시 파일 미존재 시 무시
+    }
+    throw err;
+  }
+
+  return { filePath: targetPath, bytes, snapshot: deepFreeze(validated) };
 }

@@ -61,22 +61,55 @@ export interface PromotedStudioCandidateInput {
   eligible: boolean;
   /** Plane P 실무장 자격 충족 여부(Stage 2 전진 실체결 대조 통과 필수; false이면 오토파일럿 편입 차단). */
   armingEligible?: boolean;
+  /** 선택 승격 증빙 객체(`server/http.ts`와 동일한 단일 진입 가드로 검증). */
+  evidence?: Readonly<Record<string, unknown>> | null;
   artifactHash: string;
   datasetSha: string | null;
   genome: StrategyGenomeV1;
 }
 
+/** PR #497 이월 하드닝: `server/http.ts`와 `signal-book.ts`가 공유하는 후보 진입 가드 입력. */
+export interface StudioCandidateEntryGuardInput {
+  readonly eligible: unknown;
+  readonly stage: unknown;
+  readonly armingEligible?: unknown;
+  readonly evidence?: unknown;
+}
+
+function isPlainEvidenceObject(value: unknown): value is Readonly<Record<string, unknown>> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 /**
- * Plane P 자율 모의매매(SignalBook)에 편입 가능한 스튜디오 승격 후보인지 Fail-Closed로 판정한다.
- * - Stage 1만 통과한 `candidate` 단계나 `armingEligible === false` 후보는 `eligible === true`여도 무조건 제외한다.
- * - 오직 `eligible === true && stage === 'paper_probation' && armingEligible !== false` 후보만 허용한다.
+ * Plane P 자율 모의매매(`server/http.ts` DB 조회 · `SignalBook` 편입) 단일 공용 후보 진입 가드(Fail-Closed).
+ * - Stage 1만 통과한 `candidate` 단계나 `eligible !== true` 후보는 무조건 제외한다.
+ * - `armingEligible`가 명시된 경우 반드시 `true`여야 한다(레거시 미기재 `undefined`만 하위 호환 허용).
+ * - `evidence`가 제공된 경우 평범한 객체여야 하며 `stage2RequiredForArming === true`,
+ *   `evidence.armingEligible !== true`(키 존재 시), `forwardExecutionVerification.passed !== true`(존재 시),
+ *   `backtestDataIntegrity.passed !== true`(존재 시) 중 하나라도 해당하면 무조건 제외한다.
  */
-export function isAutopilotArmableStudioCandidate<
-  T extends Pick<PromotedStudioCandidateInput, 'eligible' | 'stage' | 'armingEligible'>,
->(item: T): item is T & { stage: 'paper_probation'; eligible: true } {
-  if (!item.eligible) return false;
+export function isAutopilotArmableStudioCandidate<T extends StudioCandidateEntryGuardInput>(
+  item: T,
+): item is T & { stage: 'paper_probation'; eligible: true } {
+  if (item.eligible !== true) return false;
   if (item.stage !== 'paper_probation') return false;
-  if (item.armingEligible === false) return false;
+  if (item.armingEligible !== undefined && item.armingEligible !== true) return false;
+  if (item.evidence !== undefined && item.evidence !== null) {
+    if (!isPlainEvidenceObject(item.evidence)) return false;
+    const ev = item.evidence;
+    if (ev.stage2RequiredForArming === true) return false;
+    if ('armingEligible' in ev && ev.armingEligible !== true) return false;
+    if ('forwardExecutionVerification' in ev && ev.forwardExecutionVerification !== undefined) {
+      const fwd = ev.forwardExecutionVerification as { passed?: unknown } | null;
+      if (!isPlainEvidenceObject(fwd) || fwd.passed !== true) return false;
+    }
+    if ('backtestDataIntegrity' in ev && ev.backtestDataIntegrity !== undefined) {
+      const bti = ev.backtestDataIntegrity as { passed?: unknown } | null;
+      if (!isPlainEvidenceObject(bti) || bti.passed !== true) return false;
+    }
+  }
   return true;
 }
 

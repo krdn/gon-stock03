@@ -908,3 +908,290 @@ export function parseAiAlphaArtifactV1(raw: unknown): AiAlphaModelArtifactV1 {
   };
   return result;
 }
+
+// ============================================================================
+// 최신 장후 AI 스코어 스냅샷(`latest-scores.json`) 생산자 계약 (Phase 3 PR-3A)
+// ============================================================================
+
+/** `latest-scores.json` 생산자 스키마 버전. */
+export const AI_ALPHA_LATEST_SCORES_SCHEMA = 'ai-alpha-latest-scores/1' as const;
+
+/** 전진검증·최신 스코어 스냅샷 대상 3트랙 식별자 (`krx_stock_s`, `krx_etf_e`, `dual_ab`). */
+export const AI_ALPHA_FORWARD_TRACKS = ['krx_stock_s', 'krx_etf_e', 'dual_ab'] as const;
+export type AiAlphaForwardTrackId = (typeof AI_ALPHA_FORWARD_TRACKS)[number];
+
+/** 트랙별 승격 상태 (무주문 전진검증은 `research_only`에서도 허용되나 승격 가드는 완화하지 않음). */
+export const AI_ALPHA_FORWARD_TRACK_STATUSES = [
+  'research_only',
+  'candidate',
+  'paper_probation',
+] as const;
+export type AiAlphaForwardTrackStatus = (typeof AI_ALPHA_FORWARD_TRACK_STATUSES)[number];
+
+/** `latest-scores.json` 개별 종목 스코어 행 (`AiAlphaLabTab.normalizeLatestScores` 호환). */
+export interface AiAlphaLatestScoreRowV1 {
+  readonly rank: number;
+  readonly code: string;
+  readonly name: string | null;
+  readonly track: AiAlphaTrack;
+  readonly alphaScore: number;
+  readonly metaWinProb: number | null;
+  readonly targetWeight: number;
+}
+
+/** `latest-scores.json` 트랙별 스냅샷 요약 (`krx_stock_s` | `krx_etf_e` | `dual_ab`). */
+export interface AiAlphaLatestTrackSnapshotV1 {
+  readonly trackId: AiAlphaForwardTrackId;
+  readonly portfolioId: string;
+  readonly artifactId: string;
+  readonly datasetDigest: string;
+  readonly horizonDays: number;
+  readonly gate1Passed: boolean;
+  readonly status: AiAlphaForwardTrackStatus;
+  readonly shadowOnly: true;
+  readonly regimeProbs: readonly number[];
+  readonly regimeLabels: readonly string[];
+  readonly targetWeights: Readonly<Record<string, number>> | null;
+  readonly scores: readonly AiAlphaLatestScoreRowV1[];
+}
+
+/** `latest-scores.json`과 18:15 무주문 전진검증 해시체인의 연결 참조 메타데이터. */
+export interface AiAlphaLatestScoresLedgerRefV1 {
+  readonly runId: string;
+  readonly signalDate: string;
+  readonly targetExecDate: string;
+  readonly stepIndex: number;
+  readonly intentSealSha256: string;
+  readonly inputBarsSnapshotSha256: string;
+}
+
+/** `latest-scores.json` 확정 생산자 스냅샷 (`ai-alpha-latest-scores/1`). */
+export interface AiAlphaLatestScoresSnapshotV1 {
+  readonly schemaVersion: typeof AI_ALPHA_LATEST_SCORES_SCHEMA;
+  readonly asOfDate: string;
+  readonly generatedAt: string;
+  readonly track: AiAlphaForwardTrackId;
+  readonly artifactId: string;
+  readonly datasetDigest: string;
+  readonly holdoutSealed: boolean;
+  readonly shadowOnly: true;
+  readonly regimeProbs: readonly number[];
+  readonly regimeLabels: readonly string[];
+  readonly scores: readonly AiAlphaLatestScoreRowV1[];
+  readonly tracks: Readonly<Partial<Record<AiAlphaForwardTrackId, AiAlphaLatestTrackSnapshotV1>>>;
+  readonly ledgerRef?: AiAlphaLatestScoresLedgerRefV1 | null;
+}
+
+const VALID_FORWARD_TRACK_SET = new Set<string>(AI_ALPHA_FORWARD_TRACKS);
+const VALID_BASE_TRACK_SET = new Set<string>(AI_ALPHA_TRACKS);
+const VALID_TRACK_STATUS_SET = new Set<string>(AI_ALPHA_FORWARD_TRACK_STATUSES);
+
+function assertNormalizedTargetWeights(
+  value: unknown,
+  label: string,
+): Readonly<Record<string, number>> | null {
+  if (value === null) return null;
+  const rec = assertFiniteNumberRecord(value, label);
+  let sum = 0;
+  for (const [code, weight] of Object.entries(rec)) {
+    if (code.trim().length === 0) {
+      throw new ArtifactValidationError(`${label}에 빈 종목 코드가 포함되어 있습니다.`);
+    }
+    if (weight < 0 || weight > 1) {
+      throw new ArtifactValidationError(`${label}.${code} 비중(${weight})은 [0, 1] 범위여야 합니다.`);
+    }
+    sum += weight;
+  }
+  if (!Number.isFinite(sum) || sum > 1 + 1e-6) {
+    throw new ArtifactValidationError(`${label} 비중 합계(${sum})가 1.0을 초과했습니다.`);
+  }
+  return rec;
+}
+
+function assertLatestScoreRows(value: unknown, label: string): readonly AiAlphaLatestScoreRowV1[] {
+  if (!Array.isArray(value)) {
+    throw new ArtifactValidationError(`${label}는 배열이어야 합니다.`);
+  }
+  return value.map((item, idx) => {
+    const prefix = `${label}[${idx}]`;
+    if (!isPlainObject(item)) {
+      throw new ArtifactValidationError(`${prefix}는 객체여야 합니다.`);
+    }
+    const rank = assertSafeInteger(item.rank, `${prefix}.rank`, 1);
+    const code = assertNonEmptyString(item.code, `${prefix}.code`);
+    let name: string | null = null;
+    if (item.name !== null && item.name !== undefined) {
+      name = assertNonEmptyString(item.name, `${prefix}.name`);
+    }
+    const track = assertNonEmptyString(item.track, `${prefix}.track`);
+    if (!VALID_BASE_TRACK_SET.has(track)) {
+      throw new ArtifactValidationError(`${prefix}.track('${track}')가 허용되지 않습니다.`);
+    }
+    const alphaScore = assertFiniteNumber(item.alphaScore, `${prefix}.alphaScore`);
+    let metaWinProb: number | null = null;
+    if (item.metaWinProb !== null && item.metaWinProb !== undefined) {
+      metaWinProb = assertFiniteNumber(item.metaWinProb, `${prefix}.metaWinProb`);
+      if (metaWinProb < 0 || metaWinProb > 1) {
+        throw new ArtifactValidationError(`${prefix}.metaWinProb(${metaWinProb})는 [0, 1] 범위여야 합니다.`);
+      }
+    }
+    const targetWeight = assertFiniteNumber(item.targetWeight, `${prefix}.targetWeight`);
+    if (targetWeight < 0 || targetWeight > 1) {
+      throw new ArtifactValidationError(`${prefix}.targetWeight(${targetWeight})는 [0, 1] 범위여야 합니다.`);
+    }
+    return {
+      rank,
+      code,
+      name,
+      track: track as AiAlphaTrack,
+      alphaScore,
+      metaWinProb,
+      targetWeight,
+    };
+  });
+}
+
+function assertRegimeLabels(value: unknown, label: string): readonly string[] {
+  if (!Array.isArray(value)) {
+    throw new ArtifactValidationError(`${label}는 문자열 배열이어야 합니다.`);
+  }
+  return value.map((item, idx) => assertTrimmedNonEmptyString(item, `${label}[${idx}]`));
+}
+
+function assertTrimmedNonEmptyString(value: unknown, label: string): string {
+  const s = assertNonEmptyString(value, label).trim();
+  if (s.length === 0) {
+    throw new ArtifactValidationError(`${label}은 공백만으로 구성될 수 없습니다.`);
+  }
+  return s;
+}
+
+/**
+ * `latest-scores.json` 생산자 스냅샷을 Fail-Closed로 검증한다.
+ * `NaN`/`Infinity`, 비중 합 초과, `shadowOnly !== true`, 필수 메타데이터 누락 시 `ArtifactValidationError`를 던진다.
+ */
+export function validateAiAlphaLatestScoresSnapshot(
+  raw: unknown,
+): AiAlphaLatestScoresSnapshotV1 {
+  if (!isPlainObject(raw)) {
+    throw new ArtifactValidationError('latest-scores 스냅샷은 객체여야 합니다.');
+  }
+  if (raw.schemaVersion !== AI_ALPHA_LATEST_SCORES_SCHEMA) {
+    throw new ArtifactValidationError(
+      `latest-scores schemaVersion('${String(raw.schemaVersion)}')이 '${AI_ALPHA_LATEST_SCORES_SCHEMA}'와 일치하지 않습니다.`,
+    );
+  }
+  const asOfDate = assertIsoDate(raw.asOfDate, 'asOfDate');
+  const generatedAt = assertTrimmedNonEmptyString(raw.generatedAt, 'generatedAt');
+  const track = assertTrimmedNonEmptyString(raw.track, 'track');
+  if (!VALID_FORWARD_TRACK_SET.has(track)) {
+    throw new ArtifactValidationError(`track('${track}')이 허용된 전진검증 트랙이 아닙니다.`);
+  }
+  const artifactId = assertTrimmedNonEmptyString(raw.artifactId, 'artifactId');
+  const datasetDigest = assertTrimmedNonEmptyString(raw.datasetDigest, 'datasetDigest');
+  if (typeof raw.holdoutSealed !== 'boolean') {
+    throw new ArtifactValidationError('holdoutSealed는 boolean이어야 합니다.');
+  }
+  if (raw.shadowOnly !== true) {
+    throw new ArtifactValidationError('shadowOnly는 반드시 true여야 합니다(무주문 전진검증 전용).');
+  }
+  const regimeProbs = assertFiniteNumberArray(raw.regimeProbs, 'regimeProbs');
+  for (let i = 0; i < regimeProbs.length; i += 1) {
+    if (regimeProbs[i]! < 0 || regimeProbs[i]! > 1) {
+      throw new ArtifactValidationError(`regimeProbs[${i}]는 [0, 1] 범위여야 합니다.`);
+    }
+  }
+  const regimeLabels = assertRegimeLabels(raw.regimeLabels, 'regimeLabels');
+  const scores = assertLatestScoreRows(raw.scores, 'scores');
+
+  if (!isPlainObject(raw.tracks)) {
+    throw new ArtifactValidationError('tracks는 객체여야 합니다.');
+  }
+  const tracks: Partial<Record<AiAlphaForwardTrackId, AiAlphaLatestTrackSnapshotV1>> = {};
+  for (const [key, val] of Object.entries(raw.tracks)) {
+    if (val === undefined) continue;
+    if (!VALID_FORWARD_TRACK_SET.has(key)) {
+      throw new ArtifactValidationError(`tracks.${key}는 허용되지 않은 트랙 식별자입니다.`);
+    }
+    const prefix = `tracks.${key}`;
+    if (!isPlainObject(val)) {
+      throw new ArtifactValidationError(`${prefix}는 객체여야 합니다.`);
+    }
+    if (val.trackId !== key) {
+      throw new ArtifactValidationError(`${prefix}.trackId가 키('${key}')와 불일치합니다.`);
+    }
+    const portfolioId = assertNonEmptyString(val.portfolioId, `${prefix}.portfolioId`);
+    const tArtifactId = assertNonEmptyString(val.artifactId, `${prefix}.artifactId`);
+    const tDatasetDigest = assertNonEmptyString(val.datasetDigest, `${prefix}.datasetDigest`);
+    const horizonDays = assertSafeInteger(val.horizonDays, `${prefix}.horizonDays`, 1);
+    if (typeof val.gate1Passed !== 'boolean') {
+      throw new ArtifactValidationError(`${prefix}.gate1Passed는 boolean이어야 합니다.`);
+    }
+    const status = assertNonEmptyString(val.status, `${prefix}.status`);
+    if (!VALID_TRACK_STATUS_SET.has(status)) {
+      throw new ArtifactValidationError(`${prefix}.status('${status}')가 허용되지 않습니다.`);
+    }
+    if (val.shadowOnly !== true) {
+      throw new ArtifactValidationError(`${prefix}.shadowOnly는 반드시 true여야 합니다.`);
+    }
+    const tRegimeProbs = assertFiniteNumberArray(val.regimeProbs, `${prefix}.regimeProbs`);
+    for (let i = 0; i < tRegimeProbs.length; i += 1) {
+      if (tRegimeProbs[i]! < 0 || tRegimeProbs[i]! > 1) {
+        throw new ArtifactValidationError(`${prefix}.regimeProbs[${i}]는 [0, 1] 범위여야 합니다.`);
+      }
+    }
+    const tRegimeLabels = assertRegimeLabels(val.regimeLabels, `${prefix}.regimeLabels`);
+    const targetWeights = assertNormalizedTargetWeights(val.targetWeights, `${prefix}.targetWeights`);
+    const tScores = assertLatestScoreRows(val.scores, `${prefix}.scores`);
+    tracks[key as AiAlphaForwardTrackId] = {
+      trackId: key as AiAlphaForwardTrackId,
+      portfolioId,
+      artifactId: tArtifactId,
+      datasetDigest: tDatasetDigest,
+      horizonDays,
+      gate1Passed: val.gate1Passed,
+      status: status as AiAlphaForwardTrackStatus,
+      shadowOnly: true,
+      regimeProbs: tRegimeProbs,
+      regimeLabels: tRegimeLabels,
+      targetWeights,
+      scores: tScores,
+    };
+  }
+
+  let ledgerRef: AiAlphaLatestScoresLedgerRefV1 | null | undefined;
+  if (raw.ledgerRef !== undefined && raw.ledgerRef !== null) {
+    if (!isPlainObject(raw.ledgerRef)) {
+      throw new ArtifactValidationError('ledgerRef는 객체 또는 null이어야 합니다.');
+    }
+    ledgerRef = {
+      runId: assertNonEmptyString(raw.ledgerRef.runId, 'ledgerRef.runId'),
+      signalDate: assertIsoDate(raw.ledgerRef.signalDate, 'ledgerRef.signalDate'),
+      targetExecDate: assertIsoDate(raw.ledgerRef.targetExecDate, 'ledgerRef.targetExecDate'),
+      stepIndex: assertSafeInteger(raw.ledgerRef.stepIndex, 'ledgerRef.stepIndex', 0),
+      intentSealSha256: assertNonEmptyString(raw.ledgerRef.intentSealSha256, 'ledgerRef.intentSealSha256'),
+      inputBarsSnapshotSha256: assertNonEmptyString(
+        raw.ledgerRef.inputBarsSnapshotSha256,
+        'ledgerRef.inputBarsSnapshotSha256',
+      ),
+    };
+  } else if (raw.ledgerRef === null) {
+    ledgerRef = null;
+  }
+
+  return {
+    schemaVersion: AI_ALPHA_LATEST_SCORES_SCHEMA,
+    asOfDate,
+    generatedAt,
+    track: track as AiAlphaForwardTrackId,
+    artifactId,
+    datasetDigest,
+    holdoutSealed: raw.holdoutSealed,
+    shadowOnly: true,
+    regimeProbs,
+    regimeLabels,
+    scores,
+    tracks,
+    ...(ledgerRef !== undefined ? { ledgerRef } : {}),
+  };
+}
