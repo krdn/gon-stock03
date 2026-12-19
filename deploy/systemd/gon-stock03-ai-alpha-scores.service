@@ -4,8 +4,10 @@
 # 운영 안전 및 격리 불변식:
 # 1. 주문 0건 · 자동매매 무접촉(shadowOnly: true), Holdout 292거래일 봉인 유지(Holdout 봉인 해제 플래그 실행 금지).
 # 2. 호스트 /tmp/gon-stock03-kis.lock을 외부 운영 스크립트(prod-ctl.ts · 08:40 자동 무장 등)와 공유해야 하므로 PrivateTmp=no를 명시합니다.
-# 3. InaccessiblePaths로 라이브 운영 원장(workspace.sqlite · research.sqlite · account-leases.sqlite), 18:15 전진검증 원장(paper-forward),
-#    백업·계좌 Lease 디렉터리 접근을 차단하면서 물리 분리된 alpha-warehouse.sqlite 및 ai-alpha/latest-scores.json만 허용합니다.
+# 3. InaccessiblePaths 거부 목록으로 라이브 운영 원장(workspace.sqlite · research.sqlite · account-leases.sqlite),
+#    18:15 전진검증 원장(paper-forward), 백업·계좌 Lease 디렉터리 접근을 차단합니다.
+#    물리 분리된 alpha-warehouse.sqlite, ai-alpha/latest-scores.json 및 KIS P3 IPC 공유 상태(%h/.local/state/gon-stock03/kis-ipc)는
+#    거부 목록에서 제외하여 정상 접근합니다.
 # 4. WorkingDirectory는 고정 상위 루트(%h/srv/gon-stock03)로 두고 ExecStart에서 /usr/bin/env --chdir=%h/srv/gon-stock03/active로
 #    작업 디렉터리를 재해석하여 active/previous 원자적 교체 경합을 차단합니다.
 # 5. Type=oneshot + Restart=no로 실패 시 무한 재시도를 금지하며, 모든 구조화 로그는 systemd 저널로 기록합니다.
@@ -27,8 +29,8 @@ PrivateTmp=no
 StandardOutput=journal
 StandardError=journal
 
-# 상시 운영 라이브 SQLite 원장·18:15 전진검증 원장·백업·계좌 Lease 접근 차단
-# (물리 분리된 alpha-warehouse.sqlite 및 ai-alpha/ 디렉터리는 유지)
+# InaccessiblePaths 거부 목록: 상시 운영 라이브 SQLite 원장·18:15 전진검증 원장·백업·계좌 Lease 접근 차단
+# (거부 목록 외 경로인 alpha-warehouse.sqlite, ai-alpha/, KIS P3 IPC용 kis-ipc/ 디렉터리는 접근 가능)
 InaccessiblePaths=-%h/.local/share/gon-stock03/data/workspace.sqlite
 InaccessiblePaths=-%h/.local/share/gon-stock03/data/workspace.sqlite-wal
 InaccessiblePaths=-%h/.local/share/gon-stock03/data/workspace.sqlite-shm

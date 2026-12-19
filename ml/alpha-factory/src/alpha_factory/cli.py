@@ -8,9 +8,10 @@ import datetime as dt
 import json
 import math
 from pathlib import Path
+import re
 import sys
 import time
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import polars as pl
@@ -25,6 +26,7 @@ from alpha_factory.export.artifact_v1 import (
 from alpha_factory.features._common import date_to_quarter_expr
 from alpha_factory.features.pipeline import (
     FEATURE_SPEC_VERSION,
+    NormalizeMode,
     build_features,
     get_feature_names,
 )
@@ -1270,6 +1272,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_strict_iso_date(raw: str) -> dt.date:
+    if not isinstance(raw, str) or not _STRICT_ISO_DATE_RE.match(raw):
+        raise ValueError(f"as_of_date는 YYYY-MM-DD 형식이어야 합니다: {raw!r}")
+    return dt.date.fromisoformat(raw)
+
+
 def _clean_optional_float(val: object) -> float | None:
     if val is None:
         return None
@@ -1282,19 +1293,20 @@ def build_daily_features_payload(
     *,
     track: TrackName,
     as_of_date: str,
-    normalize: str = "rank",
+    normalize: NormalizeMode | str = "rank",
 ) -> dict[str, Any]:
     """지정 거래일(`as_of_date`) 단일 단면의 6축 PIT 피처·거래정지·60일 중앙값 거래대금을 추출한다."""
-    parsed_date = dt.date.fromisoformat(as_of_date)
+    parsed_date = _parse_strict_iso_date(as_of_date)
     iso_date = parsed_date.isoformat()
     if normalize not in ("rank", "zscore", "none"):
         raise ValueError(f"지원하지 않는 normalize 모드입니다: {normalize!r}")
+    norm_mode = cast(NormalizeMode, normalize)
 
     feature_names = get_feature_names()
     features_df = build_features(
         dataset,
         track=track,
-        normalize=normalize,  # type: ignore[arg-type]
+        normalize=norm_mode,
         as_of_date=parsed_date,
         start_date=parsed_date,
     )
@@ -1370,7 +1382,7 @@ def build_daily_features_payload(
 
 def run_export_features(args: argparse.Namespace) -> dict[str, Any]:
     """읽기 전용 `alpha-warehouse.sqlite`에서 단일 거래일 6축 PIT 피처 JSON을 추출한다."""
-    parsed_date = dt.date.fromisoformat(str(args.as_of_date))
+    parsed_date = _parse_strict_iso_date(str(args.as_of_date))
     iso_date = parsed_date.isoformat()
     with PitWarehouseReader(args.db_path) as reader:
         dataset = reader.load_all(as_of_date=iso_date)
