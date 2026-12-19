@@ -1,0 +1,24 @@
+# ~/.config/systemd/user/gon-stock03-ai-alpha-scores.timer
+# 평일 정규장 마감·백업(16:10)·장후 보호 창(16:45) 이후(17:00 KST) AI Alpha 일일 스코어(latest-scores.json) 자동 갱신 타이머 (비루트 systemd --user · Opt-In)
+#
+# 스케줄 비충돌 근거:
+# - 16:10 KST: gon-stock03-backup.timer (SQLite 온라인 백업·복원 리허설)
+# - 08:00~16:45 KST: prod-ctl.ts 장중·수능일(16:30 마감)·장후 정리 보호 시간대
+# - 17:00 KST: 본 타이머 (장후 보호 창 종료 후 +15분 버퍼 · KRX 투자자 수급 확정 이후)
+# - 18:15 KST: gon-stock03-alpha-forward-paper.timer (Opt-In 비활성 유지 · 본 타이머와 75분 분리)
+#
+# 핵심 불변식:
+# - Persistent=false 필수: 호스트 정전·재부팅 후 비정상 시각 추격 실행을 방지합니다.
+# - PR 병합·승인 전 자동 활성화 금지(호스트 설치·활성화는 별도 승인된 배포 단계에서만 수행).
+
+[Unit]
+Description=Weekday Post-Close AI Alpha Daily Scores Update Timer for GON Stock03 (17:00 KST, Opt-In)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 17:00:00 Asia/Seoul
+Persistent=false
+AccuracySec=1min
+Unit=gon-stock03-ai-alpha-scores.service
+
+[Install]
+WantedBy=timers.target

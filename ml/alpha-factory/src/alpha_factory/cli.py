@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import datetime as dt
+import json
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -1245,7 +1247,145 @@ def build_parser() -> argparse.ArgumentParser:
     ho_grp = tr.add_mutually_exclusive_group()
     ho_grp.add_argument("--no-holdout", dest="evaluate_holdout", action="store_false", default=False)
     ho_grp.add_argument("--evaluate-holdout", dest="evaluate_holdout", action="store_true")
+
+    feat = sub.add_parser(
+        "features",
+        help="지정 거래일(as-of-date) 읽기 전용 6축 PIT 피처 JSON 추출(추론 전용·Holdout/학습 미접촉)",
+    )
+    feat.add_argument("--track", choices=["krx_stock_s", "krx_etf_e"], required=True)
+    feat.add_argument("--as-of-date", type=str, required=True, help="기준 거래일(YYYY-MM-DD)")
+    feat.add_argument("--db-path", type=str, default=None, help="alpha-warehouse.sqlite 경로")
+    feat.add_argument(
+        "--normalize",
+        choices=["rank", "zscore", "none"],
+        default="rank",
+        help="횡단면 정규화 모드(기본 rank)",
+    )
+    feat.add_argument(
+        "--out",
+        type=str,
+        default=None,
+        help="JSON 출력 파일 경로(미지정 시 stdout 출력)",
+    )
     return parser
+
+
+def _clean_optional_float(val: object) -> float | None:
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def build_daily_features_payload(
+    dataset: PitWarehouseData,
+    *,
+    track: TrackName,
+    as_of_date: str,
+    normalize: str = "rank",
+) -> dict[str, Any]:
+    """지정 거래일(`as_of_date`) 단일 단면의 6축 PIT 피처·거래정지·60일 중앙값 거래대금을 추출한다."""
+    parsed_date = dt.date.fromisoformat(as_of_date)
+    iso_date = parsed_date.isoformat()
+    if normalize not in ("rank", "zscore", "none"):
+        raise ValueError(f"지원하지 않는 normalize 모드입니다: {normalize!r}")
+
+    feature_names = get_feature_names()
+    features_df = build_features(
+        dataset,
+        track=track,
+        normalize=normalize,  # type: ignore[arg-type]
+        as_of_date=parsed_date,
+        start_date=parsed_date,
+    )
+    day_df = features_df.filter(pl.col("date") == parsed_date).sort("code")
+
+    halted_by_code: dict[str, bool] = {}
+    adv60_by_code: dict[str, float | None] = {}
+    bars_up_to = dataset.bars.filter(pl.col("date") <= parsed_date)
+    if bars_up_to.height > 0:
+        has_raw_tv = "raw_c" in bars_up_to.columns and "raw_v" in bars_up_to.columns
+        has_adj_tv = "adj_c" in bars_up_to.columns and "adj_v" in bars_up_to.columns
+        tv_expr: pl.Expr | None = None
+        if has_raw_tv and has_adj_tv:
+            raw_tv = (
+                pl.col("raw_c").cast(pl.Float64) * pl.col("raw_v").cast(pl.Float64)
+            )
+            adj_tv = (
+                pl.col("adj_c").cast(pl.Float64) * pl.col("adj_v").cast(pl.Float64)
+            )
+            tv_expr = pl.when(raw_tv.is_finite() & (raw_tv > 0.0)).then(raw_tv).otherwise(adj_tv)
+        elif has_raw_tv:
+            tv_expr = pl.col("raw_c").cast(pl.Float64) * pl.col("raw_v").cast(pl.Float64)
+        elif has_adj_tv:
+            tv_expr = pl.col("adj_c").cast(pl.Float64) * pl.col("adj_v").cast(pl.Float64)
+
+        bars_sorted = bars_up_to.sort(["code", "date"])
+        if tv_expr is not None:
+            bars_meta = bars_sorted.with_columns(
+                tv_expr.cast(pl.Float64).alias("_tv")
+            ).with_columns(
+                pl.col("_tv")
+                .rolling_median(window_size=60, min_samples=1)
+                .over("code")
+                .alias("_adv60_won")
+            )
+        else:
+            bars_meta = bars_sorted.with_columns(
+                pl.lit(None, dtype=pl.Float64).alias("_adv60_won")
+            )
+
+        day_bars = bars_meta.filter(pl.col("date") == parsed_date).select(
+            ["code", "halted", "_adv60_won"]
+        )
+        for code_val, halted_val, adv_val in day_bars.iter_rows():
+            code_str = str(code_val)
+            halted_by_code[code_str] = bool(int(halted_val) != 0) if halted_val is not None else True
+            adv60_by_code[code_str] = _clean_optional_float(adv_val)
+
+    rows: list[dict[str, Any]] = []
+    for rec in day_df.iter_rows(named=True):
+        code_str = str(rec["code"])
+        feat_map = {name: _clean_optional_float(rec[name]) for name in feature_names}
+        rows.append(
+            {
+                "code": code_str,
+                "halted": halted_by_code.get(code_str, False),
+                "adv60MedianWon": adv60_by_code.get(code_str),
+                "features": feat_map,
+            }
+        )
+
+    return {
+        "schemaVersion": "ai-alpha-daily-features/1",
+        "asOfDate": iso_date,
+        "track": track,
+        "normalize": normalize,
+        "featureSpecVersion": FEATURE_SPEC_VERSION,
+        "featureNames": feature_names,
+        "rowCount": len(rows),
+        "rows": rows,
+    }
+
+
+def run_export_features(args: argparse.Namespace) -> dict[str, Any]:
+    """읽기 전용 `alpha-warehouse.sqlite`에서 단일 거래일 6축 PIT 피처 JSON을 추출한다."""
+    parsed_date = dt.date.fromisoformat(str(args.as_of_date))
+    iso_date = parsed_date.isoformat()
+    with PitWarehouseReader(args.db_path) as reader:
+        dataset = reader.load_all(as_of_date=iso_date)
+    payload = build_daily_features_payload(
+        dataset,
+        track=args.track,
+        as_of_date=iso_date,
+        normalize=str(args.normalize),
+    )
+    out_arg = getattr(args, "out", None)
+    if out_arg:
+        save_json(Path(str(out_arg)), payload)
+    else:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n")
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1253,6 +1393,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "train":
         run_train(args)
+        return 0
+    if args.command == "features":
+        run_export_features(args)
         return 0
     parser.error(f"지원하지 않는 명령입니다: {args.command}")
     return 2

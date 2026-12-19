@@ -22,6 +22,7 @@
     "prod:ctl": "tsx scripts/prod-ctl.ts",
     "backup:sqlite": "tsx scripts/backup-sqlite.ts",
     "backup:verify": "tsx scripts/backup-sqlite.ts --verify",
+    "ai-alpha:scores": "tsx scripts/update-ai-alpha-daily-scores.ts",
     "dev:morning": "STOCK_MORNING_REPORT=1 STOCK_MORNING_ANALYST_MODEL=\"${STOCK_MORNING_ANALYST_MODEL:-claude-opus-5-5}\" tsx scripts/dev.ts --realtime"
   },
   "dependencies": {
