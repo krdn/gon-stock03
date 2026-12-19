@@ -26,6 +26,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DEFAULT_SYNC_UNIVERSE_NAMES } from '../../shared/market-data.ts';
 import {
   AI_ALPHA_LATEST_SCORES_SCHEMA,
   MAX_ARTIFACT_JSON_BYTES,
@@ -36,12 +37,17 @@ import {
   type AiAlphaTrack,
   type PortfolioPolicyV1,
 } from '../../shared/quant/ai-alpha/index.ts';
+import { ALPHA_2024_2026_CANDIDATE_SPECS } from '../../shared/research/alpha-2024-2026-universe.ts';
 import {
   resolveDefaultForwardPaperLedgerDir,
   resolveSafeForwardLedgerPaths,
   verifyAiAlphaLatestScoresAgainstForwardChain,
 } from '../../shared/research/alpha-forward-paper-ledger.ts';
-import { ForwardPaperError } from '../../shared/research/alpha-forward-paper-types.ts';
+import {
+  FROZEN_2022_TOP40_STOCK_SPECS,
+  FROZEN_FULL_1X_110_ETF_SPECS,
+  ForwardPaperError,
+} from '../../shared/research/alpha-forward-paper-types.ts';
 import { redactSecretsAndHostPaths } from './rsi-runs-reader.ts';
 
 export const AI_ALPHA_ARTIFACTS_VIEW_SCHEMA = 'ai-alpha-artifacts-view/1' as const;
@@ -116,6 +122,169 @@ export interface AiAlphaLatestScoresView {
   readonly available: boolean;
   readonly reason?: string;
   readonly snapshot?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * 종목코드 배열을 공식 KRX 한글 종목명 맵으로 변환하는 읽기 전용 리졸버.
+ * - 서버 인프로세스 마스터 조회(`Store.lookupMasterNamesReadOnly`) 등 외부 읽기 전용 소스를 주입받는다.
+ * - 호출 실패 시에도 스코어 응답을 깨뜨리지 않고 정적 폴백/코드 단독 표시로 안전 강등한다.
+ */
+export type AiAlphaSymbolNameResolver = (codes: readonly string[]) => ReadonlyMap<string, string>;
+
+let cachedStaticSymbolNameMap: ReadonlyMap<string, string> | null = null;
+
+/**
+ * 저장소 내부 검증 완료 정적 매핑(`DEFAULT_SYNC_UNIVERSE_NAMES`, `FROZEN_2022_TOP40_STOCK_SPECS`,
+ * `FROZEN_FULL_1X_110_ETF_SPECS`, `ALPHA_2024_2026_CANDIDATE_SPECS`)으로부터
+ * 무디스크·무DB 읽기 전용 종목코드→종목명 폴백 맵을 구성한다.
+ */
+function getStaticSymbolNameMap(): ReadonlyMap<string, string> {
+  if (cachedStaticSymbolNameMap) return cachedStaticSymbolNameMap;
+  const map = new Map<string, string>();
+  for (const [code, name] of Object.entries(DEFAULT_SYNC_UNIVERSE_NAMES)) {
+    const trimmed = name.trim();
+    if (trimmed) map.set(code.toUpperCase(), trimmed);
+  }
+  for (const spec of FROZEN_2022_TOP40_STOCK_SPECS) {
+    const code = spec.code.trim().toUpperCase();
+    const name = spec.name.trim();
+    if (code && name && !map.has(code)) map.set(code, name);
+  }
+  for (const spec of FROZEN_FULL_1X_110_ETF_SPECS) {
+    const code = spec.code.trim().toUpperCase();
+    const name = spec.name.trim();
+    if (code && name && !map.has(code)) map.set(code, name);
+  }
+  for (const spec of ALPHA_2024_2026_CANDIDATE_SPECS) {
+    const code = spec.code.trim().toUpperCase();
+    const name = spec.expectedName.trim();
+    if (code && name && !map.has(code)) map.set(code, name);
+  }
+  cachedStaticSymbolNameMap = map;
+  return map;
+}
+
+function extractRowCodeForNameLookup(item: Readonly<Record<string, unknown>>): string | null {
+  const raw = typeof item.code === 'string' ? item.code : typeof item.symbol === 'string' ? item.symbol : null;
+  if (raw === null) return null;
+  const trimmed = raw.trim().toUpperCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function hasResolvedName(item: Readonly<Record<string, unknown>>): boolean {
+  return typeof item.name === 'string' && item.name.trim().length > 0;
+}
+
+function collectMissingCodesFromScoreArray(rawList: unknown, missingSet: Set<string>): void {
+  if (!Array.isArray(rawList)) return;
+  for (const item of rawList) {
+    if (!isPlainRecord(item)) continue;
+    if (hasResolvedName(item)) continue;
+    const code = extractRowCodeForNameLookup(item);
+    if (code) missingSet.add(code);
+  }
+}
+
+function applyResolvedNamesToScoreArray(
+  rawList: unknown,
+  resolvedNames: ReadonlyMap<string, string>,
+): { readonly list: unknown; readonly changed: boolean } {
+  if (!Array.isArray(rawList)) return { list: rawList, changed: false };
+  let changed = false;
+  const nextList = rawList.map((item) => {
+    if (!isPlainRecord(item) || hasResolvedName(item)) return item;
+    const code = extractRowCodeForNameLookup(item);
+    if (!code) return item;
+    const matched = resolvedNames.get(code);
+    if (!matched) return item;
+    changed = true;
+    return { ...item, name: matched };
+  });
+  return { list: changed ? nextList : rawList, changed };
+}
+
+/**
+ * `latest-scores` 스냅샷의 비어 있는 `name` 필드를 읽기 전용 종목명 맵으로 메모리 내에서만 보강한다.
+ * - 디스크 파일(`latest-scores.json`) 및 캐시 원본 객체는 절대 변경하지 않는다.
+ * - 조회 우선순위: 기존 `row.name` 보존 → 외부 마스터 리졸버(`resolveSymbolNames`) → 정적 KRX 유니버스 폴백.
+ * - 조회 불가 코드는 가상 이름을 생성하지 않고 원본 `null`(또는 기존 값)을 그대로 유지한다.
+ */
+export function enrichLatestScoresSnapshotNames(
+  snapshot: Readonly<Record<string, unknown>>,
+  resolveSymbolNames?: AiAlphaSymbolNameResolver,
+): Readonly<Record<string, unknown>> {
+  const missingSet = new Set<string>();
+  collectMissingCodesFromScoreArray(snapshot.scores, missingSet);
+  collectMissingCodesFromScoreArray(snapshot.observations, missingSet);
+  if (isPlainRecord(snapshot.tracks)) {
+    for (const trackEntry of Object.values(snapshot.tracks)) {
+      if (isPlainRecord(trackEntry)) {
+        collectMissingCodesFromScoreArray(trackEntry.scores, missingSet);
+      }
+    }
+  }
+  if (missingSet.size === 0) return snapshot;
+
+  const missingCodes = Array.from(missingSet);
+  const resolvedNames = new Map<string, string>();
+  if (resolveSymbolNames) {
+    try {
+      const externalMap = resolveSymbolNames(missingCodes);
+      for (const code of missingCodes) {
+        const candidate = externalMap.get(code) ?? externalMap.get(code.toLowerCase());
+        if (typeof candidate === 'string' && candidate.trim().length > 0) {
+          resolvedNames.set(code, candidate.trim());
+        }
+      }
+    } catch {
+      // 외부 읽기 전용 마스터 조회 실패 시 정적 폴백으로 안전 강등한다.
+    }
+  }
+
+  const staticMap = getStaticSymbolNameMap();
+  for (const code of missingCodes) {
+    if (resolvedNames.has(code)) continue;
+    const fallback = staticMap.get(code);
+    if (fallback) {
+      resolvedNames.set(code, fallback);
+    }
+  }
+
+  if (resolvedNames.size === 0) return snapshot;
+
+  let anyChanged = false;
+  const nextSnapshot: Record<string, unknown> = { ...snapshot };
+
+  const scoresPatch = applyResolvedNamesToScoreArray(snapshot.scores, resolvedNames);
+  if (scoresPatch.changed) {
+    nextSnapshot.scores = scoresPatch.list;
+    anyChanged = true;
+  }
+
+  const obsPatch = applyResolvedNamesToScoreArray(snapshot.observations, resolvedNames);
+  if (obsPatch.changed) {
+    nextSnapshot.observations = obsPatch.list;
+    anyChanged = true;
+  }
+
+  if (isPlainRecord(snapshot.tracks)) {
+    let tracksChanged = false;
+    const nextTracks: Record<string, unknown> = { ...snapshot.tracks };
+    for (const [trackKey, trackEntry] of Object.entries(snapshot.tracks)) {
+      if (!isPlainRecord(trackEntry)) continue;
+      const trackScoresPatch = applyResolvedNamesToScoreArray(trackEntry.scores, resolvedNames);
+      if (trackScoresPatch.changed) {
+        nextTracks[trackKey] = { ...trackEntry, scores: trackScoresPatch.list };
+        tracksChanged = true;
+      }
+    }
+    if (tracksChanged) {
+      nextSnapshot.tracks = nextTracks;
+      anyChanged = true;
+    }
+  }
+
+  return anyChanged ? nextSnapshot : snapshot;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -677,6 +846,7 @@ export function readAiAlphaHeadToHeadView(overrideDir?: string): AiAlphaHeadToHe
 export function readAiAlphaLatestScoresView(
   overrideDir?: string,
   forwardPaperDir?: string,
+  resolveSymbolNames?: AiAlphaSymbolNameResolver,
 ): AiAlphaLatestScoresView {
   const rootDir = resolveSafeAiAlphaRootDir(overrideDir);
   const effectiveForwardPaperDir =
@@ -774,7 +944,7 @@ export function readAiAlphaLatestScoresView(
       return deepFreeze({
         schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
         available: true,
-        snapshot: snapshot.value,
+        snapshot: enrichLatestScoresSnapshotNames(snapshot.value, resolveSymbolNames),
       });
     }
 
@@ -802,7 +972,7 @@ export function readAiAlphaLatestScoresView(
     return deepFreeze({
       schemaVersion: AI_ALPHA_LATEST_SCORES_VIEW_SCHEMA,
       available: true,
-      snapshot: snapshot.value,
+      snapshot: enrichLatestScoresSnapshotNames(snapshot.value, resolveSymbolNames),
     });
   } catch (err) {
     if (err instanceof AiAlphaStorePathError) throw err;

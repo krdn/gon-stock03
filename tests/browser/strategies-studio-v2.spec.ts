@@ -2049,3 +2049,170 @@ test('시나리오 17 (R3-m3-2): 최초 자동 GET이 65초 지연되면 60초 �
     await fixture.dispose();
   }
 });
+
+test('시나리오 18 (AI Alpha Lab 통합 UX): 개요 탭 AI Alpha 0호출 · 탭 진입 시 loadDetailedResearch 미호출 · 시각화 4종/도움말/용어 사전/모바일 무오버플로', async ({
+  page,
+}) => {
+  const fixture = await mountIsolatedResearchFixture();
+  const aiAlphaRequests: string[] = [];
+  const detailedResearchRequests: string[] = [];
+
+  try {
+    page.on('request', req => {
+      const pathname = new URL(req.url()).pathname;
+      if (pathname.startsWith('/api/research/ai-alpha/')) {
+        aiAlphaRequests.push(pathname);
+      }
+      if (
+        pathname === '/api/research/runs' ||
+        pathname === '/api/research/genomes' ||
+        pathname === '/api/research/candidates'
+      ) {
+        detailedResearchRequests.push(pathname);
+      }
+    });
+
+    await page.route('**/api/research/ai-alpha/artifacts', async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          schemaVersion: 'ai-alpha-artifacts-view/1',
+          available: true,
+          count: 1,
+          truncated: false,
+          artifacts: [
+            {
+              fileName: 'ai-alpha-v1-krx_stock_s-h5.artifact.json',
+              verified: true,
+              verificationError: null,
+              schemaVersion: 'ai-alpha-v1',
+              artifactId: 'abcdef0123456789abcdef0123456789',
+              track: 'krx_stock_s',
+              horizonDays: 5,
+              trainedThroughDate: '2025-10-01',
+              datasetDigest: 'digest-v2',
+              featureSpecVersion: 'v1',
+              featureCount: 64,
+              gbdtBundles: [{ name: 'lgb', kind: 'lightgbm', treeCount: 100 }],
+              ensembleComponents: [{ name: 'lgb', weight: 1 }],
+              portfolioPolicy: null,
+              gate1Passed: true,
+              oosAuditSummary: {
+                holdoutSealed: true,
+                oosRankIc: 0.041,
+                oosIcir: 0.39,
+                oosSharpe: 1.44,
+                dsrObserved: 0.95,
+                cpcvPositivePathRatio: 0.8,
+                stress2xNetExcessReturnPct: 5.1,
+                killCriteria: { overallGate1: 'PASS' },
+              },
+              wfoFolds: [
+                { foldId: 1, testStart: '2024-01-01', testEnd: '2024-03-31', meanIc: 0.04, icirDaily: 0.4, totalReturn: 0.08, sharpe: 1.3 },
+                { foldId: 2, testStart: '2024-04-01', testEnd: '2024-06-30', meanIc: 0.02, icirDaily: 0.2, totalReturn: -0.02, sharpe: -0.2 },
+                { foldId: 3, testStart: '2024-07-01', testEnd: '2024-09-30', meanIc: 0.05, icirDaily: 0.45, totalReturn: 0.11, sharpe: 1.5 },
+              ],
+              weekdayDispersion: null,
+              cpcvPathSharpes: [1.1],
+              dsrDetail: null,
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.route('**/api/research/ai-alpha/head-to-head', async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          schemaVersion: 'ai-alpha-head-to-head-view/1',
+          available: true,
+          snapshot: {
+            evalFrom: '2023-02-03',
+            evalTo: '2025-10-01',
+            holdoutSealed: true,
+            headToHead: [
+              { strategyId: 'ai_s_1x', label: 'AI Alpha 5일 분할', category: 'ai', track: 'krx_stock_s', costMultiplier: 1, totalReturnPct: 33.2, maxDrawdownPct: -9.8, sharpe: 1.38 },
+              { strategyId: 'human_a1b_1x', label: '인간 전략 A-1B', category: 'human', track: 'krx_stock_s', costMultiplier: 1, totalReturnPct: 19.4, maxDrawdownPct: -15.6, sharpe: 0.72 },
+              { strategyId: 'ai_s_2x', label: 'AI Alpha 5일 분할', category: 'ai', track: 'krx_stock_s', costMultiplier: 2, totalReturnPct: 24.0, maxDrawdownPct: -10.9, sharpe: 1.02 },
+            ],
+            phaseDispersion: [
+              { strategyId: 'human_a1b', label: '인간 전략 A-1B', totalReturnsByOffsetPct: [12, 24, 18, 25, 15], medianTotalReturnPct: 18, stdTotalReturnPct: 5.3, rangeTotalReturnPct: 13 },
+              { strategyId: 'ai_s', label: 'AI Alpha 5일 분할', totalReturnsByOffsetPct: [33.2, 33.2, 33.2, 33.2, 33.2], medianTotalReturnPct: 33.2, stdTotalReturnPct: 0, rangeTotalReturnPct: 0 },
+            ],
+          },
+        }),
+      });
+    });
+
+    await page.route('**/api/research/ai-alpha/latest-scores', async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          schemaVersion: 'ai-alpha-latest-scores-view/1',
+          available: true,
+          snapshot: {
+            schemaVersion: 'ai-alpha-latest-scores/1',
+            asOfDate: '2026-12-18',
+            generatedAt: '2026-12-18T09:20:00.000Z',
+            track: 'krx_stock_s',
+            artifactId: 'abcdef0123456789abcdef0123456789',
+            datasetDigest: 'digest-v2',
+            holdoutSealed: true,
+            shadowOnly: true,
+            regimeProbs: [0.62, 0.28, 0.1],
+            regimeLabels: ['상승/저변동', '횡보', '하락/고변동'],
+            scores: [
+              { rank: 1, code: '043260', name: '성호전자', track: 'krx_stock_s', alphaScore: 0.89, metaWinProb: 0.69, targetWeight: 0.11 },
+              { rank: 2, code: '999999', name: null, track: 'krx_stock_s', alphaScore: 0.72, metaWinProb: 0.58, targetWeight: 0 },
+            ],
+            tracks: {},
+          },
+        }),
+      });
+    });
+
+    // 1) 개요 탭 초기 로드: AI Alpha API 호출 0건
+    await page.goto(`${fixture.baseUrl}/strategies`);
+    await waitWorkbenchReady(page);
+    expect(aiAlphaRequests).toEqual([]);
+
+    // 2) AI Alpha Lab 탭 전환: loadDetailedResearch() 미호출 & 시각화/도움말/종목명 렌더링
+    detailedResearchRequests.length = 0;
+    await page.getByRole('tab', { name: 'AI Alpha Lab', exact: true }).click();
+    await expect(page.getByTestId('ai-alpha-h2h-chart')).toBeVisible();
+    await expect(page.getByTestId('ai-alpha-phase-chart')).toBeVisible();
+    await expect(page.getByTestId('ai-alpha-allocation-chart')).toBeVisible();
+    await expect(page.getByTestId('ai-alpha-wfo-chart')).toBeVisible();
+    await expect(page.getByTestId('ai-alpha-wfo-win-badge')).toContainText('2/3 구간 수익');
+    await expect(page.getByTestId('ai-alpha-regime-insight')).toContainText('상승/저변동 우세');
+    await expect(page.getByTestId('ai-alpha-scores-table')).toContainText('성호전자 (043260)');
+    await expect(page.getByTestId('ai-alpha-scores-table')).toContainText('999999');
+    expect(detailedResearchRequests).toEqual([]);
+
+    // 1× -> 2× 전환, 가이드/용어 사전 토글 및 모바일 390px/320px 가로 오버플로 0px 확인
+    await page.getByTestId('ai-alpha-cost-toggle').getByRole('button', { name: '2× 스트레스' }).click();
+    await expect(page.getByTestId('ai-alpha-h2h-chart')).toContainText('+24.00%');
+    await page.getByTestId('ai-alpha-quick-guide-toggle').click();
+    await page.getByTestId('ai-alpha-glossary-toggle').click();
+    await expect(page.getByTestId('ai-alpha-glossary-body')).toContainText('No-Trade Buffer (bp)');
+
+    for (const vp of [
+      { width: 390, height: 844 },
+      { width: 320, height: 568 },
+    ]) {
+      await page.setViewportSize(vp);
+      const metrics = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth);
+    }
+  } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+    await fixture.dispose();
+  }
+});

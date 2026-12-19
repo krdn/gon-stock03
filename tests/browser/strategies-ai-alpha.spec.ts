@@ -652,3 +652,262 @@ test('AI Alpha Lab 탭 빠른 전환 레이스: 지연된 구 응답이 최신 �
 
   expect(pageErrors).toEqual([]);
 });
+
+test('AI Alpha Lab 시각화 4종·1×/2× 차트 연동·1분 가이드·인라인 도움말·용어 사전·종목명/폴백·모바일 무오버플로 검증', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const detailedResearchRequests: string[] = [];
+
+  page.on('console', msg => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('request', req => {
+    const pathname = new URL(req.url()).pathname;
+    if (
+      pathname === '/api/research/runs' ||
+      pathname === '/api/research/genomes' ||
+      pathname === '/api/research/candidates'
+    ) {
+      detailedResearchRequests.push(pathname);
+    }
+  });
+
+  const tenFolds = Array.from({ length: 10 }, (_, idx) => ({
+    foldId: idx + 1,
+    testStart: `2024-${String(idx + 1).padStart(2, '0')}-01`,
+    testEnd: `2024-${String(idx + 1).padStart(2, '0')}-28`,
+    meanIc: idx < 8 ? 0.045 : -0.01,
+    icirDaily: idx < 8 ? 0.42 : -0.1,
+    totalReturn: idx < 8 ? 0.062 : -0.025,
+    sharpe: idx < 8 ? 1.3 : -0.4,
+  }));
+
+  await page.route('**/api/research/ai-alpha/artifacts', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ...MOCK_ARTIFACTS_OK,
+        artifacts: [
+          {
+            ...MOCK_ARTIFACTS_OK.artifacts[0],
+            wfoFolds: tenFolds,
+          },
+          MOCK_ARTIFACTS_OK.artifacts[1],
+        ],
+      }),
+    });
+  });
+
+  await page.route('**/api/research/ai-alpha/head-to-head', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ...MOCK_HEAD_TO_HEAD_OK,
+        snapshot: {
+          ...MOCK_HEAD_TO_HEAD_OK.snapshot,
+          headToHead: [
+            ...MOCK_HEAD_TO_HEAD_OK.snapshot.headToHead,
+            {
+              strategyId: 'human_b5a_1x',
+              label: '인간 전략 B-5a',
+              category: 'human',
+              track: 'krx_stock_s',
+              taxMode: 'pretax',
+              costMultiplier: 1,
+              totalReturnPct: 21.4,
+              excessTotalReturnVs069500Pct: 3.2,
+              cagrPct: 7.5,
+              sharpe: 0.78,
+              calmar: 0.52,
+              maxDrawdownPct: -14.4,
+              annualTurnoverRatio: 4.1,
+              exceeds1PctExAnte20dAdvCount: 0,
+            },
+            {
+              strategyId: 'human_b5a_2x',
+              label: '인간 전략 B-5a',
+              category: 'human',
+              track: 'krx_stock_s',
+              taxMode: 'pretax',
+              costMultiplier: 2,
+              totalReturnPct: 12.6,
+              excessTotalReturnVs069500Pct: -5.45,
+              cagrPct: 4.5,
+              sharpe: 0.44,
+              calmar: 0.28,
+              maxDrawdownPct: -16.2,
+              annualTurnoverRatio: 4.1,
+              exceeds1PctExAnte20dAdvCount: 0,
+            },
+          ],
+          phaseDispersion: [
+            {
+              strategyId: 'human_b5a',
+              label: '인간 전략 B-5a',
+              totalReturnsByOffsetPct: [14.2, 27.8, 19.5, 29.1, 16.4],
+              medianTotalReturnPct: 19.5,
+              stdTotalReturnPct: 6.1,
+              rangeTotalReturnPct: 14.9,
+            },
+            {
+              strategyId: 'ai_alpha_krx_stock_s',
+              label: 'AI Alpha 5일 분할',
+              totalReturnsByOffsetPct: [34.5, 34.5, 34.5, 34.5, 34.5],
+              medianTotalReturnPct: 34.5,
+              stdTotalReturnPct: 0.0,
+              rangeTotalReturnPct: 0.0,
+            },
+          ],
+        },
+      }),
+    });
+  });
+
+  await page.route('**/api/research/ai-alpha/latest-scores', async route => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        schemaVersion: 'ai-alpha-latest-scores-view/1',
+        available: true,
+        snapshot: {
+          schemaVersion: 'ai-alpha-latest-scores/1',
+          asOfDate: '2026-12-18',
+          generatedAt: '2026-12-18T09:20:00.000Z',
+          track: 'krx_stock_s',
+          artifactId: FULL_STOCK_ARTIFACT_ID,
+          datasetDigest: 'digest-stock-01',
+          holdoutSealed: true,
+          shadowOnly: true,
+          regimeProbs: [0.2, 0.58, 0.22],
+          regimeLabels: ['상승/저변동', '횡보', '하락/고변동'],
+          scores: [
+            { rank: 1, code: '043260', name: '성호전자', track: 'krx_stock_s', alphaScore: 0.9123, metaWinProb: 0.71, targetWeight: 0.12 },
+            { rank: 2, code: '005930', name: '삼성전자', track: 'krx_stock_s', alphaScore: 0.8421, metaWinProb: 0.66, targetWeight: 0.1 },
+            { rank: 3, code: '999999', name: null, track: 'krx_stock_s', alphaScore: 0.781, metaWinProb: 0.61, targetWeight: 0.08 },
+            { rank: 4, code: '000660', name: 'SK하이닉스', track: 'krx_stock_s', alphaScore: 0.72, metaWinProb: 0.54, targetWeight: 0 },
+          ],
+          tracks: {},
+        },
+      }),
+    });
+  });
+
+  await page.goto('/strategies?tab=ai-alpha');
+  await expect(page.getByTestId('ai-alpha-lab-tab')).toBeVisible();
+
+  // AI Alpha Lab 직접 진입 시 loadDetailedResearch() 미호출 보장
+  expect(detailedResearchRequests).toEqual([]);
+
+  // 1) 상단 1분 사용 가이드 토글(키보드 Enter 지원) & Shadow 주문 0건 안내
+  const guideToggle = page.getByTestId('ai-alpha-quick-guide-toggle');
+  await expect(guideToggle).toHaveAttribute('aria-expanded', 'false');
+  await guideToggle.focus();
+  await page.keyboard.press('Enter');
+  await expect(guideToggle).toHaveAttribute('aria-expanded', 'true');
+  const guideBody = page.getByTestId('ai-alpha-quick-guide-body');
+  await expect(guideBody).toContainText('지금 자동 매매가 실행되나요? → 아니오, Shadow 관찰 전용(주문 0건)입니다.');
+  await expect(guideBody).toContainText('안전·승격 관문');
+  await expect(guideBody).toContainText('10구간 과거 검증');
+
+  // 구역별 인라인 도움말 (?) 토글 검증
+  const h2hHelpBtn = page.getByTestId('ai-alpha-help-h2h-btn');
+  await expect(h2hHelpBtn).toHaveAttribute('aria-expanded', 'false');
+  await h2hHelpBtn.click();
+  await expect(h2hHelpBtn).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('#ai-alpha-help-h2h')).toContainText('2× 스트레스');
+
+  // 2) 시각화 1: AI vs 인간 정면 승부 차트(1× -> 2× 즉시 연동) + 5요일 위상 분산 차트
+  const h2hChart = page.getByTestId('ai-alpha-h2h-chart');
+  await expect(h2hChart).toBeVisible();
+  await expect(h2hChart).toContainText('1× 기본 비용');
+  await expect(h2hChart).toContainText('+34.50%');
+  await expect(h2hChart).toContainText('인간 전략 B-5a');
+
+  await page.getByTestId('ai-alpha-cost-toggle').getByRole('button', { name: '2× 스트레스' }).click();
+  await expect(h2hChart).toContainText('2× 스트레스 비용');
+  await expect(h2hChart).toContainText('+24.10%');
+  await expect(h2hChart).not.toContainText('+34.50%');
+
+  const phaseChart = page.getByTestId('ai-alpha-phase-chart');
+  await expect(phaseChart).toBeVisible();
+  await expect(phaseChart).toContainText('편차 14.90%p');
+  await expect(phaseChart).toContainText('편차 0.00%p');
+
+  // 3) 시각화 2: 오늘의 AI 포트폴리오 배분(주식 30.0% · 현금 방어 70.0%, 12% 상한선, 종목명 및 코드 폴백)
+  const allocChart = page.getByTestId('ai-alpha-allocation-chart');
+  await expect(allocChart).toBeVisible();
+  await expect(page.getByTestId('ai-alpha-allocation-summary')).toContainText('주식 30.0%');
+  await expect(page.getByTestId('ai-alpha-allocation-summary')).toContainText('현금 방어 70.0%');
+  const holdingsChart = page.getByTestId('ai-alpha-holdings-chart');
+  await expect(holdingsChart).toContainText('종목당 상한 12% 기준선');
+  await expect(holdingsChart).toContainText('성호전자 (043260)');
+  await expect(holdingsChart).toContainText('삼성전자 (005930)');
+  await expect(holdingsChart).toContainText('999999');
+
+  // 상위 순위 종목 0% 목표 비중 이유 안내 + 종목명/폴백 표 확인
+  await expect(page.getByTestId('ai-alpha-zero-weight-guide')).toContainText('100bp No-Trade Buffer');
+  await expect(page.getByTestId('ai-alpha-zero-weight-guide')).toContainText('현재 1개 종목 해당');
+  await expect(page.getByTestId('ai-alpha-scores-table')).toContainText('성호전자 (043260)');
+  await expect(page.getByTestId('ai-alpha-scores-table')).toContainText('999999');
+
+  // 4) 시각화 3: 시장 국면(레짐) 우세 강조 및 1줄 쉬운 해석
+  await expect(page.getByTestId('ai-alpha-regime-dominant-badge')).toContainText('우세: 횡보');
+  await expect(page.getByTestId('ai-alpha-regime-row-1')).toHaveClass(/is-dominant/);
+  await expect(page.getByTestId('ai-alpha-regime-insight')).toContainText('분산·현금 방어 비중을 유지');
+
+  // 5) 시각화 4: 과거 10구간 검증(WFO Fold) 수익률 막대 차트 + 수익 구간 비율 배지
+  const wfoChart = page.getByTestId('ai-alpha-wfo-chart');
+  await expect(wfoChart).toBeVisible();
+  await expect(page.getByTestId('ai-alpha-wfo-win-badge')).toContainText('8/10 구간 수익');
+  await expect(wfoChart.getByTestId('ai-alpha-wfo-bar')).toHaveCount(10);
+
+  // 6) 접기식 쉬운 용어 사전 (10종 필수 용어)
+  const glossaryToggle = page.getByTestId('ai-alpha-glossary-toggle');
+  await expect(glossaryToggle).toHaveAttribute('aria-expanded', 'false');
+  await glossaryToggle.click();
+  await expect(glossaryToggle).toHaveAttribute('aria-expanded', 'true');
+  const glossaryBody = page.getByTestId('ai-alpha-glossary-body');
+  for (const term of [
+    'Shadow 전용',
+    'Holdout 봉인',
+    'Gate 1A-1D',
+    'DSR',
+    'ICIR',
+    'Sharpe / MDD',
+    '1× vs 2× 비용 스트레스',
+    '5일 트랜치',
+    'No-Trade Buffer (bp)',
+    '메타 승률(metaWinProb)',
+  ]) {
+    await expect(glossaryBody).toContainText(term);
+  }
+
+  // 7) 390×844 · 320×568 모바일 뷰포트 가로 오버플로 0px + 터치 타깃 >= 44px 검증
+  for (const vp of [
+    { label: '390x844', width: 390, height: 844 },
+    { label: '320x568', width: 320, height: 568 },
+  ]) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    const overflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    expect(
+      overflow.scrollWidth,
+      `AI Alpha Lab 모바일(${vp.label}) 가로 오버플로: ${overflow.scrollWidth} > ${overflow.clientWidth}`,
+    ).toBeLessThanOrEqual(overflow.clientWidth);
+
+    const guideBox = await guideToggle.boundingBox();
+    expect(guideBox).not.toBeNull();
+    expect(guideBox!.height).toBeGreaterThanOrEqual(44);
+  }
+
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});

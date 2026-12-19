@@ -9,7 +9,9 @@
 import type {
   AiAlphaArtifactMetaEntry,
   AiAlphaArtifactsView,
+  AiAlphaHeadToHeadMetricRow,
   AiAlphaHeadToHeadView,
+  AiAlphaPhaseDispersionRow,
 } from './research-api';
 
 /** `latest-scores.json` V1 스키마 버전 상수 (`PR #510` 생산자 계약). */
@@ -446,4 +448,535 @@ export function resolveHoldoutSealState(
   if (flags.length === 0) return 'unknown';
   if (flags.some(flag => flag === false)) return 'unsealed';
   return 'sealed';
+}
+
+/** 스코어 종목 표시명(`종목명 (코드)` 또는 코드 단독 안전 폴백)을 포맷한다. */
+export function formatScoreInstrumentLabel(code: string, name: string | null): string {
+  const cleanCode = code.trim();
+  const cleanName = name?.trim() ?? '';
+  return cleanName.length > 0 ? `${cleanName} (${cleanCode})` : cleanCode;
+}
+
+/** 값을 `[min, max]` 범위로 안전하게 클램핑한다. */
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+export interface HeadToHeadChartRow {
+  readonly key: string;
+  readonly strategyId: string;
+  readonly label: string;
+  readonly category: string;
+  readonly totalReturnPct: number | null;
+  readonly maxDrawdownPct: number | null;
+  readonly sharpe: number | null;
+  readonly returnOffsetPct: number;
+  readonly returnWidthPct: number;
+  readonly returnDirection: 'pos' | 'neg' | 'none';
+  readonly mddWidthPct: number;
+  readonly sharpeOffsetPct: number;
+  readonly sharpeWidthPct: number;
+  readonly sharpeDirection: 'pos' | 'neg' | 'none';
+}
+
+export interface HeadToHeadChartModel {
+  readonly rows: readonly HeadToHeadChartRow[];
+  readonly returnZeroPct: number;
+  readonly sharpeZeroPct: number;
+  readonly hasAnyReturn: boolean;
+  readonly hasAnyMdd: boolean;
+  readonly hasAnySharpe: boolean;
+}
+
+function computeZeroAxisMetrics(values: readonly (number | null)[]): {
+  readonly minVal: number;
+  readonly maxVal: number;
+  readonly span: number;
+  readonly zeroPct: number;
+  readonly hasAny: boolean;
+} {
+  const valid = values.filter((v): v is number => v !== null);
+  if (valid.length === 0) {
+    return { minVal: 0, maxVal: 0, span: 0, zeroPct: 0, hasAny: false };
+  }
+  const minVal = Math.min(0, ...valid);
+  const maxVal = Math.max(0, ...valid);
+  const span = maxVal - minVal;
+  const zeroPct = span > 0 ? clampNumber(((0 - minVal) / span) * 100, 0, 100) : 0;
+  return { minVal, maxVal, span, zeroPct, hasAny: true };
+}
+
+function computeSignedBar(
+  value: number | null,
+  axis: { readonly span: number; readonly zeroPct: number },
+): { readonly offsetPct: number; readonly widthPct: number; readonly direction: 'pos' | 'neg' | 'none' } {
+  if (value === null || axis.span <= 0) {
+    return { offsetPct: axis.zeroPct, widthPct: 0, direction: 'none' };
+  }
+  if (value >= 0) {
+    const widthPct = clampNumber((value / axis.span) * 100, 0, 100 - axis.zeroPct);
+    return { offsetPct: axis.zeroPct, widthPct, direction: 'pos' };
+  }
+  const widthPct = clampNumber((Math.abs(value) / axis.span) * 100, 0, axis.zeroPct);
+  return { offsetPct: clampNumber(axis.zeroPct - widthPct, 0, 100), widthPct, direction: 'neg' };
+}
+
+/**
+ * AI vs 인간 전략 정면 승부 차트(누적 수익률 · 최대낙폭 MDD · 샤프비율)용 정규화 모델을 계산한다.
+ * - 비용 배수(`1×` / `2×`) 필터링된 행 배열을 받아 0 기준선과 막대 기하 비율을 결정론적으로 산출한다.
+ */
+export function buildHeadToHeadChartModel(
+  rows: readonly AiAlphaHeadToHeadMetricRow[],
+): HeadToHeadChartModel {
+  const returns = rows.map(row => asFiniteNum(row.totalReturnPct));
+  const mdds = rows.map(row => asFiniteNum(row.maxDrawdownPct));
+  const sharpes = rows.map(row => asFiniteNum(row.sharpe));
+
+  const returnAxis = computeZeroAxisMetrics(returns);
+  const sharpeAxis = computeZeroAxisMetrics(sharpes);
+  const validAbsMdds = mdds.filter((v): v is number => v !== null).map(v => Math.abs(v));
+  const maxAbsMdd = validAbsMdds.length > 0 ? Math.max(...validAbsMdds, 1) : 0;
+
+  const chartRows: HeadToHeadChartRow[] = rows.map((row, idx) => {
+    const totalReturnPct = returns[idx] ?? null;
+    const maxDrawdownPct = mdds[idx] ?? null;
+    const sharpe = sharpes[idx] ?? null;
+    const retBar = computeSignedBar(totalReturnPct, returnAxis);
+    const sharpeBar = computeSignedBar(sharpe, sharpeAxis);
+    const mddWidthPct =
+      maxDrawdownPct !== null && maxAbsMdd > 0
+        ? clampNumber((Math.abs(maxDrawdownPct) / maxAbsMdd) * 100, 0, 100)
+        : 0;
+
+    return {
+      key: `${row.strategyId}-${row.costMultiplier}-${row.taxMode ?? ''}-${idx}`,
+      strategyId: row.strategyId,
+      label: row.label,
+      category: row.category,
+      totalReturnPct,
+      maxDrawdownPct,
+      sharpe,
+      returnOffsetPct: retBar.offsetPct,
+      returnWidthPct: retBar.widthPct,
+      returnDirection: retBar.direction,
+      mddWidthPct,
+      sharpeOffsetPct: sharpeBar.offsetPct,
+      sharpeWidthPct: sharpeBar.widthPct,
+      sharpeDirection: sharpeBar.direction,
+    };
+  });
+
+  return {
+    rows: chartRows,
+    returnZeroPct: returnAxis.zeroPct,
+    sharpeZeroPct: sharpeAxis.zeroPct,
+    hasAnyReturn: returnAxis.hasAny,
+    hasAnyMdd: validAbsMdds.length > 0,
+    hasAnySharpe: sharpeAxis.hasAny,
+  };
+}
+
+export interface PhaseDispersionChartRow {
+  readonly strategyId: string;
+  readonly label: string;
+  readonly isAiLike: boolean;
+  readonly minPct: number | null;
+  readonly maxPct: number | null;
+  readonly medianPct: number | null;
+  readonly rangePct: number | null;
+  readonly stdPct: number | null;
+  readonly isZeroDispersion: boolean;
+  readonly barStartPct: number;
+  readonly barWidthPct: number;
+  readonly medianPosPct: number | null;
+  readonly dotPositionsPct: readonly number[];
+}
+
+export interface PhaseDispersionChartModel {
+  readonly rows: readonly PhaseDispersionChartRow[];
+  readonly domainMinPct: number;
+  readonly domainMaxPct: number;
+  readonly hasValidData: boolean;
+}
+
+/**
+ * 5요일 위상 분산(요일 운 편차) 범위 바 차트 모델을 계산한다.
+ * - 인간 전략의 넓은 요일 편차와 AI 5일 분할(`0%p` 편차)을 동일 가로축에서 대조한다.
+ */
+export function buildPhaseDispersionChartModel(
+  rows: readonly AiAlphaPhaseDispersionRow[],
+): PhaseDispersionChartModel {
+  const parsed = rows.map(row => {
+    const offsets = Array.isArray(row.totalReturnsByOffsetPct)
+      ? row.totalReturnsByOffsetPct.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+      : [];
+    const medianPct = asFiniteNum(row.medianTotalReturnPct);
+    const stdPct = asFiniteNum(row.stdTotalReturnPct);
+    const explicitRange = asFiniteNum(row.rangeTotalReturnPct);
+    const minPct = offsets.length > 0 ? Math.min(...offsets) : medianPct;
+    const maxPct = offsets.length > 0 ? Math.max(...offsets) : medianPct;
+    const rangePct =
+      explicitRange !== null
+        ? Math.max(0, explicitRange)
+        : minPct !== null && maxPct !== null
+          ? Math.max(0, maxPct - minPct)
+          : null;
+    return { row, offsets, minPct, maxPct, medianPct, stdPct, rangePct };
+  });
+
+  const allPoints: number[] = [];
+  for (const item of parsed) {
+    if (item.offsets.length > 0) {
+      allPoints.push(...item.offsets);
+    } else if (item.medianPct !== null) {
+      allPoints.push(item.medianPct);
+    }
+  }
+
+  if (allPoints.length === 0) {
+    return { rows: [], domainMinPct: 0, domainMaxPct: 0, hasValidData: false };
+  }
+
+  const rawMin = Math.min(...allPoints);
+  const rawMax = Math.max(...allPoints);
+  const rawSpan = rawMax - rawMin;
+  const pad = rawSpan > 0 ? rawSpan * 0.08 : 2;
+  const domainMinPct = rawMin - pad;
+  const domainMaxPct = rawMax + pad;
+  const domainSpan = domainMaxPct - domainMinPct;
+  const toPos = (value: number): number =>
+    domainSpan > 0 ? clampNumber(((value - domainMinPct) / domainSpan) * 100, 0, 100) : 50;
+
+  const chartRows: PhaseDispersionChartRow[] = parsed.map(item => {
+    const isAiLike =
+      /ai|alpha|tranche|5일|5d/i.test(`${item.row.strategyId} ${item.row.label}`);
+    const isZeroDispersion = item.rangePct !== null && item.rangePct < 0.005;
+    const barStartPct = item.minPct !== null ? toPos(item.minPct) : 50;
+    const barEndPct = item.maxPct !== null ? toPos(item.maxPct) : barStartPct;
+    return {
+      strategyId: item.row.strategyId,
+      label: item.row.label,
+      isAiLike,
+      minPct: item.minPct,
+      maxPct: item.maxPct,
+      medianPct: item.medianPct,
+      rangePct: item.rangePct,
+      stdPct: item.stdPct,
+      isZeroDispersion,
+      barStartPct,
+      barWidthPct: Math.max(0, barEndPct - barStartPct),
+      medianPosPct: item.medianPct !== null ? toPos(item.medianPct) : null,
+      dotPositionsPct: item.offsets.map(toPos),
+    };
+  });
+
+  return {
+    rows: chartRows,
+    domainMinPct,
+    domainMaxPct,
+    hasValidData: true,
+  };
+}
+
+export interface PortfolioHoldingBar {
+  readonly code: string;
+  readonly name: string | null;
+  readonly displayLabel: string;
+  readonly weightPct: number;
+  readonly barWidthPct: number;
+  readonly exceedsCap: boolean;
+  readonly rank: number | null;
+}
+
+export interface PortfolioAllocationModel {
+  readonly hasExplicitWeights: boolean;
+  readonly isExplicitAllCash: boolean;
+  readonly equityPct: number | null;
+  readonly cashPct: number | null;
+  readonly rawEquitySumPct: number | null;
+  readonly singleStockCapPct: number;
+  readonly scaleMaxPct: number;
+  readonly capLinePosPct: number;
+  readonly holdings: readonly PortfolioHoldingBar[];
+  readonly zeroWeightRankedCount: number;
+}
+
+/**
+ * 오늘의 AI 포트폴리오 배분(주식 투자 비중 vs 현금 방어 비중, 종목별 목표 비중 막대) 모델을 계산한다.
+ * - 합계 비중은 `[0, 100]` 범위로 안전하게 클램핑해 현금 방어 비중(`1 - 합계`)이 음수가 되지 않도록 보장한다.
+ */
+export function buildPortfolioAllocationModel(
+  rows: readonly NormalizedLatestScoreRow[],
+  targetWeights: Readonly<Record<string, number>> | null,
+  singleStockCapPct = 12,
+): PortfolioAllocationModel {
+  const rowByCode = new Map<string, NormalizedLatestScoreRow>();
+  let zeroWeightRankedCount = 0;
+  for (const row of rows) {
+    if (!rowByCode.has(row.code)) {
+      rowByCode.set(row.code, row);
+    }
+    if (row.targetWeight !== null && row.targetWeight === 0) {
+      zeroWeightRankedCount += 1;
+    }
+  }
+
+  const positiveEntries: Array<{
+    code: string;
+    name: string | null;
+    weightRatio: number;
+    rank: number | null;
+  }> = [];
+
+  let hasExplicitWeights = false;
+  let isExplicitAllCash = false;
+
+  if (targetWeights !== null) {
+    hasExplicitWeights = true;
+    const keys = Object.keys(targetWeights);
+    if (keys.length === 0) {
+      isExplicitAllCash = true;
+    } else {
+      for (const code of keys) {
+        const weight = asUnitProb(targetWeights[code]);
+        if (weight === null || weight <= 0) continue;
+        const matchedRow = rowByCode.get(code);
+        positiveEntries.push({
+          code,
+          name: matchedRow?.name ?? null,
+          weightRatio: weight,
+          rank: matchedRow?.rank ?? null,
+        });
+      }
+      if (positiveEntries.length === 0) {
+        isExplicitAllCash = true;
+      }
+    }
+  } else {
+    const validWeightRows = rows.filter(
+      (row): row is NormalizedLatestScoreRow & { readonly targetWeight: number } => row.targetWeight !== null,
+    );
+    if (validWeightRows.length > 0) {
+      hasExplicitWeights = true;
+      const seenCodes = new Set<string>();
+      for (const row of validWeightRows) {
+        if (seenCodes.has(row.code)) continue;
+        seenCodes.add(row.code);
+        if (row.targetWeight > 0) {
+          positiveEntries.push({
+            code: row.code,
+            name: row.name,
+            weightRatio: row.targetWeight,
+            rank: row.rank,
+          });
+        }
+      }
+      if (positiveEntries.length === 0) {
+        isExplicitAllCash = true;
+      }
+    }
+  }
+
+  if (!hasExplicitWeights) {
+    return {
+      hasExplicitWeights: false,
+      isExplicitAllCash: false,
+      equityPct: null,
+      cashPct: null,
+      rawEquitySumPct: null,
+      singleStockCapPct,
+      scaleMaxPct: Math.max(singleStockCapPct * 1.25, 15),
+      capLinePosPct: clampNumber((singleStockCapPct / Math.max(singleStockCapPct * 1.25, 15)) * 100, 0, 100),
+      holdings: [],
+      zeroWeightRankedCount,
+    };
+  }
+
+  positiveEntries.sort((a, b) => {
+    if (b.weightRatio !== a.weightRatio) return b.weightRatio - a.weightRatio;
+    const rankA = a.rank ?? Number.POSITIVE_INFINITY;
+    const rankB = b.rank ?? Number.POSITIVE_INFINITY;
+    return rankA - rankB;
+  });
+
+  const rawSumRatio = positiveEntries.reduce((acc, item) => acc + item.weightRatio, 0);
+  const clampedEquityRatio = clampNumber(rawSumRatio, 0, 1);
+  const clampedCashRatio = clampNumber(1 - clampedEquityRatio, 0, 1);
+
+  const maxHoldingPct = positiveEntries.reduce((acc, item) => Math.max(acc, item.weightRatio * 100), 0);
+  const scaleMaxPct = Math.max(singleStockCapPct * 1.25, maxHoldingPct, 15);
+  const capLinePosPct = clampNumber((singleStockCapPct / scaleMaxPct) * 100, 0, 100);
+
+  const holdings: PortfolioHoldingBar[] = positiveEntries.map(item => {
+    const weightPct = item.weightRatio * 100;
+    return {
+      code: item.code,
+      name: item.name,
+      displayLabel: formatScoreInstrumentLabel(item.code, item.name),
+      weightPct,
+      barWidthPct: clampNumber((weightPct / scaleMaxPct) * 100, 0, 100),
+      exceedsCap: weightPct > singleStockCapPct + 0.005,
+      rank: item.rank,
+    };
+  });
+
+  return {
+    hasExplicitWeights: true,
+    isExplicitAllCash,
+    equityPct: clampedEquityRatio * 100,
+    cashPct: clampedCashRatio * 100,
+    rawEquitySumPct: rawSumRatio * 100,
+    singleStockCapPct,
+    scaleMaxPct,
+    capLinePosPct,
+    holdings,
+    zeroWeightRankedCount,
+  };
+}
+
+export interface RegimeInsightSummary {
+  readonly dominantIndex: number | null;
+  readonly dominantLabel: string | null;
+  readonly dominantProbPct: number | null;
+  readonly validCount: number;
+  readonly missingCount: number;
+  readonly summaryText: string;
+}
+
+/**
+ * 시장 국면(레짐) 확률 배열에서 인덱스 보존(`M2`)을 유지한 채 우세 국면과 쉬운 1줄 해석을 생성한다.
+ */
+export function summarizeRegimeInsight(
+  probs: readonly (number | null)[],
+  labels: readonly string[],
+): RegimeInsightSummary {
+  let dominantIndex: number | null = null;
+  let dominantProb = -1;
+  let validCount = 0;
+  let missingCount = 0;
+
+  for (let idx = 0; idx < probs.length; idx++) {
+    const prob = probs[idx];
+    if (prob === null || !Number.isFinite(prob) || prob < 0 || prob > 1) {
+      missingCount += 1;
+      continue;
+    }
+    validCount += 1;
+    if (prob > dominantProb) {
+      dominantProb = prob;
+      dominantIndex = idx;
+    }
+  }
+
+  if (dominantIndex === null || validCount === 0) {
+    return {
+      dominantIndex: null,
+      dominantLabel: null,
+      dominantProbPct: null,
+      validCount: 0,
+      missingCount,
+      summaryText: '유효한 레짐 확률이 없어 현재 시장 국면을 판정할 수 없습니다(미확인).',
+    };
+  }
+
+  const dominantLabel = labels[dominantIndex] ?? `레짐 ${dominantIndex + 1}`;
+  const dominantProbPct = clampNumber(dominantProb * 100, 0, 100);
+  const missingSuffix = missingCount > 0 ? ' (일부 국면 확률은 미확인)' : '';
+
+  let baseSummary: string;
+  if (/하락|고변동|방어|약세|위기|bear|stress|defens/i.test(dominantLabel)) {
+    baseSummary = `${dominantLabel} 우세(${dominantProbPct.toFixed(1)}%): 변동성과 손실 위험이 높아 현금 방어 비중을 우선 확보하며 보수적으로 관찰하는 국면입니다.`;
+  } else if (/횡보|중립|혼조|sideways|neutral/i.test(dominantLabel)) {
+    baseSummary = `${dominantLabel} 우세(${dominantProbPct.toFixed(1)}%): 방향성이 뚜렷하지 않아 성급한 추격 매매를 줄이고 분산·현금 방어 비중을 유지하는 국면입니다.`;
+  } else if (/상승|저변동|위험선호|강세|bull|risk.?on/i.test(dominantLabel)) {
+    baseSummary = `${dominantLabel} 우세(${dominantProbPct.toFixed(1)}%): 비교적 안정적인 상승 추세 국면으로, 종목당 상한(12%) 안에서 분산 포트폴리오를 관찰합니다.`;
+  } else {
+    baseSummary = `${dominantLabel} 국면이 ${dominantProbPct.toFixed(1)}%로 가장 우세합니다.`;
+  }
+
+  return {
+    dominantIndex,
+    dominantLabel,
+    dominantProbPct,
+    validCount,
+    missingCount,
+    summaryText: `${baseSummary}${missingSuffix}`,
+  };
+}
+
+export interface WfoFoldChartBar {
+  readonly key: string;
+  readonly foldLabel: string;
+  readonly testStart: string | null;
+  readonly testEnd: string | null;
+  readonly totalReturnPct: number | null;
+  readonly sharpe: number | null;
+  readonly direction: 'pos' | 'neg' | 'flat' | 'missing';
+  readonly barHeightPct: number;
+}
+
+export interface WfoFoldChartModel {
+  readonly bars: readonly WfoFoldChartBar[];
+  readonly positiveCount: number;
+  readonly validCount: number;
+  readonly totalCount: number;
+  readonly maxAbsPct: number;
+}
+
+/**
+ * 과거 Walk-Forward(WFO Fold) 구간별 수익률 막대 차트 모델을 계산한다.
+ * - `fold.totalReturn`은 비율(예: `0.1425` → `+14.25%`) 기준이며, 비유한/누락 값은 `missing`으로 안전 표시한다.
+ */
+export function buildWfoFoldChartModel(
+  folds: readonly Readonly<Record<string, unknown>>[],
+): WfoFoldChartModel {
+  const parsed = folds.map((fold, idx) => {
+    const foldIdNum = asFiniteNum(fold.foldId);
+    const foldNum = foldIdNum !== null ? Math.round(foldIdNum) : idx + 1;
+    const rawRet = asFiniteNum(fold.totalReturn);
+    const totalReturnPct = rawRet !== null ? rawRet * 100 : null;
+    const sharpe = asFiniteNum(fold.sharpe);
+    return {
+      key: `fold-${foldNum}-${idx}`,
+      foldLabel: `F${foldNum}`,
+      testStart: asNonEmptyString(fold.testStart),
+      testEnd: asNonEmptyString(fold.testEnd),
+      totalReturnPct,
+      sharpe,
+    };
+  });
+
+  const validReturns = parsed
+    .map(item => item.totalReturnPct)
+    .filter((v): v is number => v !== null);
+  const maxAbsPct = validReturns.length > 0 ? Math.max(...validReturns.map(v => Math.abs(v)), 1) : 1;
+  const positiveCount = validReturns.filter(v => v > 0).length;
+
+  const bars: WfoFoldChartBar[] = parsed.map(item => {
+    if (item.totalReturnPct === null) {
+      return {
+        ...item,
+        direction: 'missing',
+        barHeightPct: 0,
+      };
+    }
+    const direction = item.totalReturnPct > 0 ? 'pos' : item.totalReturnPct < 0 ? 'neg' : 'flat';
+    const barHeightPct =
+      direction === 'flat'
+        ? 0
+        : clampNumber((Math.abs(item.totalReturnPct) / maxAbsPct) * 100, 6, 100);
+    return {
+      ...item,
+      direction,
+      barHeightPct,
+    };
+  });
+
+  return {
+    bars,
+    positiveCount,
+    validCount: validReturns.length,
+    totalCount: folds.length,
+    maxAbsPct,
+  };
 }

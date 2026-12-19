@@ -56,6 +56,7 @@ import {
   readAiAlphaArtifactsView,
   readAiAlphaHeadToHeadView,
   readAiAlphaLatestScoresView,
+  type AiAlphaSymbolNameResolver,
 } from './ai-alpha-store.ts';
 import {
   ALLOWED_PROMOTION_STAGES,
@@ -151,6 +152,8 @@ export interface ResearchMountOptions {
   rsiDir?: string;
   forwardPaperDir?: string;
   aiAlphaDir?: string;
+  /** `GET /api/research/ai-alpha/latest-scores` 표시 보강용 읽기 전용 종목명 리졸버(미지정 시 정적 폴백만 사용). */
+  resolveSymbolNames?: AiAlphaSymbolNameResolver;
   seedsDir?: string;
   nodeEnv?: string;
   projectRoot?: string;
@@ -848,6 +851,7 @@ export function createResearchMount(
                 readAiAlphaLatestScoresView(
                   mergedOptions.aiAlphaDir,
                   mergedOptions.forwardPaperDir,
+                  mergedOptions.resolveSymbolNames,
                 ),
               );
               return;

@@ -581,6 +581,7 @@ export function makeServer(
         forwardPaperDir:
           envForwardPaperDir && envForwardPaperDir.length > 0 ? envForwardPaperDir : undefined,
         aiAlphaDir: process.env.GON_AI_ALPHA_DIR,
+        resolveSymbolNames: (codes) => store.lookupMasterNamesReadOnly(codes),
         nodeEnv: process.env.NODE_ENV,
         projectRoot: process.cwd(),
         ...researchOptions,

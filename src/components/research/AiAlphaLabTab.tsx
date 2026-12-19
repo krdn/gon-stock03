@@ -21,9 +21,22 @@ import {
   normalizeLatestScores,
   resolveArtifactGate1,
   resolveHoldoutSealState,
+  summarizeRegimeInsight,
   type AiAlphaLatestScoresTrack,
   type GateVerdict,
 } from './ai-alpha-helpers';
+import {
+  AiAlphaGlossary,
+  AiAlphaQuickGuide,
+  InlineHelpToggle,
+  ZeroWeightReasonNotice,
+} from './AiAlphaHelpWidgets';
+import {
+  HeadToHeadComparisonChart,
+  PhaseDispersionChart,
+  PortfolioAllocationChart,
+  WfoFoldReturnsChart,
+} from './AiAlphaVisuals';
 import {
   fetchAiAlphaArtifacts,
   fetchAiAlphaHeadToHead,
@@ -318,7 +331,7 @@ export function AiAlphaLabTab() {
   ].filter(Boolean);
 
   return (
-    <div className="sv2-stack" data-testid="ai-alpha-lab-tab">
+    <div className="sv2-stack sv2-aialpha-scope" data-testid="ai-alpha-lab-tab">
       {/* 상단 상태·안전 배너 */}
       <Panel
         eyebrow="AI ALPHA LAB · READ-ONLY"
@@ -397,11 +410,22 @@ export function AiAlphaLabTab() {
             </button>
           </div>
         )}
+
+        <div className="sv2-mt-sm">
+          <AiAlphaQuickGuide />
+        </div>
       </Panel>
 
       {/* 패널 1 — 3중 진실 게이트 통과 현황 */}
       <Panel eyebrow="TRIPLE TRUTH GATES" title="3중 진실 게이트 통과 현황">
-        <div className="sv2-kpi-row-3" data-testid="ai-alpha-gates-grid">
+        <InlineHelpToggle
+          id="ai-alpha-help-gates"
+          label="3중 진실 게이트"
+          summary="모델이 과적합·비용 착시 없이 검증을 통과했는지 확인하는 3단계 안전 관문입니다."
+          detail="Gate 1은 과거 분할 검증(WFO)·다경로 교차검증(CPCV)·2× 비용 스트레스를 점검합니다. Gate 2는 최근 292거래일 Holdout 시험지를 봉인해 과적합을 막고, Gate 3은 장후 전진 관측(Phase 3) 단계입니다. 어느 관문도 자동 실거래 발주로 직결되지 않습니다."
+          testId="ai-alpha-help-gates"
+        />
+        <div className="sv2-kpi-row-3 sv2-mt-sm" data-testid="ai-alpha-gates-grid">
           <div className="sv2-kpi-card" data-testid="ai-alpha-gate-1">
             <span className="sv2-kpi-label">Gate 1 (WFO / CPCV)</span>
             <div>
@@ -475,6 +499,13 @@ export function AiAlphaLabTab() {
           </div>
         }
       >
+        <InlineHelpToggle
+          id="ai-alpha-help-h2h"
+          label="AI vs 인간 정면 승부"
+          summary="동일한 과거 시장 기간과 비용 조건에서 AI 전략, 인간 전략, KODEX 200 벤치마크를 나란히 비교합니다."
+          detail="오른쪽 상단 '1× 기본'은 현실 거래 비용 기준이고, '2× 스트레스'는 수수료·슬리피지를 2배로 악화시켜도 우위가 유지되는지 시험합니다. 아래 5요일 위상 분산 차트는 리밸런싱 요일(월~금)에 따른 수익률 흔들림을 보여주며, AI 5일 분할은 매일 1/5씩 분산 교체해 요일 운 편차(0%p 수준)를 억제합니다."
+          testId="ai-alpha-help-h2h"
+        />
         {headToHeadError ? (
           <div className="sv2-status-note warn" role="alert" data-testid="ai-alpha-h2h-error">
             정면 스코어카드 조회 실패: {headToHeadError}
@@ -506,8 +537,10 @@ export function AiAlphaLabTab() {
                 <strong>비용 {costMultiplier}× 기준 비교 데이터 없음</strong>
               </div>
             ) : (
-              <div className="sv2-table-scroll">
-                <table className="sv2-table" data-testid="ai-alpha-h2h-table">
+              <div className="sv2-stack-sm">
+                <HeadToHeadComparisonChart rows={visibleHeadToHeadRows} costMultiplier={costMultiplier} />
+                <div className="sv2-table-scroll">
+                  <table className="sv2-table" data-testid="ai-alpha-h2h-table">
                   <caption>동일 테이프 성과 비교 (비용 {costMultiplier === 1 ? '1×' : '2× 스트레스'})</caption>
                   <thead>
                     <tr>
@@ -550,12 +583,14 @@ export function AiAlphaLabTab() {
                     })}
                   </tbody>
                 </table>
+                </div>
               </div>
             )}
 
             {/* 5요일/위상 오프셋 분산 요약 */}
             {phaseRows.length > 0 && (
-              <div className="sv2-mt-sm">
+              <div className="sv2-stack-sm sv2-mt-sm">
+                <PhaseDispersionChart rows={phaseRows} />
                 <div className="sv2-table-scroll">
                   <table className="sv2-table" data-testid="ai-alpha-phase-table">
                     <caption>5요일/위상 오프셋 분산 요약 (비용 1× 기준)</caption>
@@ -635,146 +670,15 @@ export function AiAlphaLabTab() {
         )}
       </Panel>
 
-      {/* 패널 3 — AI 알파 아티팩트 & 건전성 진단 */}
-      <Panel eyebrow="MODEL ARTIFACTS & HEALTH" title="AI 알파 아티팩트 & 건전성 진단">
-        {artifactsError ? (
-          <div className="sv2-status-note warn" role="alert" data-testid="ai-alpha-artifacts-error">
-            아티팩트 목록 조회 실패: {artifactsError}
-          </div>
-        ) : !artifactsView?.available || artifactsView.count === 0 ? (
-          <div className="sv2-empty-inline" data-testid="ai-alpha-artifacts-empty">
-            <strong>등록된 AI 알파 아티팩트 없음</strong>
-            <span className="sv2-muted">
-              {artifactsView?.reason ?? '아티팩트 디렉터리에 검증 가능한 `.artifact.json` 파일이 없습니다.'}
-            </span>
-          </div>
-        ) : (
-          <div className="sv2-stack-sm" data-testid="ai-alpha-artifacts-list">
-            {artifactsView.truncated === true && (
-              <div className="sv2-status-note warn" role="status">
-                일부 아티팩트가 서버 응답 상한으로 절삭되었습니다.
-              </div>
-            )}
-
-            {artifactsView.artifacts.map(entry => {
-              const summary = isRecord(entry.oosAuditSummary) ? entry.oosAuditSummary : null;
-              const gate = resolveArtifactGate1(entry);
-              const symbolicCount = summary ? asFiniteNum(summary.symbolicAlphasSelected) : null;
-
-              return (
-                <article
-                  key={`${entry.fileName}::${entry.artifactId ?? 'invalid'}`}
-                  className="sv2-dataset-item sv2-stack-xs"
-                  data-testid="ai-alpha-artifact-card"
-                >
-                  <div className="sv2-chip-row">
-                    <strong>{formatTrackLabel(entry.track)}</strong>
-                    <Badge tone="neutral">
-                      horizon: {entry.horizonDays !== null ? `${entry.horizonDays}일` : MISSING_VALUE}
-                    </Badge>
-                    <Badge tone="neutral">학습 종료: {entry.trainedThroughDate ?? MISSING_VALUE}</Badge>
-                    <span className={`sv2-pill ${entry.verified ? 'teal' : 'danger'}`}>
-                      {entry.verified ? '무결성 검증됨' : '검증 실패'}
-                    </span>
-                    <span
-                      className={`sv2-pill ${gatePillTone(gate.verdict)}`}
-                      aria-label={`Gate 1 판정: ${gate.verdict} (${gate.source})`}
-                      data-testid="ai-alpha-artifact-gate1-badge"
-                    >
-                      Gate 1: {gate.verdict}
-                    </span>
-                  </div>
-
-                  <div className="sv2-aialpha-meta-line">
-                    <span>
-                      파일: <code>{entry.fileName}</code>
-                    </span>
-                    <span>
-                      artifactId: <ArtifactIdCode artifactId={entry.artifactId} />
-                    </span>
-                    <span>심볼릭 알파: {symbolicCount !== null ? `${Math.round(symbolicCount)}개` : MISSING_VALUE}</span>
-                  </div>
-
-                  {!entry.verified && entry.verificationError && (
-                    <div className="sv2-status-note warn" role="alert">
-                      검증 오류: {entry.verificationError}
-                    </div>
-                  )}
-
-                  {entry.verified && (
-                    <dl className="sv2-aialpha-metric-grid">
-                      <div>
-                        <dt>Rank IC</dt>
-                        <dd className="sv2-aialpha-num">{fmtOptNum(summary?.oosRankIc, 4)}</dd>
-                      </div>
-                      <div>
-                        <dt>ICIR</dt>
-                        <dd className="sv2-aialpha-num">{fmtOptNum(summary?.oosIcir, 3)}</dd>
-                      </div>
-                      <div>
-                        <dt>Sharpe</dt>
-                        <dd className="sv2-aialpha-num">{fmtOptNum(summary?.oosSharpe, 3)}</dd>
-                      </div>
-                      <div>
-                        <dt>DSR</dt>
-                        <dd className="sv2-aialpha-num">{fmtOptNum(summary?.dsrObserved, 3)}</dd>
-                      </div>
-                      <div>
-                        <dt>CPCV 양(+) 경로</dt>
-                        <dd className="sv2-aialpha-num">{fmtOptRatioPct(summary?.cpcvPositivePathRatio, 1)}</dd>
-                      </div>
-                      <div>
-                        <dt>2× 초과수익</dt>
-                        <dd className="sv2-aialpha-num">
-                          {fmtOptSignedPct(summary?.stress2xNetExcessReturnPct, 2)}
-                        </dd>
-                      </div>
-                    </dl>
-                  )}
-
-                  {entry.wfoFolds.length > 0 && (
-                    <details className="sv2-details" data-testid="ai-alpha-wfo-details">
-                      <summary>Walk-Forward 폴드별 성과 ({entry.wfoFolds.length}개 폴드)</summary>
-                      <div className="sv2-table-scroll sv2-mt-sm">
-                        <table className="sv2-table">
-                          <caption>{entry.fileName} Walk-Forward OOS 폴드별 성과</caption>
-                          <thead>
-                            <tr>
-                              <th scope="col" className="number sv2-aialpha-num">폴드</th>
-                              <th scope="col">검증 시작</th>
-                              <th scope="col">검증 종료</th>
-                              <th scope="col" className="number sv2-aialpha-num">Rank IC</th>
-                              <th scope="col" className="number sv2-aialpha-num">ICIR</th>
-                              <th scope="col" className="number sv2-aialpha-num">총수익(%)</th>
-                              <th scope="col" className="number sv2-aialpha-num">Sharpe</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {entry.wfoFolds.map((fold, idx) => (
-                              <tr key={`${entry.fileName}-fold-${String(fold.foldId ?? idx)}`}>
-                                <td className="number sv2-aialpha-num">{fmtOptInt(fold.foldId ?? idx + 1)}</td>
-                                <td>{asNonEmptyString(fold.testStart) ?? MISSING_VALUE}</td>
-                                <td>{asNonEmptyString(fold.testEnd) ?? MISSING_VALUE}</td>
-                                <td className="number sv2-aialpha-num">{fmtOptNum(fold.meanIc, 4)}</td>
-                                <td className="number sv2-aialpha-num">{fmtOptNum(fold.icirDaily, 3)}</td>
-                                <td className="number sv2-aialpha-num">{fmtOptSignedRatioPct(fold.totalReturn, 2)}</td>
-                                <td className="number sv2-aialpha-num">{fmtOptNum(fold.sharpe, 3)}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </details>
-                  )}
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </Panel>
-
-      {/* 패널 4 — 최신 스코어 & 레짐 확률 */}
+      {/* 패널 3 — 오늘의 추천 & 시장 날씨 (최신 스코어 & 레짐 확률) */}
       <Panel eyebrow="LATEST SHADOW SCORES" title="최신 스코어 & 레짐 확률">
+        <InlineHelpToggle
+          id="ai-alpha-help-scores"
+          label="오늘의 추천·시장 날씨"
+          summary="장후 기준 AI가 진단한 시장 국면(레짐)과 오늘의 주식·현금 방어 배분, 상위 종목 스코어를 관찰합니다."
+          detail="레짐 확률은 현재 시장이 상승·횡보·하락(고변동) 중 어디에 가까운지 보여줍니다. 포트폴리오 배분 차트는 선정 종목 비중 합계(주식)와 나머지 현금 방어 비중(100% − 합계)을 나타내며, 한 종목에 과도하게 쏠리지 않도록 12% 상한 기준선을 함께 표시합니다. 이 추천은 Shadow 관찰 전용이며 자동 발주되지 않습니다."
+          testId="ai-alpha-help-scores"
+        />
         {latestScoresError ? (
           <div className="sv2-status-note warn" role="alert" data-testid="ai-alpha-scores-error">
             최신 스코어 조회 실패: {latestScoresError}
@@ -885,89 +789,130 @@ export function AiAlphaLabTab() {
                 ? activeTrackSnapshot.regimeLabels
                 : normalizedScores.regimeLabels;
               const displayRows = activeTrackSnapshot ? activeTrackSnapshot.scores : normalizedScores.rows;
+              const activeTargetWeights = activeTrackSnapshot ? activeTrackSnapshot.targetWeights : null;
               const showRowTrack =
                 effectiveScoreTrack === 'dual_ab' ||
                 (effectiveScoreTrack === 'default' && normalizedScores.track === 'dual_ab');
+              const regimeInsight = summarizeRegimeInsight(displayRegimeProbs, displayRegimeLabels);
+              const zeroWeightRankedCount = displayRows.filter(
+                row => row.targetWeight !== null && row.targetWeight === 0,
+              ).length;
 
               return (
-                <div className="sv2-grid-2">
-                  <div className="sv2-dataset-item sv2-stack-xs" data-testid="ai-alpha-regime-box">
-                    <strong>레짐 확률</strong>
-                    {displayRegimeProbs.length === 0 ? (
-                      <span className="sv2-muted">{MISSING_VALUE}</span>
-                    ) : (
-                      <div className="sv2-stack-xs">
-                        {displayRegimeProbs.map((prob, idx) => {
-                          const isMissing = prob === null;
-                          const pct = isMissing ? 0 : Math.max(0, Math.min(100, prob * 100));
-                          const label = displayRegimeLabels[idx] ?? `레짐 ${idx + 1}`;
-                          return (
-                            <div
-                              key={`${label}-${idx}`}
-                              className={`sv2-aialpha-regime-row${isMissing ? ' is-missing' : ''}`}
-                              data-testid={`ai-alpha-regime-row-${idx}`}
-                            >
-                              <div className="sv2-aialpha-regime-head">
-                                <span>{label}</span>
-                                <span className={isMissing ? 'sv2-muted' : 'sv2-aialpha-num'}>
-                                  {isMissing ? '미확인' : `${pct.toFixed(1)}%`}
-                                </span>
-                              </div>
-                              <div
-                                className={`sv2-aialpha-regime-track${isMissing ? ' is-missing' : ''}`}
-                                role="meter"
-                                aria-label={`${label} 확률`}
-                                aria-valuemin={0}
-                                aria-valuemax={100}
-                                aria-valuenow={Number(pct.toFixed(1))}
-                                aria-valuetext={isMissing ? '미확인' : `${pct.toFixed(1)}%`}
-                                aria-disabled={isMissing ? true : undefined}
-                              >
-                                <div className="sv2-aialpha-regime-fill" style={{ width: `${pct}%` }} />
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                <div className="sv2-stack-sm">
+                  {/* 시각화 2 — 오늘의 AI 포트폴리오 배분 차트 */}
+                  <PortfolioAllocationChart
+                    rows={displayRows}
+                    targetWeights={activeTargetWeights}
+                  />
 
-                  <div className="sv2-dataset-item sv2-stack-xs">
-                    <strong>상위 종목 스코어·목표 비중</strong>
-                    {displayRows.length === 0 ? (
-                      <span className="sv2-muted">데이터 없음</span>
-                    ) : (
-                      <div className="sv2-table-scroll">
-                        <table className="sv2-table" data-testid="ai-alpha-scores-table">
-                          <caption>최신 기준일 상위 종목 스코어 및 목표 비중</caption>
-                          <thead>
-                            <tr>
-                              <th scope="col" className="number sv2-aialpha-num">순위</th>
-                              <th scope="col">종목</th>
-                              <th scope="col" className="number sv2-aialpha-num">스코어</th>
-                              <th scope="col" className="number sv2-aialpha-num">메타 승률</th>
-                              <th scope="col" className="number sv2-aialpha-num">목표 비중</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {displayRows.slice(0, 20).map(row => (
-                              <tr key={`${row.code}-${row.rank}`}>
-                                <td className="number sv2-aialpha-num">{row.rank}</td>
-                                <td>
-                                  {row.name ? `${row.name} (${row.code})` : <code>{row.code}</code>}
-                                  {showRowTrack && row.track && (
-                                    <span className="sv2-muted"> · {row.track === 'krx_stock_s' ? '주식' : 'ETF'}</span>
-                                  )}
-                                </td>
-                                <td className="number sv2-aialpha-num">{fmtOptNum(row.alphaScore, 4)}</td>
-                                <td className="number sv2-aialpha-num">{fmtOptRatioPct(row.metaWinProb, 1)}</td>
-                                <td className="number sv2-aialpha-num">{fmtOptRatioPct(row.targetWeight, 2)}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                  <div className="sv2-grid-2">
+                    {/* 시각화 3 — 시장 국면(레짐) 시각화 강화 (M2 인덱스 보존 유지) */}
+                    <div className="sv2-dataset-item sv2-stack-xs" data-testid="ai-alpha-regime-box">
+                      <div className="sv2-aialpha-regime-box-head">
+                        <strong>시장 국면(레짐) 날씨</strong>
+                        {regimeInsight.dominantLabel ? (
+                          <span className="sv2-pill teal" data-testid="ai-alpha-regime-dominant-badge">
+                            우세: {regimeInsight.dominantLabel}
+                          </span>
+                        ) : (
+                          <span className="sv2-pill neutral" data-testid="ai-alpha-regime-dominant-badge">
+                            미확인
+                          </span>
+                        )}
                       </div>
-                    )}
+                      {displayRegimeProbs.length === 0 ? (
+                        <span className="sv2-muted">{MISSING_VALUE}</span>
+                      ) : (
+                        <div className="sv2-stack-xs">
+                          {displayRegimeProbs.map((prob, idx) => {
+                            const isMissing = prob === null;
+                            const isDominant = !isMissing && regimeInsight.dominantIndex === idx;
+                            const pct = isMissing ? 0 : Math.max(0, Math.min(100, prob * 100));
+                            const label = displayRegimeLabels[idx] ?? `레짐 ${idx + 1}`;
+                            return (
+                              <div
+                                key={`${label}-${idx}`}
+                                className={`sv2-aialpha-regime-row${isMissing ? ' is-missing' : ''}${isDominant ? ' is-dominant' : ''}`}
+                                data-testid={`ai-alpha-regime-row-${idx}`}
+                              >
+                                <div className="sv2-aialpha-regime-head">
+                                  <span className="sv2-aialpha-regime-label">
+                                    <span>{label}</span>
+                                    {isDominant && (
+                                      <span className="sv2-aialpha-dominant-tag">우세</span>
+                                    )}
+                                  </span>
+                                  <span className={isMissing ? 'sv2-muted' : 'sv2-aialpha-num'}>
+                                    {isMissing ? '미확인' : `${pct.toFixed(1)}%`}
+                                  </span>
+                                </div>
+                                <div
+                                  className={`sv2-aialpha-regime-track${isMissing ? ' is-missing' : ''}${isDominant ? ' is-dominant' : ''}`}
+                                  role="meter"
+                                  aria-label={`${label} 확률${isDominant ? ' (우세 국면)' : ''}`}
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  aria-valuenow={Number(pct.toFixed(1))}
+                                  aria-valuetext={isMissing ? '미확인' : `${pct.toFixed(1)}%`}
+                                  aria-disabled={isMissing ? true : undefined}
+                                >
+                                  <div
+                                    className={`sv2-aialpha-regime-fill${isDominant ? ' is-dominant' : ''}`}
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                          <p
+                            className="sv2-aialpha-regime-insight"
+                            data-testid="ai-alpha-regime-insight"
+                          >
+                            {regimeInsight.summaryText}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="sv2-dataset-item sv2-stack-xs">
+                      <strong>상위 종목 스코어·목표 비중</strong>
+                      <ZeroWeightReasonNotice zeroWeightRankedCount={zeroWeightRankedCount} />
+                      {displayRows.length === 0 ? (
+                        <span className="sv2-muted">데이터 없음</span>
+                      ) : (
+                        <div className="sv2-table-scroll">
+                          <table className="sv2-table" data-testid="ai-alpha-scores-table">
+                            <caption>최신 기준일 상위 종목 스코어 및 목표 비중</caption>
+                            <thead>
+                              <tr>
+                                <th scope="col" className="number sv2-aialpha-num">순위</th>
+                                <th scope="col">종목</th>
+                                <th scope="col" className="number sv2-aialpha-num">스코어</th>
+                                <th scope="col" className="number sv2-aialpha-num">메타 승률</th>
+                                <th scope="col" className="number sv2-aialpha-num">목표 비중</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {displayRows.slice(0, 20).map(row => (
+                                <tr key={`${row.code}-${row.rank}`}>
+                                  <td className="number sv2-aialpha-num">{row.rank}</td>
+                                  <td>
+                                    {row.name ? `${row.name} (${row.code})` : <code>{row.code}</code>}
+                                    {showRowTrack && row.track && (
+                                      <span className="sv2-muted"> · {row.track === 'krx_stock_s' ? '주식' : 'ETF'}</span>
+                                    )}
+                                  </td>
+                                  <td className="number sv2-aialpha-num">{fmtOptNum(row.alphaScore, 4)}</td>
+                                  <td className="number sv2-aialpha-num">{fmtOptRatioPct(row.metaWinProb, 1)}</td>
+                                  <td className="number sv2-aialpha-num">{fmtOptRatioPct(row.targetWeight, 2)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               );
@@ -975,6 +920,159 @@ export function AiAlphaLabTab() {
           </div>
         )}
       </Panel>
+
+      {/* 패널 4 — 10구간 과거 검증 (AI 알파 아티팩트 & 건전성 진단) */}
+      <Panel eyebrow="MODEL ARTIFACTS & HEALTH" title="AI 알파 아티팩트 & 건전성 진단">
+        <InlineHelpToggle
+          id="ai-alpha-help-artifacts"
+          label="과거 구간 검증·아티팩트"
+          summary="검증 완료된 AI 모델 파일의 무결성, 예측력 지표(Rank IC·ICIR·DSR) 및 과거 WFO 구간별 수익률을 점검합니다."
+          detail="과거 시장을 여러 구간(Fold)으로 나눠 '과거 학습 → 다음 구간 실전 시험'을 반복한 결과입니다. 위쪽 막대 차트에서 기준선(0%) 위 초록 막대가 많을수록 특정 장세에만 운 좋게 이긴 것이 아니라 다양한 시장 환경에서 꾸준히 수익을 냈음을 뜻합니다."
+          testId="ai-alpha-help-artifacts"
+        />
+        {artifactsError ? (
+          <div className="sv2-status-note warn" role="alert" data-testid="ai-alpha-artifacts-error">
+            아티팩트 목록 조회 실패: {artifactsError}
+          </div>
+        ) : !artifactsView?.available || artifactsView.count === 0 ? (
+          <div className="sv2-empty-inline" data-testid="ai-alpha-artifacts-empty">
+            <strong>등록된 AI 알파 아티팩트 없음</strong>
+            <span className="sv2-muted">
+              {artifactsView?.reason ?? '아티팩트 디렉터리에 검증 가능한 `.artifact.json` 파일이 없습니다.'}
+            </span>
+          </div>
+        ) : (
+          <div className="sv2-stack-sm" data-testid="ai-alpha-artifacts-list">
+            {artifactsView.truncated === true && (
+              <div className="sv2-status-note warn" role="status">
+                일부 아티팩트가 서버 응답 상한으로 절삭되었습니다.
+              </div>
+            )}
+
+            {artifactsView.artifacts.map(entry => {
+              const summary = isRecord(entry.oosAuditSummary) ? entry.oosAuditSummary : null;
+              const gate = resolveArtifactGate1(entry);
+              const symbolicCount = summary ? asFiniteNum(summary.symbolicAlphasSelected) : null;
+
+              return (
+                <article
+                  key={`${entry.fileName}::${entry.artifactId ?? 'invalid'}`}
+                  className="sv2-dataset-item sv2-stack-xs"
+                  data-testid="ai-alpha-artifact-card"
+                >
+                  <div className="sv2-chip-row">
+                    <strong>{formatTrackLabel(entry.track)}</strong>
+                    <Badge tone="neutral">
+                      horizon: {entry.horizonDays !== null ? `${entry.horizonDays}일` : MISSING_VALUE}
+                    </Badge>
+                    <Badge tone="neutral">학습 종료: {entry.trainedThroughDate ?? MISSING_VALUE}</Badge>
+                    <span className={`sv2-pill ${entry.verified ? 'teal' : 'danger'}`}>
+                      {entry.verified ? '무결성 검증됨' : '검증 실패'}
+                    </span>
+                    <span
+                      className={`sv2-pill ${gatePillTone(gate.verdict)}`}
+                      aria-label={`Gate 1 판정: ${gate.verdict} (${gate.source})`}
+                      data-testid="ai-alpha-artifact-gate1-badge"
+                    >
+                      Gate 1: {gate.verdict}
+                    </span>
+                  </div>
+
+                  <div className="sv2-aialpha-meta-line">
+                    <span>
+                      파일: <code>{entry.fileName}</code>
+                    </span>
+                    <span>
+                      artifactId: <ArtifactIdCode artifactId={entry.artifactId} />
+                    </span>
+                    <span>심볼릭 알파: {symbolicCount !== null ? `${Math.round(symbolicCount)}개` : MISSING_VALUE}</span>
+                  </div>
+
+                  {!entry.verified && entry.verificationError && (
+                    <div className="sv2-status-note warn" role="alert">
+                      검증 오류: {entry.verificationError}
+                    </div>
+                  )}
+
+                  {entry.verified && (
+                    <dl className="sv2-aialpha-metric-grid">
+                      <div>
+                        <dt>Rank IC</dt>
+                        <dd className="sv2-aialpha-num">{fmtOptNum(summary?.oosRankIc, 4)}</dd>
+                      </div>
+                      <div>
+                        <dt>ICIR</dt>
+                        <dd className="sv2-aialpha-num">{fmtOptNum(summary?.oosIcir, 3)}</dd>
+                      </div>
+                      <div>
+                        <dt>Sharpe</dt>
+                        <dd className="sv2-aialpha-num">{fmtOptNum(summary?.oosSharpe, 3)}</dd>
+                      </div>
+                      <div>
+                        <dt>DSR</dt>
+                        <dd className="sv2-aialpha-num">{fmtOptNum(summary?.dsrObserved, 3)}</dd>
+                      </div>
+                      <div>
+                        <dt>CPCV 양(+) 경로</dt>
+                        <dd className="sv2-aialpha-num">{fmtOptRatioPct(summary?.cpcvPositivePathRatio, 1)}</dd>
+                      </div>
+                      <div>
+                        <dt>2× 초과수익</dt>
+                        <dd className="sv2-aialpha-num">
+                          {fmtOptSignedPct(summary?.stress2xNetExcessReturnPct, 2)}
+                        </dd>
+                      </div>
+                    </dl>
+                  )}
+
+                  {entry.wfoFolds.length > 0 && (
+                    <>
+                      {/* 시각화 4 — 과거 구간 검증(WFO Fold) 수익률 막대 차트 */}
+                      <WfoFoldReturnsChart fileName={entry.fileName} folds={entry.wfoFolds} />
+
+                      <details className="sv2-details" data-testid="ai-alpha-wfo-details">
+                        <summary>Walk-Forward 폴드별 성과 ({entry.wfoFolds.length}개 폴드)</summary>
+                        <div className="sv2-table-scroll sv2-mt-sm">
+                          <table className="sv2-table">
+                            <caption>{entry.fileName} Walk-Forward OOS 폴드별 성과</caption>
+                            <thead>
+                              <tr>
+                                <th scope="col" className="number sv2-aialpha-num">폴드</th>
+                                <th scope="col">검증 시작</th>
+                                <th scope="col">검증 종료</th>
+                                <th scope="col" className="number sv2-aialpha-num">Rank IC</th>
+                                <th scope="col" className="number sv2-aialpha-num">ICIR</th>
+                                <th scope="col" className="number sv2-aialpha-num">총수익(%)</th>
+                                <th scope="col" className="number sv2-aialpha-num">Sharpe</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {entry.wfoFolds.map((fold, idx) => (
+                                <tr key={`${entry.fileName}-fold-${String(fold.foldId ?? idx)}`}>
+                                  <td className="number sv2-aialpha-num">{fmtOptInt(fold.foldId ?? idx + 1)}</td>
+                                  <td>{asNonEmptyString(fold.testStart) ?? MISSING_VALUE}</td>
+                                  <td>{asNonEmptyString(fold.testEnd) ?? MISSING_VALUE}</td>
+                                  <td className="number sv2-aialpha-num">{fmtOptNum(fold.meanIc, 4)}</td>
+                                  <td className="number sv2-aialpha-num">{fmtOptNum(fold.icirDaily, 3)}</td>
+                                  <td className="number sv2-aialpha-num">{fmtOptSignedRatioPct(fold.totalReturn, 2)}</td>
+                                  <td className="number sv2-aialpha-num">{fmtOptNum(fold.sharpe, 3)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </details>
+                    </>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </Panel>
+
+      {/* 하단 — 접기식 쉬운 용어 사전 */}
+      <AiAlphaGlossary />
     </div>
   );
 }

@@ -2248,14 +2248,886 @@ details[open] > .sv2-pb-summary::after {
   border-radius: 999px;
 }
 
+.sv2-aialpha-regime-fill.is-dominant {
+  background: var(--aialpha-ai, #087d72);
+}
+
+/* AI Alpha Lab 시각화·도움말·용어 사전 테마 토큰 (라이트 기본 + 다크 오버라이드) */
+.sv2-aialpha-scope {
+  --aialpha-surface: #ffffff;
+  --aialpha-surface-subtle: #f7fafb;
+  --aialpha-surface-accent: #eef7f5;
+  --aialpha-border: #dce5ea;
+  --aialpha-text: #1b2a35;
+  --aialpha-muted: #4b5e6a;
+  --aialpha-bar-track: #e8eef2;
+  --aialpha-zero-line: #6b7d89;
+  --aialpha-ai: #087d72;
+  --aialpha-human: #3b5978;
+  --aialpha-sharpe-ai: #0e8a7d;
+  --aialpha-sharpe-human: #4f6f91;
+  --aialpha-mdd: #b23b44;
+  --aialpha-neg: #b23b44;
+  --aialpha-pos: #087d72;
+  --aialpha-cash: #607482;
+  --aialpha-cap-line: #b45309;
+  --aialpha-warn-bg: #fff8eb;
+  --aialpha-warn-border: #e9cfa0;
+  --aialpha-warn-text: #7a4b12;
+  --aialpha-safety-bg: #e9f6f2;
+  --aialpha-safety-border: #b6dfd5;
+  --aialpha-safety-text: #0c584e;
+}
+
+:is([data-theme='dark'], .dark) .sv2-aialpha-scope {
+  --aialpha-surface: #13202b;
+  --aialpha-surface-subtle: #1a2a38;
+  --aialpha-surface-accent: #143330;
+  --aialpha-border: #2c4052;
+  --aialpha-text: #e6eff5;
+  --aialpha-muted: #a6bac8;
+  --aialpha-bar-track: #243646;
+  --aialpha-zero-line: #94a9b8;
+  --aialpha-ai: #2dd4bf;
+  --aialpha-human: #60a5fa;
+  --aialpha-sharpe-ai: #34d399;
+  --aialpha-sharpe-human: #93c5fd;
+  --aialpha-mdd: #f87171;
+  --aialpha-neg: #f87171;
+  --aialpha-pos: #2dd4bf;
+  --aialpha-cash: #94a3b8;
+  --aialpha-cap-line: #fbbf24;
+  --aialpha-warn-bg: #312412;
+  --aialpha-warn-border: #6d4d1d;
+  --aialpha-warn-text: #fde68a;
+  --aialpha-safety-bg: #11302c;
+  --aialpha-safety-border: #225c54;
+  --aialpha-safety-text: #99f6e4;
+}
+
+/* 1분 사용 가이드 */
+.sv2-aialpha-guide {
+  background: var(--aialpha-surface-subtle);
+  border: 1px solid var(--aialpha-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 10px;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-guide-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sv2-aialpha-guide-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.sv2-aialpha-guide-icon {
+  color: var(--aialpha-ai);
+  flex-shrink: 0;
+}
+
+.sv2-aialpha-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sv2-aialpha-guide-teaser {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--aialpha-muted);
+}
+
+.sv2-aialpha-guide-body {
+  display: grid;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--aialpha-border);
+}
+
+.sv2-aialpha-guide-safety {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--aialpha-safety-bg);
+  border: 1px solid var(--aialpha-safety-border);
+  color: var(--aialpha-safety-text);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.sv2-aialpha-guide-safety svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.sv2-aialpha-guide-safety p,
+.sv2-aialpha-guide-purpose p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.sv2-aialpha-guide-purpose {
+  font-size: 12px;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-guide-purpose p {
+  color: var(--aialpha-muted);
+}
+
+.sv2-aialpha-guide-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sv2-aialpha-guide-steps li {
+  background: var(--aialpha-surface);
+  border: 1px solid var(--aialpha-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.sv2-aialpha-guide-steps li span {
+  color: var(--aialpha-muted);
+}
+
+/* 구역별 인라인 도움말 (?) */
+.sv2-aialpha-inline-help {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.sv2-aialpha-inline-help-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sv2-aialpha-panel-subtitle {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--aialpha-muted);
+  flex: 1 1 240px;
+}
+
+.sv2-aialpha-help-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  min-height: 32px;
+  border-radius: 6px;
+  border: 1px solid var(--aialpha-border);
+  background: var(--aialpha-surface-subtle);
+  color: var(--aialpha-text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sv2-aialpha-help-btn:hover {
+  border-color: var(--aialpha-ai);
+  color: var(--aialpha-ai);
+}
+
+.sv2-aialpha-help-popover {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--aialpha-surface-accent);
+  border: 1px solid var(--aialpha-safety-border);
+  color: var(--aialpha-text);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+/* 상위 순위 0% 비중 이유 안내 */
+.sv2-aialpha-zero-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  background: var(--aialpha-warn-bg);
+  border: 1px solid var(--aialpha-warn-border);
+  color: var(--aialpha-warn-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.sv2-aialpha-zero-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.sv2-aialpha-zero-note p {
+  margin: 3px 0 0;
+}
+
+/* 시각화 공통 카드 */
+.sv2-aialpha-viz-card {
+  background: var(--aialpha-surface-subtle);
+  border: 1px solid var(--aialpha-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 12px;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-viz-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sv2-aialpha-viz-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-viz-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--aialpha-muted);
+}
+
+.sv2-aialpha-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--aialpha-muted);
+}
+
+.sv2-aialpha-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sv2-aialpha-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.sv2-aialpha-swatch.is-ai {
+  background: var(--aialpha-ai);
+}
+
+.sv2-aialpha-swatch.is-human {
+  background: var(--aialpha-human);
+}
+
+.sv2-aialpha-swatch.is-mdd {
+  background: var(--aialpha-mdd);
+}
+
+/* 시각화 1-A: AI vs 인간 정면 승부 차트 */
+.sv2-aialpha-h2h-list {
+  display: grid;
+  gap: 10px;
+}
+
+.sv2-aialpha-h2h-row {
+  background: var(--aialpha-surface);
+  border: 1px solid var(--aialpha-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.sv2-aialpha-h2h-row.is-ai {
+  border-left: 3px solid var(--aialpha-ai);
+}
+
+.sv2-aialpha-h2h-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv2-aialpha-h2h-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-h2h-bars {
+  display: grid;
+  gap: 6px;
+}
+
+.sv2-aialpha-metric-bar-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) 74px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.sv2-aialpha-metric-bar-label {
+  color: var(--aialpha-muted);
+  font-size: 11px;
+}
+
+.sv2-aialpha-bar-track {
+  position: relative;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--aialpha-bar-track);
+  overflow: hidden;
+}
+
+.sv2-aialpha-zero-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: var(--aialpha-zero-line);
+  z-index: 2;
+}
+
+.sv2-aialpha-bar-fill {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  border-radius: 999px;
+}
+
+.sv2-aialpha-bar-fill.is-ai {
+  background: var(--aialpha-ai);
+}
+
+.sv2-aialpha-bar-fill.is-human {
+  background: var(--aialpha-human);
+}
+
+.sv2-aialpha-bar-fill.is-mdd {
+  background: var(--aialpha-mdd);
+}
+
+.sv2-aialpha-bar-fill.is-neg {
+  background: var(--aialpha-neg);
+}
+
+.sv2-aialpha-bar-fill.is-sharpe-ai {
+  background: var(--aialpha-sharpe-ai);
+}
+
+.sv2-aialpha-bar-fill.is-sharpe-human {
+  background: var(--aialpha-sharpe-human);
+}
+
+.sv2-aialpha-metric-bar-val {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-metric-bar-val.is-neg-text,
+.sv2-aialpha-wfo-val.is-neg-text {
+  color: var(--aialpha-neg);
+}
+
+.sv2-aialpha-wfo-val.is-pos-text {
+  color: var(--aialpha-pos);
+}
+
+/* 시각화 1-B: 5요일 위상 분산 범위 바 차트 */
+.sv2-aialpha-axis-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--aialpha-muted);
+}
+
+.sv2-aialpha-phase-list {
+  display: grid;
+  gap: 10px;
+}
+
+.sv2-aialpha-phase-row {
+  background: var(--aialpha-surface);
+  border: 1px solid var(--aialpha-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 6px;
+}
+
+.sv2-aialpha-phase-row.is-ai {
+  border-left: 3px solid var(--aialpha-ai);
+}
+
+.sv2-aialpha-phase-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv2-aialpha-phase-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-phase-med {
+  font-size: 12px;
+  color: var(--aialpha-muted);
+}
+
+.sv2-aialpha-range-track {
+  position: relative;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--aialpha-bar-track);
+}
+
+.sv2-aialpha-range-span {
+  position: absolute;
+  top: 5px;
+  height: 8px;
+  border-radius: 999px;
+  opacity: 0.72;
+}
+
+.sv2-aialpha-range-span.is-ai {
+  background: var(--aialpha-ai);
+}
+
+.sv2-aialpha-range-span.is-human {
+  background: var(--aialpha-human);
+}
+
+.sv2-aialpha-range-dot {
+  position: absolute;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  border: 1px solid var(--aialpha-surface);
+}
+
+.sv2-aialpha-range-dot.is-ai {
+  background: var(--aialpha-ai);
+}
+
+.sv2-aialpha-range-dot.is-human {
+  background: var(--aialpha-human);
+}
+
+.sv2-aialpha-range-median {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--aialpha-text);
+  transform: translateX(-50%);
+  z-index: 2;
+}
+
+.sv2-aialpha-phase-minmax {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--aialpha-muted);
+}
+
+/* 시각화 2: 오늘의 AI 포트폴리오 배분 차트 */
+.sv2-aialpha-stack-bar {
+  display: flex;
+  width: 100%;
+  height: 28px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--aialpha-bar-track);
+  border: 1px solid var(--aialpha-border);
+}
+
+.sv2-aialpha-stack-seg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  padding: 0 6px;
+}
+
+.sv2-aialpha-stack-seg.is-equity {
+  background: var(--aialpha-ai);
+}
+
+.sv2-aialpha-stack-seg.is-cash {
+  background: var(--aialpha-cash);
+}
+
+.sv2-aialpha-holdings-wrap {
+  display: grid;
+  gap: 8px;
+}
+
+.sv2-aialpha-holdings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.sv2-aialpha-holdings-title {
+  font-weight: 600;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-cap-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--aialpha-cap-line);
+  font-weight: 600;
+}
+
+.sv2-aialpha-cap-swatch {
+  width: 14px;
+  height: 0;
+  border-top: 2px dashed var(--aialpha-cap-line);
+  display: inline-block;
+}
+
+.sv2-aialpha-holdings-list {
+  display: grid;
+  gap: 7px;
+}
+
+.sv2-aialpha-holding-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 180px) minmax(0, 1fr) 56px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.sv2-aialpha-holding-label {
+  font-weight: 500;
+  color: var(--aialpha-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sv2-aialpha-holding-track {
+  position: relative;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--aialpha-bar-track);
+}
+
+.sv2-aialpha-holding-fill {
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 999px;
+  background: var(--aialpha-ai);
+}
+
+.sv2-aialpha-holding-fill.is-warn {
+  background: var(--aialpha-cap-line);
+}
+
+.sv2-aialpha-cap-line {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 0;
+  border-left: 2px dashed var(--aialpha-cap-line);
+  z-index: 2;
+}
+
+.sv2-aialpha-holding-val {
+  font-weight: 600;
+  color: var(--aialpha-text);
+}
+
+/* 시각화 3: 시장 국면(레짐) 강조 및 쉬운 해석 */
+.sv2-aialpha-regime-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv2-aialpha-regime-row.is-dominant {
+  background: var(--aialpha-surface-accent);
+  border: 1px solid var(--aialpha-safety-border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.sv2-aialpha-regime-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.sv2-aialpha-dominant-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--aialpha-ai);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.sv2-aialpha-regime-insight {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--aialpha-surface-subtle);
+  border: 1px solid var(--aialpha-border);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--aialpha-text);
+}
+
+/* 시각화 4: 과거 10구간 검증(WFO Fold) 수익률 막대 차트 */
+.sv2-aialpha-wfo-chart {
+  background: var(--aialpha-surface-subtle);
+  border: 1px solid var(--aialpha-border);
+  border-radius: 7px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 10px;
+}
+
+.sv2-aialpha-wfo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv2-aialpha-wfo-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-wfo-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  padding-bottom: 2px;
+}
+
+.sv2-aialpha-wfo-bars {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(46px, 1fr);
+  gap: 6px;
+  align-items: stretch;
+  min-width: min-content;
+}
+
+.sv2-aialpha-wfo-col {
+  display: grid;
+  grid-template-rows: auto 96px auto;
+  gap: 4px;
+  justify-items: center;
+}
+
+.sv2-aialpha-wfo-val {
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sv2-aialpha-wfo-well {
+  width: 100%;
+  display: grid;
+  grid-template-rows: 1fr 2px 1fr;
+  align-items: stretch;
+}
+
+.sv2-aialpha-wfo-half {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+}
+
+.sv2-aialpha-wfo-half.is-pos-half {
+  align-items: flex-end;
+}
+
+.sv2-aialpha-wfo-half.is-neg-half {
+  align-items: flex-start;
+}
+
+.sv2-aialpha-wfo-zero {
+  background: var(--aialpha-zero-line);
+  width: 100%;
+  height: 2px;
+}
+
+.sv2-aialpha-wfo-rect {
+  width: 22px;
+  max-width: 75%;
+  display: block;
+}
+
+.sv2-aialpha-wfo-rect.is-pos {
+  background: var(--aialpha-pos);
+  border-radius: 3px 3px 0 0;
+}
+
+.sv2-aialpha-wfo-rect.is-neg {
+  background: var(--aialpha-neg);
+  border-radius: 0 0 3px 3px;
+}
+
+.sv2-aialpha-wfo-fold {
+  font-size: 11px;
+  color: var(--aialpha-muted);
+  font-weight: 600;
+}
+
+/* 쉬운 용어 사전 */
+.sv2-aialpha-glossary-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sv2-aialpha-glossary-item {
+  background: var(--aialpha-surface-subtle);
+  border: 1px solid var(--aialpha-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 5px;
+}
+
+.sv2-aialpha-glossary-item dt {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sv2-aialpha-glossary-term {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--aialpha-text);
+}
+
+.sv2-aialpha-glossary-short {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--aialpha-ai);
+}
+
+.sv2-aialpha-glossary-item dd {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--aialpha-muted);
+}
+
 @media (max-width: 900px) {
   .sv2-aialpha-metric-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .sv2-aialpha-guide-steps,
+  .sv2-aialpha-glossary-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .sv2-aialpha-toggle-btn,
+  .sv2-aialpha-help-btn {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .sv2-aialpha-holding-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+  }
+  .sv2-aialpha-holding-track {
+    grid-column: 1 / -1;
+    order: 3;
+  }
+  .sv2-aialpha-metric-bar-row {
+    grid-template-columns: 84px minmax(0, 1fr) 68px;
+    gap: 6px;
   }
 }
 
 @media (max-width: 480px) {
   .sv2-aialpha-metric-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sv2-aialpha-metric-bar-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+  }
+  .sv2-aialpha-bar-track {
+    grid-column: 1 / -1;
+    order: 3;
   }
 }
