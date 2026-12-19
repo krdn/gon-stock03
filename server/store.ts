@@ -1460,6 +1460,61 @@ export class Store {
       removed: this.db.prepare('SELECT body FROM market_removed ORDER BY code').all().map(row => JSON.parse(row.body as string) as RemovedInstrument),
     };
   }
+  /**
+   * 이미 열려 있는 저장소의 종목 마스터(`market_instruments` → `market_removed`)에서
+   * 요청된 종목코드들의 한글 종목명을 읽기 전용(SELECT)으로 조회한다.
+   * 조회 불가 또는 저장소 종료 상태에서는 예외를 전파하지 않고 빈 맵(또는 부분 결과)을 반환한다.
+   */
+  lookupMasterNamesReadOnly(codes: readonly string[]): ReadonlyMap<string, string> {
+    const names = new Map<string, string>();
+    const uniqueCodes: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of codes) {
+      if (typeof raw !== 'string') continue;
+      const code = raw.trim().toUpperCase();
+      if (!code || seen.has(code)) continue;
+      seen.add(code);
+      uniqueCodes.push(code);
+      if (uniqueCodes.length >= 256) break;
+    }
+    if (uniqueCodes.length === 0) return names;
+    try {
+      const placeholders = uniqueCodes.map(() => '?').join(',');
+      const activeRows = this.db
+        .prepare(`SELECT code, body FROM market_instruments WHERE code IN (${placeholders})`)
+        .all(...uniqueCodes) as Array<{ code: unknown; body: unknown }>;
+      for (const row of activeRows) {
+        try {
+          const parsed = JSON.parse(String(row.body)) as { name?: unknown };
+          const code = typeof row.code === 'string' ? row.code.trim().toUpperCase() : '';
+          const name = typeof parsed?.name === 'string' ? parsed.name.trim() : '';
+          if (code && name) names.set(code, name);
+        } catch {
+          // 손상 행은 무시하고 폴백한다.
+        }
+      }
+      const missingCodes = uniqueCodes.filter(code => !names.has(code));
+      if (missingCodes.length > 0) {
+        const missingPlaceholders = missingCodes.map(() => '?').join(',');
+        const removedRows = this.db
+          .prepare(`SELECT code, body FROM market_removed WHERE code IN (${missingPlaceholders})`)
+          .all(...missingCodes) as Array<{ code: unknown; body: unknown }>;
+        for (const row of removedRows) {
+          try {
+            const parsed = JSON.parse(String(row.body)) as { name?: unknown };
+            const code = typeof row.code === 'string' ? row.code.trim().toUpperCase() : '';
+            const name = typeof parsed?.name === 'string' ? parsed.name.trim() : '';
+            if (code && name && !names.has(code)) names.set(code, name);
+          } catch {
+            // 손상 행은 무시하고 폴백한다.
+          }
+        }
+      }
+    } catch {
+      // 읽기 전용 표시 보강 실패 시 예외를 전파하지 않는다.
+    }
+    return names;
+  }
   saveMasters(snapshots: MasterSnapshot[], syncId?:string) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
