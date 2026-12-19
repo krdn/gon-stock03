@@ -165,11 +165,11 @@ def test_features_cli_strict_pit_invariance_against_future_rows(tmp_path: Path) 
 
 
 def test_features_cli_rejects_invalid_as_of_date(tmp_path: Path) -> None:
-    """잘못된 형식(`YYYYMMDD`, 비유효 달력일 등)의 `--as-of-date`를 즉시 거부한다."""
+    """잘못된 형식(`YYYYMMDD`, 끝 개행 포함, 비유효 달력일 등)의 `--as-of-date`를 즉시 거부한다."""
     db = tmp_path / "bad-date.sqlite"
     create_synthetic_warehouse(db, n_stocks=4, n_etfs=1, n_days=40, seed=3)
 
-    for bad_date in ("20261218", "not-a-date", "2026-02-30", "2026-13-01"):
+    for bad_date in ("20261218", "2026-12-18\n", "not-a-date", "2026-02-30", "2026-13-01"):
         with pytest.raises(ValueError):
             cli.main(
                 [
@@ -182,6 +182,61 @@ def test_features_cli_rejects_invalid_as_of_date(tmp_path: Path) -> None:
                     str(db),
                 ]
             )
+
+
+def test_features_cli_matches_committed_golden_fixture_contract(tmp_path: Path) -> None:
+    """실제 `alpha_factory.cli features` 출력 계약이 커밋된 TS 공용 골든 픽스처와 드리프트 없이 일치한다."""
+    repo_root = Path(__file__).resolve().parents[3]
+    golden_path = repo_root / "tests" / "fixtures" / "ai-alpha-daily-features-golden.json"
+    assert golden_path.is_file(), f"공용 골든 픽스처가 없습니다: {golden_path}"
+    golden = json.loads(golden_path.read_text(encoding="utf-8"))
+
+    db = tmp_path / "drift-check.sqlite"
+    create_synthetic_warehouse(db, n_stocks=5, n_etfs=2, n_days=120, seed=42)
+    with cli.PitWarehouseReader(db) as reader:
+        ds = reader.load_all()
+    latest_date = ds.bars["date"].max().isoformat()
+
+    out_file = tmp_path / "live-features.json"
+    rc = cli.main(
+        [
+            "features",
+            "--track",
+            "krx_stock_s",
+            "--as-of-date",
+            latest_date,
+            "--db-path",
+            str(db),
+            "--normalize",
+            "rank",
+            "--out",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    actual = json.loads(out_file.read_text(encoding="utf-8"))
+
+    # 최상위 계약 키 · 스키마 · 정규화 · 피처명 전체 순서 일치 검증
+    assert set(actual.keys()) == set(golden.keys())
+    assert actual["schemaVersion"] == golden["schemaVersion"] == "ai-alpha-daily-features/1"
+    assert actual["featureSpecVersion"] == golden["featureSpecVersion"]
+    assert actual["normalize"] == golden["normalize"] == "rank"
+    assert actual["track"] == golden["track"] == "krx_stock_s"
+    assert actual["featureNames"] == golden["featureNames"]
+    assert actual["rowCount"] == len(actual["rows"]) == golden["rowCount"]
+
+    # 행 구조 및 값 타입 일치 검증
+    golden_row_keys = set(golden["rows"][0].keys())
+    expected_feat_keys = set(golden["featureNames"])
+    for row in actual["rows"]:
+        assert set(row.keys()) == golden_row_keys
+        assert isinstance(row["code"], str) and len(row["code"]) > 0
+        assert isinstance(row["halted"], bool)
+        assert row["adv60MedianWon"] is None or isinstance(row["adv60MedianWon"], (int, float))
+        assert isinstance(row["features"], dict)
+        assert set(row["features"].keys()) == expected_feat_keys
+        for val in row["features"].values():
+            assert val is None or isinstance(val, (int, float))
 
 
 def test_features_cli_blocks_operational_live_sqlite(tmp_path: Path) -> None:

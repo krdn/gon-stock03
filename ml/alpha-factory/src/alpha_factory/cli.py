@@ -1272,11 +1272,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_STRICT_ISO_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
 
 
 def _parse_strict_iso_date(raw: str) -> dt.date:
-    if not isinstance(raw, str) or not _STRICT_ISO_DATE_RE.match(raw):
+    if not isinstance(raw, str) or _STRICT_ISO_DATE_RE.fullmatch(raw) is None:
         raise ValueError(f"as_of_date는 YYYY-MM-DD 형식이어야 합니다: {raw!r}")
     return dt.date.fromisoformat(raw)
 

@@ -28,6 +28,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -57,11 +58,14 @@ import {
   acquirePipelineExclusiveLock,
   assertLoopbackApiOrigin,
   assertSufficientFeatureCoverage,
+  buildDailyLatestScoresSnapshot,
+  capturePreviousLatestScoresState,
   createWarehousePreUpdateSnapshot,
   executeWarehouseUpdateWithSnapshotGuard,
-  extractDailyFeaturesViaAlphaFactory,
   normalizeRegimeProbsStrict,
   parseUpdateAiAlphaDailyScoresCliArgs,
+  queryPreviousTradingDayTrackRowCount,
+  resolveUvExecutable,
   restoreWarehouseFromSnapshot,
   runDailyAiAlphaScoresUpdate,
   validateDailyFeaturePayload,
@@ -73,6 +77,12 @@ import {
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const FIXTURE_PATH = resolve(REPO_ROOT, 'tests', 'fixtures', 'ai-alpha-golden-sample.json');
+const FEATURES_GOLDEN_PATH = resolve(
+  REPO_ROOT,
+  'tests',
+  'fixtures',
+  'ai-alpha-daily-features-golden.json',
+);
 
 interface GoldenFixture {
   readonly artifactRawJson: string;
@@ -703,6 +713,59 @@ test('4. [M1] 부분 수집(rowCount < 90%) 또는 이번 runId의 bars/flows/ma
     assert.equal(rFailedRun.exitCode, 1);
     assert.equal(rFailedRun.errorCode, 'WAREHOUSE_COLLECTION_FAILED');
     assert.equal(readFileSync(scoresPath, 'utf8'), baselineBytes);
+
+    // (4-d) Minor-3: queryPreviousTradingDayTrackRowCount 실 SQLite 멀티트랙·멀티일자 정밀 검증
+    const prevDbPath = join(tmp, 'prev-count-warehouse.sqlite');
+    const prevStore = new AlphaWarehouseStore({ dbPath: prevDbPath });
+    prevStore.upsertUniverseMembership([
+      { asOfQuarter: '2026Q4', code: '005930', track: 'krx_stock_s', adv20Krw: 50e9, marketCap: 400e12, isDelisted: false },
+      { asOfQuarter: '2026Q4', code: '000660', track: 'krx_stock_s', adv20Krw: 40e9, marketCap: 150e12, isDelisted: false },
+      { asOfQuarter: '2026Q4', code: '035420', track: 'krx_stock_s', adv20Krw: 20e9, marketCap: 30e12, isDelisted: false },
+      { asOfQuarter: '2026Q4', code: '069500', track: 'krx_etf_e', adv20Krw: 80e9, marketCap: 10e12, isDelisted: false },
+    ]);
+    prevStore.upsertDailyBarsDual([
+      ...['005930', '000660'].map((code) => ({
+        code,
+        date: '2026-12-16',
+        rawO: 70000, rawH: 71000, rawL: 69000, rawC: 70500, rawV: 1_000_000,
+        adjO: 70000, adjH: 71000, adjL: 69000, adjC: 70500, adjV: 1_000_000,
+        adjFactor: 1, halted: false, source: 'naver_dual',
+      })),
+      ...['005930', '000660', '035420', '069500'].map((code) => ({
+        code,
+        date: '2026-12-17',
+        rawO: 70000, rawH: 71000, rawL: 69000, rawC: 70500, rawV: 1_000_000,
+        adjO: 70000, adjH: 71000, adjL: 69000, adjC: 70500, adjV: 1_000_000,
+        adjFactor: 1, halted: false, source: 'naver_dual',
+      })),
+      ...['005930'].map((code) => ({
+        code,
+        date: '2026-12-18',
+        rawO: 70000, rawH: 71000, rawL: 69000, rawC: 70500, rawV: 1_000_000,
+        adjO: 70000, adjH: 71000, adjL: 69000, adjC: 70500, adjV: 1_000_000,
+        adjFactor: 1, halted: false, source: 'naver_dual',
+      })),
+    ]);
+    prevStore.close();
+
+    // 2026-12-18 기준 직전 영업일(2026-12-17)의 krx_stock_s 종목 수는 ETF(069500) 제외 정확히 3건
+    assert.equal(
+      queryPreviousTradingDayTrackRowCount({
+        dbPath: prevDbPath,
+        asOfDate: '2026-12-18',
+        track: 'krx_stock_s',
+      }),
+      3,
+    );
+    // 2026-12-16 이전 데이터 없음 -> null
+    assert.equal(
+      queryPreviousTradingDayTrackRowCount({
+        dbPath: prevDbPath,
+        asOfDate: '2026-12-16',
+        track: 'krx_stock_s',
+      }),
+      null,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -826,7 +889,7 @@ test('5. [M2 · N4] featureSpecVersion·normalize·featureNames·plain record·�
     (err: unknown) => err instanceof DailyAiAlphaScoresError && err.code === 'FEATURE_ROW_INVALID',
   );
 
-  // (5-g) 결측 비율 상한 초과 (전 피처 null 행 비율 초과)
+  // (5-g) 결측 비율 상한 초과 (전 피처 null 행 비율 초과 + Minor-3 전체 피처 결측률 상한 초과)
   const allNullFeatures = {
     f_mom: null,
     f_vol: null,
@@ -851,86 +914,113 @@ test('5. [M2 · N4] featureSpecVersion·normalize·featureNames·plain record·�
       ),
     (err: unknown) => err instanceof DailyAiAlphaScoresError && err.code === 'FEATURE_EXCESSIVE_MISSINGNESS',
   );
+
+  // Minor-3: 전 피처 null 행은 0건이지만 전체 피처 셀 결측률(4/6 = 66.7% > 50%)이 상한을 초과한 경우 차단
+  const mostlyNullFeatures = {
+    f_mom: 0.5,
+    f_vol: 0.2,
+    f_val: null,
+    f_zero: null,
+    f_reg0: null,
+    f_reg1: null,
+  };
+  assert.throws(
+    () =>
+      validateDailyFeaturePayload(
+        {
+          ...valid,
+          rows: [
+            { code: '005930', halted: false, adv60MedianWon: 50_000_000_000, features: mostlyNullFeatures },
+            { code: '000660', halted: false, adv60MedianWon: 40_000_000_000, features: mostlyNullFeatures },
+          ],
+        },
+        '2026-12-18',
+        'krx_stock_s',
+        contract,
+      ),
+    (err: unknown) => err instanceof DailyAiAlphaScoresError && err.code === 'FEATURE_EXCESSIVE_MISSINGNESS',
+  );
 });
 
 // ============================================================================
-// 6. [M2 · m7] 실제 Python alpha_factory.cli features → TS validateDailyFeaturePayload 통합 계약 테스트
+// 6. [Major-1 · M2 · m7] 밀폐 Python→TS 골든 픽스처 양방향 계약 & 추론 통합 테스트 (uv 미의존)
 // ============================================================================
 
-test('6. [M2 · m7] 실제 Python alpha_factory.cli features 출력이 TS validateDailyFeaturePayload 계약을 1:1 통과한다', async () => {
-  const tmp = makeTempDir('ai-alpha-py-ts-contract-');
+test('6. [Major-1 · M2 · m7] 커밋된 Python alpha_factory.cli features 골든 JSON이 uv 없이 TS 계약 검증 및 추론 경로를 1:1 통과한다', () => {
+  const rawGolden = JSON.parse(readFileSync(FEATURES_GOLDEN_PATH, 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(
+    Object.keys(rawGolden).sort(),
+    ['asOfDate', 'featureNames', 'featureSpecVersion', 'normalize', 'rowCount', 'rows', 'schemaVersion', 'track'],
+  );
+
+  const goldenAsOfDate = String(rawGolden.asOfDate);
+  const allGoldenFeatures = rawGolden.featureNames as string[];
+  assert.ok(allGoldenFeatures.length >= 150, '6축 전체 피처 목록이 포함되어야 합니다.');
+
+  // 1) 전체 211개 피처명과 행별 키 구조를 무손실 검증 (미수집 축 제외 활성 피처 집합 도출)
+  const rawRows = rawGolden.rows as Array<{
+    code: string;
+    halted: boolean;
+    adv60MedianWon: number | null;
+    features: Record<string, number | null>;
+  }>;
+  const activeFeatureNames = allGoldenFeatures.filter((name) =>
+    rawRows.some((r) => r.features[name] !== null && r.features[name] !== undefined),
+  );
+  assert.ok(activeFeatureNames.length >= 100, '실제 Python 생성 골든 픽스처에 100개 이상 활성 피처가 존재해야 합니다.');
+
+  const validated = validateDailyFeaturePayload(rawGolden, goldenAsOfDate, 'krx_stock_s', {
+    expectedFeatureSpecVersion: 'ai-alpha-features-v1',
+    requiredFeatureNames: activeFeatureNames,
+  });
+  assert.equal(validated.rowCount, 5);
+  assert.equal(validated.normalize, 'rank');
+  assert.equal(validated.featureSpecVersion, 'ai-alpha-features-v1');
+  assert.equal(validated.featureNames.length, allGoldenFeatures.length);
+  assert.ok(validated.rows.some((r) => r.halted === true), '거래정지 행 케이스가 포함되어야 합니다.');
+  assert.ok(validated.rows.some((r) => r.halted === false), '정상 거래 행 케이스가 포함되어야 합니다.');
+  for (const row of validated.rows) {
+    assert.equal(typeof row.halted, 'boolean');
+    assert.ok(row.adv60MedianWon !== null && row.adv60MedianWon > 0);
+    for (const key of allGoldenFeatures) {
+      assert.equal(Object.hasOwn(row.features, key), true);
+    }
+  }
+
+  // 2) 골든 픽스처의 실제 활성 피처 6개를 사용하는 검증된 아티팩트로 buildDailyLatestScoresSnapshot 추론까지 밀폐 통과 확인
+  const tmp = makeTempDir('ai-alpha-golden-infer-');
   try {
-    const dbPath = join(tmp, 'alpha-warehouse.sqlite');
-    const store = new AlphaWarehouseStore({ dbPath });
-    const codes = ['005930', '000660', '035420', '005380', '051910'];
-    const dates: string[] = [];
-    // 2026-09-01 ~ 2026-12-18 평일 시계열 생성 (2026Q3 + 2026Q4 워밍업 포함)
-    const startMs = Date.parse('2026-09-01T00:00:00Z');
-    const endMs = Date.parse('2026-12-18T00:00:00Z');
-    for (let ms = startMs; ms <= endMs; ms += 86_400_000) {
-      const d = new Date(ms);
-      const wd = d.getUTCDay();
-      if (wd >= 1 && wd <= 5) {
-        dates.push(d.toISOString().slice(0, 10));
-      }
-    }
+    const fixture = loadGoldenFixture();
+    const artObj = JSON.parse(fixture.artifactRawJson) as Record<string, unknown>;
+    const sampleFeats = activeFeatureNames.slice(0, 6);
+    const [f0, f1, f2, f3, f4, f5] = sampleFeats as [string, string, string, string, string, string];
+    artObj.trainedThroughDate = '2024-01-02';
+    artObj.featureNames = sampleFeats;
+    const lin = artObj.linearModel as Record<string, unknown>;
+    lin.weights = { [f0]: 0.3, [f1]: -0.2, [f2]: 0.1, [f3]: 0.05, [f4]: 0.02, [f5]: -0.01 };
+    lin.imputationMedians = { [f0]: 0.5, [f1]: 0.5, [f2]: 0.5, [f3]: 0.5, [f4]: 0.5, [f5]: 0.5 };
+    lin.scaleMeans = { [f0]: 0.5, [f1]: 0.5, [f2]: 0.5, [f3]: 0.5, [f4]: 0.5, [f5]: 0.5 };
+    lin.scaleStds = { [f0]: 0.25, [f1]: 0.25, [f2]: 0.25, [f3]: 0.25, [f4]: 0.25, [f5]: 0.25 };
+    const ml = artObj.metaLabeler as Record<string, Record<string, unknown>>;
+    ml.regimeModel.featureNames = [f4, f5];
+    const artId = computeArtifactId(artObj);
+    const canonicalBody = canonicalizeArtifactBody(artObj);
+    const serialized = `{"artifactId":${JSON.stringify(artId)},${canonicalBody.slice(1)}`;
+    const artPath = join(tmp, 'golden-contract.artifact.json');
+    writeFileSync(artPath, serialized, 'utf8');
 
-    store.upsertUniverseMembership(
-      ['2026Q3', '2026Q4'].flatMap((q) =>
-        codes.map((code) => ({
-          asOfQuarter: q,
-          code,
-          track: 'krx_stock_s' as const,
-          adv20Krw: 50_000_000_000,
-          marketCap: 10_000_000_000_000,
-          isDelisted: false,
-        })),
-      ),
-    );
-    const barRows = codes.flatMap((code, ci) =>
-      dates.map((date, di) => {
-        const base = 50_000 + ci * 10_000 + di * (100 + ci * 20);
-        return {
-          code,
-          date,
-          rawO: base - 200,
-          rawH: base + 500,
-          rawL: base - 500,
-          rawC: base,
-          rawV: 500_000 + ci * 50_000,
-          adjO: base - 200,
-          adjH: base + 500,
-          adjL: base - 500,
-          adjC: base,
-          adjV: 500_000 + ci * 50_000,
-          adjFactor: 1,
-          halted: false,
-          source: 'naver_dual',
-        };
-      }),
-    );
-    store.upsertDailyBarsDual(barRows);
-    store.close();
-
-    const payload = await extractDailyFeaturesViaAlphaFactory({
-      asOfDate: '2026-12-18',
-      warehouseDbPath: dbPath,
-      track: 'krx_stock_s',
-      env: process.env,
+    const parsedArt = JSON.parse(serialized) as Record<string, unknown>;
+    const snapRes = buildDailyLatestScoresSnapshot({
+      artifact: parsedArt as unknown as Parameters<typeof buildDailyLatestScoresSnapshot>[0]['artifact'],
+      asOfDate: goldenAsOfDate,
+      generatedAt: `${goldenAsOfDate}T17:00:00+09:00`,
+      featurePayload: validated,
     });
-    const validated = validateDailyFeaturePayload(payload, '2026-12-18', 'krx_stock_s', {
-      expectedFeatureSpecVersion: 'ai-alpha-features-v1',
-      requiredFeatureNames: ['pv_ret_1d', 'pv_ret_5d', 'pv_ret_20d', 'pv_vol_20d'],
-    });
-    assert.equal(validated.rowCount, 5);
-    assert.equal(validated.normalize, 'rank');
-    assert.equal(validated.featureSpecVersion, 'ai-alpha-features-v1');
-    assert.ok(validated.featureNames.length >= 150);
-    for (const row of validated.rows) {
-      assert.equal(typeof row.halted, 'boolean');
-      assert.ok(row.adv60MedianWon !== null && row.adv60MedianWon > 0);
-      assert.equal(typeof row.features.pv_ret_20d, 'number');
-    }
+    assert.equal(snapRes.snapshot.asOfDate, goldenAsOfDate);
+    assert.equal(snapRes.snapshot.shadowOnly, true);
+    assert.equal(snapRes.snapshot.holdoutSealed, true);
+    assert.equal(snapRes.snapshot.scores.length, 5);
+    assert.ok(snapRes.targetHoldingsCount >= 1 && snapRes.targetHoldingsCount <= 4);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -1053,41 +1143,92 @@ test('8. [m2] Stage 5 HTTP 자기 검증 실패 시 직전 유효 latest-scores.
     assert.equal(rerunB.exitCode, 0);
     assert.equal(rerunB.status, 'updated');
     assert.equal(rerunExtracted, 1);
+
+    // (8-c) Minor-2: capturePreviousLatestScoresState가 ENOENT와 읽기/심링크 오류를 명확히 구분한다
+    assert.deepEqual(capturePreviousLatestScoresState(join(tmp, 'does-not-exist.json')), {
+      existed: false,
+      bytes: null,
+    });
+    const symlinkTarget = join(tmp, 'target.json');
+    const symlinkScores = join(tmp, 'linked-latest-scores.json');
+    writeFileSync(symlinkTarget, '{}', 'utf8');
+    symlinkSync(symlinkTarget, symlinkScores);
+    assert.throws(
+      () => capturePreviousLatestScoresState(symlinkScores),
+      (err: unknown) =>
+        err instanceof DailyAiAlphaScoresError && err.code === 'PREVIOUS_LATEST_SCORES_UNREADABLE',
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
 // ============================================================================
-// 9. [m5] 파이프라인 단일 인스턴스 배타 락 검증
+// 9. [m5 · Minor-1] 파이프라인 단일 인스턴스 배타 락(boot_id · 원자 rename 회수) 및 uv 탐색 검증
 // ============================================================================
 
-test('9. [m5] 파이프라인 단일 인스턴스 락이 활성 경합을 PIPELINE_LOCK_HELD로 차단하고 종료 PID 스테일 락은 안전 회수한다', () => {
+test('9. [m5 · Minor-1] 단일 인스턴스 락이 활성 경합을 차단하고 종료 PID·다른 bootId 스테일 락을 안전 회수하며 uv 경로를 해석한다', () => {
   const tmp = makeTempDir('ai-alpha-daily-lock-');
   try {
     const lockPath = join(tmp, 'pipeline.lock');
-    const first = acquirePipelineExclusiveLock(lockPath, { asOfDate: '2026-12-18' });
+    const first = acquirePipelineExclusiveLock(lockPath, {
+      asOfDate: '2026-12-18',
+      bootId: 'boot-aaa',
+    });
     assert.equal(existsSync(lockPath), true);
     assert.equal(statSync(lockPath).mode & 0o777, 0o600);
+    const lockJson = JSON.parse(readFileSync(lockPath, 'utf8')) as { bootId: string; pid: number };
+    assert.equal(lockJson.bootId, 'boot-aaa');
+    assert.equal(lockJson.pid, process.pid);
 
-    // 살아 있는 현재 프로세스가 보유 중 -> PIPELINE_LOCK_HELD
+    // 동일 bootId + 살아 있는 현재 프로세스 보유 -> PIPELINE_LOCK_HELD
     assert.throws(
-      () => acquirePipelineExclusiveLock(lockPath, { asOfDate: '2026-12-18' }),
+      () => acquirePipelineExclusiveLock(lockPath, { asOfDate: '2026-12-18', bootId: 'boot-aaa' }),
       (err: unknown) => err instanceof DailyAiAlphaScoresError && err.code === 'PIPELINE_LOCK_HELD',
     );
 
+    // Minor-1: 재부팅 이후 다른 bootId에서는 동일 PID 번호가 살아 있어도 안전하게 원자 rename 회수
+    const rebootRecovered = acquirePipelineExclusiveLock(lockPath, {
+      asOfDate: '2026-12-18',
+      bootId: 'boot-bbb',
+    });
+    const newLockJson = JSON.parse(readFileSync(lockPath, 'utf8')) as { bootId: string };
+    assert.equal(newLockJson.bootId, 'boot-bbb');
+    rebootRecovered.release();
     first.release();
     assert.equal(existsSync(lockPath), false);
 
-    // 존재하지 않는 PID(스테일 락) 시뮬레이션 -> 자동 정리 후 재획득 성공
+    // 존재하지 않는 PID(스테일 락) 시뮬레이션 -> 원자 rename 정리 후 재획득 성공
     writeFileSync(
       lockPath,
-      JSON.stringify({ pid: 999_999_999, token: 'dead', acquiredAt: '2026-12-18T00:00:00Z' }),
+      JSON.stringify({
+        pid: 999_999_999,
+        bootId: 'boot-bbb',
+        token: 'dead',
+        acquiredAt: '2026-12-18T00:00:00Z',
+      }),
       { encoding: 'utf8', mode: 0o600 },
     );
-    const recovered = acquirePipelineExclusiveLock(lockPath, { asOfDate: '2026-12-18' });
+    const recovered = acquirePipelineExclusiveLock(lockPath, {
+      asOfDate: '2026-12-18',
+      bootId: 'boot-bbb',
+    });
     recovered.release();
     assert.equal(existsSync(lockPath), false);
+    assert.equal(
+      readdirSync(tmp).filter((f) => f.includes('.stale-')).length,
+      0,
+      '스테일 격리 파일이 남지 않아야 합니다.',
+    );
+
+    // systemd 축소 PATH 대비 resolveUvExecutable 폴백 검증
+    const fakeHome = join(tmp, 'fake-home');
+    const fakeUv = join(fakeHome, '.local', 'bin', 'uv');
+    mkdirSync(join(fakeHome, '.local', 'bin'), { recursive: true });
+    writeFileSync(fakeUv, '#!/bin/sh\n', { mode: 0o755 });
+    assert.equal(resolveUvExecutable({}, fakeHome), fakeUv);
+    assert.equal(resolveUvExecutable({ GON_UV_BIN: '/custom/uv' }, fakeHome), '/custom/uv');
+    assert.equal(resolveUvExecutable({}, join(tmp, 'no-uv-home')), 'uv');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

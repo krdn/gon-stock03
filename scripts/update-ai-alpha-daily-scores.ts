@@ -712,11 +712,44 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+/** 기존 `latest-scores.json`의 부재(`ENOENT`)와 읽기/권한 오류를 명시적으로 분리한다(Minor-2). */
+export function capturePreviousLatestScoresState(
+  latestScoresPath: string,
+): { readonly existed: false; readonly bytes: null } | { readonly existed: true; readonly bytes: string } {
+  const abs = path.resolve(latestScoresPath);
+  const st = lstatSync(abs, { throwIfNoEntry: false });
+  if (!st) {
+    return { existed: false, bytes: null };
+  }
+  try {
+    const bytes = readRegularFileUtf8Safe(abs, MAX_ARTIFACT_JSON_BYTES);
+    if (bytes === null) {
+      return { existed: false, bytes: null };
+    }
+    return { existed: true, bytes };
+  } catch (err) {
+    throw new DailyAiAlphaScoresError(
+      'PREVIOUS_LATEST_SCORES_UNREADABLE',
+      `기존 latest-scores.json을 안전하게 읽을 수 없어 교체를 중단합니다(${err instanceof Error ? err.message : String(err)}).`,
+      { cause: err },
+    );
+  }
+}
+
+function readCurrentHostBootId(): string | null {
+  try {
+    const raw = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    return raw.length > 0 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 전체 파이프라인(스냅샷·수집·추론·교체·복원)의 동시 실행 경합을 차단하는 단일 인스턴스 배타 락을 획득한다(m5).
- * - `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`) 원자 생성.
- * - 기존 락이 존재할 때 소유 PID가 종료(`ESRCH`)되었거나 타임스탬프가 `staleMs`를 초과한 비정상 락인 경우에만
- *   안전 정리 후 1회 재시도하며, 활성 프로세스 보유 시 즉시 `PIPELINE_LOCK_HELD`로 Fail-Closed 종료한다.
+ * 전체 파이프라인(스냅샷·수집·추론·교체·복원)의 동시 실행 경합을 차단하는 단일 인스턴스 배타 락을 획득한다(m5 · Minor-1).
+ * - `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`) 원자 생성 및 Linux `boot_id` 기록으로 재부팅 후 PID 재사용 영구 차단을 방지한다.
+ * - 기존 락이 존재할 때 `boot_id` 불일치(재부팅 이후 잔존) · 소유 PID 종료(`ESRCH`) · 타임스탬프 초과 비정상 락인 경우에만
+ *   원자적 `rename` 후 정리로 경합 안전하게 회수하고 1회 재시도한다.
  */
 export function acquirePipelineExclusiveLock(
   lockPath: string,
@@ -724,6 +757,7 @@ export function acquirePipelineExclusiveLock(
     readonly asOfDate?: string;
     readonly now?: () => Date;
     readonly staleMs?: number;
+    readonly bootId?: string | null;
   },
 ): PipelineExclusiveLockHandle {
   const absLock = path.resolve(lockPath);
@@ -746,9 +780,11 @@ export function acquirePipelineExclusiveLock(
 
   const nowFn = options?.now ?? (() => new Date());
   const staleMs = options?.staleMs ?? DEFAULT_PIPELINE_LOCK_STALE_MS;
+  const currentBootId = options?.bootId !== undefined ? options.bootId : readCurrentHostBootId();
   const token = randomBytes(12).toString('hex');
   const payload = JSON.stringify({
     pid: process.pid,
+    bootId: currentBootId,
     token,
     asOfDate: options?.asOfDate ?? null,
     acquiredAt: nowFn().toISOString(),
@@ -790,14 +826,18 @@ export function acquirePipelineExclusiveLock(
       const parsed = JSON.parse(raw) as unknown;
       if (isPlainRecord(parsed) && typeof parsed.pid === 'number' && Number.isInteger(parsed.pid)) {
         const pid = parsed.pid;
+        const lockBootId = typeof parsed.bootId === 'string' ? parsed.bootId : null;
         const acquiredMs =
           typeof parsed.acquiredAt === 'string' ? Date.parse(parsed.acquiredAt) : Number.NaN;
         const ageMs = Number.isFinite(acquiredMs) ? nowFn().getTime() - acquiredMs : Number.POSITIVE_INFINITY;
-        holderInfo = `pid=${pid}, acquiredAt=${String(parsed.acquiredAt ?? 'unknown')}`;
-        if (!isPidAlive(pid)) {
+        holderInfo = `pid=${pid}, bootId=${lockBootId ?? 'none'}, acquiredAt=${String(parsed.acquiredAt ?? 'unknown')}`;
+        if (currentBootId !== null && lockBootId !== null && lockBootId !== currentBootId) {
+          // 재부팅 이후 잔존한 이전 부팅 락은 동일 PID 번호가 재사용되었더라도 안전하게 스테일 판정
+          staleReclaimable = true;
+        } else if (!isPidAlive(pid)) {
           staleReclaimable = true;
         } else if (ageMs > staleMs && pid !== process.pid) {
-          // 살아 있는 프로세스는 PID 재사용 가능성·장시간 실행을 고려해 Fail-Closed 유지
+          // 동일 부팅에서 살아 있는 프로세스는 장시간 실행을 고려해 Fail-Closed 유지
           staleReclaimable = false;
         }
       } else {
@@ -822,10 +862,17 @@ export function acquirePipelineExclusiveLock(
       );
     }
 
+    // 경합 안전한 스테일 락 회수: 직접 unlink 대신 원자적 rename으로 단일 회수자만 스테일 파일을 격리·삭제
+    const staleQuarantinePath = `${absLock}.stale-${randomBytes(6).toString('hex')}`;
     try {
-      unlinkSync(absLock);
+      renameSync(absLock, staleQuarantinePath);
+      try {
+        unlinkSync(staleQuarantinePath);
+      } catch {
+        // 격리 파일 정리 오류 무시
+      }
     } catch {
-      // 경합 중 이미 해제된 경우 무시하고 재시도
+      // 동시 경합에서 다른 프로세스가 먼저 회수한 경우 무시하고 원자 생성 재시도
     }
     if (!tryCreate()) {
       throw new DailyAiAlphaScoresError(
@@ -1292,6 +1339,22 @@ export async function executeWarehouseUpdateWithSnapshotGuard<T>(params: {
   return { result, preUpdateSnapshotPath };
 }
 
+/** `systemd --user` 등 축소 PATH 환경에서도 `~/.local/bin/uv`를 안전하게 탐색한다. */
+export function resolveUvExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): string {
+  const explicit = env.GON_UV_BIN?.trim();
+  if (explicit && explicit.length > 0) {
+    return explicit;
+  }
+  const localUv = path.join(homeDir, '.local', 'bin', 'uv');
+  if (existsSync(localUv)) {
+    return localUv;
+  }
+  return 'uv';
+}
+
 /** `alpha-factory` 읽기 전용 `features` CLI로 지정 거래일 6축 PIT 피처를 추출한다. */
 export async function extractDailyFeaturesViaAlphaFactory(params: {
   readonly asOfDate: string;
@@ -1339,8 +1402,9 @@ export async function extractDailyFeaturesViaAlphaFactory(params: {
           timeout: 180_000,
         });
       } else {
+        const uvBin = resolveUvExecutable(params.env);
         execFileSync(
-          'uv',
+          uvBin,
           ['run', '--project', ALPHA_FACTORY_PROJECT_DIR, 'python', ...cliArgs],
           {
             cwd: REPO_ROOT,
@@ -1482,7 +1546,8 @@ export function validateDailyFeaturePayload(
   }
 
   const keysToVerify = requiredFeatureNames ?? featureNames;
-  let allNullRowCount = 0;
+  let tradableRowCount = 0;
+  let allNullTradableRowCount = 0;
   let totalCheckedCells = 0;
   let totalNullCells = 0;
 
@@ -1555,10 +1620,15 @@ export function validateDailyFeaturePayload(
       }
     }
 
-    totalCheckedCells += keysToVerify.length;
-    totalNullCells += rowNullCount;
-    if (keysToVerify.length > 0 && rowNullCount === keysToVerify.length) {
-      allNullRowCount += 1;
+    // 거래정지(halted=true) 종목은 pipeline.py tradable_cs_rank 규약상 횡단면 정규화 피처가 의도적으로 null이므로
+    // 결측률 품질 게이트는 거래 가능(halted=false) 종목 기준으로 판정한다.
+    if (!item.halted) {
+      tradableRowCount += 1;
+      totalCheckedCells += keysToVerify.length;
+      totalNullCells += rowNullCount;
+      if (keysToVerify.length > 0 && rowNullCount === keysToVerify.length) {
+        allNullTradableRowCount += 1;
+      }
     }
 
     return {
@@ -1569,18 +1639,25 @@ export function validateDailyFeaturePayload(
     };
   });
 
+  if (tradableRowCount === 0) {
+    throw new DailyAiAlphaScoresError(
+      'FEATURE_EXCESSIVE_MISSINGNESS',
+      `거래 가능(halted=false) 종목이 0건입니다(전체 행=${rows.length}).`,
+    );
+  }
+
   const maxAllNullRowRatio = contract?.maxAllNullRowRatio ?? DEFAULT_MAX_ALL_NULL_ROW_RATIO;
   const maxOverallMissingRatio =
     contract?.maxOverallMissingRatio ?? DEFAULT_MAX_OVERALL_FEATURE_MISSING_RATIO;
-  const allNullRowRatio = rows.length > 0 ? allNullRowCount / rows.length : 1;
+  const allNullRowRatio = allNullTradableRowCount / tradableRowCount;
   const overallMissingRatio = totalCheckedCells > 0 ? totalNullCells / totalCheckedCells : 1;
 
   // 전 피처 결측 행 비율은 항상 검사하고, 전체 결측 비율 상한은 아티팩트 필수 피처 집합(requiredFeatureNames) 또는 명시적 상한 지정 시 적용한다.
   // (원시 6축 출력에는 --drop-all-null-features로 제외된 미수집 축 컬럼이 포함될 수 있으므로 아티팩트 피처 계약 기준으로 판정한다.)
-  if (allNullRowCount > 0 && allNullRowRatio > maxAllNullRowRatio) {
+  if (allNullTradableRowCount > 0 && allNullRowRatio > maxAllNullRowRatio) {
     throw new DailyAiAlphaScoresError(
       'FEATURE_EXCESSIVE_MISSINGNESS',
-      `전 피처 결측 행 비율 초과: ${allNullRowCount}/${rows.length} (${(allNullRowRatio * 100).toFixed(1)}% > ${(maxAllNullRowRatio * 100).toFixed(1)}%).`,
+      `전 피처 결측 행 비율 초과: ${allNullTradableRowCount}/${tradableRowCount} (${(allNullRowRatio * 100).toFixed(1)}% > ${(maxAllNullRowRatio * 100).toFixed(1)}%).`,
     );
   }
   if (
@@ -2396,9 +2473,9 @@ export async function runDailyAiAlphaScoresUpdate(
       });
 
     // -------------------------------------------------------------------------
-    // Stage 4: 직전 바이트 백업 후 원자적 교체 (같은 디렉터리 임시 파일 + fsync + rename)
+    // Stage 4: 직전 바이트 상태 명시 캡처(ENOENT vs 읽기 오류 분리, Minor-2) 후 원자적 교체
     // -------------------------------------------------------------------------
-    const previousLatestBytes = readRegularFileUtf8Safe(latestScoresPath, MAX_ARTIFACT_JSON_BYTES);
+    const previousState = capturePreviousLatestScoresState(latestScoresPath);
     writeAiAlphaLatestScoresAtomic(config.aiAlphaDir, snapshot);
 
     // -------------------------------------------------------------------------
@@ -2414,8 +2491,8 @@ export async function runDailyAiAlphaScoresUpdate(
       });
       if (!verifyRes.ok) {
         try {
-          if (previousLatestBytes !== null) {
-            writeRawBytesAtomic(latestScoresPath, previousLatestBytes);
+          if (previousState.existed) {
+            writeRawBytesAtomic(latestScoresPath, previousState.bytes);
           } else {
             rmSync(latestScoresPath, { force: true });
           }
