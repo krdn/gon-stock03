@@ -789,10 +789,17 @@ export function AiAlphaLabTab() {
                 ? activeTrackSnapshot.regimeLabels
                 : normalizedScores.regimeLabels;
               const displayRows = activeTrackSnapshot ? activeTrackSnapshot.scores : normalizedScores.rows;
-              const activeTargetWeights = activeTrackSnapshot ? activeTrackSnapshot.targetWeights : null;
-              const showRowTrack =
+              const defaultTrackWeights =
+                normalizedScores.track !== null
+                  ? (normalizedScores.tracks[normalizedScores.track]?.targetWeights ?? null)
+                  : null;
+              const activeTargetWeights = activeTrackSnapshot
+                ? activeTrackSnapshot.targetWeights
+                : defaultTrackWeights;
+              const isMergedDualView =
                 effectiveScoreTrack === 'dual_ab' ||
                 (effectiveScoreTrack === 'default' && normalizedScores.track === 'dual_ab');
+              const showRowTrack = isMergedDualView;
               const regimeInsight = summarizeRegimeInsight(displayRegimeProbs, displayRegimeLabels);
               const zeroWeightRankedCount = displayRows.filter(
                 row => row.targetWeight !== null && row.targetWeight === 0,
@@ -804,6 +811,7 @@ export function AiAlphaLabTab() {
                   <PortfolioAllocationChart
                     rows={displayRows}
                     targetWeights={activeTargetWeights}
+                    isMergedDualView={isMergedDualView}
                   />
 
                   <div className="sv2-grid-2">

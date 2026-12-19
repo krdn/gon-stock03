@@ -599,6 +599,9 @@ export interface PhaseDispersionChartModel {
   readonly hasValidData: boolean;
 }
 
+const AI_PHASE_STRATEGY_TOKEN_RE =
+  /(?:^|[\s_\-(/,])(?:ai|alpha|tranche|5d)(?=$|[\s_\-)/,])|5일/i;
+
 /**
  * 5요일 위상 분산(요일 운 편차) 범위 바 차트 모델을 계산한다.
  * - 인간 전략의 넓은 요일 편차와 AI 5일 분할(`0%p` 편차)을 동일 가로축에서 대조한다.
@@ -649,7 +652,8 @@ export function buildPhaseDispersionChartModel(
 
   const chartRows: PhaseDispersionChartRow[] = parsed.map(item => {
     const isAiLike =
-      /ai|alpha|tranche|5일|5d/i.test(`${item.row.strategyId} ${item.row.label}`);
+      AI_PHASE_STRATEGY_TOKEN_RE.test(item.row.strategyId) ||
+      AI_PHASE_STRATEGY_TOKEN_RE.test(item.row.label);
     const isZeroDispersion = item.rangePct !== null && item.rangePct < 0.005;
     const barStartPct = item.minPct !== null ? toPos(item.minPct) : 50;
     const barEndPct = item.maxPct !== null ? toPos(item.maxPct) : barStartPct;
@@ -691,6 +695,7 @@ export interface PortfolioHoldingBar {
 export interface PortfolioAllocationModel {
   readonly hasExplicitWeights: boolean;
   readonly isExplicitAllCash: boolean;
+  readonly mixedTracksWithoutUnifiedWeights: boolean;
   readonly equityPct: number | null;
   readonly cashPct: number | null;
   readonly rawEquitySumPct: number | null;
@@ -704,17 +709,24 @@ export interface PortfolioAllocationModel {
 /**
  * 오늘의 AI 포트폴리오 배분(주식 투자 비중 vs 현금 방어 비중, 종목별 목표 비중 막대) 모델을 계산한다.
  * - 합계 비중은 `[0, 100]` 범위로 안전하게 클램핑해 현금 방어 비중(`1 - 합계`)이 음수가 되지 않도록 보장한다.
+ * - `dual_ab` 병합 보기나 복수 트랙 행이 섞인 상태에서 통합 `targetWeights` 맵이 없을 때는
+ *   서로 다른 트랙 비중의 단순 합산 왜곡을 막기 위해 Fail-Closed(`mixedTracksWithoutUnifiedWeights: true`)로 처리한다.
  */
 export function buildPortfolioAllocationModel(
   rows: readonly NormalizedLatestScoreRow[],
   targetWeights: Readonly<Record<string, number>> | null,
   singleStockCapPct = 12,
+  options?: { readonly isMergedDualView?: boolean },
 ): PortfolioAllocationModel {
   const rowByCode = new Map<string, NormalizedLatestScoreRow>();
+  const distinctRowTracks = new Set<AiAlphaLatestScoreRowTrack>();
   let zeroWeightRankedCount = 0;
   for (const row of rows) {
     if (!rowByCode.has(row.code)) {
       rowByCode.set(row.code, row);
+    }
+    if (row.track !== null) {
+      distinctRowTracks.add(row.track);
     }
     if (row.targetWeight !== null && row.targetWeight === 0) {
       zeroWeightRankedCount += 1;
@@ -730,6 +742,7 @@ export function buildPortfolioAllocationModel(
 
   let hasExplicitWeights = false;
   let isExplicitAllCash = false;
+  let mixedTracksWithoutUnifiedWeights = false;
 
   if (targetWeights !== null) {
     hasExplicitWeights = true;
@@ -752,6 +765,8 @@ export function buildPortfolioAllocationModel(
         isExplicitAllCash = true;
       }
     }
+  } else if (options?.isMergedDualView || distinctRowTracks.size > 1) {
+    mixedTracksWithoutUnifiedWeights = true;
   } else {
     const validWeightRows = rows.filter(
       (row): row is NormalizedLatestScoreRow & { readonly targetWeight: number } => row.targetWeight !== null,
@@ -781,6 +796,7 @@ export function buildPortfolioAllocationModel(
     return {
       hasExplicitWeights: false,
       isExplicitAllCash: false,
+      mixedTracksWithoutUnifiedWeights,
       equityPct: null,
       cashPct: null,
       rawEquitySumPct: null,
@@ -823,6 +839,7 @@ export function buildPortfolioAllocationModel(
   return {
     hasExplicitWeights: true,
     isExplicitAllCash,
+    mixedTracksWithoutUnifiedWeights: false,
     equityPct: clampedEquityRatio * 100,
     cashPct: clampedCashRatio * 100,
     rawEquitySumPct: rawSumRatio * 100,

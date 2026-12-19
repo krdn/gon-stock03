@@ -329,12 +329,16 @@ export function PortfolioAllocationChart({
   rows,
   targetWeights,
   singleStockCapPct = 12,
+  isMergedDualView = false,
 }: {
   readonly rows: readonly NormalizedLatestScoreRow[];
   readonly targetWeights: Readonly<Record<string, number>> | null;
   readonly singleStockCapPct?: number;
+  readonly isMergedDualView?: boolean;
 }) {
-  const model = buildPortfolioAllocationModel(rows, targetWeights, singleStockCapPct);
+  const model = buildPortfolioAllocationModel(rows, targetWeights, singleStockCapPct, {
+    isMergedDualView,
+  });
 
   if (!model.hasExplicitWeights) {
     return (
@@ -347,7 +351,9 @@ export function PortfolioAllocationChart({
           <h3 className="sv2-aialpha-viz-title">오늘의 AI 포트폴리오 배분</h3>
         </div>
         <p className="sv2-muted">
-          목표 비중 정보가 제공되지 않아 주식·현금 배분을 산출할 수 없습니다({MISSING_VALUE}).
+          {model.mixedTracksWithoutUnifiedWeights
+            ? '듀얼 트랙(dual_ab) 통합 목표 비중 맵이 제공되지 않아 개별 트랙 비중을 임의로 합산하지 않았습니다. 상단 트랙 선택 버튼에서 트랙별 포트폴리오 배분을 확인하세요.'
+            : `목표 비중 정보가 제공되지 않아 주식·현금 배분을 산출할 수 없습니다(${MISSING_VALUE}).`}
         </p>
       </section>
     );
@@ -470,7 +476,7 @@ export function WfoFoldReturnsChart({
   const model = buildWfoFoldChartModel(folds);
 
   return (
-    <div
+    <section
       className="sv2-aialpha-wfo-chart"
       aria-label={`${fileName} 과거 ${model.totalCount}구간 검증 수익률 막대 차트`}
       data-testid="ai-alpha-wfo-chart"
@@ -555,6 +561,6 @@ export function WfoFoldReturnsChart({
           })}
         </div>
       </div>
-    </div>
+    </section>
   );
 }

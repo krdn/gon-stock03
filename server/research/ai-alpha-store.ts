@@ -26,7 +26,6 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_SYNC_UNIVERSE_NAMES } from '../../shared/market-data.ts';
 import {
   AI_ALPHA_LATEST_SCORES_SCHEMA,
   MAX_ARTIFACT_JSON_BYTES,
@@ -37,7 +36,6 @@ import {
   type AiAlphaTrack,
   type PortfolioPolicyV1,
 } from '../../shared/quant/ai-alpha/index.ts';
-import { ALPHA_2024_2026_CANDIDATE_SPECS } from '../../shared/research/alpha-2024-2026-universe.ts';
 import {
   resolveDefaultForwardPaperLedgerDir,
   resolveSafeForwardLedgerPaths,
@@ -134,17 +132,13 @@ export type AiAlphaSymbolNameResolver = (codes: readonly string[]) => ReadonlyMa
 let cachedStaticSymbolNameMap: ReadonlyMap<string, string> | null = null;
 
 /**
- * 저장소 내부 검증 완료 정적 매핑(`DEFAULT_SYNC_UNIVERSE_NAMES`, `FROZEN_2022_TOP40_STOCK_SPECS`,
- * `FROZEN_FULL_1X_110_ETF_SPECS`, `ALPHA_2024_2026_CANDIDATE_SPECS`)으로부터
- * 무디스크·무DB 읽기 전용 종목코드→종목명 폴백 맵을 구성한다.
+ * 허용된 연구 경계 내부 정적 매핑(`FROZEN_2022_TOP40_STOCK_SPECS`,
+ * `FROZEN_FULL_1X_110_ETF_SPECS`)으로부터 무디스크·무DB 읽기 전용 종목코드→종목명 폴백 맵을 구성한다.
+ * - 확장 유니버스·실시간 마스터 보강은 경계 바깥(`server/http.ts`)에서 `resolveSymbolNames` 콜백으로 주입한다.
  */
 function getStaticSymbolNameMap(): ReadonlyMap<string, string> {
   if (cachedStaticSymbolNameMap) return cachedStaticSymbolNameMap;
   const map = new Map<string, string>();
-  for (const [code, name] of Object.entries(DEFAULT_SYNC_UNIVERSE_NAMES)) {
-    const trimmed = name.trim();
-    if (trimmed) map.set(code.toUpperCase(), trimmed);
-  }
   for (const spec of FROZEN_2022_TOP40_STOCK_SPECS) {
     const code = spec.code.trim().toUpperCase();
     const name = spec.name.trim();
@@ -153,11 +147,6 @@ function getStaticSymbolNameMap(): ReadonlyMap<string, string> {
   for (const spec of FROZEN_FULL_1X_110_ETF_SPECS) {
     const code = spec.code.trim().toUpperCase();
     const name = spec.name.trim();
-    if (code && name && !map.has(code)) map.set(code, name);
-  }
-  for (const spec of ALPHA_2024_2026_CANDIDATE_SPECS) {
-    const code = spec.code.trim().toUpperCase();
-    const name = spec.expectedName.trim();
     if (code && name && !map.has(code)) map.set(code, name);
   }
   cachedStaticSymbolNameMap = map;

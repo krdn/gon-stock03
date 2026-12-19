@@ -800,16 +800,22 @@ test('AI Alpha Lab 시각화 4종·1×/2× 차트 연동·1분 가이드·인라
 
   await page.goto('/strategies?tab=ai-alpha');
   await expect(page.getByTestId('ai-alpha-lab-tab')).toBeVisible();
+  await expect(page.getByTestId('ai-alpha-h2h-chart')).toBeVisible();
+  await expect(page.getByTestId('ai-alpha-allocation-chart')).toBeVisible();
+  await expect(page.getByTestId('ai-alpha-wfo-chart')).toBeVisible();
+  await page.waitForLoadState('networkidle');
 
-  // AI Alpha Lab 직접 진입 시 loadDetailedResearch() 미호출 보장
+  // AI Alpha Lab 직접 진입 후 데이터 렌더 및 네트워크 정착 시점까지 loadDetailedResearch() 미호출 보장
   expect(detailedResearchRequests).toEqual([]);
 
-  // 1) 상단 1분 사용 가이드 토글(키보드 Enter 지원) & Shadow 주문 0건 안내
+  // 1) 상단 1분 사용 가이드 토글(키보드 Enter 지원 · 접힘 시 dangling aria-controls 미지정) & Shadow 주문 0건 안내
   const guideToggle = page.getByTestId('ai-alpha-quick-guide-toggle');
   await expect(guideToggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(guideToggle).not.toHaveAttribute('aria-controls');
   await guideToggle.focus();
   await page.keyboard.press('Enter');
   await expect(guideToggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(guideToggle).toHaveAttribute('aria-controls', 'ai-alpha-quick-guide-body');
   const guideBody = page.getByTestId('ai-alpha-quick-guide-body');
   await expect(guideBody).toContainText('지금 자동 매매가 실행되나요? → 아니오, Shadow 관찰 전용(주문 0건)입니다.');
   await expect(guideBody).toContainText('안전·승격 관문');
@@ -818,8 +824,10 @@ test('AI Alpha Lab 시각화 4종·1×/2× 차트 연동·1분 가이드·인라
   // 구역별 인라인 도움말 (?) 토글 검증
   const h2hHelpBtn = page.getByTestId('ai-alpha-help-h2h-btn');
   await expect(h2hHelpBtn).toHaveAttribute('aria-expanded', 'false');
+  await expect(h2hHelpBtn).not.toHaveAttribute('aria-controls');
   await h2hHelpBtn.click();
   await expect(h2hHelpBtn).toHaveAttribute('aria-expanded', 'true');
+  await expect(h2hHelpBtn).toHaveAttribute('aria-controls', 'ai-alpha-help-h2h');
   await expect(page.locator('#ai-alpha-help-h2h')).toContainText('2× 스트레스');
 
   // 2) 시각화 1: AI vs 인간 정면 승부 차트(1× -> 2× 즉시 연동) + 5요일 위상 분산 차트

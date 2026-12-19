@@ -230,6 +230,14 @@ test('시각화 1 헬퍼: AI vs 인간 정면 승부 차트 및 5요일 위상 �
       rangeTotalReturnPct: 17.0,
     },
     {
+      strategyId: 'main_daily_rebal',
+      label: 'Main Daily Strategy (domain sustain)',
+      totalReturnsByOffsetPct: [12.0, 22.0, 18.0, 24.0, 15.0],
+      medianTotalReturnPct: 18.0,
+      stdTotalReturnPct: 4.5,
+      rangeTotalReturnPct: 12.0,
+    },
+    {
       strategyId: 'ai_tranche',
       label: 'AI Alpha 5일 분할',
       totalReturnsByOffsetPct: [34.2, 34.2, 34.2, 34.2, 34.2],
@@ -241,10 +249,13 @@ test('시각화 1 헬퍼: AI vs 인간 정면 승부 차트 및 5요일 위상 �
 
   assert.equal(phase.hasValidData, true);
   assert.equal(phase.rows[0]?.isZeroDispersion, false);
+  assert.equal(phase.rows[0]?.isAiLike, false);
   assert.equal(phase.rows[0]?.rangePct, 17.0);
-  assert.equal(phase.rows[1]?.isZeroDispersion, true);
-  assert.equal(phase.rows[1]?.isAiLike, true);
-  assert.equal(phase.rows[1]?.rangePct, 0);
+  // 부분 문자열 'ai'를 포함한 main / daily / domain / sustain은 AI 전략으로 오탐되지 않아야 한다.
+  assert.equal(phase.rows[1]?.isAiLike, false);
+  assert.equal(phase.rows[2]?.isZeroDispersion, true);
+  assert.equal(phase.rows[2]?.isAiLike, true);
+  assert.equal(phase.rows[2]?.rangePct, 0);
 });
 
 test('시각화 2 헬퍼: 포트폴리오 주식·현금 배분 클램핑, 12% 상한선, 전량 현금 및 종목명 포맷', () => {
@@ -281,6 +292,34 @@ test('시각화 2 헬퍼: 포트폴리오 주식·현금 배분 클램핑, 12% �
   const clamped = buildPortfolioAllocationModel(normalized.rows, { '005930': 0.7, '000660': 0.5 }, 12);
   assert.equal(clamped.equityPct, 100);
   assert.equal(clamped.cashPct, 0);
+
+  // dual_ab 병합 보기/복수 트랙 혼재 상태에서 통합 targetWeights 맵이 없으면 임의 합산을 차단한다(Fail-Closed).
+  const dualMergedRows = normalizeLatestScores({
+    asOfDate: '2026-12-18',
+    track: 'dual_ab',
+    scores: [
+      { rank: 1, code: '005930', name: '삼성전자', track: 'krx_stock_s', alphaScore: 0.9, targetWeight: 0.5 },
+      { rank: 2, code: '069500', name: 'KODEX 200', track: 'krx_etf_e', alphaScore: 0.8, targetWeight: 0.6 },
+    ],
+  });
+  assert.ok(dualMergedRows);
+  const dualNoMap = buildPortfolioAllocationModel(dualMergedRows.rows, null, 12, { isMergedDualView: true });
+  assert.equal(dualNoMap.hasExplicitWeights, false);
+  assert.equal(dualNoMap.mixedTracksWithoutUnifiedWeights, true);
+  assert.equal(dualNoMap.equityPct, null);
+  assert.equal(dualNoMap.cashPct, null);
+
+  // dual_ab 통합 targetWeights 맵이 명시되면 정확히 계산한다.
+  const dualWithMap = buildPortfolioAllocationModel(
+    dualMergedRows.rows,
+    { '005930': 0.25, '069500': 0.35 },
+    12,
+    { isMergedDualView: true },
+  );
+  assert.equal(dualWithMap.hasExplicitWeights, true);
+  assert.equal(dualWithMap.mixedTracksWithoutUnifiedWeights, false);
+  assert.ok(Math.abs((dualWithMap.equityPct ?? 0) - 60) < 1e-6);
+  assert.ok(Math.abs((dualWithMap.cashPct ?? 0) - 40) < 1e-6);
 
   assert.equal(formatScoreInstrumentLabel('043260', '성호전자'), '성호전자 (043260)');
   assert.equal(formatScoreInstrumentLabel('999999', null), '999999');

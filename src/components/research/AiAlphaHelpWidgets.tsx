@@ -101,7 +101,7 @@ export function AiAlphaQuickGuide() {
           type="button"
           className="button secondary sv2-btn-sm sv2-aialpha-toggle-btn"
           aria-expanded={expanded}
-          aria-controls="ai-alpha-quick-guide-body"
+          aria-controls={expanded ? 'ai-alpha-quick-guide-body' : undefined}
           onClick={() => setExpanded(prev => !prev)}
           data-testid="ai-alpha-quick-guide-toggle"
         >
@@ -209,7 +209,7 @@ export function InlineHelpToggle({
           type="button"
           className="sv2-aialpha-help-btn"
           aria-expanded={open}
-          aria-controls={id}
+          aria-controls={open ? id : undefined}
           aria-label={`${label} 도움말 ${open ? '접기' : '열기'}`}
           onClick={() => setOpen(prev => !prev)}
           data-testid={testId ? `${testId}-btn` : undefined}
@@ -264,7 +264,7 @@ export function AiAlphaGlossary() {
           type="button"
           className="button secondary sv2-btn-sm sv2-aialpha-toggle-btn"
           aria-expanded={expanded}
-          aria-controls="ai-alpha-glossary-body"
+          aria-controls={expanded ? 'ai-alpha-glossary-body' : undefined}
           onClick={() => setExpanded(prev => !prev)}
           data-testid="ai-alpha-glossary-toggle"
         >

@@ -42,7 +42,22 @@ import { createExperiment, replayExperiment } from './backtest.ts';
 import { Realtime, type RealtimeConfig, type SocketFactory } from './realtime.ts';
 import { attachInstrumentNames, orderHistory, projectAuditTimeline } from './order-history.ts';
 import { MarketData, MarketDataClosedError } from './market-data.ts';
-import { addDays, DEFAULT_SYNC_UNIVERSE_CODES, marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
+import { addDays, DEFAULT_SYNC_UNIVERSE_CODES, DEFAULT_SYNC_UNIVERSE_NAMES, marketQuoteInput, masterCodeSchema } from '../shared/market-data.ts';
+import { ALPHA_2024_2026_CANDIDATE_SPECS } from '../shared/research/alpha-2024-2026-universe.ts';
+
+const STATIC_EXTENDED_SYMBOL_NAMES: ReadonlyMap<string, string> = (() => {
+  const map = new Map<string, string>();
+  for (const [code, name] of Object.entries(DEFAULT_SYNC_UNIVERSE_NAMES)) {
+    const trimmed = name.trim();
+    if (trimmed) map.set(code.toUpperCase(), trimmed);
+  }
+  for (const spec of ALPHA_2024_2026_CANDIDATE_SPECS) {
+    const code = spec.code.trim().toUpperCase();
+    const name = spec.expectedName.trim();
+    if (code && name && !map.has(code)) map.set(code, name);
+  }
+  return map;
+})();
 import { createDegradedResearchMount, createResearchMount, isResearchSecurityError, type ResearchMountHandle, type ResearchMountOptions } from './research/routes.ts';
 import { validateStrategyGenome } from '../shared/quant/genome.ts';
 import { AccountLeaseConflictError, AccountLeaseLostError } from './account-lease.ts';
@@ -581,7 +596,16 @@ export function makeServer(
         forwardPaperDir:
           envForwardPaperDir && envForwardPaperDir.length > 0 ? envForwardPaperDir : undefined,
         aiAlphaDir: process.env.GON_AI_ALPHA_DIR,
-        resolveSymbolNames: (codes) => store.lookupMasterNamesReadOnly(codes),
+        resolveSymbolNames: (codes) => {
+          const resolved = new Map<string, string>(store.lookupMasterNamesReadOnly(codes));
+          for (const raw of codes) {
+            const code = raw.trim().toUpperCase();
+            if (!code || resolved.has(code)) continue;
+            const fallback = STATIC_EXTENDED_SYMBOL_NAMES.get(code);
+            if (fallback) resolved.set(code, fallback);
+          }
+          return resolved;
+        },
         nodeEnv: process.env.NODE_ENV,
         projectRoot: process.cwd(),
         ...researchOptions,
