@@ -12,12 +12,14 @@
       "paths": [
         "server/index.ts",
         "server/http.ts",
+        "server/performance.ts",
         "server/runtime-listeners.ts",
         "server/chart-data.ts",
         "server/events.ts",
         "server/notifier.ts",
         "shared/model.ts",
         "shared/contracts.ts",
+        "shared/performance.ts",
         "shared/status.ts",
         "shared/fixtures.ts",
         "shared/trading-plan.ts",
@@ -57,8 +59,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -132,8 +134,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -169,9 +171,13 @@
         "server/research/worker-options.ts",
         "shared/quant/**",
         "shared/research/**",
+        "ml/alpha-factory/**",
         "rsi/**",
         "scripts/collect-alpha-2024-2026-cache.ts",
+        "scripts/collect-alpha-warehouse.ts",
+        "scripts/run-ai-alpha-arena.ts",
         "scripts/run-alpha-2024-2026-research.ts",
+        "scripts/update-ai-alpha-daily-scores.ts",
         "scripts/alpha-forward-paper-cli.ts",
         "scripts/research-autopilot.ts",
         "scripts/research-export.ts"
@@ -205,8 +211,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -236,6 +242,7 @@
         "server/confirmed-bars.ts",
         "server/etf-pdf-sync.ts",
         "server/macro-history.ts",
+        "server/microstructure-aggregator.ts",
         "server/zip-extract.ts",
         "shared/market-data.ts",
         "shared/data-inventory.ts",
@@ -277,8 +284,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
