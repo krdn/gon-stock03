@@ -50,8 +50,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -115,8 +115,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -159,7 +159,8 @@
         "server/morning-replay.ts",
         "server/morning-scan.ts",
         "shared/morning.ts",
-        "scripts/morning-replay.ts"
+        "scripts/morning-replay.ts",
+        "scripts/pre-open-morning-generate.ts"
       ],
       "status": "active",
       "riskClass": "medium",
@@ -191,8 +192,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -210,8 +211,8 @@
     },
     {
       "id": "job-weekday-systemd-timers",
-      "title": "평일 08:40 KIS 모의 자동 무장 · 18:15 전진검증 Opt-In 타이머",
-      "humanTitle": "평일 08:40 자동 무장·18:15 전진검증 타이머",
+      "title": "평일 08:40 KIS 모의 자동 무장 · 17:00 AI Alpha 스코어 · 18:15 전진검증 타이머",
+      "humanTitle": "평일 08:40 자동 무장·17:00 스코어·18:15 전진검증 타이머",
       "controlMode": "owner_approval",
       "kind": "scheduler-job",
       "group": "kis-autopilot-jobs",
@@ -221,6 +222,8 @@
         "scripts/run-alpha-forward-paper-daily.ts",
         "deploy/systemd/gon-stock03-auto-arm.service",
         "deploy/systemd/gon-stock03-auto-arm.timer",
+        "deploy/systemd/gon-stock03-ai-alpha-scores.service",
+        "deploy/systemd/gon-stock03-ai-alpha-scores.timer",
         "deploy/systemd/gon-stock03-alpha-forward-paper.service",
         "deploy/systemd/gon-stock03-alpha-forward-paper.timer"
       ],
@@ -251,8 +254,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
