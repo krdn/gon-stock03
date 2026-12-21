@@ -66,6 +66,7 @@ export const FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS = [
   'KIS_CANO',
   'KIS_ACNT_PRDT_CD',
   'OPENDART_API_KEY',
+  'FRED_API_KEY',
   'KIS_HTS_ID',
 ] as const;
 
@@ -632,8 +633,8 @@ export async function bootstrapProductionEnvironment(
       );
     }
 
-    // 선택 키(OPENDART_API_KEY, KIS_HTS_ID) 보조 조회(실패해도 필수 KIS 4키 유지)
-    if (!env.OPENDART_API_KEY?.trim() || !env.KIS_HTS_ID?.trim()) {
+    // 선택 키(OPENDART_API_KEY, FRED_API_KEY, KIS_HTS_ID) 보조 조회(실패해도 필수 KIS 4키 유지)
+    if (!env.OPENDART_API_KEY?.trim() || !env.FRED_API_KEY?.trim() || !env.KIS_HTS_ID?.trim()) {
       try {
         const stockOutcome = await fetchKisSecretsViaUniversalAuth(
           machineAuth,

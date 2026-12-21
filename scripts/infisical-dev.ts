@@ -3,7 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
 
 export const kisVariables = ['KIS_APP_KEY', 'KIS_APP_SECRET', 'KIS_CANO', 'KIS_ACNT_PRDT_CD'] as const;
-export const optionalVariables = ['OPENDART_API_KEY', 'KIS_HTS_ID'] as const;
+export const optionalVariables = ['OPENDART_API_KEY', 'FRED_API_KEY', 'KIS_HTS_ID'] as const;
 export const DEFAULT_STOCK_PROJECT_ID = '890430d6-ff44-4317-9d91-64d912e0d67a';
 export const DEFAULT_STOCK_SECRET_PATH = '/stock';
 export const DEFAULT_INFISICAL_DOMAIN = 'https://app.infisical.com';

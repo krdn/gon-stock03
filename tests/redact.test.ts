@@ -5004,3 +5004,90 @@ test('#424-1: d1/d2 작은따옴표 내부 따옴표·구두점·탭 Fail-Closed
     );
   }
 });
+
+test('FRED_API_KEY 환경변수 원문 치환 및 환경변수 미등록 상태에서의 필드·URL·부분 인코딩 독립 마스킹이 모두 동작한다', () => {
+  // 1) env에 FRED_API_KEY가 등록된 경우 자유 문구 원문 치환 검증
+  const envKey = 'SYNTH_ENV_FRED_SECRET_001122';
+  const envOut = redactSensitive(`FRED upstream error with raw ${envKey} leaked`, [], {
+    FRED_API_KEY: envKey,
+  });
+  assert.equal(envOut.includes(envKey), false, `환경변수 FRED_API_KEY 원문 노출 감지: ${envOut}`);
+
+  // 2) env가 완전히 비어 있는 상태({})에서 키 이름·URL·부분 퍼센트 인코딩 규칙만으로 독립 마스킹 검증
+  const independentSamples: ReadonlyArray<[string, string, string]> = [
+    ['mixed_case_json_camel', JSON.stringify({ FredApiKey: 'SYNTH_IND_CAMEL_01' }), 'SYNTH_IND_CAMEL_01'],
+    ['mixed_case_json_snake', JSON.stringify({ fred_api_key: 'SYNTH_IND_SNAKE_02' }), 'SYNTH_IND_SNAKE_02'],
+    ['mixed_case_json_kebab', JSON.stringify({ 'Fred-Api-Key': 'SYNTH_IND_KEBAB_03' }), 'SYNTH_IND_KEBAB_03'],
+    ['plain_kv_upper', 'FRED_API_KEY=SYNTH_IND_UPPER_04', 'SYNTH_IND_UPPER_04'],
+    ['plain_kv_mixed', 'FredApiKey=SYNTH_IND_MIXED_05', 'SYNTH_IND_MIXED_05'],
+    [
+      'abs_fred_url',
+      'https://api.stlouisfed.org/fred/series/observations?series_id=SP500&api_key=SYNTH_IND_ABS_06&file_type=json',
+      'SYNTH_IND_ABS_06',
+    ],
+    [
+      'rel_fred_url',
+      '/fred/series/observations?series_id=SP500&api_key=SYNTH_IND_REL_07&file_type=json',
+      'SYNTH_IND_REL_07',
+    ],
+    [
+      'bare_query',
+      'series_id=SP500&api_key=SYNTH_IND_BARE_08&file_type=json',
+      'SYNTH_IND_BARE_08',
+    ],
+    [
+      'pct_encoded_query',
+      'series_id=SP500%26api_key%3DSYNTH_IND_PCT_09%26file_type%3Djson',
+      'SYNTH_IND_PCT_09',
+    ],
+    [
+      'pct_encoded_qmark',
+      'observations%3Fapi_key%3DSYNTH_IND_PCT_11%26file_type%3Djson',
+      'SYNTH_IND_PCT_11',
+    ],
+    [
+      'pct_encoded_fred_key',
+      'error: fred_api_key%3DSYNTH_IND_PCT_10 failed',
+      'SYNTH_IND_PCT_10',
+    ],
+    [
+      'pct_encoded_internal_punct',
+      'series_id=SP500%26api_key%3DSYNTH%2FKEY%2B12%3D%3D%2Dtail%3Bpart%2Cend%26file_type%3Djson',
+      'part%2Cend',
+    ],
+  ];
+
+  for (const [label, sample, probe] of independentSamples) {
+    const out = redactSensitive(sample, [], {});
+    assert.equal(out.includes(probe), false, `[${label}] 환경변수 미등록 독립 마스킹 실패: ${out}`);
+  }
+
+  // 퍼센트 인코딩 경계(%26file_type%3Djson)가 보존되고 값 내부 인코딩 구두점(%2F, %2B, %3D, %2D, %3B, %2C)은 통째로 마스킹 검증
+  const pctOut = redactSensitive(
+    'series_id=SP500%26api_key%3DSYNTH%2FKEY%2B12%3D%3D%2Dtail%3Bpart%2Cend%26file_type%3Djson',
+    [],
+    {},
+  );
+  assert.equal(pctOut, 'series_id=SP500%26api_key%3D[REDACTED]%26file_type%3Djson');
+
+  // 3) 긴 키(>48자) 전체 식별자 분류 대조: 48자 초과 민감 키는 정상 마스킹, 48자 초과 비민감 키는 오탐 없이 보존
+  const within48Key = `${'a'.repeat(41)}api_key`; // 48자 민감 키
+  assert.equal(within48Key.length, 48);
+  const within48Out = redactSensitive(`prefix%26${within48Key}%3DSYNTH_BOUNDARY_IN_48%26ok%3D1`, [], {});
+  assert.equal(within48Out, `prefix%26${within48Key}%3D[REDACTED]%26ok%3D1`);
+
+  const over48SensitiveKey = `custom_long_service_namespace_prefix_for_testing_fred_api_key`; // 61자 (>48자) 민감 키
+  assert.ok(over48SensitiveKey.length > 48);
+  const over48SensitiveOut = redactSensitive(
+    `prefix%26${over48SensitiveKey}%3DSYNTH_LONG_SENSITIVE_61%26ok%3D1`,
+    [],
+    {},
+  );
+  assert.equal(over48SensitiveOut, `prefix%26${over48SensitiveKey}%3D[REDACTED]%26ok%3D1`);
+
+  const over48NonSensitiveKey = `public_label_${'_'.repeat(42)}secret`; // 61자 (>48자, 전체는 비민감)
+  assert.ok(over48NonSensitiveKey.length > 48);
+  const over48Input = `meta%26${over48NonSensitiveKey}%3DPUBLIC_NON_SENSITIVE_VAL%26ok%3D1`;
+  const over48Out = redactSensitive(over48Input, [], {});
+  assert.equal(over48Out, over48Input);
+});
