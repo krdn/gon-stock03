@@ -81,12 +81,17 @@ function extractMediaType(contentTypeHeader: string | null): string {
   return raw.trim().toLowerCase();
 }
 
-/** RFC 6838 / 9110 단일 subtype 토큰을 허용하는 엄격한 JSON media type 패턴. */
-const STRICT_JSON_MEDIA_TYPE_RE = /^application\/(?:json|[a-z0-9!#$&^_.+-]+\+json)$/;
+/** RFC 6838 §4.2 단일 subtype 최대 길이 (`127`자). */
+const RFC6838_SUBTYPE_MAX_LEN = 127;
+/** RFC 6838 §4.2 단일 subtype 규칙(영숫자 시작·허용 토큰 문자셋)을 만족하는 JSON subtype 패턴. */
+const STRICT_JSON_SUBTYPE_RE = /^(?:json|[a-z0-9][a-z0-9!#$&^_.+-]*\+json)$/;
 
-/** JSON 응답의 엄격한 media type(`application/json` 또는 단일 RFC subtype의 `application/*+json`) 여부를 검증한다. */
+/** JSON 응답의 엄격한 media type(`application/json` 또는 RFC 6838 §4.2 `application/*+json`) 여부를 검증한다. */
 function isAllowedJsonMediaType(contentTypeHeader: string | null): boolean {
-  return STRICT_JSON_MEDIA_TYPE_RE.test(extractMediaType(contentTypeHeader));
+  const mediaType = extractMediaType(contentTypeHeader);
+  if (!mediaType.startsWith('application/')) return false;
+  const subtype = mediaType.slice('application/'.length);
+  return subtype.length <= RFC6838_SUBTYPE_MAX_LEN && STRICT_JSON_SUBTYPE_RE.test(subtype);
 }
 
 /** CSV 응답의 엄격한 media type 화이트리스트 여부를 검증한다. */
@@ -1465,7 +1470,10 @@ export class MacroHistoryService {
             maxAllowedYmd,
             deadlineBox,
           );
-        } catch {
+        } catch (fallbackErr) {
+          if (fallbackErr instanceof MacroUpstreamSafeError && fallbackErr.timedOut) {
+            throw fallbackErr;
+          }
           throw primaryErr;
         }
       }

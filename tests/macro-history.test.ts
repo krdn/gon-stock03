@@ -1276,15 +1276,20 @@ test('R2 Minor 1 & 2: fetch redirect:error 예외 비재시도(0회 재시도) �
   assert.match(redirRejectRes.series.SP500?.error ?? '', /출처 검증/);
   assert.equal(fetchRedirectAttempts, 1, 'redirect:error 거부는 절대 재시도하면 안 된다');
 
-  // 2) HTTP 200 JSON 응답의 엄격한 RFC media type 검증 (재시도 활성 상태에서도 0회 재시도 검증 + 비정상 subtype 거부 + 유효 +json 허용)
+  // 2) HTTP 200 JSON 응답의 엄격한 RFC 6838 §4.2 media type 검증 (재시도 활성 상태 0회 재시도 + 구두점 시작/128자 초과 거부 + 127자 유효 허용)
+  const over127Subtype = `${'a'.repeat(123)}+json`; // 128자
+  assert.equal(over127Subtype.length, 128);
   for (const badJsonMime of [
     'text/html; charset=utf-8',
     'text/plain; note=application/json',
     'application/xml',
     'image/png',
     'application/+json',
+    'application/.bad+json',
+    'application/-bad+json',
     'application/a/b+json',
     'application/foo bar+json',
+    `application/${over127Subtype}`,
     '',
   ]) {
     let apiCalls = 0;
@@ -1318,26 +1323,33 @@ test('R2 Minor 1 & 2: fetch redirect:error 예외 비재시도(0회 재시도) �
     assert.equal(svc.cacheSize(), 0);
   }
 
-  // 유효한 단일 RFC subtype의 +json media type은 정상 허용된다
-  const plusJsonSvc = new MacroHistoryService({
-    now: () => fixedNowMs,
-    fredApiKey: 'SYNTH_MIME_KEY',
-    stLouisFedSpacingMs: 0,
-    retryDelaysMs: [0, 0],
-    sleep: async () => {},
-    transport: async input =>
-      makeOriginResponse(
-        String(input),
-        JSON.stringify({ observations: [{ date: '2026-01-02', value: '5000.0' }] }),
-        { status: 200, contentType: 'application/vnd.fred+json; charset=utf-8' },
-      ),
-  });
-  const plusJsonRes = await plusJsonSvc.query({
-    from: '20260101',
-    to: '20260110',
-    series: ['SP500'],
-  });
-  assert.equal(plusJsonRes.series.SP500?.ok, true);
+  // 유효한 단일 RFC 6838 §4.2 subtype(+json 및 정확히 127자 경계)은 정상 허용된다
+  const exact127Subtype = `${'a'.repeat(122)}+json`; // 127자
+  assert.equal(exact127Subtype.length, 127);
+  for (const goodJsonMime of [
+    'application/vnd.fred+json; charset=utf-8',
+    `application/${exact127Subtype}; charset=utf-8`,
+  ]) {
+    const plusJsonSvc = new MacroHistoryService({
+      now: () => fixedNowMs,
+      fredApiKey: 'SYNTH_MIME_KEY',
+      stLouisFedSpacingMs: 0,
+      retryDelaysMs: [0, 0],
+      sleep: async () => {},
+      transport: async input =>
+        makeOriginResponse(
+          String(input),
+          JSON.stringify({ observations: [{ date: '2026-01-02', value: '5000.0' }] }),
+          { status: 200, contentType: goodJsonMime },
+        ),
+    });
+    const plusJsonRes = await plusJsonSvc.query({
+      from: '20260101',
+      to: '20260110',
+      series: ['SP500'],
+    });
+    assert.equal(plusJsonRes.series.SP500?.ok, true, `유효한 JSON MIME(${goodJsonMime})이 허용되어야 한다`);
+  }
 
   // 3) HTTP 200 CSV 응답의 엄격한 media type 검증 (application/xml, image/png, application/json, text/html, 빈 헤더 거부)
   for (const badCsvMime of [
@@ -1474,4 +1486,61 @@ test('R3 Major: single-flight 후행 호출은 선행 호출의 이른 마감에
   assert.equal(secondOut.series.SP500?.ok, true, '선행 타임아웃 이후 후행 호출은 재획득으로 복구되어야 합니다');
   assert.equal(secondOut.series.SP500?.observations.length, 2);
   assert.equal(spxCalls, 2);
+
+  // 3) 시나리오 C (R4 Major 1): 선행 호출에서 FRED JSON API가 비타임아웃 오류(HTTP 500)로 실패한 뒤
+  //    공식 CSV 폴백(CBOE)이 자체 시도 상한에서 타임아웃될 때도 timedOut 신호가 보존되어
+  //    충분한 남은 예산을 가진 후행 호출이 재획득해 ok:true로 복구한다 (stale 캐시 0건).
+  let mixedCboeCalls = 0;
+  const serviceC = new MacroHistoryService({
+    now: () => fixedNowMs,
+    fredApiKey: 'SYNTH_MIXED_KEY',
+    timeoutMs: 55,
+    queryTimeoutMs: 160,
+    stLouisFedSpacingMs: 0,
+    retryDelaysMs: [],
+    transport: (input, init) => {
+      const urlStr = String(input);
+      const parsed = new URL(urlStr);
+      if (parsed.origin === FRED_API_FIXED_ORIGIN) {
+        return Promise.resolve(
+          makeOriginResponse(urlStr, JSON.stringify({ error_code: 500 }), {
+            status: 500,
+            contentType: 'application/json',
+          }),
+        );
+      }
+      mixedCboeCalls += 1;
+      if (mixedCboeCalls === 1) {
+        // 1차 CBOE 폴백은 자체 시도 타임아웃(55ms) 초과
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      return Promise.resolve(makeOriginResponse(urlStr, CBOE_VIX_CSV_FIXTURE));
+    },
+  });
+
+  const mixedLeader = serviceC.query({
+    from: '20251229',
+    to: '20261130',
+    series: ['VIXCLS'],
+  });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  const mixedFollower = serviceC.query({
+    from: '20251229',
+    to: '20261130',
+    series: ['VIXCLS'],
+  });
+  const [mixedLeaderOut, mixedFollowerOut] = await Promise.all([mixedLeader, mixedFollower]);
+  assert.equal(mixedLeaderOut.series.VIXCLS?.ok, false);
+  assert.match(mixedLeaderOut.series.VIXCLS?.error ?? '', /시간이 초과/);
+  assert.equal(
+    mixedFollowerOut.series.VIXCLS?.ok,
+    true,
+    'FRED 비타임아웃 오류 + 공식 CSV 폴백 타임아웃 혼합 경로에서도 후행 호출은 재획득으로 복구되어야 합니다',
+  );
+  assert.equal(mixedFollowerOut.series.VIXCLS?.observations.length, 4);
+  assert.equal(mixedCboeCalls, 2);
 });

@@ -3274,7 +3274,6 @@ function stripResidualQuerystringLinear(text: string): string {
 }
 
 const PCT_ENCODED_EQ_REGEX = /%3[dD]/g;
-const PCT_ENCODED_MAX_KEY_LEN = 48;
 /** 값 종료를 의미하는 실제 URL·쿼리·인용 경계 퍼센트 인코딩 시퀀스만 한정(값 내부 `%2F`·`%2B`·`%3D`·`%3B`·`%2C`는 보존 후 전량 마스킹). */
 const PCT_ENCODED_STOP_ESCAPES = new Set([
   '%26', // &
@@ -3303,7 +3302,7 @@ function isPercentEncodedTripletEndingAt(text: string, endIdxInclusive: number):
 /**
  * 퍼센트 인코딩된 민감 쿼리 파라미터(`api_key%3D<SECRET>`, `%3Fapi_key%3D<SECRET>`, `fred_api_key%3D<SECRET>` 등)를
  * 단방향 O(N) 스캐너로 마스킹하고 `%26`(`&`)·`%23`(`#`)·공백·따옴표 경계를 보존한다.
- * 48자 상한을 초과해 앞쪽이 잘린 긴 비민감 식별자는 접미사 오탐을 방지하기 위해 건너뛴다.
+ * 이전 `%3D` 종료 지점(`lastEqEnd`)까지만 역방향 스캔해 키 길이 제한 없이 전체 식별자 기준으로 `isSensitiveFieldName`을 적용하면서도 전체 O(N) 비용을 보장한다.
  */
 function replacePercentEncodedSensitiveQueryLinear(text: string): string {
   if (!text.includes('%3d') && !text.includes('%3D')) {
@@ -3312,15 +3311,16 @@ function replacePercentEncodedSensitiveQueryLinear(text: string): string {
   PCT_ENCODED_EQ_REGEX.lastIndex = 0;
   let out = '';
   let lastWritten = 0;
+  let lastEqEnd = 0;
   let match: RegExpExecArray | null;
 
   while ((match = PCT_ENCODED_EQ_REGEX.exec(text)) !== null) {
     const eqPos = match.index;
     if (eqPos < lastWritten) continue;
 
-    // `%3D` 바로 앞의 키 이름(`[a-zA-Z0-9_-]`)을 역방향으로 최대 48자 스캔하되, `%XX` 퍼센트 인코딩 경계에서 즉시 멈춘다.
+    // `%3D` 바로 앞의 전체 키 이름(`[a-zA-Z0-9_-]`)을 이전 스캔 경계(`max(lastWritten, lastEqEnd)`)까지 역방향 스캔하되 `%XX` 경계에서 즉시 멈춘다.
     let keyStart = eqPos;
-    const minStart = Math.max(lastWritten, eqPos - PCT_ENCODED_MAX_KEY_LEN);
+    const minStart = Math.max(lastWritten, lastEqEnd);
     while (keyStart > minStart) {
       const idx = keyStart - 1;
       const ch = text[idx]!;
@@ -3330,16 +3330,7 @@ function replacePercentEncodedSensitiveQueryLinear(text: string): string {
       }
       keyStart = idx;
     }
-
-    // 48자 상한에 걸렸고 바로 앞 문자도 `%XX` 경계가 아닌 일반 식별자 문자라면 잘린 접미사 오탐을 차단한다.
-    if (
-      keyStart === eqPos - PCT_ENCODED_MAX_KEY_LEN &&
-      keyStart > 0 &&
-      /[a-zA-Z0-9_-]/.test(text[keyStart - 1]!) &&
-      !isPercentEncodedTripletEndingAt(text, keyStart - 1)
-    ) {
-      continue;
-    }
+    lastEqEnd = eqPos + 3;
 
     const rawKey = text.slice(keyStart, eqPos);
     if (!rawKey || !isSensitiveFieldName(rawKey)) continue;

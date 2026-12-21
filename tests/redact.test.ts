@@ -5070,13 +5070,22 @@ test('FRED_API_KEY 환경변수 원문 치환 및 환경변수 미등록 상태�
   );
   assert.equal(pctOut, 'series_id=SP500%26api_key%3D[REDACTED]%26file_type%3Djson');
 
-  // 3) 48자 역방향 키 경계 대조: 48자 이내 민감 키는 마스킹, 48자 초과 비민감 키(접미사가 secret인 긴 식별자)는 오탐 없이 보존
-  const within48Key = `${'a'.repeat(41)}api_key`; // 정확히 48자
+  // 3) 긴 키(>48자) 전체 식별자 분류 대조: 48자 초과 민감 키는 정상 마스킹, 48자 초과 비민감 키는 오탐 없이 보존
+  const within48Key = `${'a'.repeat(41)}api_key`; // 48자 민감 키
   assert.equal(within48Key.length, 48);
   const within48Out = redactSensitive(`prefix%26${within48Key}%3DSYNTH_BOUNDARY_IN_48%26ok%3D1`, [], {});
   assert.equal(within48Out, `prefix%26${within48Key}%3D[REDACTED]%26ok%3D1`);
 
-  const over48NonSensitiveKey = `public_label_${'_'.repeat(42)}secret`; // 61자 (>48자, 전체는 비민감이나 마지막 48자는 '___...secret')
+  const over48SensitiveKey = `custom_long_service_namespace_prefix_for_testing_fred_api_key`; // 61자 (>48자) 민감 키
+  assert.ok(over48SensitiveKey.length > 48);
+  const over48SensitiveOut = redactSensitive(
+    `prefix%26${over48SensitiveKey}%3DSYNTH_LONG_SENSITIVE_61%26ok%3D1`,
+    [],
+    {},
+  );
+  assert.equal(over48SensitiveOut, `prefix%26${over48SensitiveKey}%3D[REDACTED]%26ok%3D1`);
+
+  const over48NonSensitiveKey = `public_label_${'_'.repeat(42)}secret`; // 61자 (>48자, 전체는 비민감)
   assert.ok(over48NonSensitiveKey.length > 48);
   const over48Input = `meta%26${over48NonSensitiveKey}%3DPUBLIC_NON_SENSITIVE_VAL%26ok%3D1`;
   const over48Out = redactSensitive(over48Input, [], {});
