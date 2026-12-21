@@ -42,7 +42,7 @@ cp.spawnSync = (command, args, options) => {
   assert.ok(mode, 'unexpected Infisical lookup');
   const pathArg = args[args.indexOf('--path') + 1];
   if (pathArg === '/stock') {
-    assert.deepEqual(args.slice(0, 5), ['secrets-manager','secrets','get','OPENDART_API_KEY','KIS_HTS_ID']);
+    assert.deepEqual(args.slice(0, 6), ['secrets-manager','secrets','get','OPENDART_API_KEY','FRED_API_KEY','KIS_HTS_ID']);
     assert.deepEqual(args.slice(-6), ['--env','dev','--path','/stock','-o','json','--silent']);
     if (mode === 'missing-cli') return { status: null, error: new Error('private-response') };
     if (mode === 'denied') return { status: 1, stderr: 'private-response' };
@@ -89,7 +89,7 @@ cp.spawn = (command, args, options) => {
     const lookupSucceeded = ['success', 'matching-prefix'].includes(process.env.LOOKUP_FIXTURE);
     for (const [i, key] of keys.entries()) assert.equal(env[key], lookupSucceeded ? vault[i] : process.env[key]);
   } else {
-    assert.ok(Object.keys(env).every(key => !key.startsWith('KIS_') && !key.startsWith('INFISICAL_') && !key.startsWith('OPENDART_')));
+    assert.ok(Object.keys(env).every(key => !key.startsWith('KIS_') && !key.startsWith('INFISICAL_') && !key.startsWith('OPENDART_') && !key.startsWith('FRED_')));
   }
   const expectedLookups = process.env.EXPECT_LOOKUPS
     ? Number(process.env.EXPECT_LOOKUPS)
@@ -135,6 +135,7 @@ for (const lookup of ['success', 'matching-prefix', 'partial', 'conflict', 'deni
   test(`기본 dev Infisical 조회: ${lookup}`, () => {
     const result = run('default', {
       OPENDART_API_KEY: ['success', 'matching-prefix'].includes(lookup) ? 'fixture-shell' : undefined,
+      FRED_API_KEY: ['success', 'matching-prefix'].includes(lookup) ? 'fixture-fred-shell' : undefined,
       LOOKUP_FIXTURE: lookup, KIS_APP_KEY: lookup === 'conflict' ? 'other-account-key' : lookup === 'matching-prefix' ? 'fixture-app' : undefined,
       KIS_APP_SECRET: undefined, KIS_CANO: undefined, KIS_ACNT_PRDT_CD: undefined,
     });
@@ -216,6 +217,7 @@ test('--realtime 실행 시 loadDevCredentials를 먼저 호출해 Infisical CLI
     LOOKUP_FIXTURE: 'success',
     VAULT_HTS_ID: 'fixture-cli-hts',
     OPENDART_API_KEY: 'fixture-shell',
+    FRED_API_KEY: 'fixture-fred-shell',
     KIS_APP_KEY: '',
     KIS_APP_SECRET: '',
     KIS_CANO: '',

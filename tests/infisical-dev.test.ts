@@ -847,3 +847,118 @@ test('R4 (Astra Minor 1): --realtime에서 기본 /kis 선택 조회가 실패(e
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('R2 Minor 4: 셸에 KIS 필수 4키가 이미 있어도 머신 인증 설정이 있으면 /stock에서 OPENDART_API_KEY·FRED_API_KEY를 안전 주입하고 dev:web에서는 차단한다', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gon-infisical-shell-kis-'));
+  try {
+    const secretsDir = join(dir, '.secrets');
+    mkdirSync(secretsDir, { mode: 0o700 });
+    const authFile = join(secretsDir, 'infisical-dev.json');
+    writeFileSync(authFile, JSON.stringify({
+      clientId: 'fixture-client',
+      clientSecret: 'fixture-client-secret',
+      projectId: 'fixture-project',
+    }), { mode: 0o600 });
+
+    const preload = join(dir, 'preload.mjs');
+    writeFileSync(preload, `
+      import assert from 'node:assert/strict';
+      import cp from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { EventEmitter } from 'node:events';
+
+      const paths = [];
+      globalThis.fetch = async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname.endsWith('/oauth2/Approval')) {
+          return Response.json({ approval_key: 'fixture-ws-approval' });
+        }
+        if (url.pathname.endsWith('/login')) {
+          return Response.json({ accessToken: 'fixture-token' });
+        }
+        const secretPath = url.searchParams.get('secretPath');
+        paths.push(secretPath);
+        if (secretPath === '/kis') {
+          return Response.json({
+            secrets: [{ secretKey: 'KIS_HTS_ID', secretValue: 'fixture-kis-hts' }],
+          });
+        }
+        assert.equal(secretPath, '/stock');
+        return Response.json({
+          secrets: [
+            { secretKey: 'OPENDART_API_KEY', secretValue: 'fixture-stock-dart' },
+            { secretKey: 'FRED_API_KEY', secretValue: 'fixture-stock-fred' },
+          ],
+        });
+      };
+
+      cp.spawn = (command, args, options) => {
+        const env = options?.env ?? {};
+        assert.equal(command, 'npm');
+        assert.deepEqual(paths, JSON.parse(process.env.EXPECT_PATHS ?? '[]'));
+        if (args[1] === 'dev:server') {
+          assert.equal(env.OPENDART_API_KEY, 'fixture-stock-dart');
+          assert.equal(env.FRED_API_KEY, 'fixture-stock-fred');
+          if (process.env.EXPECT_HTS) assert.equal(env.KIS_HTS_ID, process.env.EXPECT_HTS);
+        } else {
+          assert.equal(env.OPENDART_API_KEY, undefined);
+          assert.equal(env.FRED_API_KEY, undefined);
+        }
+        console.log('CHILD ' + args[1]);
+        const child = new EventEmitter();
+        child.kill = () => true;
+        process.nextTick(() => child.emit('exit', 0));
+        return child;
+      };
+      syncBuiltinESMExports();
+    `);
+
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: dir,
+      STOCK_DEV_WEB_PORT: TEST_DEV_WEB_PORT,
+      STOCK_PORT: TEST_DEV_API_PORT,
+      INFISICAL_AUTH_FILE: authFile,
+      KIS_APP_KEY: 'fixture-app',
+      KIS_APP_SECRET: 'fixture-secret',
+      KIS_CANO: '12345678',
+      KIS_ACNT_PRDT_CD: '01',
+      KIS_WS_SESSION: '{"date":"2026-12-03","open":"09:00","close":"15:30","verified":true}',
+    };
+
+    // 1) 일반 dev(셸 KIS 4키 보유 + 머신 인증 보유): /stock만 조회해 FRED_API_KEY·OPENDART_API_KEY 주입
+    const normalRes = spawnSync(
+      process.execPath,
+      ['--import', 'tsx', '--import', pathToFileURL(preload).href, 'scripts/dev.ts'],
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: { ...baseEnv, EXPECT_PATHS: '["/stock"]' },
+      },
+    );
+    assert.equal(normalRes.status, 0, normalRes.stderr);
+    assert.match(normalRes.stdout, /CHILD dev:server/);
+    assert.match(normalRes.stdout, /CHILD dev:web/);
+
+    // 2) --realtime(셸 KIS 4키 보유, HTS 미설정): /kis에서 HTS 확보 후에도 FRED_API_KEY·OPENDART_API_KEY 보충을 위해 /stock 조회
+    const rtRes = spawnSync(
+      process.execPath,
+      ['--import', 'tsx', '--import', pathToFileURL(preload).href, 'scripts/dev.ts', '--realtime'],
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: {
+          ...baseEnv,
+          KIS_HTS_ID: '',
+          EXPECT_PATHS: '["/kis","/stock"]',
+          EXPECT_HTS: 'fixture-kis-hts',
+        },
+      },
+    );
+    assert.equal(rtRes.status, 0, rtRes.stderr);
+    assert.match(rtRes.stdout, /CHILD dev:server/);
+    assert.match(rtRes.stdout, /CHILD dev:web/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -472,20 +472,27 @@ export function prepareIsolatedDevEnvironment(options: {
 async function loadDevCredentials(env: NodeJS.ProcessEnv, realtime = false) {
   const hasAllKis = kisVariables.every((key) => env[key]?.trim());
   const needsRealtimeHts = realtime && !env.KIS_HTS_ID?.trim();
-  if (hasAllKis && !needsRealtimeHts) return;
-
   const machineAuth = readMachineAuthConfig(env);
-  if (hasAllKis && needsRealtimeHts) {
+
+  if (hasAllKis) {
     if (machineAuth.kind === 'ok') {
-      try {
-        const primary = await fetchKisSecretsViaUniversalAuth(machineAuth.config);
-        if (primary.ok) {
-          applyOptionalRecords(env, primary.records);
+      const needsStockOptional = !env.OPENDART_API_KEY?.trim() || !env.FRED_API_KEY?.trim();
+      if (!needsRealtimeHts && !needsStockOptional) return;
+      if (needsRealtimeHts) {
+        try {
+          const primary = await fetchKisSecretsViaUniversalAuth(machineAuth.config);
+          if (primary.ok) {
+            applyOptionalRecords(env, primary.records);
+          }
+        } catch {
+          /* Optional /kis lookup failure must not block independent /stock lookup or leak secrets. */
         }
-      } catch {
-        /* Optional /kis lookup failure must not block independent /stock lookup or leak secrets. */
       }
-      if (!env.KIS_HTS_ID?.trim()) {
+      if (
+        !env.OPENDART_API_KEY?.trim() ||
+        !env.FRED_API_KEY?.trim() ||
+        (realtime && !env.KIS_HTS_ID?.trim())
+      ) {
         try {
           const stock = await fetchKisSecretsViaUniversalAuth(
             machineAuth.config,
@@ -494,12 +501,12 @@ async function loadDevCredentials(env: NodeJS.ProcessEnv, realtime = false) {
           );
           if (stock.ok) applyOptionalRecords(env, stock.records);
         } catch {
-          /* Optional /stock lookup failure falls back to non-WS local startup warning below. */
+          /* Optional /stock lookup failure must not block local startup or leak secrets. */
         }
       }
       return;
     }
-    if (machineAuth.kind === 'error') {
+    if (!needsRealtimeHts || machineAuth.kind === 'error') {
       return;
     }
     try {

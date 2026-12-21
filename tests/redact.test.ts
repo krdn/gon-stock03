@@ -5005,21 +5005,63 @@ test('#424-1: d1/d2 작은따옴표 내부 따옴표·구두점·탭 Fail-Closed
   }
 });
 
-test('FRED_API_KEY 환경변수 원문 및 api_key 쿼리 파라미터(/fred/ 상대 URL 포함)가 완전히 마스킹된다', () => {
-  const synthKey = 'SYNTH_FRED_API_KEY_SECRET_001122';
-  const env = { FRED_API_KEY: synthKey };
+test('FRED_API_KEY 환경변수 원문 치환 및 환경변수 미등록 상태에서의 필드·URL·부분 인코딩 독립 마스킹이 모두 동작한다', () => {
+  // 1) env에 FRED_API_KEY가 등록된 경우 자유 문구 원문 치환 검증
+  const envKey = 'SYNTH_ENV_FRED_SECRET_001122';
+  const envOut = redactSensitive(`FRED upstream error with raw ${envKey} leaked`, [], {
+    FRED_API_KEY: envKey,
+  });
+  assert.equal(envOut.includes(envKey), false, `환경변수 FRED_API_KEY 원문 노출 감지: ${envOut}`);
 
-  const samples = [
-    `FRED upstream error with raw ${synthKey} leaked`,
-    `https://api.stlouisfed.org/fred/series/observations?series_id=SP500&api_key=${synthKey}&file_type=json`,
-    `/fred/series/observations?series_id=SP500&api_key=${synthKey}&file_type=json`,
-    `series_id=SP500&api_key=${synthKey}&file_type=json`,
-    `FRED_API_KEY=${synthKey}`,
-    JSON.stringify({ fredApiKey: synthKey, api_key: synthKey }),
+  // 2) env가 완전히 비어 있는 상태({})에서 키 이름·URL·부분 퍼센트 인코딩 규칙만으로 독립 마스킹 검증
+  const independentSamples: ReadonlyArray<[string, string, string]> = [
+    ['mixed_case_json_camel', JSON.stringify({ FredApiKey: 'SYNTH_IND_CAMEL_01' }), 'SYNTH_IND_CAMEL_01'],
+    ['mixed_case_json_snake', JSON.stringify({ fred_api_key: 'SYNTH_IND_SNAKE_02' }), 'SYNTH_IND_SNAKE_02'],
+    ['mixed_case_json_kebab', JSON.stringify({ 'Fred-Api-Key': 'SYNTH_IND_KEBAB_03' }), 'SYNTH_IND_KEBAB_03'],
+    ['plain_kv_upper', 'FRED_API_KEY=SYNTH_IND_UPPER_04', 'SYNTH_IND_UPPER_04'],
+    ['plain_kv_mixed', 'FredApiKey=SYNTH_IND_MIXED_05', 'SYNTH_IND_MIXED_05'],
+    [
+      'abs_fred_url',
+      'https://api.stlouisfed.org/fred/series/observations?series_id=SP500&api_key=SYNTH_IND_ABS_06&file_type=json',
+      'SYNTH_IND_ABS_06',
+    ],
+    [
+      'rel_fred_url',
+      '/fred/series/observations?series_id=SP500&api_key=SYNTH_IND_REL_07&file_type=json',
+      'SYNTH_IND_REL_07',
+    ],
+    [
+      'bare_query',
+      'series_id=SP500&api_key=SYNTH_IND_BARE_08&file_type=json',
+      'SYNTH_IND_BARE_08',
+    ],
+    [
+      'pct_encoded_query',
+      'series_id=SP500%26api_key%3DSYNTH_IND_PCT_09%26file_type%3Djson',
+      'SYNTH_IND_PCT_09',
+    ],
+    [
+      'pct_encoded_qmark',
+      'observations%3Fapi_key%3DSYNTH_IND_PCT_11%26file_type%3Djson',
+      'SYNTH_IND_PCT_11',
+    ],
+    [
+      'pct_encoded_fred_key',
+      'error: fred_api_key%3DSYNTH_IND_PCT_10 failed',
+      'SYNTH_IND_PCT_10',
+    ],
   ];
 
-  for (const sample of samples) {
-    const out = redactSensitive(sample, [], env);
-    assert.equal(out.includes(synthKey), false, `FRED_API_KEY 노출 감지: ${out}`);
+  for (const [label, sample, probe] of independentSamples) {
+    const out = redactSensitive(sample, [], {});
+    assert.equal(out.includes(probe), false, `[${label}] 환경변수 미등록 독립 마스킹 실패: ${out}`);
   }
+
+  // 퍼센트 인코딩 경계(%26file_type%3Djson)가 과도하게 손상되지 않고 보존되는지 검증
+  const pctOut = redactSensitive(
+    'series_id=SP500%26api_key%3DSYNTH_IND_PCT_BOUNDARY%26file_type%3Djson',
+    [],
+    {},
+  );
+  assert.equal(pctOut, 'series_id=SP500%26api_key%3D[REDACTED]%26file_type%3Djson');
 });

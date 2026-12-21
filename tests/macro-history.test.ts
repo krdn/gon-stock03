@@ -15,6 +15,7 @@ import {
   FRED_FIXED_CSV_PATH,
   FRED_FIXED_ORIGIN,
   MACRO_CACHE_TTL_MS,
+  MACRO_QUERY_TIMEOUT_MS,
   MACRO_SERIES_CBOE_MAX_BYTES,
   MACRO_SERIES_JSON_MAX_BYTES,
   MACRO_SERIES_MAX_BYTES,
@@ -1168,4 +1169,177 @@ test('Stale 스냅샷 폴백(24시간 보관 창): TTL 만료 후 업스트림 �
   assert.equal(expiredFail.series.SP500?.ok, false);
   assert.equal(service.cacheSize(), 0);
   assert.equal(calls, 5);
+});
+
+test('R2 Major: FRED 지연·중단 시 전체 조회 시간 예산(queryTimeoutMs) 내에서 CBOE/연준 H.15 공식 CSV 및 적격 24h stale 스냅샷을 즉시 반환한다', async () => {
+  assert.equal(MACRO_QUERY_TIMEOUT_MS, 12_000);
+  let clockMs = Date.parse('2026-12-09T04:00:00Z');
+  let hangFred = false;
+  const fakeKey = 'SYNTH_BUDGET_KEY_12345';
+
+  const service = new MacroHistoryService({
+    now: () => clockMs,
+    fredApiKey: fakeKey,
+    timeoutMs: 80,
+    queryTimeoutMs: 140,
+    stLouisFedSpacingMs: 0,
+    retryDelaysMs: [250, 750],
+    transport: (input, init) => {
+      const urlStr = String(input);
+      const parsed = new URL(urlStr);
+      // FRED 호스트(JSON API + CSV 모두)가 무한 대기하는 장애 상황 시뮬레이션
+      if (
+        hangFred &&
+        (parsed.origin === FRED_API_FIXED_ORIGIN || parsed.origin === FRED_FIXED_ORIGIN)
+      ) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      if (parsed.origin === FRED_API_FIXED_ORIGIN) {
+        const sid = parsed.searchParams.get('series_id') as MacroSeriesId;
+        return Promise.resolve(
+          makeOriginResponse(
+            urlStr,
+            JSON.stringify({
+              observations: [{ date: '2026-01-02', value: sid === 'DGS10' ? '4.60' : '5942.47' }],
+            }),
+            { contentType: 'application/json; charset=UTF-8' },
+          ),
+        );
+      }
+      return Promise.resolve(makeKeylessOfficialResponse(urlStr).response);
+    },
+  });
+
+  // 1) SP500만 사전 성공 캐시(24h stale 후보) 적재 후 16분 경과(신선 TTL 만료)
+  const warm = await service.query({
+    from: '20260101',
+    to: '20260110',
+    series: ['SP500'],
+  });
+  assert.equal(warm.series.SP500?.ok, true);
+  const warmFetchedAt = warm.series.SP500?.fetchedAt;
+
+  clockMs += 16 * 60 * 1000;
+  hangFred = true;
+
+  // 2) FRED 전면 무한 지연 중 기본 4종 동시 조회 -> 전체 예산(140ms) 근방에서 종료 (기존 80s+ 누적 대기 완전 차단)
+  const t0 = Date.now();
+  const res = await service.query({
+    from: '20251229',
+    to: '20261130',
+    series: ['SP500', 'NASDAQCOM', 'VIXCLS', 'DGS10'],
+  });
+  const elapsedMs = Date.now() - t0;
+
+  // 4종×(JSON+CSV 재시도) 직렬 합산이 아니라 queryTimeoutMs 예산 내 종료 검증
+  assert.ok(elapsedMs < 350, `전체 조회 시간이 예산을 크게 초과했습니다: ${elapsedMs}ms`);
+  // 독립 무인증 공식 원천(CBOE VIX, 연준 H.15)은 FRED 타임아웃 직후 예약된 폴백 여유로 즉시 성공!
+  assert.equal(res.series.VIXCLS?.ok, true);
+  assert.equal(res.series.VIXCLS?.cached, false);
+  assert.equal(res.series.DGS10?.ok, true);
+  assert.equal(res.series.DGS10?.cached, false);
+  // 24h stale 후보가 있는 SP500은 예산 내 즉시 stale 스냅샷으로 방어!
+  assert.equal(res.series.SP500?.ok, true);
+  assert.equal(res.series.SP500?.cached, true);
+  assert.equal(res.series.SP500?.fetchedAt, warmFetchedAt);
+  // 콜드 스타트 NASDAQCOM은 예산 내 깔끔히 실패(시크릿 무유출)
+  assert.equal(res.series.NASDAQCOM?.ok, false);
+  assert.match(res.series.NASDAQCOM?.error ?? '', /시간이 초과/);
+  assert.ok(!JSON.stringify(res).includes(fakeKey));
+});
+
+test('R2 Minor 1 & 2: fetch redirect:error 예외 비재시도(0회 재시도) 및 HTTP 200 잘못된 MIME(JSON/CSV) 엄격 차단을 검증한다', async () => {
+  const fixedNowMs = Date.parse('2026-12-09T04:00:00Z');
+
+  // 1) 실제 Node/undici fetch(redirect: 'error')와 동일한 TypeError('fetch failed', { cause: Error('unexpected redirect') }) 거부 시 0회 재시도
+  let fetchRedirectAttempts = 0;
+  const fetchRedirectService = new MacroHistoryService({
+    now: () => fixedNowMs,
+    stLouisFedSpacingMs: 0,
+    retryDelaysMs: [250, 750],
+    sleep: async () => {},
+    transport: async () => {
+      fetchRedirectAttempts += 1;
+      throw new TypeError('fetch failed', { cause: new Error('unexpected redirect') });
+    },
+  });
+  const redirRejectRes = await fetchRedirectService.query({
+    from: '20260101',
+    to: '20260110',
+    series: ['SP500'],
+  });
+  assert.equal(redirRejectRes.series.SP500?.ok, false);
+  assert.match(redirRejectRes.series.SP500?.error ?? '', /출처 검증/);
+  assert.equal(fetchRedirectAttempts, 1, 'redirect:error 거부는 절대 재시도하면 안 된다');
+
+  // 2) HTTP 200 JSON 응답의 엄격한 media type 검증 (application/json 및 application/*+json 허용, 부분문자열 트릭·text/html·application/xml·image/png 거부)
+  for (const badJsonMime of [
+    'text/html; charset=utf-8',
+    'text/plain; note=application/json',
+    'application/xml',
+    'image/png',
+    '',
+  ]) {
+    let apiCalls = 0;
+    const svc = new MacroHistoryService({
+      now: () => fixedNowMs,
+      fredApiKey: 'SYNTH_MIME_KEY',
+      stLouisFedSpacingMs: 0,
+      retryDelaysMs: [],
+      transport: async input => {
+        const urlStr = String(input);
+        const parsed = new URL(urlStr);
+        if (parsed.origin === FRED_API_FIXED_ORIGIN) {
+          apiCalls += 1;
+          return makeOriginResponse(
+            urlStr,
+            JSON.stringify({ observations: [{ date: '2026-01-02', value: '5000.0' }] }),
+            { status: 200, contentType: badJsonMime },
+          );
+        }
+        return makeOriginResponse(urlStr, '<html>fallback-bad</html>', {
+          status: 200,
+          contentType: 'text/html',
+        });
+      },
+    });
+    const r = await svc.query({ from: '20260101', to: '20260110', series: ['SP500'] });
+    assert.equal(r.series.SP500?.ok, false, `잘못된 JSON MIME(${badJsonMime})이 허용되면 안 된다`);
+    assert.match(r.series.SP500?.error ?? '', /JSON 응답 형식/);
+    assert.equal(apiCalls, 1);
+    assert.equal(svc.cacheSize(), 0);
+  }
+
+  // 3) HTTP 200 CSV 응답의 엄격한 media type 검증 (application/xml, image/png, application/json, text/html, 빈 헤더 거부)
+  for (const badCsvMime of [
+    'application/xml',
+    'image/png',
+    'application/json',
+    'text/html; charset=utf-8',
+    '',
+  ]) {
+    let csvCalls = 0;
+    const svc = new MacroHistoryService({
+      now: () => fixedNowMs,
+      stLouisFedSpacingMs: 0,
+      retryDelaysMs: [250],
+      sleep: async () => {},
+      transport: async input => {
+        csvCalls += 1;
+        return makeOriginResponse(String(input), FRED_CSV_FIXTURES.SP500, {
+          status: 200,
+          contentType: badCsvMime,
+        });
+      },
+    });
+    const r = await svc.query({ from: '20260101', to: '20260110', series: ['SP500'] });
+    assert.equal(r.series.SP500?.ok, false, `잘못된 CSV MIME(${badCsvMime})이 허용되면 안 된다`);
+    assert.match(r.series.SP500?.error ?? '', /CSV 응답 형식/);
+    assert.equal(csvCalls, 1, `잘못된 CSV MIME(${badCsvMime})은 재시도 없이 즉시 거부되어야 한다`);
+    assert.equal(svc.cacheSize(), 0);
+  }
 });

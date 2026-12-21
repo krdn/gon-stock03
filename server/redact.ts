@@ -3273,6 +3273,98 @@ function stripResidualQuerystringLinear(text: string): string {
   return out + text.slice(lastWritten);
 }
 
+const PCT_ENCODED_EQ_REGEX = /%3[dD]/g;
+const PCT_ENCODED_STOP_ESCAPES = new Set([
+  '%26', // &
+  '%23', // #
+  '%20', // space
+  '%0a', // \n
+  '%0d', // \r
+  '%22', // "
+  '%27', // '
+  '%3b', // ;
+  '%2c', // ,
+]);
+
+function isAsciiHexDigit(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+/**
+ * 퍼센트 인코딩된 민감 쿼리 파라미터(`api_key%3D<SECRET>`, `%3Fapi_key%3D<SECRET>`, `fred_api_key%3D<SECRET>` 등)를
+ * 단방향 O(N) 스캐너로 마스킹하고 `%26`(`&`)·`%23`(`#`)·공백·따옴표 경계를 보존한다.
+ */
+function replacePercentEncodedSensitiveQueryLinear(text: string): string {
+  if (!text.includes('%3d') && !text.includes('%3D')) {
+    return text;
+  }
+  PCT_ENCODED_EQ_REGEX.lastIndex = 0;
+  let out = '';
+  let lastWritten = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = PCT_ENCODED_EQ_REGEX.exec(text)) !== null) {
+    const eqPos = match.index;
+    if (eqPos < lastWritten) continue;
+
+    // `%3D` 바로 앞의 키 이름(`[a-zA-Z0-9_-]`)을 역방향으로 최대 48자 스캔하되, `%XX` 퍼센트 인코딩 경계에서 즉시 멈춘다.
+    let keyStart = eqPos;
+    const minStart = Math.max(lastWritten, eqPos - 48);
+    while (keyStart > minStart) {
+      const idx = keyStart - 1;
+      const ch = text[idx]!;
+      if (!/[a-zA-Z0-9_-]/.test(ch)) break;
+      if (idx >= 2 && text[idx - 2] === '%' && isAsciiHexDigit(text[idx - 1]!) && isAsciiHexDigit(ch)) {
+        break;
+      }
+      keyStart = idx;
+    }
+
+    const rawKey = text.slice(keyStart, eqPos);
+    if (!rawKey || !isSensitiveFieldName(rawKey)) continue;
+
+    const valStart = eqPos + 3;
+    let cursor = valStart;
+    while (cursor < text.length) {
+      const ch = text[cursor]!;
+      if (
+        ch <= ' ' ||
+        ch === '"' ||
+        ch === "'" ||
+        ch === '\\' ||
+        ch === '&' ||
+        ch === '#' ||
+        ch === ';' ||
+        ch === ',' ||
+        ch === ')' ||
+        ch === '}' ||
+        ch === ']' ||
+        ch === '<' ||
+        ch === '>'
+      ) {
+        break;
+      }
+      if (ch === '%' && cursor + 2 < text.length) {
+        const triplet = text.slice(cursor, cursor + 3).toLowerCase();
+        if (PCT_ENCODED_STOP_ESCAPES.has(triplet)) {
+          break;
+        }
+      }
+      cursor += 1;
+    }
+
+    if (cursor > valStart) {
+      out += text.slice(lastWritten, valStart);
+      out += '[REDACTED]';
+      lastWritten = cursor;
+      PCT_ENCODED_EQ_REGEX.lastIndex = cursor;
+    }
+  }
+
+  return lastWritten === 0 ? text : out + text.slice(lastWritten);
+}
+
 function runRedactionPass(input: string, candidates: readonly string[]): string {
   let sanitized = input;
   for (const secret of candidates) {
@@ -3410,8 +3502,9 @@ function runRedactionPass(input: string, candidates: readonly string[]): string 
     return isLikelyStandaloneToken(candidate) ? `Token [REDACTED]${suffix}` : match;
   });
 
-  // 7) 일반 및 다중 직렬화 key=value / key:value 마스킹 (닫히지 않은 경계 조각 포함)
+  // 7) 일반 및 다중 직렬화 key=value / key:value 및 퍼센트 인코딩 쿼리 파라미터 마스킹
   sanitized = replacePlainSensitiveKvLinear(sanitized);
+  sanitized = replacePercentEncodedSensitiveQueryLinear(sanitized);
 
   // 8) 한국투자증권 계좌번호(8자리-2자리, 예: 50123456-01) 패턴 마스킹
   sanitized = sanitized.replace(/\b\d{8}-\d{2}\b/g, '[REDACTED]');
