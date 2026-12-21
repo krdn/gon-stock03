@@ -4,7 +4,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Store } from './store.ts';
 import { makeServer } from './http.ts';
-import { advanceTick, halt, record } from './engine.ts';
+import { advanceTick, stopDemoPlayback } from './engine.ts';
 import { paperApprovalSchema } from './paper.ts';
 import { KisClient } from './kis.ts';
 import { redactSensitive } from './redact.ts';
@@ -172,8 +172,7 @@ export async function startConfiguredServer(
       store.update(advanceTick);
     } catch {
       store.update((state) => {
-        halt(state, true);
-        record(state, '데모 재생 실패', '상태를 확인한 뒤 재개하세요.', 'error');
+        stopDemoPlayback(state, 'playback_error');
       });
     }
   }, 3000);

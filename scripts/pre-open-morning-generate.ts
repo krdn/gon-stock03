@@ -9,7 +9,8 @@ import { redactSensitive, redactSensitiveValue } from '../server/redact.ts';
 export const DEFAULT_MORNING_GUARD_BASE_URL = 'http://127.0.0.1:4304';
 export const PRE_OPEN_MORNING_WINDOW_START_MS = (8 * 3_600 + 30 * 60) * 1_000;
 export const PRE_OPEN_MORNING_WINDOW_END_MS = (8 * 3_600 + 55 * 60) * 1_000;
-export const MAX_MORNING_GUARD_RESPONSE_BYTES = 2 * 1024 * 1024;
+/** 루프백 장전 관찰 가드의 HTTP JSON 응답 최대 바이트 상한(16 MiB · `pre-open-auto-arm.ts`와 동일 기준). */
+export const MAX_MORNING_GUARD_RESPONSE_BYTES = 16 * 1024 * 1024;
 const ALLOWED_ENDPOINTS = new Set(['POST /api/kis/check', 'GET /api/morning', 'POST /api/morning/generate']);
 export type PreOpenMorningGenerateStatus =
   | 'GENERATED_OBSERVATION_ONLY' | 'SKIPPED_NON_TRADING_DAY' | 'SKIPPED_EXISTING_REPORT' | 'SKIPPED_PENDING_CARRY'
