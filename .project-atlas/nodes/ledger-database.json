@@ -44,8 +44,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -67,7 +67,10 @@
       "paths": [
         "server/research/research-store.ts",
         "server/research/ablation-db.ts",
-        "server/research/db-paths.ts"
+        "server/research/db-paths.ts",
+        "server/research/ai-alpha-store.ts",
+        "server/research/alpha-warehouse-adapters.ts",
+        "server/research/alpha-warehouse-store.ts"
       ],
       "status": "active",
       "riskClass": "medium",
@@ -98,8 +101,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -153,8 +156,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [

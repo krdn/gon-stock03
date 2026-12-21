@@ -40,8 +40,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -54,7 +54,7 @@
     },
     {
       "id": "screen-strategy-studio",
-      "title": "전략 스튜디오 7탭 · 저장/DEMO 백테스트 (/strategies · /backtest)",
+      "title": "전략 스튜디오 8탭 · AI Alpha Lab · 저장/DEMO 백테스트 (/strategies · /backtest)",
       "humanTitle": "전략 스튜디오·백테스트(/strategies · /backtest)",
       "controlMode": "auto",
       "kind": "route-screen",
@@ -77,12 +77,12 @@
       ],
       "deprecatedIn": null,
       "easy": {
-        "oneLine": "18~20종 전략의 원리 도해, 7탭 퀀트·RSI 연구실, 저장 KRX 일봉 고정 입력 백테스트를 실행하는 화면입니다.",
-        "why": "실제 모의매매에 올리기 전에 전략 구조와 과거 성과를 투명하게 비교·검증하기 위해서입니다.",
-        "impact": "합성 데모와 저장 실제 일봉을 엄격히 분리하고 차트와 거래 표를 양방향으로 복기할 수 있습니다."
+        "oneLine": "18~20종 전략의 원리 도해, 8탭 퀀트·RSI·AI Alpha Lab 연구실, 저장 KRX 일봉 고정 입력 백테스트를 실행하는 화면입니다.",
+        "why": "실제 모의매매에 올리기 전에 전략 구조와 과거 성과, AI 알파 스코어를 투명하게 비교·검증하기 위해서입니다.",
+        "impact": "합성 데모와 저장 실제 일봉을 엄격히 분리하고 차트와 거래 표, AI Alpha 시각화 4종을 읽기 전용으로 복기할 수 있습니다."
       },
       "detail": {
-        "summary": "StrategiesView 7탭(Overview·Evolution·Genomes·Guardrails·Validation·Arena·Playbook), StrategyAnalystVisualizer 20종 도해, StoredBacktest(SHA256 고정 입력) 및 DemoBacktest를 제공합니다.",
+        "summary": "StrategiesView 8탭(Overview·Evolution·Genomes·Guardrails·Validation·Arena·AI Alpha Lab·Operations), StrategyAnalystVisualizer 20종 도해, AI Alpha 시각화 4종·종목명(#522), StoredBacktest(SHA256 고정 입력) 및 DemoBacktest를 제공합니다.",
         "evidence": [
           {
             "type": "pr",
@@ -90,15 +90,20 @@
             "note": "20종 전략 원리 도해·KRX 미리보기·다종목 비중 차트"
           },
           {
+            "type": "pr",
+            "ref": "#522",
+            "note": "AI Alpha Lab 8번째 탭 시각화 4종·도움말·종목명 읽기 전용 보강"
+          },
+          {
             "type": "file",
             "ref": "src/components/research/StrategiesView.tsx",
-            "note": "7탭 전략 스튜디오 메인 뷰"
+            "note": "8탭 전략 스튜디오 메인 뷰"
           }
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -110,7 +115,7 @@
         {
           "to": "engine-quant-rsi-research",
           "type": "calls",
-          "label": "연구실 7탭 API 조회"
+          "label": "연구실 8탭·AI Alpha 읽기 API 조회"
         },
         {
           "to": "engine-demo-backtest",
@@ -161,8 +166,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -223,8 +228,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [

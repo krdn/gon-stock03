@@ -1,14 +1,14 @@
 # 1차 화면 함께 보기 {#workbench-guide}
 
-궁금한 일을 고르면 1차 화면 캡처와 `main`(`e2e6c2e3`)에 병합된 전 화면 UI/UX v2(업무 17개 + 우측 상단바 읽기 전용 `/guide` 1개, 총 **18개 라우트**), 자율 모의매매(`PaperAutopilot`), 애널리스트형 통합 차트(3화면), 윌리엄스 돌파 리서치(`/backtest/williams`), 7탭 전략 스튜디오·연구 원장, Phase 0·1A·1B 안전·KIS IPC·D+2 정산예정금·보안 하드닝 변경을 함께 볼 수 있습니다. 2차 UI/UX 통합([#187](https://github.com/krdn/gon-stock03/pull/187)·[#194](https://github.com/krdn/gon-stock03/pull/194)·[#195](https://github.com/krdn/gon-stock03/pull/195))과 전 화면 v2([#259](https://github.com/krdn/gon-stock03/pull/259)~[#300](https://github.com/krdn/gon-stock03/pull/300)) 이후, [#304](https://github.com/krdn/gon-stock03/pull/304)~[#454](https://github.com/krdn/gon-stock03/pull/454)로 `/trade` 호가·분봉, `/dashboard`·`/orders` 클린 라이트, `/paper` 자율 관제판·통합 차트·WS/REST 분리 표시, `/strategies`·`/backtest` 애널리스트 차트, `/backtest/williams` 3모드 실험실, `/guide` 읽기 전용 가이드가 반영됐습니다. 기존 16개 화면 캡처 PNG는 2026년 11월 17~20일 검증 참고 기록으로 보존하며 `/guide`·`/backtest/williams`는 캡처 없이 텍스트와 링크로 안내합니다. 로컬 예시 링크(`127.0.0.1:4486`)는 검토 서버가 실행 중인 PC에서만 열립니다.
+궁금한 일을 고르면 1차 화면 캡처와 `main`(`592daac`)에 병합된 전 화면 UI/UX v2(업무 17개 + 우측 상단바 읽기 전용 `/guide` 1개, 총 **18개 라우트**), 자율 모의매매(`PaperAutopilot`), 애널리스트형 통합 차트(3화면), 포트폴리오 누적 수익률·FIFO 손익(`#469`·`#471`), 윌리엄스 돌파 리서치(`/backtest/williams`), 8탭 전략 스튜디오(AI Alpha Lab 포함)·오프라인 Python `uv` AI 알파 팩토리(`ml/alpha-factory/`)·평일 장후 일일 스코어 자동화(`#521`·`#522`)를 함께 볼 수 있습니다. 2차 UI/UX 통합([#187](https://github.com/krdn/gon-stock03/pull/187)·[#194](https://github.com/krdn/gon-stock03/pull/194)·[#195](https://github.com/krdn/gon-stock03/pull/195))과 전 화면 v2([#259](https://github.com/krdn/gon-stock03/pull/259)~[#300](https://github.com/krdn/gon-stock03/pull/300)) 이후, [#304](https://github.com/krdn/gon-stock03/pull/304)~[#522](https://github.com/krdn/gon-stock03/pull/522)로 `/trade` 호가·분봉, `/dashboard`·`/orders`·`/portfolio` 클린 라이트 및 누적 수익률·FIFO 손익, `/paper` 자율 관제판·통합 차트·SignalBook 구분 표시, `/strategies` 8탭(AI Alpha Lab 시각화 4종·종목명), `/backtest`·`/backtest/williams` 3모드 실험실, `/guide` 읽기 전용 가이드가 반영됐습니다. 기존 16개 화면 캡처 PNG는 2026년 11월 17~20일 검증 참고 기록으로 보존하며 `/guide`·`/backtest/williams`는 캡처 없이 텍스트와 링크로 안내합니다. 로컬 예시 링크(`127.0.0.1:4486`)는 검토 서버가 실행 중인 PC에서만 열립니다.
 
 - [전체 화면 목차](block:contents)
 - [사용 가이드 (`/guide`)](block:guide)
 - [화면 뒤에서 일하는 곳](block:system)
 - [이 화면에 의견 남기기](block:feedback)
 
-@answer scope="국내 주식·ETF · 18개 라우트 · 1차 캡처(2026-11-17~20) 및 main e2e6c2e3 기준 · 2026년 12월 14일"
-@meta locale=ko style=editorial repo_url=https://github.com/krdn/gon-stock03 repo_revision=e2e6c2e31b1c75695ac99c83164a388b32721f6d
+@answer scope="국내 주식·ETF · 18개 라우트 · 1차 캡처(2026-11-17~20) 및 main 592daac 기준 · 2026년 12월 21일"
+@meta locale=ko style=editorial repo_url=https://github.com/krdn/gon-stock03 repo_revision=592daac7cac8143c623c95fd076e171aeda7627f
 @source local-save title="종목 메모 저장" path=server/http.ts lines=1570:1575
 @source watch-save title="관심 종목 저장" path=server/http.ts lines=1534:1538
 @source http title="화면 요청을 받는 로컬 서버" path=server/http.ts lines=274:300
@@ -43,9 +43,13 @@
 @source strategy-analyst-chart title="/strategies 20종 전략 원리 도해·KRX 미리보기" path=src/components/charts/StrategyAnalystVisualizerBody.tsx lines=22:70
 @source backtest-analyst-chart title="/backtest 매매 타점·다종목 비중 차트 연동" path=src/components/charts/BacktestAnalystChartSection.tsx lines=1:61
 @source paper-ux-summary title="/paper 보유·체결 요약 스트립과 판단 로그 필터" path=src/components/PaperAutopilotCockpit.tsx lines=1102:1145
-@source paper-ux-realtime title="/paper WS 정상·REST 지연 분리 표시" path=src/pages/paper-helpers.ts lines=1690:1745
+@source paper-ux-realtime title="/paper WS 정상·REST 지연 분리 표시" path=src/pages/paper-helpers.ts lines=1456:1535
 @source trading-autopilot-limits title="/settings/trading 자율매매 정책 한도 요약 카드" path=src/pages/TradingSettings.tsx lines=507:568
-@source strategies-tabs title="전략 스튜디오 7탭 메타데이터" path=src/components/research/research-helpers.ts lines=47:92
+@source strategies-tabs title="전략 스튜디오 8탭 메타데이터" path=src/components/research/research-helpers.ts lines=48:100
+@source ai-alpha-lab title="전략 스튜디오 8번째 탭 AI Alpha Lab (읽기 전용)" path=src/components/research/AiAlphaLabTab.tsx lines=189:230
+@source ai-alpha-factory title="오프라인 Python uv AI 알파 팩토리 경계" path=ml/alpha-factory/pyproject.toml lines=1:31
+@source ai-alpha-scores-timer title="평일 17:00 KST AI Alpha 일일 스코어 자동 갱신 타이머" path=deploy/systemd/gon-stock03-ai-alpha-scores.timer lines=1:24
+@source portfolio-performance title="포트폴리오 누적 수익률·일별 추이·FIFO 손익 계약" path=shared/performance.ts lines=1:30
 @source strategies-playbook title="전략 스튜디오 진행과정·수동 재현 플레이북" path=src/components/research/PlaybookGuideSection.tsx lines=93:155
 @source morning-briefing title="장전 포트폴리오 운용과 Step 0 브리핑" path=src/components/MorningPortfolio.tsx lines=90:139
 @source infisical-auth title="Infisical Machine Identity 무인 인증" path=scripts/infisical-dev.ts lines=212:245
@@ -96,7 +100,7 @@ DEMO 연습에서는 내 PC가 합성 가격으로 주문을 처리합니다. KI
 
 **관심목록이나 메모를 저장할 때** 화면이 내 PC 서버에 요청합니다. 서버가 로컬 원장에 저장하면 나중에 다시 열어도 읽을 수 있습니다.[](source:local-save)[](source:watch-save)
 
-**KIS 주문을 확인할 때** 화면에 보이는 최근 기록은 로컬 원장에서 오고, 체결·잔량의 최신 확인은 서버가 증권사에 다시 조회해서 얻습니다. 둘의 시각이 다를 수 있습니다.[](source:reconcile)
+**KIS 주문을 확인할 때** 화면에 보이는 최근 기록은 로컬 원장에서 오고, 체결·잔량의 최신 확인은 서버가 증권사에 다시 조회해서 얻습니다. 둘의 시각이 다를 수 있습니다.[](source:reconcile) 또한 `systemd` 운영 서비스는 외부 포트와 내부 제어 루프백 리스너를 분리해 안전 경계를 유지합니다.[](source:runtime-listeners)
 
 ## 같이 짚어볼 지점이 있나요? {#feedback}
 
@@ -216,6 +220,8 @@ DEMO 또는 KIS 모의를 선택해 현금, 보유 수량, 평가손익을 봅�
 
 **후속 반영(`#197`·`#205`)**  KIS 모의 포트폴리오에 장전 운용 패널(`MorningPortfolio`)이 추가됐습니다.[](source:morning-briefing) 시장 전체 일봉 수집 → 운용 계획 보기 → 오늘 모의 운용 승인 순서를 따르며, AI 원문 요약과 서버 규칙 판단을 분리하고 독립 출처 반대 근거 대비 카드와 원문 수집 시도·성공·실패 집계를 승인 전에 노출합니다. [장전 운용 PR #198](https://github.com/krdn/gon-stock03/pull/198) · [브리핑 Step 0 PR #206](https://github.com/krdn/gon-stock03/pull/206)
 
+**성과·FIFO 손익·D+2 정산 일원화(`#469`·`#471`)**  `?tab=holdings|performance|trades` 3탭으로 보유자산·계좌 누적 수익률 및 일별 추이 차트·FIFO 매매 손익(`unmatched_carryover` 분리)을 제공하며, 로컬 원장 100% 읽기 전용 `GET /api/performance`를 사용합니다.[](source:portfolio-performance) D+2 정산예정금 분해·음수 미수 가드·자율 WS 실시간가 오버라이드도 일원화했습니다. [PR #469](https://github.com/krdn/gon-stock03/pull/469) · [PR #471](https://github.com/krdn/gon-stock03/pull/471)
+
 **이 화면에서 물어볼 수 있는 것**  평가손익 옆에서 기준 가격의 시각도 볼 수 있을까?
 
 [대시보드 보기](block:dashboard) · [전체 목차](block:contents) · [이 PC에서 예시 열기](http://127.0.0.1:4486/portfolio) · [이 화면에 의견 남기기](https://github.com/krdn/gon-stock03/issues/174#issuecomment-new)
@@ -278,7 +284,7 @@ DEMO 또는 KIS 모의를 선택해 현금, 보유 수량, 평가손익을 봅�
 
 **2차 통합 및 하드닝(`main`)**  대시보드에서 ‘KIS 전략 평가 확인’을 누르면 최근 평가 사유가 먼저 보입니다. ‘해당 전략 보기’에서 기록을 열고 ‘다음 계약 준비’로 이동하며, 전략별 계약 초안이 서로 분리됩니다. [#201](https://github.com/krdn/gon-stock03/pull/202)에서 전략 정지(`active → false`)를 전역 `busy`와 독립시켜 조회 중에도 즉시 정지할 수 있습니다. [전략 스튜디오 #175](https://github.com/krdn/gon-stock03/issues/175) · [PR #178](https://github.com/krdn/gon-stock03/pull/178)
 
-**최신 7탭 연구실 반영(`#321`·`#324`~`#326`·`#329`·`#352`·`#376`)**  `StrategiesView` 7탭(개요·진화 랩·게놈 빌더·가드레일·검증·아레나·운영 전략)으로 확장했습니다.[](source:strategies-tabs) 격리 원장(`.local/research.sqlite`)과 워커 스레드 풀 위에서 진행과정·수동 재현 5단계·정기 자동화 CLI 프리셋, 읽기 전용 `autopilot-status`·`paper-feedback`을 연동하며 실거래 평면(Plane L)은 영구 잠금입니다.[](source:strategies-playbook) [PR #325](https://github.com/krdn/gon-stock03/pull/325) · [PR #326](https://github.com/krdn/gon-stock03/pull/326) · [PR #329](https://github.com/krdn/gon-stock03/pull/329) · [PR #376](https://github.com/krdn/gon-stock03/pull/376)
+**최신 8탭 연구실·AI Alpha Lab 반영(`#321`~`#376`, `#500`~`#522`)**  `StrategiesView` 8탭(개요·진화 랩·게놈 빌더·가드레일·검증·아레나·**AI Alpha Lab**·운영 전략)으로 확장했습니다.[](source:strategies-tabs) 격리 원장(`.local/research.sqlite`)과 워커 스레드 풀 위에서 진행과정·수동 재현 5단계·정기 자동화 CLI 프리셋, 읽기 전용 `autopilot-status`·`paper-feedback`을 연동하며 실거래 평면(Plane L)은 영구 잠금입니다.[](source:strategies-playbook) 8번째 탭 `AI Alpha Lab`은 Node 24 프로덕션과 물리 분리된 Python `uv` 서브프로젝트(`ml/alpha-factory/`)·`alpha-warehouse.sqlite`와 평일 17:00 KST 장후 일일 스코어(`latest-scores.json`) 자동화 결과를 100% 읽기 전용 API 3종과 시각화 4종·도움말·종목명으로 표시합니다.[](source:ai-alpha-lab)[](source:ai-alpha-factory)[](source:ai-alpha-scores-timer) [PR #325](https://github.com/krdn/gon-stock03/pull/325) · [PR #376](https://github.com/krdn/gon-stock03/pull/376) · [PR #507](https://github.com/krdn/gon-stock03/pull/507) · [PR #521](https://github.com/krdn/gon-stock03/pull/521) · [PR #522](https://github.com/krdn/gon-stock03/pull/522)
 
 **애널리스트형 통합 차트 반영(`#446`)**  `StrategyAnalystVisualizer` 동적 청크가 20종 전략 원리 도해, 다종목 비중 차트, 실제 KRX 미리보기(`GET /api/chart/symbols`·`/api/chart/symbol`, KIS API 0건)를 제공합니다.[](source:strategy-analyst-chart)[](source:analyst-chart-core) [PR #446](https://github.com/krdn/gon-stock03/pull/446)
 

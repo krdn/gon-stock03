@@ -60,8 +60,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -128,8 +128,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -193,8 +193,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [
@@ -222,6 +222,7 @@
         "src/pages/portfolio.css",
         "src/components/MorningPortfolio.tsx",
         "src/components/PortfolioHelpPanel.tsx",
+        "src/components/portfolio/**",
         "src/pages/Operations.tsx",
         "src/pages/Risk.css",
         "src/components/Risk*.tsx",
@@ -259,7 +260,7 @@
         "impact": "긴급정지 한 번으로 전략과 신규 주문을 즉시 멈추고, 데이터 누락이나 연결 오류의 원인을 바로 찾습니다."
       },
       "detail": {
-        "summary": "KIS/DEMO 분리 포트폴리오·MorningPortfolio, /risk 공통 위험한도·긴급정지, /journal 로컬 메모, /alerts 1,000건 이벤트, /data 출처·신선도, /settings 및 /settings/trading 한도 요약 카드를 제공합니다.",
+        "summary": "KIS/DEMO 분리 포트폴리오 3탭(보유자산·누적 수익/추이 차트·FIFO 매매 손익 #469)·D+2 정산·WS 실시간가 일원화(#471)·MorningPortfolio, /risk 공통 위험한도·긴급정지, /journal 로컬 메모, /alerts 1,000건 이벤트, /data 출처·신선도, /settings 및 /settings/trading 한도 요약 카드를 제공합니다.",
         "evidence": [
           {
             "type": "file",
@@ -274,8 +275,8 @@
         ]
       },
       "basis": {
-        "rev": "0a6f082",
-        "checkedAt": "2026-12-14"
+        "rev": "592daac",
+        "checkedAt": "2026-12-21"
       },
       "verification": "observed",
       "edges": [

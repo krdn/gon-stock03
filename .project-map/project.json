@@ -3,10 +3,10 @@
   "project": {
     "id": "gon-stock03",
     "title": "GON Stock · 개발 지도",
-    "description": "국내 주식·ETF 개인 트레이딩 웹앱의 조사 → 화면 → 기능 → KIS 실증 → 2차 UI/UX → 장전 운용·하드닝 → 전략 스튜디오(18종) → CI/E2E 하드닝 → 전 화면 16/16 v2 → 화면 고도화·/guide → 7탭 연구실·RSI·원장 단일화 → PaperAutopilot·Phase 0~1B → 윌리엄스/전진검증·애널리스트 통합 차트·D+2 정산예정금/UX(18라우트) 과정",
-    "basis": "2026-12-14 · main e2e6c2e3",
+    "description": "국내 주식·ETF 개인 트레이딩 웹앱의 조사 → 화면 → 기능 → KIS 실증 → 2차 UI/UX → 장전 운용·하드닝 → 전략 스튜디오(18종) → CI/E2E 하드닝 → 전 화면 16/16 v2 → 화면 고도화·/guide → 7탭 연구실·RSI·원장 단일화 → PaperAutopilot·Phase 0~1B → 윌리엄스/전진검증·애널리스트 통합 차트·D+2 정산예정금/UX(18라우트) → AI Alpha Engine v1(8탭)·포트폴리오 누적 수익률/FIFO·3대 SSOT·아틀라스 과정",
+    "basis": "2026-12-21 · main 592daac",
     "source_label": "사용자 요구·공식 KIS 자료·로컬 실행 및 GitHub PR/CI 근거",
-    "initial_node": "williams-chart-autopilot-hardening"
+    "initial_node": "ai-alpha-portfolio-fifo-atlas"
   },
   "nodes": [
     {
@@ -939,20 +939,74 @@
       ]
     },
     {
-      "id": "next-phase-roadmap",
+      "id": "ai-alpha-portfolio-fifo-atlas",
       "step": "16",
-      "title": "다음 단계 · 정규장 Shadow 실증 · Phase 2/3 · OPEN 20건",
+      "title": "AI Alpha Engine v1(8탭) · 포트폴리오 FIFO · 3대 SSOT · 아틀라스",
+      "short": "ml/alpha-factory Python uv 격리 · 평일 17:00 일일 스코어 · /strategies AI Alpha Lab · 누적 수익률/FIFO · .project-atlas",
+      "state": "main 병합 완료(592daac · PR #456~#522)",
+      "summary": "Node 24 프로덕션과 물리 분리된 alpha-warehouse.sqlite(328종) 및 Python 3.12 uv 서브프로젝트 ml/alpha-factory/(6축 211 PIT 피처·4종 AI 코어·Purged WFO/CPCV)를 구축하고, 무의존 Node 24 추론기·Shadow API 3종·평일 17:00 KST 일일 스코어(latest-scores.json) 자동화(#521)·/strategies 8번째 탭 AI Alpha Lab(시각화 4종·도움말·종목명, #507·#511·#522)을 완성했다. 또한 계좌 누적 수익률·일별 추이 차트·FIFO 매매 손익(#469), D+2 정산·WS 실시간가 일원화(#471), SignalBook 장중 진입/예산 미배정 구분(#488), 프론트·백엔드 3대 SSOT 통합(#486·#487), 2027 KRX 내장 세션·장전 6중 가드(#474·#475), .project-atlas/ 도입(#464)을 main에 병합했다.",
+      "quote": "PR #456~#522 기준: 물리 분리된 AI Alpha 연구 파이프라인(shadowOnly)과 포트폴리오 성과·FIFO·SSOT·아틀라스를 정합화한다.",
+      "decision": "ml/alpha-factory/는 운영 SQLite 오픈을 차단하고 읽기 전용 alpha-warehouse.sqlite만 참조하며, /strategies AI Alpha Lab과 17:00 KST 일일 스코어 타이머는 shadowOnly: true 및 Holdout 봉인 상태를 유지한다.",
+      "before": "전략 스튜디오는 7탭이었고, AI Alpha 파이프라인·계좌 누적 수익률/FIFO 분석·.project-atlas가 없었다.",
+      "after": "ml/alpha-factory/, shared/quant/ai-alpha/*, server/research/ai-alpha-store.ts, scripts/update-ai-alpha-daily-scores.ts, deploy/systemd/gon-stock03-ai-alpha-scores.{service,timer}, server/performance.ts, shared/performance.ts, src/components/portfolio/*, .project-atlas/를 main 592daac에 통합했다.",
+      "points": [
+        "#497~#522: alpha-warehouse.sqlite(328종), ml/alpha-factory/(6축 211 PIT 피처·4종 AI 코어·Purged WFO/CPCV), Node 24 추론기·Shadow API 3종, 평일 17:00 KST 일일 스코어 자동화, /strategies 8번째 탭 AI Alpha Lab(시각화 4종·종목명)",
+        "#469·#471·#488: /portfolio 3탭(보유자산·누적 수익/추이·FIFO 매매 손익), D+2 정산·WS 실시간가 일원화, SignalBook 장중 진입 완료/예산 미배정 구분",
+        "#464·#474~#487·#490~#494: .project-atlas/ 도입, 장전 6중 가드·2027 KRX 내장 세션, 프론트·백엔드 3대 SSOT 통합, EGW00215·WS 지터·managedQty 복구"
+      ],
+      "limits": [
+        "AI Alpha 무인 전진검증 활성화 선행 게이트 및 비차단 이월 항목은 OPEN(#512).",
+        "정규장 /paper shadow 무주문 리허설 및 실체결 피드백 실증은 대기(#334)."
+      ],
+      "cost": [],
+      "sources": [
+        [
+          "PR #464 .project-atlas 도입",
+          "https://github.com/krdn/gon-stock03/pull/464",
+          "2단계 아틀라스·스토리 가이드"
+        ],
+        [
+          "PR #469 누적 수익률·FIFO 손익",
+          "https://github.com/krdn/gon-stock03/pull/469",
+          "server/performance.ts · src/components/portfolio/*"
+        ],
+        [
+          "PR #471 D+2 정산·WS 일원화",
+          "https://github.com/krdn/gon-stock03/pull/471",
+          "/portfolio · /dashboard 정합화"
+        ],
+        [
+          "PR #500 ml/alpha-factory 스캐폴드",
+          "https://github.com/krdn/gon-stock03/pull/500",
+          "Python uv 6축 211 PIT 피처"
+        ],
+        [
+          "PR #521 일일 스코어 자동 갱신",
+          "https://github.com/krdn/gon-stock03/pull/521",
+          "평일 17:00 KST latest-scores.json"
+        ],
+        [
+          "PR #522 AI Alpha Lab 시각화 4종",
+          "https://github.com/krdn/gon-stock03/pull/522",
+          "/strategies 8번째 탭 · 592daac"
+        ]
+      ]
+    },
+    {
+      "id": "next-phase-roadmap",
+      "step": "17",
+      "title": "다음 단계 · 정규장 Shadow 실증 · Phase 2/3 · OPEN 19건",
       "short": "#334 정규장 실증 · #346 Phase 2 대통합 · #347 Phase 3 Docker 배포",
-      "state": "대기 · OPEN 이슈 20건 (2026-12-14 기준)",
-      "summary": "정규장 /paper shadow 무주문 리허설 및 체결 피드백 실증(#334), Phase 2 paper_probation 포워드 승격 폐루프·중복/UI/문서 대통합(#346), Phase 3 192.168.0.5 표준 Docker 배포·Lease 검증·Go/No-Go(#347), 장전 승인 기반 모의 운용 수용(#197)과 기능·정책·감사 후속 16건이 남아 있다.",
-      "quote": "2026-12-14 원격 GitHub OPEN 이슈 20건 실측 기준: 실거래(Plane L) 영구 잠금·수익성 보장 금지 원칙 아래 주문·전략 기동·운영 배포는 별도 승인 후 진행한다.",
-      "decision": "평일 KRX 정규장 shadow 실증(#334)으로 체결·피드백 관측 근거를 확보한 뒤 Phase 2(#346)와 Phase 3(#347)로 단계 진행한다. 비차단 감사 후속 11건은 관련 영역 변경 시 일괄 정리한다.",
-      "before": "윌리엄스/전진검증(18라우트)·애널리스트 통합 차트 3화면·P0~P2 정산/UX(#450·#452·#454)가 main e2e6c2e3에 병합된 상태다.",
-      "after": "정규장 실증(#334·#197), 포워드 승격 폐루프(#346), 운영 서버 Docker 배포(#347) 및 후속 이슈 16건의 수용·종결을 목표로 한다.",
+      "state": "대기 · OPEN 이슈 19건 (2026-12-21 기준)",
+      "summary": "정규장 /paper shadow 무주문 리허설 및 체결 피드백 실증(#334), Phase 2 paper_probation 포워드 승격 폐루프·중복/UI/문서 대통합(#346), Phase 3 192.168.0.5 표준 Docker 배포·Lease 검증·Go/No-Go(#347), 장전 승인 기반 모의 운용 수용(#197)과 정책·게이트·감사 후속 15건이 남아 있다.",
+      "quote": "2026-12-21 원격 GitHub OPEN 이슈 19건 실측 기준: 실거래(Plane L) 영구 잠금·수익성 보장 금지 원칙 아래 주문·전략 기동·운영 배포는 별도 승인 후 진행한다.",
+      "decision": "평일 KRX 정규장 shadow 실증(#334)으로 체결·피드백 관측 근거를 확보한 뒤 Phase 2(#346)와 Phase 3(#347)로 단계 진행한다. 비차단 게이트·감사 후속 10건은 관련 영역 변경 시 일괄 정리한다.",
+      "before": "AI Alpha Engine v1(8탭)·포트폴리오 누적 수익률/FIFO·3대 SSOT·.project-atlas(#456~#522)가 main 592daac에 병합된 상태다.",
+      "after": "정규장 실증(#334·#197), 포워드 승격 폐루프(#346), 운영 서버 Docker 배포(#347) 및 후속 이슈 15건의 수용·종결을 목표로 한다.",
       "points": [
         "로드맵·실증(4건): #334(정규장 /paper shadow·체결 피드백 실증), #346(Phase 2 paper_probation 폐루프·중복/UI/문서 대통합), #347(Phase 3 192.168.0.5 Docker·Lease·Go/No-Go), #197(장전 승인 모의 운용 수용)",
-        "기능·정책 후속(5건): #333(기업행위 원장 상위 추적), #337(2027 KRX 공식 공고 대조), #320(#346 연계 /orders 항목 7), #423(08:30 장전 가드 스크립트), #440(2027 KRX 세션·신규주 수집, 기한 2026-12-28)",
-        "감사·CI·위생 후속(11건): #455(#454) · #453(#452) · #451(#450) · #444(#443) · #442(#439) · #441(#438·#432) · #437(#431·#436) · #435(Forward Paper T_0) · #428 · #427 · #424"
+        "기능·정책 후속(5건): #516(FRED DEXKOUS 환율 검토), #515(장초 선발주 고정 정책), #493(ETF 실질 섹터 투과 노출 상한), #492(개장 1~3분 갭상승 추격 매수 상한), #423(08:30 장전 가드 스크립트)",
+        "게이트·감사·CI·위생(10건): #512(AI Alpha 무인 전진검증 게이트) · #495(#494) · #483(#481·#482) · #467(#465·#466) · #463(#461·#462) · #453(#452) · #444(#443) · #435(Forward Paper T_0) · #428 · #424"
       ],
       "limits": [
         "20건 모두 OPEN 상태이며 정규장 실증·운영 Docker 배포·실거래 전환은 미검증·미승인.",
