@@ -81,13 +81,12 @@ function extractMediaType(contentTypeHeader: string | null): string {
   return raw.trim().toLowerCase();
 }
 
-/** JSON 응답의 엄격한 media type(`application/json` 또는 `application/*+json`) 여부를 검증한다. */
+/** RFC 6838 / 9110 단일 subtype 토큰을 허용하는 엄격한 JSON media type 패턴. */
+const STRICT_JSON_MEDIA_TYPE_RE = /^application\/(?:json|[a-z0-9!#$&^_.+-]+\+json)$/;
+
+/** JSON 응답의 엄격한 media type(`application/json` 또는 단일 RFC subtype의 `application/*+json`) 여부를 검증한다. */
 function isAllowedJsonMediaType(contentTypeHeader: string | null): boolean {
-  const mediaType = extractMediaType(contentTypeHeader);
-  return (
-    mediaType === 'application/json' ||
-    (mediaType.startsWith('application/') && mediaType.endsWith('+json'))
-  );
+  return STRICT_JSON_MEDIA_TYPE_RE.test(extractMediaType(contentTypeHeader));
 }
 
 /** CSV 응답의 엄격한 media type 화이트리스트 여부를 검증한다. */
@@ -122,10 +121,15 @@ class MacroUpstreamSafeError extends Error {
   constructor(
     readonly publicMessage: string,
     readonly retryable = false,
+    readonly timedOut = false,
   ) {
     super(publicMessage);
     this.name = 'MacroUpstreamSafeError';
   }
+}
+
+interface DeadlineBox {
+  value: number;
 }
 
 interface CachedMacroBucket {
@@ -140,6 +144,8 @@ interface CachedMacroBucket {
 
 interface InFlightBucketJob {
   bucketFromYmd: string;
+  initialDeadlineMs: number;
+  deadlineBox: DeadlineBox;
   promise: Promise<CachedMacroBucket>;
 }
 
@@ -327,7 +333,7 @@ async function readStreamWithByteCap(
   for (;;) {
     if (signal.aborted) {
       await reader.cancel().catch(() => {});
-      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true);
+      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true, true);
     }
     const { value, done } = await reader.read();
     if (done) break;
@@ -939,12 +945,12 @@ export class MacroHistoryService {
   private async raceWithDeadline<T>(promise: Promise<T>, deadlineMs: number): Promise<T> {
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs <= 0) {
-      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false);
+      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true);
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadlinePromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false));
+        reject(new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true));
       }, remainingMs);
       timer.unref?.();
     });
@@ -952,6 +958,44 @@ export class MacroHistoryService {
       return await Promise.race([promise, deadlinePromise]);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** 마감 시각 초과 또는 서버 종료 시 내부 대기 타이머·리스너를 즉시 정리하는 안전 sleep. */
+  private async sleepWithDeadline(ms: number, deadlineBox: DeadlineBox): Promise<void> {
+    if (ms <= 0) return;
+    const remainingMs = deadlineBox.value - Date.now();
+    if (remainingMs <= 0) {
+      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true);
+    }
+    const localController = new AbortController();
+    const onShutdown = () => localController.abort();
+    if (this.shutdownController.signal.aborted) {
+      localController.abort();
+    } else {
+      this.shutdownController.signal.addEventListener('abort', onShutdown, { once: true });
+    }
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    let deadlineExpired = false;
+    const deadlinePromise = new Promise<never>((_, reject) => {
+      deadlineTimer = setTimeout(() => {
+        deadlineExpired = true;
+        localController.abort();
+        reject(new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true));
+      }, remainingMs);
+      deadlineTimer.unref?.();
+    });
+    try {
+      await Promise.race([this.sleep(ms, localController.signal), deadlinePromise]);
+    } catch (err) {
+      if (deadlineExpired) {
+        throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true);
+      }
+      throw err;
+    } finally {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      localController.abort();
+      this.shutdownController.signal.removeEventListener('abort', onShutdown);
     }
   }
 
@@ -966,6 +1010,7 @@ export class MacroHistoryService {
   ): Promise<{ bucket: CachedMacroBucket; fromCache: boolean }> {
     const clampedDesiredFromYmd = clampMacroBucketFromYmd(desiredBucketFromYmd);
     const clampedRequiredFromYmd = clampMacroBucketFromYmd(requiredFromYmd);
+    let reacquireCount = 0;
 
     for (;;) {
       const cached = this.cache.get(bucketKey);
@@ -980,8 +1025,37 @@ export class MacroHistoryService {
       const running = this.inFlight.get(bucketKey);
       if (running) {
         if (running.bucketFromYmd <= clampedRequiredFromYmd) {
-          const joined = await this.raceWithDeadline(running.promise, queryDeadlineMs);
-          return { bucket: joined, fromCache: false };
+          // 후행 호출의 예산이 더 길면 공유 작업의 업스트림 마감을 확장해 선행 마감이 진행 중 공식 CSV를 끊지 않도록 보호한다.
+          if (queryDeadlineMs > running.deadlineBox.value) {
+            running.deadlineBox.value = queryDeadlineMs;
+          }
+          try {
+            const joined = await this.raceWithDeadline(running.promise, queryDeadlineMs);
+            return { bucket: joined, fromCache: false };
+          } catch (joinedErr) {
+            // 선행 작업이 더 이른 선행 마감으로 시간 초과 실패했더라도 후행 호출의 자체 예산이 남아 있으면
+            // 중복 억제를 유지한 채 새 single-flight 작업을 최대 1회 재획득한다.
+            const isLeaderTimeout =
+              joinedErr instanceof MacroUpstreamSafeError && joinedErr.timedOut;
+            if (
+              !this.closed &&
+              reacquireCount < 1 &&
+              isLeaderTimeout &&
+              running.initialDeadlineMs < queryDeadlineMs &&
+              queryDeadlineMs - Date.now() > 0
+            ) {
+              reacquireCount += 1;
+              await this.raceWithDeadline(
+                running.promise.catch(() => undefined),
+                queryDeadlineMs,
+              );
+              if (this.inFlight.get(bucketKey) === running) {
+                this.inFlight.delete(bucketKey);
+              }
+              continue;
+            }
+            throw joinedErr;
+          }
         }
         await this.raceWithDeadline(
           running.promise.catch(() => undefined),
@@ -990,43 +1064,51 @@ export class MacroHistoryService {
         continue;
       }
 
-      const promise = this.fetchBucketFromUpstream(
+      const deadlineBox: DeadlineBox = { value: queryDeadlineMs };
+      const rawPromise = this.fetchBucketFromUpstream(
         seriesId,
         bucketKind,
         clampedDesiredFromYmd,
         maxAllowedYmd,
-        queryDeadlineMs,
+        deadlineBox,
       ).then(entry => {
         // 오직 정상 검증·파싱 완료(유효 행 >= 1)된 응답만 캐시에 저장
         this.putCacheBounded(bucketKey, entry);
         return entry;
       });
-      // 후속 합류자 타임아웃 시 unhandled rejection 방지
-      void promise.catch(() => undefined);
 
-      const job: InFlightBucketJob = { bucketFromYmd: clampedDesiredFromYmd, promise };
-      this.inFlight.set(bucketKey, job);
-      try {
-        const fetched = await this.raceWithDeadline(promise, queryDeadlineMs);
-        return { bucket: fetched, fromCache: false };
-      } finally {
+      let job!: InFlightBucketJob;
+      const promise = rawPromise.finally(() => {
         if (this.inFlight.get(bucketKey) === job) {
           this.inFlight.delete(bucketKey);
         }
-      }
+      });
+      // 선행 호출 조기 타임아웃 시 unhandled rejection 방지
+      void promise.catch(() => undefined);
+
+      job = {
+        bucketFromYmd: clampedDesiredFromYmd,
+        initialDeadlineMs: queryDeadlineMs,
+        deadlineBox,
+        promise,
+      };
+      this.inFlight.set(bucketKey, job);
+
+      const fetched = await this.raceWithDeadline(promise, queryDeadlineMs);
+      return { bucket: fetched, fromCache: false };
     }
   }
 
   /**
    * `*.stlouisfed.org` 요청을 직렬 큐로 통과시켜 Akamai 동시 버스트 차단을 예방한다.
-   * 선행 작업 대기와 호출 간 간격 모두 호출자의 `deadlineMs` 예산을 초과하면 즉시 중단한다.
+   * 선행 작업 대기와 호출 간 간격 모두 호출자의 `deadlineBox` 예산을 초과하면 즉시 중단한다.
    */
   private async runSerializedStLouisFed<T>(
     task: () => Promise<T>,
-    deadlineMs: number,
+    deadlineBox: DeadlineBox,
   ): Promise<T> {
-    if (deadlineMs - Date.now() <= 0) {
-      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false);
+    if (deadlineBox.value - Date.now() <= 0) {
+      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true);
     }
 
     const prev = this.stLouisFedTail;
@@ -1047,7 +1129,7 @@ export class MacroHistoryService {
     try {
       await this.raceWithDeadline(
         prev.catch(() => undefined),
-        deadlineMs,
+        deadlineBox.value,
       );
     } catch (err) {
       timedOutWaiting = true;
@@ -1060,20 +1142,13 @@ export class MacroHistoryService {
         throw new MacroUpstreamSafeError('서버가 종료 중이라 외부 지표 조회를 중단했습니다.');
       }
       if (this.stLouisFedHasCompletedOnce && this.stLouisFedSpacingMs > 0) {
-        const remainingBeforeSleep = deadlineMs - Date.now();
-        if (remainingBeforeSleep <= 0) {
-          throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false);
-        }
-        await this.raceWithDeadline(
-          this.sleep(this.stLouisFedSpacingMs, this.shutdownController.signal),
-          deadlineMs,
-        );
+        await this.sleepWithDeadline(this.stLouisFedSpacingMs, deadlineBox);
       }
       if (this.closed) {
         throw new MacroUpstreamSafeError('서버가 종료 중이라 외부 지표 조회를 중단했습니다.');
       }
-      if (deadlineMs - Date.now() <= 0) {
-        throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false);
+      if (deadlineBox.value - Date.now() <= 0) {
+        throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true);
       }
       return await task();
     } finally {
@@ -1086,24 +1161,26 @@ export class MacroHistoryService {
 
   /**
    * 고정 Origin·리다이렉트 차단·엄격한 Content-Type·바이트 상한·예산 클램핑 타임아웃을 강제하는 단일 업스트림 요청 실행기.
+   * 후행 호출이 `deadlineBox`를 연장한 경우 단일 시도 상한(`this.timeoutMs`) 내에서 진행 중 요청을 중단하지 않고 완료한다.
    */
   private async fetchTextStrictly(params: {
     url: string;
     expectedOrigin: string;
     expectedPathname: string;
     maxBytes: number;
-    deadlineMs: number;
+    deadlineBox: DeadlineBox;
     expectJson?: boolean;
   }): Promise<string> {
     if (this.closed) {
       throw new MacroUpstreamSafeError('서버가 종료 중이라 외부 지표 조회를 중단했습니다.');
     }
 
-    const remainingBudgetMs = params.deadlineMs - Date.now();
-    if (remainingBudgetMs <= 0) {
-      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false);
+    const attemptStartMs = Date.now();
+    const attemptCapMs = attemptStartMs + this.timeoutMs;
+    const initialWaitMs = Math.min(attemptCapMs, params.deadlineBox.value) - attemptStartMs;
+    if (initialWaitMs <= 0) {
+      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true);
     }
-    const effectiveTimeoutMs = Math.min(this.timeoutMs, remainingBudgetMs);
 
     const controller = new AbortController();
     this.activeControllers.add(controller);
@@ -1112,11 +1189,19 @@ export class MacroHistoryService {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
     const timeoutPromise = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true));
-      }, effectiveTimeoutMs);
-      timer.unref?.();
+      const armTimer = (waitMs: number) => {
+        timer = setTimeout(() => {
+          const nextWaitMs = Math.min(attemptCapMs, params.deadlineBox.value) - Date.now();
+          if (nextWaitMs > 0) {
+            armTimer(nextWaitMs);
+            return;
+          }
+          controller.abort();
+          reject(new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true, true));
+        }, waitMs);
+        timer.unref?.();
+      };
+      armTimer(initialWaitMs);
     });
 
     try {
@@ -1132,7 +1217,7 @@ export class MacroHistoryService {
           throw new MacroUpstreamSafeError('외부 지표 출처 검증에 실패했습니다.', false);
         }
         if (controller.signal.aborted) {
-          throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true);
+          throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true, true);
         }
         throw new MacroUpstreamSafeError(
           '외부 지표 서버 연결 또는 출처 검증에 실패했습니다.',
@@ -1196,7 +1281,7 @@ export class MacroHistoryService {
         throw new MacroUpstreamSafeError('외부 지표 출처 검증에 실패했습니다.', false);
       }
       if (controller.signal.aborted) {
-        throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true);
+        throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true, true);
       }
       throw new MacroUpstreamSafeError('외부 지표 서버 응답 확인에 실패했습니다.', true);
     } finally {
@@ -1214,7 +1299,7 @@ export class MacroHistoryService {
     seriesId: MacroSeriesId,
     bucketFromYmd: string,
     maxAllowedYmd: string,
-    deadlineMs: number,
+    deadlineBox: DeadlineBox,
   ): Promise<MacroObservation[]> {
     const url = buildFixedFredApiUrl(seriesId, bucketFromYmd, this.fredApiKey);
     const jsonText = await this.runSerializedStLouisFed(
@@ -1224,17 +1309,17 @@ export class MacroHistoryService {
           expectedOrigin: FRED_API_FIXED_ORIGIN,
           expectedPathname: FRED_API_OBSERVATIONS_PATH,
           maxBytes: this.jsonMaxBytes,
-          deadlineMs,
+          deadlineBox,
           expectJson: true,
         }),
-      deadlineMs,
+      deadlineBox,
     );
     return parseFredJsonObservations(jsonText, maxAllowedYmd);
   }
 
   private async fetchFromCboeVixCsv(
     maxAllowedYmd: string,
-    deadlineMs: number,
+    deadlineBox: DeadlineBox,
   ): Promise<MacroObservation[]> {
     const maxBytes = this.hasExplicitMaxBytes ? this.csvMaxBytes : MACRO_SERIES_CBOE_MAX_BYTES;
     const csvText = await this.fetchTextStrictly({
@@ -1242,7 +1327,7 @@ export class MacroHistoryService {
       expectedOrigin: CBOE_VIX_FIXED_ORIGIN,
       expectedPathname: CBOE_VIX_CSV_PATH,
       maxBytes,
-      deadlineMs,
+      deadlineBox,
     });
     return parseCboeVixCsv(csvText, maxAllowedYmd);
   }
@@ -1250,7 +1335,7 @@ export class MacroHistoryService {
   private async fetchFromFedH15Dgs10Csv(
     bucketKind: 'default' | 'extended',
     maxAllowedYmd: string,
-    deadlineMs: number,
+    deadlineBox: DeadlineBox,
   ): Promise<MacroObservation[]> {
     const maxBytes = this.hasExplicitMaxBytes
       ? this.csvMaxBytes
@@ -1262,7 +1347,7 @@ export class MacroHistoryService {
       expectedOrigin: FED_H15_FIXED_ORIGIN,
       expectedPathname: FED_H15_CSV_PATH,
       maxBytes,
-      deadlineMs,
+      deadlineBox,
     });
     return parseFedH15Dgs10Csv(csvText, maxAllowedYmd);
   }
@@ -1271,30 +1356,27 @@ export class MacroHistoryService {
     seriesId: MacroSeriesId,
     bucketFromYmd: string,
     maxAllowedYmd: string,
-    deadlineMs: number,
+    deadlineBox: DeadlineBox,
   ): Promise<MacroObservation[]> {
     const url = buildFixedFredCsvUrl(seriesId, bucketFromYmd);
     const maxAttempts = 1 + this.retryDelaysMs.length;
     let lastErr: unknown;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      if (deadlineMs - Date.now() <= 0) {
+      if (deadlineBox.value - Date.now() <= 0) {
         throw lastErr instanceof Error
           ? lastErr
-          : new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false);
+          : new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true);
       }
       if (attempt > 0) {
         const delayMs = this.retryDelaysMs[attempt - 1] ?? 0;
         if (delayMs > 0) {
-          if (deadlineMs - Date.now() <= delayMs) {
+          if (deadlineBox.value - Date.now() <= delayMs) {
             throw lastErr instanceof Error
               ? lastErr
-              : new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false);
+              : new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', false, true);
           }
-          await this.raceWithDeadline(
-            this.sleep(delayMs, this.shutdownController.signal),
-            deadlineMs,
-          );
+          await this.sleepWithDeadline(delayMs, deadlineBox);
         }
       }
       try {
@@ -1305,9 +1387,9 @@ export class MacroHistoryService {
               expectedOrigin: FRED_FIXED_ORIGIN,
               expectedPathname: FRED_FIXED_CSV_PATH,
               maxBytes: this.csvMaxBytes,
-              deadlineMs,
+              deadlineBox,
             }),
-          deadlineMs,
+          deadlineBox,
         );
         return parseFredCsv(csvText, seriesId, maxAllowedYmd);
       } catch (err) {
@@ -1317,7 +1399,7 @@ export class MacroHistoryService {
           !isRetryable ||
           this.closed ||
           attempt + 1 >= maxAttempts ||
-          deadlineMs - Date.now() <= 0
+          deadlineBox.value - Date.now() <= 0
         ) {
           throw err;
         }
@@ -1334,15 +1416,15 @@ export class MacroHistoryService {
     bucketKind: 'default' | 'extended',
     bucketFromYmd: string,
     maxAllowedYmd: string,
-    deadlineMs: number,
+    deadlineBox: DeadlineBox,
   ): Promise<MacroObservation[]> {
     if (seriesId === 'VIXCLS') {
-      return this.fetchFromCboeVixCsv(maxAllowedYmd, deadlineMs);
+      return this.fetchFromCboeVixCsv(maxAllowedYmd, deadlineBox);
     }
     if (seriesId === 'DGS10') {
-      return this.fetchFromFedH15Dgs10Csv(bucketKind, maxAllowedYmd, deadlineMs);
+      return this.fetchFromFedH15Dgs10Csv(bucketKind, maxAllowedYmd, deadlineBox);
     }
-    return this.fetchFromFredCsvWithRetry(seriesId, bucketFromYmd, maxAllowedYmd, deadlineMs);
+    return this.fetchFromFredCsvWithRetry(seriesId, bucketFromYmd, maxAllowedYmd, deadlineBox);
   }
 
   private async fetchBucketFromUpstream(
@@ -1350,36 +1432,38 @@ export class MacroHistoryService {
     bucketKind: 'default' | 'extended',
     bucketFromYmd: string,
     maxAllowedYmd: string,
-    queryDeadlineMs: number,
+    deadlineBox: DeadlineBox,
   ): Promise<CachedMacroBucket> {
     let observations: MacroObservation[];
 
     if (this.fredApiKey) {
       // 독립 무인증 공식 원천(CBOE·연준 H.15)이 있는 시리즈는 FRED 지연 시에도 폴백 실행 여유를 예약한다.
       const hasIndependentOfficialFallback = seriesId === 'VIXCLS' || seriesId === 'DGS10';
-      const remainingTotalMs = Math.max(0, queryDeadlineMs - Date.now());
+      const remainingTotalMs = Math.max(0, deadlineBox.value - Date.now());
       const fallbackReserveMs = hasIndependentOfficialFallback
         ? Math.min(MACRO_FALLBACK_RESERVE_MAX_MS, Math.floor(remainingTotalMs * 0.35))
         : 0;
-      const primaryDeadlineMs =
-        fallbackReserveMs > 0 ? queryDeadlineMs - fallbackReserveMs : queryDeadlineMs;
+      const primaryDeadlineBox: DeadlineBox =
+        fallbackReserveMs > 0
+          ? { value: deadlineBox.value - fallbackReserveMs }
+          : deadlineBox;
 
       try {
         observations = await this.fetchFromFredJsonApi(
           seriesId,
           bucketFromYmd,
           maxAllowedYmd,
-          primaryDeadlineMs,
+          primaryDeadlineBox,
         );
       } catch (primaryErr) {
-        if (this.closed || queryDeadlineMs - Date.now() <= 0) throw primaryErr;
+        if (this.closed || deadlineBox.value - Date.now() <= 0) throw primaryErr;
         try {
           observations = await this.fetchKeylessFallback(
             seriesId,
             bucketKind,
             bucketFromYmd,
             maxAllowedYmd,
-            queryDeadlineMs,
+            deadlineBox,
           );
         } catch {
           throw primaryErr;
@@ -1391,7 +1475,7 @@ export class MacroHistoryService {
         bucketKind,
         bucketFromYmd,
         maxAllowedYmd,
-        queryDeadlineMs,
+        deadlineBox,
       );
     }
 

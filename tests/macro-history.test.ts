@@ -1276,12 +1276,15 @@ test('R2 Minor 1 & 2: fetch redirect:error 예외 비재시도(0회 재시도) �
   assert.match(redirRejectRes.series.SP500?.error ?? '', /출처 검증/);
   assert.equal(fetchRedirectAttempts, 1, 'redirect:error 거부는 절대 재시도하면 안 된다');
 
-  // 2) HTTP 200 JSON 응답의 엄격한 media type 검증 (application/json 및 application/*+json 허용, 부분문자열 트릭·text/html·application/xml·image/png 거부)
+  // 2) HTTP 200 JSON 응답의 엄격한 RFC media type 검증 (재시도 활성 상태에서도 0회 재시도 검증 + 비정상 subtype 거부 + 유효 +json 허용)
   for (const badJsonMime of [
     'text/html; charset=utf-8',
     'text/plain; note=application/json',
     'application/xml',
     'image/png',
+    'application/+json',
+    'application/a/b+json',
+    'application/foo bar+json',
     '',
   ]) {
     let apiCalls = 0;
@@ -1289,7 +1292,8 @@ test('R2 Minor 1 & 2: fetch redirect:error 예외 비재시도(0회 재시도) �
       now: () => fixedNowMs,
       fredApiKey: 'SYNTH_MIME_KEY',
       stLouisFedSpacingMs: 0,
-      retryDelaysMs: [],
+      retryDelaysMs: [0, 0],
+      sleep: async () => {},
       transport: async input => {
         const urlStr = String(input);
         const parsed = new URL(urlStr);
@@ -1310,9 +1314,30 @@ test('R2 Minor 1 & 2: fetch redirect:error 예외 비재시도(0회 재시도) �
     const r = await svc.query({ from: '20260101', to: '20260110', series: ['SP500'] });
     assert.equal(r.series.SP500?.ok, false, `잘못된 JSON MIME(${badJsonMime})이 허용되면 안 된다`);
     assert.match(r.series.SP500?.error ?? '', /JSON 응답 형식/);
-    assert.equal(apiCalls, 1);
+    assert.equal(apiCalls, 1, `잘못된 JSON MIME(${badJsonMime})은 재시도 활성 상태에서도 1회 만에 거부되어야 한다`);
     assert.equal(svc.cacheSize(), 0);
   }
+
+  // 유효한 단일 RFC subtype의 +json media type은 정상 허용된다
+  const plusJsonSvc = new MacroHistoryService({
+    now: () => fixedNowMs,
+    fredApiKey: 'SYNTH_MIME_KEY',
+    stLouisFedSpacingMs: 0,
+    retryDelaysMs: [0, 0],
+    sleep: async () => {},
+    transport: async input =>
+      makeOriginResponse(
+        String(input),
+        JSON.stringify({ observations: [{ date: '2026-01-02', value: '5000.0' }] }),
+        { status: 200, contentType: 'application/vnd.fred+json; charset=utf-8' },
+      ),
+  });
+  const plusJsonRes = await plusJsonSvc.query({
+    from: '20260101',
+    to: '20260110',
+    series: ['SP500'],
+  });
+  assert.equal(plusJsonRes.series.SP500?.ok, true);
 
   // 3) HTTP 200 CSV 응답의 엄격한 media type 검증 (application/xml, image/png, application/json, text/html, 빈 헤더 거부)
   for (const badCsvMime of [
@@ -1342,4 +1367,111 @@ test('R2 Minor 1 & 2: fetch redirect:error 예외 비재시도(0회 재시도) �
     assert.equal(csvCalls, 1, `잘못된 CSV MIME(${badCsvMime})은 재시도 없이 즉시 거부되어야 한다`);
     assert.equal(svc.cacheSize(), 0);
   }
+});
+
+test('R3 Major: single-flight 후행 호출은 선행 호출의 이른 마감에 묶여 실패하지 않고(진행 중 공식 CSV 완료 + 필요 시 재획득) 적격 stale 없이도 정상 성공한다', async () => {
+  const fixedNowMs = Date.parse('2026-12-09T04:00:00Z');
+
+  // 1) 시나리오 A: 선행 호출(leader)이 느린 FRED 이후 CBOE 응답 대기 중 후행 호출(follower)이 합류
+  //    -> 선행은 자기 마감(110ms)에서 즉시 타임아웃하지만, 후행의 연장된 예산 덕분에 진행 중 CBOE 응답이 중단되지 않고 완료되어 후행은 적격 stale 없이 ok:true 반환!
+  let cboeCalls = 0;
+  let cboeAborted = false;
+  const serviceA = new MacroHistoryService({
+    now: () => fixedNowMs,
+    fredApiKey: 'SYNTH_SF_KEY',
+    timeoutMs: 120,
+    queryTimeoutMs: 110,
+    stLouisFedSpacingMs: 0,
+    retryDelaysMs: [],
+    transport: (input, init) => {
+      const urlStr = String(input);
+      const parsed = new URL(urlStr);
+      if (parsed.origin === FRED_API_FIXED_ORIGIN) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      // CBOE 응답은 65ms 소요 (leader 시작 0ms -> FRED 72ms 만료 -> CBOE 72~137ms > leader 마감 110ms)
+      cboeCalls += 1;
+      return new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve(makeOriginResponse(urlStr, CBOE_VIX_CSV_FIXTURE));
+        }, 65);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer);
+          cboeAborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    },
+  });
+
+  const leaderStart = Date.now();
+  const leaderPromise = serviceA.query({
+    from: '20251229',
+    to: '20261130',
+    series: ['VIXCLS'],
+  });
+  // 85ms 뒤(선행이 이미 CBOE 요청을 시작한 시점, 선행 마감 25ms 전)에 후행 호출 합류(자체 마감 = 85+110 = 195ms)
+  await new Promise(resolve => setTimeout(resolve, 85));
+  const followerPromise = serviceA.query({
+    from: '20251229',
+    to: '20261130',
+    series: ['VIXCLS'],
+  });
+
+  const leaderRes = await leaderPromise;
+  const leaderElapsed = Date.now() - leaderStart;
+  const followerRes = await followerPromise;
+
+  assert.equal(leaderRes.series.VIXCLS?.ok, false);
+  assert.match(leaderRes.series.VIXCLS?.error ?? '', /시간이 초과/);
+  assert.ok(leaderElapsed < 170, `선행 호출은 자신의 마감 내에 종료해야 합니다: ${leaderElapsed}ms`);
+  assert.equal(followerRes.series.VIXCLS?.ok, true, '후행 호출은 충분한 자체 예산으로 정상 성공해야 합니다');
+  assert.equal(followerRes.series.VIXCLS?.observations.length, 4);
+  assert.equal(cboeAborted, false, '후행 호출이 대기 중인 CBOE 응답을 선행 마감이 중단하면 안 됩니다');
+  assert.equal(cboeCalls, 1, '중복 CBOE 요청 없이 단일 single-flight로 완료되어야 합니다');
+
+  // 2) 시나리오 B: 선행 호출의 single-flight 작업 자체가 선행 타임아웃으로 거부된 직후에도
+  //    충분한 자체 예산이 남은 후행 호출이 새 single-flight 작업을 1회 재획득해 성공한다 (stale 캐시 0건 상태).
+  let spxCalls = 0;
+  const serviceB = new MacroHistoryService({
+    now: () => fixedNowMs,
+    timeoutMs: 55,
+    queryTimeoutMs: 140,
+    stLouisFedSpacingMs: 0,
+    retryDelaysMs: [],
+    transport: (input, init) => {
+      spxCalls += 1;
+      const urlStr = String(input);
+      if (spxCalls === 1) {
+        // 1차 시도는 선행 attempt 타임아웃(55ms)으로 실패하도록 무한 대기
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      return Promise.resolve(makeFredResponse('SP500', FRED_CSV_FIXTURES.SP500, { url: urlStr }));
+    },
+  });
+
+  const firstCall = serviceB.query({
+    from: '20260101',
+    to: '20260110',
+    series: ['SP500'],
+  });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  const secondCall = serviceB.query({
+    from: '20260101',
+    to: '20260110',
+    series: ['SP500'],
+  });
+  const [firstOut, secondOut] = await Promise.all([firstCall, secondCall]);
+  assert.equal(firstOut.series.SP500?.ok, false);
+  assert.equal(secondOut.series.SP500?.ok, true, '선행 타임아웃 이후 후행 호출은 재획득으로 복구되어야 합니다');
+  assert.equal(secondOut.series.SP500?.observations.length, 2);
+  assert.equal(spxCalls, 2);
 });

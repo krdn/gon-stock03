@@ -43,10 +43,17 @@ cp.spawnSync = (command, args, options) => {
   const pathArg = args[args.indexOf('--path') + 1];
   if (pathArg === '/stock') {
     assert.deepEqual(args.slice(0, 6), ['secrets-manager','secrets','get','OPENDART_API_KEY','FRED_API_KEY','KIS_HTS_ID']);
-    assert.deepEqual(args.slice(-6), ['--env','dev','--path','/stock','-o','json','--silent']);
+    assert.deepEqual(args.slice(-7), ['--env','dev','--path','/stock','-o','json','--silent']);
     if (mode === 'missing-cli') return { status: null, error: new Error('private-response') };
     if (mode === 'denied') return { status: 1, stderr: 'private-response' };
-    return { status: 0, stdout: JSON.stringify([{ secretKey: 'KIS_HTS_ID', secretValue: process.env.VAULT_HTS_ID ?? 'fixture-hts' }]) };
+    return {
+      status: 0,
+      stdout: JSON.stringify([
+        { secretKey: 'OPENDART_API_KEY', secretValue: process.env.VAULT_DART_KEY ?? '*not found*' },
+        { secretKey: 'FRED_API_KEY', secretValue: process.env.VAULT_FRED_KEY ?? '*not found*' },
+        { secretKey: 'KIS_HTS_ID', secretValue: process.env.VAULT_HTS_ID ?? 'fixture-hts' },
+      ]),
+    };
   }
   assert.deepEqual(args, ['secrets-manager','secrets','get', ...keys, 'KIS_HTS_ID', '--env','dev','--path','/kis','-o','json','--silent']);
   const records = keys.map((secretKey, i) => ({ secretKey, secretValue: vault[i] }));
@@ -88,6 +95,8 @@ cp.spawn = (command, args, options) => {
     assert.equal(env.KIS_STRATEGY_CONTRACT, undefined);
     const lookupSucceeded = ['success', 'matching-prefix'].includes(process.env.LOOKUP_FIXTURE);
     for (const [i, key] of keys.entries()) assert.equal(env[key], lookupSucceeded ? vault[i] : process.env[key]);
+    if (process.env.EXPECT_SERVER_FRED) assert.equal(env.FRED_API_KEY, process.env.EXPECT_SERVER_FRED);
+    if (process.env.EXPECT_SERVER_DART) assert.equal(env.OPENDART_API_KEY, process.env.EXPECT_SERVER_DART);
   } else {
     assert.ok(Object.keys(env).every(key => !key.startsWith('KIS_') && !key.startsWith('INFISICAL_') && !key.startsWith('OPENDART_') && !key.startsWith('FRED_')));
   }
@@ -229,4 +238,28 @@ test('--realtime 실행 시 loadDevCredentials를 먼저 호출해 Infisical CLI
   assert.match(result.stdout, /CHILD dev:server/);
   assert.match(result.stdout, /CHILD dev:web/);
   assert.doesNotMatch(result.stdout + result.stderr, /fixture-approval|fixture-secret|stale-approval|fixture-cli-hts/);
+});
+
+test('R3 Minor 4: 셸에 FRED_API_KEY가 없는 CLI 기동 시 /stock 선택 조회의 전체 인자(접두·접미)를 검증하고 FRED_API_KEY를 dev:server에만 주입한다', () => {
+  const result = run('default', {
+    LOOKUP_FIXTURE: 'success',
+    EXPECT_LOOKUPS: '2',
+    OPENDART_API_KEY: undefined,
+    FRED_API_KEY: undefined,
+    VAULT_DART_KEY: 'fixture-cli-stock-dart',
+    VAULT_FRED_KEY: 'fixture-cli-stock-fred',
+    EXPECT_SERVER_DART: 'fixture-cli-stock-dart',
+    EXPECT_SERVER_FRED: 'fixture-cli-stock-fred',
+    KIS_APP_KEY: undefined,
+    KIS_APP_SECRET: undefined,
+    KIS_CANO: undefined,
+    KIS_ACNT_PRDT_CD: undefined,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /CHILD dev:server/);
+  assert.match(result.stdout, /CHILD dev:web/);
+  assert.doesNotMatch(
+    result.stdout + result.stderr,
+    /fixture-cli-stock-dart|fixture-cli-stock-fred|fixture-secret|private-response/,
+  );
 });

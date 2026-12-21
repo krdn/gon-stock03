@@ -5050,6 +5050,11 @@ test('FRED_API_KEY 환경변수 원문 치환 및 환경변수 미등록 상태�
       'error: fred_api_key%3DSYNTH_IND_PCT_10 failed',
       'SYNTH_IND_PCT_10',
     ],
+    [
+      'pct_encoded_internal_punct',
+      'series_id=SP500%26api_key%3DSYNTH%2FKEY%2B12%3D%3D%2Dtail%3Bpart%2Cend%26file_type%3Djson',
+      'part%2Cend',
+    ],
   ];
 
   for (const [label, sample, probe] of independentSamples) {
@@ -5057,11 +5062,23 @@ test('FRED_API_KEY 환경변수 원문 치환 및 환경변수 미등록 상태�
     assert.equal(out.includes(probe), false, `[${label}] 환경변수 미등록 독립 마스킹 실패: ${out}`);
   }
 
-  // 퍼센트 인코딩 경계(%26file_type%3Djson)가 과도하게 손상되지 않고 보존되는지 검증
+  // 퍼센트 인코딩 경계(%26file_type%3Djson)가 보존되고 값 내부 인코딩 구두점(%2F, %2B, %3D, %2D, %3B, %2C)은 통째로 마스킹 검증
   const pctOut = redactSensitive(
-    'series_id=SP500%26api_key%3DSYNTH_IND_PCT_BOUNDARY%26file_type%3Djson',
+    'series_id=SP500%26api_key%3DSYNTH%2FKEY%2B12%3D%3D%2Dtail%3Bpart%2Cend%26file_type%3Djson',
     [],
     {},
   );
   assert.equal(pctOut, 'series_id=SP500%26api_key%3D[REDACTED]%26file_type%3Djson');
+
+  // 3) 48자 역방향 키 경계 대조: 48자 이내 민감 키는 마스킹, 48자 초과 비민감 키(접미사가 secret인 긴 식별자)는 오탐 없이 보존
+  const within48Key = `${'a'.repeat(41)}api_key`; // 정확히 48자
+  assert.equal(within48Key.length, 48);
+  const within48Out = redactSensitive(`prefix%26${within48Key}%3DSYNTH_BOUNDARY_IN_48%26ok%3D1`, [], {});
+  assert.equal(within48Out, `prefix%26${within48Key}%3D[REDACTED]%26ok%3D1`);
+
+  const over48NonSensitiveKey = `public_label_${'_'.repeat(42)}secret`; // 61자 (>48자, 전체는 비민감이나 마지막 48자는 '___...secret')
+  assert.ok(over48NonSensitiveKey.length > 48);
+  const over48Input = `meta%26${over48NonSensitiveKey}%3DPUBLIC_NON_SENSITIVE_VAL%26ok%3D1`;
+  const over48Out = redactSensitive(over48Input, [], {});
+  assert.equal(over48Out, over48Input);
 });

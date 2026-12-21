@@ -3274,6 +3274,8 @@ function stripResidualQuerystringLinear(text: string): string {
 }
 
 const PCT_ENCODED_EQ_REGEX = /%3[dD]/g;
+const PCT_ENCODED_MAX_KEY_LEN = 48;
+/** 값 종료를 의미하는 실제 URL·쿼리·인용 경계 퍼센트 인코딩 시퀀스만 한정(값 내부 `%2F`·`%2B`·`%3D`·`%3B`·`%2C`는 보존 후 전량 마스킹). */
 const PCT_ENCODED_STOP_ESCAPES = new Set([
   '%26', // &
   '%23', // #
@@ -3282,8 +3284,6 @@ const PCT_ENCODED_STOP_ESCAPES = new Set([
   '%0d', // \r
   '%22', // "
   '%27', // '
-  '%3b', // ;
-  '%2c', // ,
 ]);
 
 function isAsciiHexDigit(ch: string): boolean {
@@ -3291,9 +3291,19 @@ function isAsciiHexDigit(ch: string): boolean {
   return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
 }
 
+function isPercentEncodedTripletEndingAt(text: string, endIdxInclusive: number): boolean {
+  return (
+    endIdxInclusive >= 2 &&
+    text[endIdxInclusive - 2] === '%' &&
+    isAsciiHexDigit(text[endIdxInclusive - 1]!) &&
+    isAsciiHexDigit(text[endIdxInclusive]!)
+  );
+}
+
 /**
  * 퍼센트 인코딩된 민감 쿼리 파라미터(`api_key%3D<SECRET>`, `%3Fapi_key%3D<SECRET>`, `fred_api_key%3D<SECRET>` 등)를
  * 단방향 O(N) 스캐너로 마스킹하고 `%26`(`&`)·`%23`(`#`)·공백·따옴표 경계를 보존한다.
+ * 48자 상한을 초과해 앞쪽이 잘린 긴 비민감 식별자는 접미사 오탐을 방지하기 위해 건너뛴다.
  */
 function replacePercentEncodedSensitiveQueryLinear(text: string): string {
   if (!text.includes('%3d') && !text.includes('%3D')) {
@@ -3310,15 +3320,25 @@ function replacePercentEncodedSensitiveQueryLinear(text: string): string {
 
     // `%3D` 바로 앞의 키 이름(`[a-zA-Z0-9_-]`)을 역방향으로 최대 48자 스캔하되, `%XX` 퍼센트 인코딩 경계에서 즉시 멈춘다.
     let keyStart = eqPos;
-    const minStart = Math.max(lastWritten, eqPos - 48);
+    const minStart = Math.max(lastWritten, eqPos - PCT_ENCODED_MAX_KEY_LEN);
     while (keyStart > minStart) {
       const idx = keyStart - 1;
       const ch = text[idx]!;
       if (!/[a-zA-Z0-9_-]/.test(ch)) break;
-      if (idx >= 2 && text[idx - 2] === '%' && isAsciiHexDigit(text[idx - 1]!) && isAsciiHexDigit(ch)) {
+      if (isPercentEncodedTripletEndingAt(text, idx)) {
         break;
       }
       keyStart = idx;
+    }
+
+    // 48자 상한에 걸렸고 바로 앞 문자도 `%XX` 경계가 아닌 일반 식별자 문자라면 잘린 접미사 오탐을 차단한다.
+    if (
+      keyStart === eqPos - PCT_ENCODED_MAX_KEY_LEN &&
+      keyStart > 0 &&
+      /[a-zA-Z0-9_-]/.test(text[keyStart - 1]!) &&
+      !isPercentEncodedTripletEndingAt(text, keyStart - 1)
+    ) {
+      continue;
     }
 
     const rawKey = text.slice(keyStart, eqPos);
