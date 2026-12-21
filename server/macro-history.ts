@@ -13,16 +13,38 @@ import {
   type MacroSeriesResponse,
 } from '../shared/macro-history.ts';
 
-/** FRED 공식 고정 Origin 및 CSV 엔드포인트 경로 (임의 호스트·경로 주입 차단). */
+/** FRED 공식 CSV 고정 Origin 및 경로 (임의 호스트·경로 주입 차단). */
 export const FRED_FIXED_ORIGIN = 'https://fred.stlouisfed.org';
 export const FRED_FIXED_CSV_PATH = '/graph/fredgraph.csv';
 
+/** FRED 공식 JSON API 고정 Origin 및 경로 (`FRED_API_KEY` 설정 시 1차 주 경로). */
+export const FRED_API_FIXED_ORIGIN = 'https://api.stlouisfed.org';
+export const FRED_API_OBSERVATIONS_PATH = '/fred/series/observations';
+
+/** CBOE 공식 VIX 일별 역사 CSV 고정 Origin 및 경로 (`VIXCLS` 무인증 공식 폴백). */
+export const CBOE_VIX_FIXED_ORIGIN = 'https://cdn-api.cboe.com';
+export const CBOE_VIX_CSV_PATH = '/api/global/us_indices/daily_prices/VIX_History.csv';
+
+/** 미 연준 H.15 DDP 공식 CSV 고정 Origin·경로·시리즈 식별자 (`DGS10` 무인증 공식 폴백). */
+export const FED_H15_FIXED_ORIGIN = 'https://www.federalreserve.gov';
+export const FED_H15_CSV_PATH = '/datadownload/Output.aspx';
+export const FED_H15_DGS10_SERIES_PARAM = 'bf17364827e38702b42a58cf8eaa3f78';
+export const FED_H15_DGS10_COLUMN_ID = 'RIFLGFCY10_N.B';
+/** 기본 10년 버킷(3,665일 ≈ 2,600영업일)을 넉넉히 포괄하는 H.15 `lastobs` 개수 (~200KiB). */
+export const FED_H15_DEFAULT_LASTOBS = 3000;
+
 /** 시리즈당 네트워크 타임아웃 (`8,000ms`). */
 export const MACRO_SERIES_TIMEOUT_MS = 8_000;
-/** 시리즈당 스트리밍 누적 바이트 하드 상한 (`512 KiB`). */
+/** `fredgraph.csv` 스트리밍 누적 바이트 하드 상한 (`512 KiB`). */
 export const MACRO_SERIES_MAX_BYTES = 512 * 1024;
-/** 정상 파싱된 버킷 인메모리 캐시 TTL (`15분`). */
+/** CBOE VIX 전 역사 CSV 스트리밍 누적 바이트 상한 (`1 MiB`, 실측 약 `476 KiB`). */
+export const MACRO_SERIES_CBOE_MAX_BYTES = 1024 * 1024;
+/** FRED 공식 JSON API 및 연준 H.15 전 역사 CSV 스트리밍 누적 바이트 상한 (`2 MiB`, 실측 최대 약 `1.6 MiB`). */
+export const MACRO_SERIES_JSON_MAX_BYTES = 2 * 1024 * 1024;
+/** 정상 파싱된 버킷 신선 인메모리 캐시 TTL (`15분`). */
 export const MACRO_CACHE_TTL_MS = 15 * 60 * 1000;
+/** 신선 TTL 만료 후 업스트림 장애 시 직전 성공 버킷을 폴백 허용하는 최대 보관 창 (`24시간`). */
+export const MACRO_STALE_FALLBACK_TTL_MS = 24 * 60 * 60 * 1000;
 /** 기본 버킷 선행 수집 일수 (`서버 오늘 - 3,665일`, 10년 평가 + 워밍업 포괄). */
 export const DEFAULT_MACRO_BUCKET_LOOKBACK_DAYS = 3665;
 /**
@@ -33,12 +55,20 @@ export const DEFAULT_MACRO_BUCKET_LOOKBACK_DAYS = 3665;
 export const EXTENDED_MACRO_BUCKET_FIXED_FROM_YMD = MIN_MACRO_SERIES_FROM_YMD;
 /** 전체 인메모리 버킷 캐시 최대 엔트리 상한 (`4시리즈 × {default, extended} = 8`). */
 export const MAX_MACRO_CACHE_ENTRIES = 8;
+/** `fredgraph.csv` 일시 장애(403/429/5xx/타임아웃) 시 기본 백오프 재시도 간격(ms). */
+export const DEFAULT_FRED_CSV_RETRY_DELAYS_MS: readonly number[] = [250, 750];
+/** `*.stlouisfed.org` 직렬 호출 간 최소 간격(ms). */
+export const DEFAULT_STLOUISFED_SPACING_MS = 120;
 
 const STRICT_FINITE_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
-/** 외부 URL·스택을 절대 포함하지 않는 공개 안전 오류. */
+/** 외부 URL·API 키·스택을 절대 포함하지 않는 공개 안전 오류. */
 class MacroUpstreamSafeError extends Error {
-  constructor(readonly publicMessage: string) {
+  constructor(
+    readonly publicMessage: string,
+    readonly retryable = false,
+  ) {
     super(publicMessage);
     this.name = 'MacroUpstreamSafeError';
   }
@@ -51,6 +81,7 @@ interface CachedMacroBucket {
   observations: readonly MacroObservation[];
   fetchedAt: string;
   expiresAtMs: number;
+  staleUntilMs: number;
 }
 
 interface InFlightBucketJob {
@@ -63,12 +94,32 @@ export interface MacroHistoryServiceOptions {
   now?: () => number;
   timeoutMs?: number;
   maxBytes?: number;
+  jsonMaxBytes?: number;
   cacheTtlMs?: number;
+  staleTtlMs?: number;
+  /** 선택적 공식 FRED API 키. 설정 시 `api.stlouisfed.org` JSON API를 1차 주 경로로 사용한다. */
+  fredApiKey?: string;
+  /** `fredgraph.csv` 일시 장애 재시도 지연 배열(ms). 테스트에서는 `[0, 0]` 또는 `[]` 주입 가능. */
+  retryDelaysMs?: readonly number[];
+  /** `*.stlouisfed.org` 직렬 호출 간 최소 대기(ms). */
+  stLouisFedSpacingMs?: number;
+  /** 테스트 결정론을 위한 주입 가능한 대기 함수. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 /** `'YYYYMMDD'`를 `'YYYY-MM-DD'`로 변환한다. */
 function ymdToIso(ymd: string): string {
   return `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`;
+}
+
+/**
+ * 제어문자·공백을 제외한 유효한 FRED API 키를 정규화한다(빈 값·제어문자 포함 시 빈 문자열 반환).
+ */
+function normalizeFredApiKey(raw: string | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return '';
+  return trimmed;
 }
 
 /**
@@ -120,10 +171,61 @@ export function buildFixedFredCsvUrl(seriesId: MacroSeriesId, bucketFromYmd: str
 }
 
 /**
- * 응답 최종 URL이 존재하는 경우 정확히 `https://fred.stlouisfed.org/graph/fredgraph.csv`
- * 기본 HTTPS 포트·무자격증명 출처인지 재검증한다.
+ * 화이트리스트 검증된 시리즈 ID·버킷 시작일·API 키만으로 고정 FRED 공식 JSON API URL을 생성한다.
  */
-function assertAllowedFredResponseOrigin(responseUrl: string): void {
+export function buildFixedFredApiUrl(
+  seriesId: MacroSeriesId,
+  bucketFromYmd: string,
+  apiKey: string,
+): string {
+  const safeId = macroSeriesIdSchema.parse(seriesId);
+  const safeFrom = clampMacroBucketFromYmd(marketDate.parse(bucketFromYmd));
+  const safeKey = normalizeFredApiKey(apiKey);
+  if (!safeKey) {
+    throw new MacroUpstreamSafeError('외부 지표 API 키 형식이 올바르지 않습니다.');
+  }
+  const qs = new URLSearchParams({
+    series_id: safeId,
+    observation_start: ymdToIso(safeFrom),
+    file_type: 'json',
+    api_key: safeKey,
+  });
+  return `${FRED_API_FIXED_ORIGIN}${FRED_API_OBSERVATIONS_PATH}?${qs.toString()}`;
+}
+
+/** CBOE 공식 VIX 일별 역사 CSV 고정 URL을 반환한다. */
+export function buildFixedCboeVixCsvUrl(): string {
+  return `${CBOE_VIX_FIXED_ORIGIN}${CBOE_VIX_CSV_PATH}`;
+}
+
+/**
+ * 미 연준 H.15 DDP 공식 CSV 고정 URL을 생성한다.
+ * 기본 버킷(`default`)은 `lastobs=3000`(~200KiB, 11.5년 이상)을 사용하고,
+ * 과거 확장 버킷(`extended`)은 `lastobs=`(전체 이력, 1962년~, ~1.0MiB)을 사용한다.
+ */
+export function buildFixedFedH15Dgs10CsvUrl(bucketKind: 'default' | 'extended' = 'default'): string {
+  const lastObs = bucketKind === 'default' ? String(FED_H15_DEFAULT_LASTOBS) : '';
+  const qs = new URLSearchParams({
+    rel: 'H15',
+    series: FED_H15_DGS10_SERIES_PARAM,
+    lastobs: lastObs,
+    from: '',
+    to: '',
+    filetype: 'csv',
+    label: 'include',
+    layout: 'seriescolumn',
+  });
+  return `${FED_H15_FIXED_ORIGIN}${FED_H15_CSV_PATH}?${qs.toString()}`;
+}
+
+/**
+ * 응답 최종 URL이 존재하는 경우 정확히 허용된 HTTPS 고정 Origin·경로(기본 포트·무자격증명)인지 재검증한다.
+ */
+function assertAllowedResponseOriginAndPath(
+  responseUrl: string,
+  expectedOrigin: string,
+  expectedPathname: string,
+): void {
   if (!responseUrl) return;
   if (!URL.canParse(responseUrl)) {
     throw new MacroUpstreamSafeError('외부 지표 출처 검증에 실패했습니다.');
@@ -131,19 +233,32 @@ function assertAllowedFredResponseOrigin(responseUrl: string): void {
   const parsed = new URL(responseUrl);
   if (
     parsed.protocol !== 'https:' ||
-    parsed.origin !== FRED_FIXED_ORIGIN ||
+    parsed.origin !== expectedOrigin ||
     parsed.port !== '' ||
     parsed.username !== '' ||
     parsed.password !== '' ||
-    parsed.pathname !== FRED_FIXED_CSV_PATH
+    parsed.pathname !== expectedPathname
   ) {
     throw new MacroUpstreamSafeError('외부 지표 출처 검증에 실패했습니다.');
   }
 }
 
 /**
+ * 바이트 상한을 사람이 읽기 쉬운 단위로 표기한다(기존 `512KiB` 오류 메시지 호환 포함).
+ */
+function formatByteCapLabel(maxBytes: number): string {
+  if (maxBytes % (1024 * 1024) === 0) {
+    return `${maxBytes / (1024 * 1024)}MiB`;
+  }
+  if (maxBytes % 1024 === 0) {
+    return `${maxBytes / 1024}KiB`;
+  }
+  return `${maxBytes}B`;
+}
+
+/**
  * `Content-Length`를 신뢰하지 않고 스트림 청크의 실제 누적 바이트를 세어
- * `maxBytes` (`512 KiB`) 초과 즉시 스트림을 취소하고 예외를 던진다.
+ * `maxBytes` 초과 즉시 스트림을 취소하고 예외를 던진다.
  */
 async function readStreamWithByteCap(
   reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -156,7 +271,7 @@ async function readStreamWithByteCap(
   for (;;) {
     if (signal.aborted) {
       await reader.cancel().catch(() => {});
-      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.');
+      throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true);
     }
     const { value, done } = await reader.read();
     if (done) break;
@@ -165,7 +280,7 @@ async function readStreamWithByteCap(
       if (totalBytes > maxBytes) {
         await reader.cancel().catch(() => {});
         throw new MacroUpstreamSafeError(
-          '외부 지표 응답 크기가 허용 상한(512KiB)을 초과했습니다.',
+          `외부 지표 응답 크기가 허용 상한(${formatByteCapLabel(maxBytes)})을 초과했습니다.`,
         );
       }
       chunks.push(value);
@@ -176,9 +291,43 @@ async function readStreamWithByteCap(
 }
 
 /**
+ * 단일 CSV 행을 RFC 4180 쌍따옴표 규칙으로 안전하게 분리한다.
+ */
+function splitCsvRow(line: string): string[] {
+  const fields: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          current += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      fields.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  fields.push(current);
+  return fields;
+}
+
+/**
  * FRED CSV 원문을 파싱·검증하여 오름차순 정렬된 관측 배열을 반환한다.
  * - `observation_date,<ID>` 및 `DATE,<ID>` 양쪽 헤더를 허용하며 `text/html`이나 타 헤더는 거부한다.
- * - 결측 표기(`'.'`, 빈 값, 비유한 수치), 비실재 달력일, 허용 미래 상한(`maxAllowedYmd`) 초과 행을 제거한다.
+ * - 결측 표기(`'.'`, 빈 값, 비유한 수치), 비실재 달력일, `19000101` 미만·허용 미래 상한(`maxAllowedYmd`) 초과 행을 제거한다.
  * - 유효 관측치가 `0`개이면 실패(`MacroUpstreamSafeError`)로 처리하여 빈 배열 캐시 오염을 차단한다.
  */
 export function parseFredCsv(
@@ -210,8 +359,213 @@ export function parseFredCsv(
     if (!rawVal || rawVal === '.' || !STRICT_FINITE_NUMBER_RE.test(rawVal)) continue;
 
     const compactYmd = rawDate.replaceAll('-', '');
+    if (compactYmd < MIN_MACRO_SERIES_FROM_YMD || compactYmd > maxAllowedYmd) continue;
     if (!marketDate.safeParse(compactYmd).success) continue;
-    if (compactYmd > maxAllowedYmd) continue;
+
+    const numericVal = Number(rawVal);
+    if (!Number.isFinite(numericVal)) continue;
+    byDate.set(compactYmd, numericVal);
+  }
+
+  const observations = [...byDate.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, value]) => ({ date, value }));
+
+  if (observations.length === 0) {
+    throw new MacroUpstreamSafeError('외부 지표의 유효 관측치가 없습니다.');
+  }
+  return observations;
+}
+
+/**
+ * FRED 공식 JSON API(`/fred/series/observations`) 응답을 파싱·검증해 오름차순 정렬된 관측 배열을 반환한다.
+ * - 결측 표기(`'.'`, 빈 문자열, 비유한 수치), 비실재 달력일, `19000101` 미만 및 `maxAllowedYmd` 초과 행을 제외한다.
+ * - 유효 관측치가 `0`개이면 실패(`MacroUpstreamSafeError`)로 처리한다.
+ */
+export function parseFredJsonObservations(
+  rawJson: string,
+  maxAllowedYmd: string,
+): MacroObservation[] {
+  const cleaned = rawJson.replace(/^\uFEFF/, '').trim();
+  if (!cleaned || /<!doctype\s+html|<html\b/i.test(cleaned)) {
+    throw new MacroUpstreamSafeError('외부 지표 JSON 응답 형식이 올바르지 않습니다.');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw new MacroUpstreamSafeError('외부 지표 JSON 응답 형식이 올바르지 않습니다.');
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    !('observations' in parsed) ||
+    !Array.isArray((parsed as { observations?: unknown }).observations)
+  ) {
+    throw new MacroUpstreamSafeError('외부 지표 JSON 응답 형식이 올바르지 않습니다.');
+  }
+
+  const byDate = new Map<string, number>();
+  for (const item of (parsed as { observations: unknown[] }).observations) {
+    if (!item || typeof item !== 'object') continue;
+    const rawDate = typeof (item as { date?: unknown }).date === 'string'
+      ? (item as { date: string }).date.trim()
+      : '';
+    const rawVal = typeof (item as { value?: unknown }).value === 'string'
+      ? (item as { value: string }).value.trim()
+      : typeof (item as { value?: unknown }).value === 'number'
+        ? String((item as { value: number }).value)
+        : '';
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) continue;
+    if (!rawVal || rawVal === '.' || !STRICT_FINITE_NUMBER_RE.test(rawVal)) continue;
+
+    const compactYmd = rawDate.replaceAll('-', '');
+    if (compactYmd < MIN_MACRO_SERIES_FROM_YMD || compactYmd > maxAllowedYmd) continue;
+    if (!marketDate.safeParse(compactYmd).success) continue;
+
+    const numericVal = Number(rawVal);
+    if (!Number.isFinite(numericVal)) continue;
+    byDate.set(compactYmd, numericVal);
+  }
+
+  const observations = [...byDate.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, value]) => ({ date, value }));
+
+  if (observations.length === 0) {
+    throw new MacroUpstreamSafeError('외부 지표의 유효 관측치가 없습니다.');
+  }
+  return observations;
+}
+
+/**
+ * CBOE 공식 VIX 일별 역사 CSV(`DATE,OPEN,HIGH,LOW,CLOSE`)를 파싱·검증한다.
+ * - `DATE`는 `MM/DD/YYYY`(및 방어적으로 `YYYY-MM-DD`)를 허용하며, 종가 `CLOSE`를 추출한다.
+ * - 결측·비숫자·`19000101` 미만·비실재 달력일·`maxAllowedYmd` 초과 행은 제외한다.
+ */
+export function parseCboeVixCsv(
+  rawCsv: string,
+  maxAllowedYmd: string,
+): MacroObservation[] {
+  const cleaned = rawCsv.replace(/^\uFEFF/, '').trim();
+  if (!cleaned || /<!doctype\s+html|<html\b/i.test(cleaned)) {
+    throw new MacroUpstreamSafeError('외부 지표 CSV 응답 형식이 올바르지 않습니다.');
+  }
+
+  const lines = cleaned.split(/\r?\n/);
+  const headerCols = splitCsvRow(lines[0] ?? '').map(col => col.trim().toUpperCase());
+  const dateIdx = headerCols.indexOf('DATE');
+  const closeIdx = headerCols.indexOf('CLOSE');
+  if (dateIdx < 0 || closeIdx < 0) {
+    throw new MacroUpstreamSafeError('외부 지표 CSV 헤더 형식이 올바르지 않습니다.');
+  }
+
+  const byDate = new Map<string, number>();
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i]?.trim();
+    if (!line) continue;
+    const cols = splitCsvRow(line);
+    if (cols.length <= Math.max(dateIdx, closeIdx)) continue;
+
+    const rawDate = cols[dateIdx]?.trim() ?? '';
+    const rawVal = cols[closeIdx]?.trim() ?? '';
+    let compactYmd = '';
+    const usMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(rawDate);
+    if (usMatch) {
+      compactYmd = `${usMatch[3]}${usMatch[1]}${usMatch[2]}`;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      compactYmd = rawDate.replaceAll('-', '');
+    } else {
+      continue;
+    }
+
+    if (compactYmd < MIN_MACRO_SERIES_FROM_YMD || compactYmd > maxAllowedYmd) continue;
+    if (!marketDate.safeParse(compactYmd).success) continue;
+    if (!rawVal || rawVal === '.' || rawVal.toUpperCase() === 'ND' || !STRICT_FINITE_NUMBER_RE.test(rawVal)) {
+      continue;
+    }
+
+    const numericVal = Number(rawVal);
+    if (!Number.isFinite(numericVal)) continue;
+    byDate.set(compactYmd, numericVal);
+  }
+
+  const observations = [...byDate.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, value]) => ({ date, value }));
+
+  if (observations.length === 0) {
+    throw new MacroUpstreamSafeError('외부 지표의 유효 관측치가 없습니다.');
+  }
+  return observations;
+}
+
+/**
+ * 미 연준 H.15 DDP 공식 CSV에서 10년물 국채 금리(`RIFLGFCY10_N.B`) 열을 식별·파싱한다.
+ * - `"Time Period"` 헤더 행에서 `RIFLGFCY10_N.B`(또는 `H15/H15/RIFLGFCY10_N.B`) 열을 정확히 찾아 파싱한다.
+ * - `ND`·빈 값·비숫자·`19000101` 미만·비실재 달력일·`maxAllowedYmd` 초과 행은 제외한다.
+ */
+export function parseFedH15Dgs10Csv(
+  rawCsv: string,
+  maxAllowedYmd: string,
+): MacroObservation[] {
+  const cleaned = rawCsv.replace(/^\uFEFF/, '').trim();
+  if (!cleaned || /<!doctype\s+html|<html\b/i.test(cleaned)) {
+    throw new MacroUpstreamSafeError('외부 지표 CSV 응답 형식이 올바르지 않습니다.');
+  }
+
+  const lines = cleaned.split(/\r?\n/);
+  let dataStartIdx = -1;
+  let targetColIdx = -1;
+
+  for (let i = 0; i < Math.min(lines.length, 20); i += 1) {
+    const line = lines[i]?.trim();
+    if (!line) continue;
+    const cols = splitCsvRow(line).map(col => col.trim());
+    if (cols[0] === 'Time Period') {
+      const idx = cols.findIndex(
+        col => col === FED_H15_DGS10_COLUMN_ID || col.endsWith(`/${FED_H15_DGS10_COLUMN_ID}`),
+      );
+      if (idx > 0) {
+        targetColIdx = idx;
+        dataStartIdx = i + 1;
+        break;
+      }
+    }
+  }
+
+  if (dataStartIdx < 0 || targetColIdx <= 0) {
+    throw new MacroUpstreamSafeError('외부 지표 CSV 헤더 형식이 올바르지 않습니다.');
+  }
+
+  const byDate = new Map<string, number>();
+  for (let i = dataStartIdx; i < lines.length; i += 1) {
+    const line = lines[i]?.trim();
+    if (!line) continue;
+    const cols = splitCsvRow(line);
+    if (cols.length <= targetColIdx) continue;
+
+    const rawDate = cols[0]?.trim() ?? '';
+    const rawVal = cols[targetColIdx]?.trim() ?? '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) continue;
+
+    const upperVal = rawVal.toUpperCase();
+    if (
+      !rawVal ||
+      upperVal === 'ND' ||
+      upperVal === 'NA' ||
+      rawVal === '.' ||
+      !STRICT_FINITE_NUMBER_RE.test(rawVal)
+    ) {
+      continue;
+    }
+
+    const compactYmd = rawDate.replaceAll('-', '');
+    if (compactYmd < MIN_MACRO_SERIES_FROM_YMD || compactYmd > maxAllowedYmd) continue;
+    if (!marketDate.safeParse(compactYmd).success) continue;
 
     const numericVal = Number(rawVal);
     if (!Number.isFinite(numericVal)) continue;
@@ -234,7 +588,6 @@ function sliceObservationsInRange(
   fromYmd: string,
   toYmd: string,
 ): MacroObservation[] {
-  // 이진 탐색으로 하한 인덱스 탐색
   let lo = 0;
   let hi = observations.length;
   while (lo < hi) {
@@ -254,28 +607,70 @@ function sliceObservationsInRange(
   return result;
 }
 
+/** AbortSignal을 존중하는 기본 비동기 대기 헬퍼. */
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(new MacroUpstreamSafeError('외부 지표 조회가 중단되었습니다.'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new MacroUpstreamSafeError('외부 지표 조회가 중단되었습니다.'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
- * FRED 4종 화이트리스트 읽기 전용 브리지 서비스.
- * - 시리즈 단위 버킷 캐시(`15분` TTL, 최대 8엔트리)와 `single-flight` 동시 요청 합류를 제공한다.
- * - 실패 또는 유효 행 `0`건 응답은 절대 캐시하지 않아 다음 정상 응답에서 즉시 복구된다.
+ * 글로벌 거시·변동성·금리 4종 화이트리스트 읽기 전용 브리지 서비스.
+ * - `FRED_API_KEY` 설정 시 공식 FRED JSON API(`api.stlouisfed.org`)를 1차 주 경로로 사용한다.
+ * - 키 미설정 또는 FRED API 실패 시 `VIXCLS`(CBOE 공식 CSV), `DGS10`(연준 H.15 공식 CSV),
+ *   `SP500`/`NASDAQCOM`(직렬화된 `fredgraph.csv` + 제한적 백오프 재시도)으로 공식 폴백한다.
+ * - `*.stlouisfed.org` 요청은 동시 버스트를 피하기 위해 직렬 큐를 통과하며, `single-flight` 중복 제거와
+ *   15분 신선 캐시 + 24시간 stale 스냅샷 폴백(콜드 스타트 실패 비캐시)을 제공한다.
  */
 export class MacroHistoryService {
   private readonly transport: typeof fetch;
   private readonly now: () => number;
   private readonly timeoutMs: number;
-  private readonly maxBytes: number;
+  private readonly csvMaxBytes: number;
+  private readonly hasExplicitMaxBytes: boolean;
+  private readonly jsonMaxBytes: number;
   private readonly cacheTtlMs: number;
+  private readonly staleTtlMs: number;
+  private readonly fredApiKey: string;
+  private readonly retryDelaysMs: readonly number[];
+  private readonly stLouisFedSpacingMs: number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly cache = new Map<string, CachedMacroBucket>();
   private readonly inFlight = new Map<string, InFlightBucketJob>();
   private readonly activeControllers = new Set<AbortController>();
+  private readonly shutdownController = new AbortController();
+  private stLouisFedTail: Promise<void> = Promise.resolve();
+  private stLouisFedHasCompletedOnce = false;
   private closed = false;
 
   constructor(options: MacroHistoryServiceOptions = {}) {
     this.transport = options.transport ?? fetch;
     this.now = options.now ?? (() => Date.now());
     this.timeoutMs = options.timeoutMs ?? MACRO_SERIES_TIMEOUT_MS;
-    this.maxBytes = options.maxBytes ?? MACRO_SERIES_MAX_BYTES;
+    this.hasExplicitMaxBytes = options.maxBytes !== undefined;
+    this.csvMaxBytes = options.maxBytes ?? MACRO_SERIES_MAX_BYTES;
+    this.jsonMaxBytes =
+      options.jsonMaxBytes ??
+      (options.maxBytes !== undefined ? options.maxBytes : MACRO_SERIES_JSON_MAX_BYTES);
     this.cacheTtlMs = options.cacheTtlMs ?? MACRO_CACHE_TTL_MS;
+    this.staleTtlMs = options.staleTtlMs ?? MACRO_STALE_FALLBACK_TTL_MS;
+    this.fredApiKey = normalizeFredApiKey(options.fredApiKey);
+    this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_FRED_CSV_RETRY_DELAYS_MS;
+    this.stLouisFedSpacingMs = options.stLouisFedSpacingMs ?? DEFAULT_STLOUISFED_SPACING_MS;
+    this.sleep = options.sleep ?? defaultSleep;
   }
 
   /** 서버 기준 서울 일자(`'YYYYMMDD'`)를 반환한다. */
@@ -288,9 +683,14 @@ export class MacroHistoryService {
     return this.cache.size;
   }
 
-  /** 서버 종료 시 인플라이트 외부 요청을 즉시 취소한다(멱등). */
+  /** 서버 종료 시 인플라이트 외부 요청 및 대기 슬립을 즉시 취소한다(멱등). */
   close(): void {
     this.closed = true;
+    try {
+      this.shutdownController.abort();
+    } catch {
+      /* ignore abort propagation errors on shutdown */
+    }
     for (const controller of this.activeControllers) {
       try {
         controller.abort();
@@ -347,7 +747,6 @@ export class MacroHistoryService {
   }
 
   private putCacheBounded(key: string, entry: CachedMacroBucket): void {
-    // 기존 동일 키 갱신 시 순서 최신화를 위해 먼저 삭제
     if (this.cache.has(key)) {
       this.cache.delete(key);
     }
@@ -386,7 +785,8 @@ export class MacroHistoryService {
     );
     const bucketKey = `${seriesId}:${bucketKind}`;
 
-    // 1) 유효한 인메모리 버킷 캐시 히트 검사
+    // 1) 유효한 신선 인메모리 버킷 캐시 히트 검사 및 stale 후보 보존
+    let staleCandidate: CachedMacroBucket | undefined;
     const existing = this.cache.get(bucketKey);
     if (existing) {
       if (nowMs < existing.expiresAtMs && existing.bucketFromYmd <= effectiveRequiredFromYmd) {
@@ -400,7 +800,11 @@ export class MacroHistoryService {
         };
       }
       if (nowMs >= existing.expiresAtMs) {
-        this.cache.delete(bucketKey);
+        if (this.staleTtlMs > 0 && nowMs < existing.staleUntilMs) {
+          staleCandidate = existing;
+        } else {
+          this.cache.delete(bucketKey);
+        }
       }
     }
 
@@ -423,6 +827,30 @@ export class MacroHistoryService {
         cached: fromCache,
       };
     } catch (err) {
+      // 3) 신선 TTL 만료 후 재조회 실패 시, 안전 보관 창(기본 24h) 내 직전 성공 버킷으로 그레이스풀 방어
+      //    콜드 스타트 실패(직전 성공 없음) 또는 보관 창 만료 시에는 실패를 캐시하지 않고 그대로 오류 반환.
+      const fallbackNowMs = this.now();
+      const latestStale = staleCandidate ?? this.cache.get(bucketKey);
+      if (
+        !this.closed &&
+        this.staleTtlMs > 0 &&
+        latestStale &&
+        fallbackNowMs < latestStale.staleUntilMs &&
+        latestStale.bucketFromYmd <= effectiveRequiredFromYmd
+      ) {
+        return {
+          id: seriesId,
+          name: meta.name,
+          ok: true,
+          observations: sliceObservationsInRange(latestStale.observations, fromYmd, toYmd),
+          fetchedAt: latestStale.fetchedAt,
+          cached: true,
+        };
+      }
+      if (latestStale && fallbackNowMs >= latestStale.staleUntilMs) {
+        this.cache.delete(bucketKey);
+      }
+
       const safeMessage =
         err instanceof MacroUpstreamSafeError
           ? err.publicMessage
@@ -433,7 +861,7 @@ export class MacroHistoryService {
         ok: false,
         observations: [],
         error: safeMessage,
-        fetchedAt: new Date(this.now()).toISOString(),
+        fetchedAt: new Date(fallbackNowMs).toISOString(),
       };
     }
   }
@@ -465,7 +893,6 @@ export class MacroHistoryService {
           const joined = await running.promise;
           return { bucket: joined, fromCache: false };
         }
-        // 자정 경계 등에서 선행 기본 버킷 시작일이 더 최신인 예외 케이스: 선행 정착 대기 후 루프 재확인
         await running.promise.catch(() => undefined);
         continue;
       }
@@ -476,7 +903,7 @@ export class MacroHistoryService {
         clampedDesiredFromYmd,
         maxAllowedYmd,
       ).then(entry => {
-        // 오직 정상 검증·파싱 완료(유효 행 >= 1)된 응답만 15분 캐시에 저장
+        // 오직 정상 검증·파싱 완료(유효 행 >= 1)된 응답만 캐시에 저장
         this.putCacheBounded(bucketKey, entry);
         return entry;
       });
@@ -494,13 +921,48 @@ export class MacroHistoryService {
     }
   }
 
-  private async fetchBucketFromUpstream(
-    seriesId: MacroSeriesId,
-    bucketKind: 'default' | 'extended',
-    bucketFromYmd: string,
-    maxAllowedYmd: string,
-  ): Promise<CachedMacroBucket> {
-    const url = buildFixedFredCsvUrl(seriesId, bucketFromYmd);
+  /**
+   * `*.stlouisfed.org` 요청을 직렬 큐로 통과시켜 Akamai 동시 버스트 차단을 예방한다.
+   */
+  private async runSerializedStLouisFed<T>(task: () => Promise<T>): Promise<T> {
+    const prev = this.stLouisFedTail;
+    let release!: () => void;
+    this.stLouisFedTail = new Promise<void>(resolve => {
+      release = resolve;
+    });
+
+    await prev.catch(() => undefined);
+    try {
+      if (this.closed) {
+        throw new MacroUpstreamSafeError('서버가 종료 중이라 외부 지표 조회를 중단했습니다.');
+      }
+      if (this.stLouisFedHasCompletedOnce && this.stLouisFedSpacingMs > 0) {
+        await this.sleep(this.stLouisFedSpacingMs, this.shutdownController.signal);
+      }
+      if (this.closed) {
+        throw new MacroUpstreamSafeError('서버가 종료 중이라 외부 지표 조회를 중단했습니다.');
+      }
+      return await task();
+    } finally {
+      this.stLouisFedHasCompletedOnce = true;
+      release();
+    }
+  }
+
+  /**
+   * 고정 Origin·리다이렉트 차단·Content-Type·바이트 상한·타임아웃을 일관되게 강제하는 단일 업스트림 요청 실행기.
+   */
+  private async fetchTextStrictly(params: {
+    url: string;
+    expectedOrigin: string;
+    expectedPathname: string;
+    maxBytes: number;
+    expectJson?: boolean;
+  }): Promise<string> {
+    if (this.closed) {
+      throw new MacroUpstreamSafeError('서버가 종료 중이라 외부 지표 조회를 중단했습니다.');
+    }
+
     const controller = new AbortController();
     this.activeControllers.add(controller);
 
@@ -510,7 +972,7 @@ export class MacroHistoryService {
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.'));
+        reject(new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true));
       }, this.timeoutMs);
       timer.unref?.();
     });
@@ -519,16 +981,19 @@ export class MacroHistoryService {
       let response: Response;
       try {
         response = await Promise.race([
-          this.transport(url, { redirect: 'error', signal: controller.signal }),
+          this.transport(params.url, { redirect: 'error', signal: controller.signal }),
           timeoutPromise,
         ]);
       } catch (err) {
         if (err instanceof MacroUpstreamSafeError) throw err;
         if (controller.signal.aborted) {
-          throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.');
+          throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true);
         }
         // fetch의 redirect: 'error'가 리다이렉트를 감지해 TypeError를 던진 경우 또는 네트워크 실패
-        throw new MacroUpstreamSafeError('외부 지표 서버 연결 또는 출처 검증에 실패했습니다.');
+        throw new MacroUpstreamSafeError(
+          '외부 지표 서버 연결 또는 출처 검증에 실패했습니다.',
+          true,
+        );
       }
 
       if (
@@ -537,51 +1002,56 @@ export class MacroHistoryService {
         response.headers.has('location')
       ) {
         void response.body?.cancel().catch(() => {});
-        throw new MacroUpstreamSafeError('외부 지표 출처 검증에 실패했습니다.');
+        throw new MacroUpstreamSafeError('외부 지표 출처 검증에 실패했습니다.', false);
       }
 
-      assertAllowedFredResponseOrigin(response.url);
+      assertAllowedResponseOriginAndPath(
+        response.url,
+        params.expectedOrigin,
+        params.expectedPathname,
+      );
 
       if (!response.ok) {
         void response.body?.cancel().catch(() => {});
-        throw new MacroUpstreamSafeError('외부 지표 서버 응답 확인에 실패했습니다.');
+        const retryable =
+          response.status === 403 || response.status === 429 || response.status >= 500;
+        throw new MacroUpstreamSafeError('외부 지표 서버 응답 확인에 실패했습니다.', retryable);
       }
 
       const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-      if (contentType.includes('text/html')) {
+      if (params.expectJson) {
+        if (contentType.includes('text/html') || !contentType.includes('application/json')) {
+          void response.body?.cancel().catch(() => {});
+          throw new MacroUpstreamSafeError('외부 지표 JSON 응답 형식이 올바르지 않습니다.', false);
+        }
+      } else if (contentType.includes('text/html')) {
         void response.body?.cancel().catch(() => {});
-        throw new MacroUpstreamSafeError('외부 지표 CSV 응답 형식이 올바르지 않습니다.');
+        throw new MacroUpstreamSafeError('외부 지표 CSV 응답 형식이 올바르지 않습니다.', false);
       }
 
       if (!response.body) {
-        throw new MacroUpstreamSafeError('외부 지표 CSV 응답 본문을 읽지 못했습니다.');
+        throw new MacroUpstreamSafeError(
+          params.expectJson
+            ? '외부 지표 JSON 응답 본문을 읽지 못했습니다.'
+            : '외부 지표 CSV 응답 본문을 읽지 못했습니다.',
+          false,
+        );
       }
 
       reader = response.body.getReader();
-      const csvText = await Promise.race([
-        readStreamWithByteCap(reader, this.maxBytes, controller.signal),
+      return await Promise.race([
+        readStreamWithByteCap(reader, params.maxBytes, controller.signal),
         timeoutPromise,
       ]);
-
-      const observations = parseFredCsv(csvText, seriesId, maxAllowedYmd);
-      const completedMs = this.now();
-      return {
-        seriesId,
-        bucketKind,
-        bucketFromYmd,
-        observations,
-        fetchedAt: new Date(completedMs).toISOString(),
-        expiresAtMs: completedMs + this.cacheTtlMs,
-      };
     } catch (err) {
       void reader?.cancel().catch(() => {});
       if (err instanceof MacroUpstreamSafeError) {
         throw err;
       }
       if (controller.signal.aborted) {
-        throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.');
+        throw new MacroUpstreamSafeError('외부 지표 조회 시간이 초과되었습니다.', true);
       }
-      throw new MacroUpstreamSafeError('외부 지표 서버 응답 확인에 실패했습니다.');
+      throw new MacroUpstreamSafeError('외부 지표 서버 응답 확인에 실패했습니다.', true);
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       try {
@@ -591,5 +1061,152 @@ export class MacroHistoryService {
       }
       this.activeControllers.delete(controller);
     }
+  }
+
+  private async fetchFromFredJsonApi(
+    seriesId: MacroSeriesId,
+    bucketFromYmd: string,
+    maxAllowedYmd: string,
+  ): Promise<MacroObservation[]> {
+    const url = buildFixedFredApiUrl(seriesId, bucketFromYmd, this.fredApiKey);
+    const jsonText = await this.runSerializedStLouisFed(() =>
+      this.fetchTextStrictly({
+        url,
+        expectedOrigin: FRED_API_FIXED_ORIGIN,
+        expectedPathname: FRED_API_OBSERVATIONS_PATH,
+        maxBytes: this.jsonMaxBytes,
+        expectJson: true,
+      }),
+    );
+    return parseFredJsonObservations(jsonText, maxAllowedYmd);
+  }
+
+  private async fetchFromCboeVixCsv(maxAllowedYmd: string): Promise<MacroObservation[]> {
+    const maxBytes = this.hasExplicitMaxBytes ? this.csvMaxBytes : MACRO_SERIES_CBOE_MAX_BYTES;
+    const csvText = await this.fetchTextStrictly({
+      url: buildFixedCboeVixCsvUrl(),
+      expectedOrigin: CBOE_VIX_FIXED_ORIGIN,
+      expectedPathname: CBOE_VIX_CSV_PATH,
+      maxBytes,
+    });
+    return parseCboeVixCsv(csvText, maxAllowedYmd);
+  }
+
+  private async fetchFromFedH15Dgs10Csv(
+    bucketKind: 'default' | 'extended',
+    maxAllowedYmd: string,
+  ): Promise<MacroObservation[]> {
+    const maxBytes = this.hasExplicitMaxBytes
+      ? this.csvMaxBytes
+      : bucketKind === 'extended'
+        ? MACRO_SERIES_JSON_MAX_BYTES
+        : MACRO_SERIES_MAX_BYTES;
+    const csvText = await this.fetchTextStrictly({
+      url: buildFixedFedH15Dgs10CsvUrl(bucketKind),
+      expectedOrigin: FED_H15_FIXED_ORIGIN,
+      expectedPathname: FED_H15_CSV_PATH,
+      maxBytes,
+    });
+    return parseFedH15Dgs10Csv(csvText, maxAllowedYmd);
+  }
+
+  private async fetchFromFredCsvWithRetry(
+    seriesId: MacroSeriesId,
+    bucketFromYmd: string,
+    maxAllowedYmd: string,
+  ): Promise<MacroObservation[]> {
+    const url = buildFixedFredCsvUrl(seriesId, bucketFromYmd);
+    const maxAttempts = 1 + this.retryDelaysMs.length;
+    let lastErr: unknown;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (attempt > 0) {
+        const delayMs = this.retryDelaysMs[attempt - 1] ?? 0;
+        if (delayMs > 0) {
+          await this.sleep(delayMs, this.shutdownController.signal);
+        }
+      }
+      try {
+        const csvText = await this.runSerializedStLouisFed(() =>
+          this.fetchTextStrictly({
+            url,
+            expectedOrigin: FRED_FIXED_ORIGIN,
+            expectedPathname: FRED_FIXED_CSV_PATH,
+            maxBytes: this.csvMaxBytes,
+          }),
+        );
+        return parseFredCsv(csvText, seriesId, maxAllowedYmd);
+      } catch (err) {
+        lastErr = err;
+        const isRetryable = err instanceof MacroUpstreamSafeError && err.retryable;
+        if (!isRetryable || this.closed || attempt + 1 >= maxAttempts) {
+          throw err;
+        }
+      }
+    }
+
+    throw lastErr instanceof Error
+      ? lastErr
+      : new MacroUpstreamSafeError('외부 지표 서버 응답 확인에 실패했습니다.');
+  }
+
+  private async fetchKeylessFallback(
+    seriesId: MacroSeriesId,
+    bucketKind: 'default' | 'extended',
+    bucketFromYmd: string,
+    maxAllowedYmd: string,
+  ): Promise<MacroObservation[]> {
+    if (seriesId === 'VIXCLS') {
+      return this.fetchFromCboeVixCsv(maxAllowedYmd);
+    }
+    if (seriesId === 'DGS10') {
+      return this.fetchFromFedH15Dgs10Csv(bucketKind, maxAllowedYmd);
+    }
+    return this.fetchFromFredCsvWithRetry(seriesId, bucketFromYmd, maxAllowedYmd);
+  }
+
+  private async fetchBucketFromUpstream(
+    seriesId: MacroSeriesId,
+    bucketKind: 'default' | 'extended',
+    bucketFromYmd: string,
+    maxAllowedYmd: string,
+  ): Promise<CachedMacroBucket> {
+    let observations: MacroObservation[];
+
+    if (this.fredApiKey) {
+      try {
+        observations = await this.fetchFromFredJsonApi(seriesId, bucketFromYmd, maxAllowedYmd);
+      } catch (primaryErr) {
+        if (this.closed) throw primaryErr;
+        try {
+          observations = await this.fetchKeylessFallback(
+            seriesId,
+            bucketKind,
+            bucketFromYmd,
+            maxAllowedYmd,
+          );
+        } catch {
+          throw primaryErr;
+        }
+      }
+    } else {
+      observations = await this.fetchKeylessFallback(
+        seriesId,
+        bucketKind,
+        bucketFromYmd,
+        maxAllowedYmd,
+      );
+    }
+
+    const completedMs = this.now();
+    return {
+      seriesId,
+      bucketKind,
+      bucketFromYmd,
+      observations,
+      fetchedAt: new Date(completedMs).toISOString(),
+      expiresAtMs: completedMs + this.cacheTtlMs,
+      staleUntilMs: completedMs + Math.max(this.cacheTtlMs, this.staleTtlMs),
+    };
   }
 }

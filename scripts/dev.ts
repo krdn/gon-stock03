@@ -112,7 +112,7 @@ export async function assertDevPortsAvailable(
 
 /**
  * 일반 개발 모드(`npm run dev`)의 Vite 웹 자식 프로세스 환경변수를 조립한다:
- * - 민감 키(`KIS_*`, `INFISICAL_*`, `OPENDART_*`)를 제거하고,
+ * - 민감 키(`KIS_*`, `INFISICAL_*`, `OPENDART_*`, `FRED_*`)를 제거하고,
  * - `STOCK_PORT` 변경 시에도 Vite 프록시가 정확한 백엔드 포트를 바라보도록 `STOCK_API_PROXY_TARGET`을 명시한다.
  */
 export function buildNormalDevWebEnv(
@@ -125,7 +125,8 @@ export function buildNormalDevWebEnv(
       ([name]) =>
         !name.startsWith('KIS_') &&
         !name.startsWith('INFISICAL_') &&
-        !name.startsWith('OPENDART_'),
+        !name.startsWith('OPENDART_') &&
+        !name.startsWith('FRED_'),
     ),
   );
   return {
@@ -142,6 +143,7 @@ function stripAllSensitiveAndAlertEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
         !name.startsWith('KIS_') &&
         !name.startsWith('INFISICAL_') &&
         !name.startsWith('OPENDART_') &&
+        !name.startsWith('FRED_') &&
         !name.startsWith('GON_STOCK_ALERT_WEBHOOK_') &&
         !name.startsWith('GON_STOCK_ALERT_'),
     ),
@@ -581,7 +583,11 @@ async function loadDevCredentials(env: NodeJS.ProcessEnv, realtime = false) {
     }
     const applied = applyKisRecords(env, fetched.records);
     if (applied.ok) {
-      if (!env.OPENDART_API_KEY?.trim() || (realtime && !env.KIS_HTS_ID?.trim())) {
+      if (
+        !env.OPENDART_API_KEY?.trim() ||
+        !env.FRED_API_KEY?.trim() ||
+        (realtime && !env.KIS_HTS_ID?.trim())
+      ) {
         const stock = await fetchKisSecretsViaUniversalAuth(
           machineAuth.config,
           fetch,

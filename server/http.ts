@@ -624,7 +624,12 @@ export function makeServer(
   );
   paper.setEnvExchangeNotice(market.envNotice);
   const morningNow = realtimeOptions?.now ?? (() => Date.now());
-  const macroHistory = macroHistoryService ?? new MacroHistoryService({ now: morningNow });
+  const macroHistory =
+    macroHistoryService ??
+    new MacroHistoryService({
+      now: morningNow,
+      fredApiKey: process.env.FRED_API_KEY,
+    });
   const etfPdfSync =
     etfPdfSyncService ??
     new EtfPdfSyncService({

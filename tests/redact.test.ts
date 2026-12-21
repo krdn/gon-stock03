@@ -5004,3 +5004,22 @@ test('#424-1: d1/d2 작은따옴표 내부 따옴표·구두점·탭 Fail-Closed
     );
   }
 });
+
+test('FRED_API_KEY 환경변수 원문 및 api_key 쿼리 파라미터(/fred/ 상대 URL 포함)가 완전히 마스킹된다', () => {
+  const synthKey = 'SYNTH_FRED_API_KEY_SECRET_001122';
+  const env = { FRED_API_KEY: synthKey };
+
+  const samples = [
+    `FRED upstream error with raw ${synthKey} leaked`,
+    `https://api.stlouisfed.org/fred/series/observations?series_id=SP500&api_key=${synthKey}&file_type=json`,
+    `/fred/series/observations?series_id=SP500&api_key=${synthKey}&file_type=json`,
+    `series_id=SP500&api_key=${synthKey}&file_type=json`,
+    `FRED_API_KEY=${synthKey}`,
+    JSON.stringify({ fredApiKey: synthKey, api_key: synthKey }),
+  ];
+
+  for (const sample of samples) {
+    const out = redactSensitive(sample, [], env);
+    assert.equal(out.includes(synthKey), false, `FRED_API_KEY 노출 감지: ${out}`);
+  }
+});

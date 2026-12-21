@@ -1,0 +1,20 @@
+{
+  "id": "evt-pending-macro-fred-api-official-fallback-526",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-21",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "fix",
+  "status": "in_progress",
+  "affectedNodes": [
+    "api-http-gateway"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "GET /api/data/macro-series 공식 FRED JSON API 1차 전환 및 CBOE·연준 H.15 무인증 공식 폴백 결합 (#526)",
+    "why": "fred.stlouisfed.org/graph/fredgraph.csv 앞단 Akamai Bot Manager 403/tarpit 차단을 공식 API와 무인증 원천 CSV·직렬화·24h stale 스냅샷으로 근본 해결",
+    "impact": "FRED_API_KEY Infisical 선택 주입 시 전 4종 공식 JSON API 활성화, 미설정 시에도 VIXCLS(CBOE)·DGS10(연준 H.15) 공식 CSV 및 SP500·NASDAQCOM 직렬 백오프+stale 방어로 하위 호환 (ddlChanges=0)"
+  },
+  "before": "",
+  "after": ""
+}

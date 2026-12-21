@@ -23,6 +23,7 @@ const ENV_SECRET_KEYS = [
   'KIS_WS_APPROVAL_KEY',
   'OPENDART_API_KEY',
   'OPENDART_CRTFC_KEY',
+  'FRED_API_KEY',
   'INFISICAL_CLIENT_SECRET',
   'INFISICAL_TOKEN',
 ] as const;
@@ -40,6 +41,7 @@ const EXACT_NORMALIZED_SENSITIVE_KEYS = new Set<string>([
   'kisappkey',
   'apikey',
   'opendartapikey',
+  'fredapikey',
   'crtfckey',
   'opendartcrtfckey',
   'approvalkey',
@@ -202,7 +204,7 @@ const SENSITIVE_FIELD_ANCHOR_REGEX = new RegExp(SENSITIVE_FIELD_PATTERN, 'gi');
 const JSON_NUMBER_PRIMITIVE_STEP_REGEX = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const ABS_URL_PREFIX_REGEX = /https?:(?:\/\/|\\+\/\\+\/)/gi;
 const ABS_URL_PREFIX_STEP_REGEX = /https?:(?:\/\/|\\+\/\\+\/)/iy;
-const REL_API_URL_PREFIX_REGEX = /\/(?:uapi|oauth2)\//gi;
+const REL_API_URL_PREFIX_REGEX = /\/(?:uapi|oauth2|fred)\//gi;
 const RESIDUAL_QUERY_ANCHOR_REGEX = /\?([A-Za-z0-9_.-]+)=/g;
 
 // 5a/5c/5d) Authorization / Proxy-Authorization 고정 키워드 앵커 + 스킴 스티키 스텝(R7-M1·R7-M2·R8-M3)

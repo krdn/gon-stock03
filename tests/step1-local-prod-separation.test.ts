@@ -855,6 +855,7 @@ test('4. dev.ts & vite.config.ts: 포트 점유 한국어 차단 및 --isolated(
         KIS_APP_KEY: 'secret-kis-key',
         INFISICAL_CLIENT_SECRET: 'secret-infisical',
         OPENDART_API_KEY: 'secret-dart',
+        FRED_API_KEY: 'secret-fred',
       },
       4354,
       4353,
@@ -865,6 +866,7 @@ test('4. dev.ts & vite.config.ts: 포트 점유 한국어 차단 및 --isolated(
     assert.equal(normalWebEnv.KIS_APP_KEY, undefined);
     assert.equal(normalWebEnv.INFISICAL_CLIENT_SECRET, undefined);
     assert.equal(normalWebEnv.OPENDART_API_KEY, undefined);
+    assert.equal(normalWebEnv.FRED_API_KEY, undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -3898,6 +3900,7 @@ test('19. [R2-m3 & R2-m5 & R2-m6 & R2-m7] 백업 flock 후 --chdir 경합 방어
     assert.equal(DEFAULT_HEALTHCHECK_RETRY_DELAY_MS, 1_000);
 
     assert.ok(FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS.includes('OPENDART_API_KEY'));
+    assert.ok(FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS.includes('FRED_API_KEY'));
     assert.ok(FORBIDDEN_PRE_INJECTED_KIS_ENV_KEYS.includes('KIS_HTS_ID'));
 
     const prodDataDir = join(root, 'm7-data');
@@ -3918,7 +3921,7 @@ test('19. [R2-m3 & R2-m5 & R2-m6 & R2-m7] 백업 flock 후 --chdir 경합 방어
       { mode: 0o600 },
     );
 
-    for (const optSecretKey of ['OPENDART_API_KEY', 'KIS_HTS_ID'] as const) {
+    for (const optSecretKey of ['OPENDART_API_KEY', 'FRED_API_KEY', 'KIS_HTS_ID'] as const) {
       await assert.rejects(
         () =>
           bootstrapProductionEnvironment({
