@@ -32,10 +32,12 @@ import {
 import { Store } from '../server/store.ts';
 import {
   DEFAULT_AUTO_ARM_BASE_URL,
+  MAX_HTTP_RESPONSE_BYTES,
   assertLoopbackBaseUrl,
   runPreOpenAutoArm,
   serializeSafeAutoArmResult,
 } from '../scripts/pre-open-auto-arm.ts';
+import { advanceTick } from '../server/engine.ts';
 
 const AES_KEY = '0123456789abcdef0123456789abcdef';
 const AES_IV = '0123456789abcdef';
@@ -1750,5 +1752,100 @@ test('12. [#459] 실제 makeServer 응답에서 snapshot.baselineUnverified 명�
       await h.closeAll();
       rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test('13. 대용량 DEMO 주문(10,000건, >2 MiB /api/state) 및 비거래일 DEMO 손실 한도 도달 이후에도 평일 08:40 runPreOpenAutoArm이 ARMED_READY로 통과하고 16 MiB 초과 응답은 Fail-Closed 차단한다', async (t) => {
+  assert.equal(MAX_HTTP_RESPONSE_BYTES, 16 * 1024 * 1024);
+
+  // (13-a) 실제 makeServer에서 DEMO 주문 10,000건(~3.5~4 MiB JSON) + DEMO 손실 한도 도달 상태에서도 KIS 장전 자동 무장 정상 성공
+  {
+    const root = mkdtempSync(join(tmpdir(), 'gon-auto-arm-large-demo-'));
+    const h = createAutoArmHarness({
+      t,
+      initialNowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      leaseDir: join(root, 'leases'),
+    });
+    const server = makeServer(
+      h.store,
+      h.kis,
+      [0],
+      undefined,
+      { config: h.rtConfig, connect: h.connect, now: h.now },
+    );
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      h.store.update((state) => {
+        state.positions = [];
+        state.startingEquity = state.cash;
+        state.cash -= state.risk.dailyLoss;
+        state.playing = true;
+        state.strategies[0]!.active = true;
+        const orders = [];
+        for (let i = 0; i < 10_000; i += 1) {
+          const id = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+          const reqId = `11111111-1111-4000-8000-${String(i).padStart(12, '0')}`;
+          orders.push({
+            id,
+            code: '069500',
+            side: (i % 2 === 0 ? 'buy' : 'sell') as 'buy' | 'sell',
+            qty: 1,
+            price: 18_300,
+            filledPrice: 18_300,
+            status: 'filled' as const,
+            createdAt: '2026-12-02T01:30:00.000Z',
+            filledAt: '2026-12-02T01:30:03.000Z',
+            source: 'ma-01',
+            fee: 3,
+            tax: 0,
+            requestId: reqId,
+          });
+        }
+        state.orders = orders;
+        advanceTick(state);
+      });
+
+      const rawStateText = await (await fetch(`${baseUrl}/api/state`)).text();
+      const payloadBytes = Buffer.byteLength(rawStateText, 'utf8');
+      assert.ok(
+        payloadBytes > 2 * 1024 * 1024,
+        `10,000건 주문 /api/state 응답(${payloadBytes}B)이 구 상한 2 MiB를 초과해야 한다`,
+      );
+      assert.ok(payloadBytes < MAX_HTTP_RESPONSE_BYTES);
+
+      const res = await runPreOpenAutoArm({ baseUrl, nowMs: h.now(), logFn: () => {} });
+      assert.equal(res.exitCode, 0, `대용량 응답 무장 실패: ${JSON.stringify(res)}`);
+      assert.equal(res.ok, true);
+      assert.equal(res.status, 'ARMED_READY');
+      assert.equal(res.armed, true);
+      assert.equal(res.ledgerBuyAllowed, true);
+    } finally {
+      server.close();
+      await once(server, 'close');
+      await h.closeAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // (13-b) 16 MiB 상한 초과 응답은 여전히 HTTP_ERROR(HTTP_TRANSPORT_ERROR)로 즉시 Fail-Closed 차단
+  {
+    const hugePad = 'x'.repeat(MAX_HTTP_RESPONSE_BYTES + 4096);
+    const res = await runPreOpenAutoArm({
+      nowMs: Date.parse('2026-12-03T08:40:00+09:00'),
+      fetch: async () =>
+        new Response(`{"pad":"${hugePad}"}`, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    });
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'HTTP_ERROR');
+    assert.equal(res.reasonCode, 'HTTP_TRANSPORT_ERROR');
+    assert.match(res.detail, /HTTP 응답 크기 상한/);
   }
 });

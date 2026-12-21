@@ -113,6 +113,48 @@ export function halt(state: State, stopped: boolean) {
   if (stopped) { state.playing = false; state.strategies.forEach(s => { s.active = false; }); }
   record(state, stopped ? '신규 주문 긴급정지' : '신규 주문 허용', stopped ? '전략이 정지되었습니다. 미체결 주문은 별도 취소가 필요합니다.' : '전략은 개별 시작이 필요합니다.', stopped ? 'warning' : 'info');
 }
+/** DEMO 합성 계좌의 누적 손실이 공통 손실 한도(`state.risk.dailyLoss`) 이상인지 판별한다. */
+export function isDemoLossLimitReached(state: State): boolean {
+  return state.startingEquity - equity(state) >= state.risk.dailyLoss;
+}
+/**
+ * DEMO 손실 한도 도달 또는 DEMO 재생 예외 시 전역 `state.risk.halted`를 변경하지 않고
+ * DEMO 자동 재생(`state.playing`)과 활성 DEMO 전략(`environment !== 'kis-paper'`)만 격리 정지한다.
+ */
+export function stopDemoPlayback(
+  state: State,
+  reason: 'loss_limit' | 'playback_error' = 'loss_limit',
+): void {
+  const wasPlaying = state.playing;
+  state.playing = false;
+  let stoppedDemoStrategy = false;
+  for (const s of state.strategies) {
+    if (s.environment !== 'kis-paper' && s.active) {
+      s.active = false;
+      stoppedDemoStrategy = true;
+    }
+  }
+  if (reason === 'playback_error') {
+    record(state, '데모 재생 실패', '상태를 확인한 뒤 재개하세요.', 'error', {
+      environment: 'demo',
+      target: 'strategies',
+    });
+    return;
+  }
+  if (
+    wasPlaying ||
+    stoppedDemoStrategy ||
+    state.events[0]?.title !== '데모 손실 한도 도달 · 재생 정지'
+  ) {
+    record(
+      state,
+      '데모 손실 한도 도달 · 재생 정지',
+      '데모 손실 한도에 도달해 데모 자동 재생과 데모 전략을 정지했습니다. KIS 모의 전역 긴급정지에는 영향을 주지 않습니다.',
+      'warning',
+      { environment: 'demo', target: 'risk' },
+    );
+  }
+}
 /**
  * DEMO 주문을 접수하거나 시장가('MARKET')인 경우 현재 합성 시세로 즉시 체결한다.
  */
@@ -230,7 +272,7 @@ export function placeOrder(state: State, input: OrderInputPayload, source = 'man
     };
     state.orders.unshift(order);
     record(state, '데모 주문 체결', `${instrument.name} 시장가 ${input.side === 'buy' ? '매수' : '매도'} ${input.qty}주 · ${unitPrice.toLocaleString('ko-KR')}원 · 비용 ${(orderFee + orderTax).toLocaleString('ko-KR')}원`);
-    if (!state.risk.halted && state.startingEquity - equity(state) >= state.risk.dailyLoss) halt(state, true);
+    if (isDemoLossLimitReached(state)) stopDemoPlayback(state, 'loss_limit');
     return order;
   }
   const order: Order = {
@@ -476,9 +518,10 @@ export function advanceTick(state: State) {
     order.status = 'filled'; order.filledPrice = instrument.price; order.filledAt = new Date().toISOString(); order.fee = cost; order.tax = tax;
     record(state, '데모 주문 체결', `${instrument.name} ${order.qty}주 · ${instrument.price.toLocaleString('ko-KR')}원 · 비용 ${cost + tax}원`);
   }
-  if (!state.risk.halted && state.startingEquity - equity(state) >= state.risk.dailyLoss) halt(state, true);
+  const demoLossReached = isDemoLossLimitReached(state);
+  if (demoLossReached) stopDemoPlayback(state, 'loss_limit');
   for (const strategy of state.strategies) {
-    if (strategy.environment === 'kis-paper' || !strategy.active || strategy.lastTick === state.tick || state.risk.halted) continue;
+    if (strategy.environment === 'kis-paper' || !strategy.active || strategy.lastTick === state.tick || state.risk.halted || demoLossReached) continue;
     if (isPortfolioRule(strategy.rule)) {
       strategy.active = false;
       strategy.lastSignal = 'hold';

@@ -30,7 +30,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z, ZodError } from 'zod';
 import { ruleBacktestInput, backtestInput, codeSchema, eventReadInput, haltInput, idInput, journalInput, kisIntradayInput, kisOrderbookInput, orderInput, orderReviseInput, configuredPaperOrderInput, paperOrderInput, paperQuantitySetting, paperRecoveryInput, resolveStrategyRevision, riskInput, storageErrorMessage, strategyDeleteInput, strategyInput, strategyUpdateInput } from '../shared/contracts.ts';
-import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, placeOrder, record, reviseOrderWithMeta, sanitizeDemoOrderForResponse, sanitizeDemoStateForResponse } from './engine.ts';
+import { advanceTick, backtest, cancelOrder, DemoOrderError, halt, isDemoLossLimitReached, placeOrder, record, reviseOrderWithMeta, sanitizeDemoOrderForResponse, sanitizeDemoStateForResponse } from './engine.ts';
 import { recordConnection, recordKisEvent } from './events.ts';
 import { KisClient, KisFailure, KisNotSent } from './kis.ts';
 import { redactSensitiveValue } from './redact.ts';
@@ -1846,7 +1846,10 @@ export function makeServer(
             case '/api/orders/cancel': cancelOrder(state, idInput.parse(input).id); return { message: '미체결 주문을 취소했습니다.' };
             case '/api/tick': advanceTick(state); return { message: `데모 봉 #${state.tick}에서 체결과 전략 신호를 평가했습니다.` };
             case '/api/playback': {
-              if (state.risk.halted && !state.playing) throw new Error('신규 주문 정지 상태입니다.');
+              if (!state.playing) {
+                if (state.risk.halted) throw new Error('신규 주문 정지 상태입니다.');
+                if (isDemoLossLimitReached(state)) throw new Error('손실 한도를 초과했습니다.');
+              }
               state.playing = !state.playing; record(state, state.playing ? '자동 데모 재생 시작' : '자동 데모 재생 정지', '3초마다 합성 봉을 생성합니다. KIS 주문을 실행하지 않습니다.'); return {};
             }
             case '/api/watchlist': {

@@ -9,7 +9,7 @@ import { PaperBroker } from '../server/paper.ts';
 import { stateSnapshotSchema } from '../shared/contracts.ts';
 import { initialState } from '../shared/fixtures.ts';
 import { equity } from '../shared/model.ts';
-import { advanceTick, placeOrder } from '../server/engine.ts';
+import { advanceTick, placeOrder, stopDemoPlayback } from '../server/engine.ts';
 import { startTestServer } from './test-server.ts';
 
 test('risk resume rejects unknown and sending, persists halt across restart, and never cancels accepted orders', async () => {
@@ -245,11 +245,147 @@ test('DEMO manual and actual strategy signals share order and position limits, l
     assert.ok(state.events.some(e => e.title === '전략 주문 차단' && /한도|투자금/.test(e.detail)));
   }
   const state = initialState(); state.positions = []; state.startingEquity = state.cash; state.cash -= state.risk.dailyLoss;
+  state.playing = true;
+  state.strategies.push({
+    id: 'kis-keep-active',
+    name: 'KIS 격리 전략',
+    code: '005930',
+    fast: 2,
+    slow: 4,
+    qty: 1,
+    environment: 'kis-paper',
+    active: true,
+    lastSignal: 'hold',
+    lastTick: -1,
+  });
   state.strategies[0].active = true; advanceTick(state);
-  assert.equal(state.risk.halted, true); assert.equal(state.orders.length, 0);
+  assert.equal(state.risk.halted, false, 'DEMO 손실 한도 도달이 전역 risk.halted를 오염시키면 안 된다');
+  assert.equal(state.playing, false, 'DEMO 자동 재생은 즉시 정지되어야 한다');
+  assert.equal(state.strategies[0].active, false, 'DEMO 전략은 정지되어야 한다');
+  assert.equal(
+    state.strategies.find(s => s.id === 'kis-keep-active')?.active,
+    true,
+    'kis-paper 전략은 DEMO 손실 한도로 정지되면 안 된다',
+  );
+  assert.equal(state.orders.length, 0);
+  assert.equal(state.events[0]?.title, '데모 손실 한도 도달 · 재생 정지');
+  assert.equal(state.events[0]?.environment, 'demo');
   for (const source of ['manual', 'risk-strategy']) {
     const state = initialState(); state.risk.maxOrder = 10000000;
     placeOrder(state, { requestId: source, code: '005930', side: 'sell', qty: 30, price: 72800 }, source);
     assert.throws(() => placeOrder(state, { requestId: source + '-extra', code: '005930', side: 'sell', qty: 1, price: 72800 }, source), /보유/);
+  }
+});
+
+test('DEMO loss limit (placeOrder/advanceTick) and playback error isolate from global risk.halted, reject POST /api/playback start, and never transition PaperAutopilot to risk_halted', async () => {
+  // 1) placeOrder MARKET 체결 중 수수료·세금 차감으로 DEMO 손실 한도에 도달한 경우
+  {
+    const mktState = initialState();
+    mktState.playing = true;
+    mktState.strategies[0].active = true;
+    mktState.strategies.push({
+      id: 'kis-paper-strat',
+      name: 'KIS 모의 전략',
+      code: '005930',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      environment: 'kis-paper',
+      active: true,
+      lastSignal: 'hold',
+      lastTick: -1,
+    });
+    // 시장가 매수 수수료(11원)만큼 체결 직후 정확히 dailyLoss에 도달하도록 설정
+    mktState.startingEquity = equity(mktState) + mktState.risk.dailyLoss - 5;
+    const filled = placeOrder(mktState, {
+      requestId: 'demo-mkt-loss-hit',
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      orderType: 'MARKET',
+    });
+    assert.equal(filled.status, 'filled');
+    assert.equal(mktState.risk.halted, false);
+    assert.equal(mktState.playing, false);
+    assert.equal(mktState.strategies[0].active, false);
+    assert.equal(mktState.strategies.find(s => s.id === 'kis-paper-strat')?.active, true);
+    assert.equal(mktState.events[0]?.title, '데모 손실 한도 도달 · 재생 정지');
+    assert.equal(mktState.events[0]?.environment, 'demo');
+  }
+
+  // 2) DEMO 재생 예외(playback_error) 격리: 전역 risk.halted 미변경 및 kis-paper 전략 보존
+  {
+    const errState = initialState();
+    errState.playing = true;
+    errState.strategies[0].active = true;
+    errState.strategies.push({
+      id: 'kis-paper-keep',
+      name: 'KIS 유지 전략',
+      code: '005930',
+      fast: 5,
+      slow: 20,
+      qty: 1,
+      environment: 'kis-paper',
+      active: true,
+      lastSignal: 'hold',
+      lastTick: -1,
+    });
+    stopDemoPlayback(errState, 'playback_error');
+    assert.equal(errState.risk.halted, false);
+    assert.equal(errState.playing, false);
+    assert.equal(errState.strategies[0].active, false);
+    assert.equal(errState.strategies.find(s => s.id === 'kis-paper-keep')?.active, true);
+    assert.equal(errState.events[0]?.title, '데모 재생 실패');
+    assert.equal(errState.events[0]?.environment, 'demo');
+  }
+
+  // 3) HTTP 서버 통합: DEMO 손실 한도 도달 시 POST /api/playback 시작 거부(400) + PaperAutopilot risk_halted 미전이
+  const store = new Store(':memory:');
+  const kis = new KisClient({ key: 'APP_KEY_DEMO_ISO', secret: 'APP_SEC_DEMO_ISO', account: '87654321', product: '01' });
+  const srv = await startTestServer(store, kis);
+  const post = (path: string, data: unknown = {}) =>
+    fetch(`${srv.url}/api/${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Workbench': 'local', Connection: 'close' },
+      body: JSON.stringify(data),
+    });
+
+  try {
+    store.update(state => {
+      state.positions = [];
+      state.startingEquity = state.cash;
+      state.cash -= state.risk.dailyLoss;
+      state.playing = true;
+      state.strategies[0].active = true;
+    });
+
+    // POST /api/tick -> advanceTick 내부에서 데모 재생·데모 전략만 정지하고 risk.halted=false 유지
+    const tickRes = await post('tick', {});
+    assert.equal(tickRes.status, 200);
+
+    const afterTickSnap = stateSnapshotSchema.parse(await (await fetch(`${srv.url}/api/state`)).json());
+    assert.equal(afterTickSnap.risk.halted, false);
+    assert.equal(afterTickSnap.playing, false);
+    assert.equal(afterTickSnap.autopilot?.phase, 'disarmed');
+    assert.equal(afterTickSnap.autopilot?.haltReason, null);
+
+    // 이미 손실 한도 도달 상태에서 POST /api/playback 재생 시작 요청 시 400 거부 및 playing=false 유지
+    const playRes = await post('playback', {});
+    assert.equal(playRes.status, 400);
+    const playErr = (await playRes.json()) as { error?: string };
+    assert.match(playErr.error ?? '', /손실 한도를 초과했습니다/);
+    assert.equal(store.read().playing, false);
+    assert.equal(store.read().risk.halted, false);
+
+    // 반면 운영자 수동 전역 긴급정지(POST /api/risk/halt {"halted":true})는 기존 계약대로 즉시 risk_halted 전이
+    const manualHaltRes = await post('risk/halt', { halted: true });
+    assert.equal(manualHaltRes.status, 200);
+    const afterManualHalt = stateSnapshotSchema.parse(await (await fetch(`${srv.url}/api/state`)).json());
+    assert.equal(afterManualHalt.risk.halted, true);
+    assert.equal(afterManualHalt.autopilot?.phase, 'halted');
+    assert.equal(afterManualHalt.autopilot?.haltReason, 'risk_halted');
+  } finally {
+    await srv.close();
+    store.close();
   }
 });

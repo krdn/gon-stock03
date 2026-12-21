@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { assertLoopbackMorningBaseUrl, runPreOpenMorningGenerate, runPreOpenMorningGenerateCli, serializeSafeMorningGuardResult } from '../scripts/pre-open-morning-generate.ts';
+import { MAX_MORNING_GUARD_RESPONSE_BYTES, assertLoopbackMorningBaseUrl, runPreOpenMorningGenerate, runPreOpenMorningGenerateCli, serializeSafeMorningGuardResult } from '../scripts/pre-open-morning-generate.ts';
 import { KisClient } from '../server/kis.ts';
 import { Store } from '../server/store.ts';
 import { disconnectedConnection } from '../shared/status.ts';
@@ -10,6 +10,7 @@ import { startTestServer } from './test-server.ts';
 const FORBIDDEN = ['/api/morning/approve', '/api/autopilot/arm', '/api/kis/order', '/api/morning/carry/start'];
 
 test('#423-1. 6중 가드 사전 차단: 비루프백·주말·공휴일·달력 만료·시각창 외·LLM 정책·금지 경로 0건·시크릿 마스킹', async () => {
+  assert.equal(MAX_MORNING_GUARD_RESPONSE_BYTES, 16 * 1024 * 1024);
   for (const bad of ['http://0.0.0.0:4304', 'http://localhost:4304', 'https://127.0.0.1:4304']) assert.throws(() => assertLoopbackMorningBaseUrl(bad));
   assert.equal(assertLoopbackMorningBaseUrl('http://127.0.0.1:4304/'), 'http://127.0.0.1:4304');
   assert.equal(/(?:node:sqlite|better-sqlite3|server\/store|server\/db)/.test(readFileSync(resolve(process.cwd(), 'scripts/pre-open-morning-generate.ts'), 'utf8')), false);

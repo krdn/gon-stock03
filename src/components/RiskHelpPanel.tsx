@@ -246,9 +246,9 @@ export function RiskHelpPanel({
           <article className="risk-help-card">
             <h3>Q. DEMO와 KIS 모의의 손실 계산 기준은 어떻게 다른가요?</h3>
             <p>
-              DEMO는 <code>startingEquity − equity(state)</code>로 계산하며 일별 자동 초기화가 없고, 틱 진행(
-              <code>advanceTick</code>) 중 손실이 한도에 도달하면 자동으로 긴급정지(<code>halt(state, true)</code>)가
-              걸립니다. 반면 KIS 모의는 KST 거래일(<code>paperRisk.day</code>) 첫 주문 검증 시점의{' '}
+              DEMO는 <code>startingEquity − equity(state)</code>로 계산하며 일별 자동 초기화가 없고, 손실이 한도에
+              도달하면 DEMO 신규 주문이 차단되며 틱 진행(<code>advanceTick</code>) 중에는 DEMO 자동 재생과 DEMO 전략만
+              격리 정지됩니다(KIS 모의 전역 긴급정지에는 영향 없음). 반면 KIS 모의는 KST 거래일(<code>paperRisk.day</code>) 첫 주문 검증 시점의{' '}
               <code>baselineEquity − totalEquity</code>를 사용하며 입출금은 보정하지 않습니다.
             </p>
           </article>

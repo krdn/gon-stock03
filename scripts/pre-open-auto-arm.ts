@@ -30,7 +30,8 @@ export const PRE_OPEN_WINDOW_END_MS = (8 * 3_600 + 55 * 60) * 1_000; // 08:55:00
 const DEFAULT_STATE_TIMEOUT_MS = 5_000;
 const DEFAULT_KIS_CHECK_TIMEOUT_MS = 20_000;
 const DEFAULT_ARM_TIMEOUT_MS = 25_000;
-const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
+/** `state.orders` 최대 보관 상한(10,000건) 및 `events`(1,000건) 포함 `/api/state` 응답을 여유 있게 수용하는 상한(16 MiB). */
+export const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
 const KST_OFFSET_MS = 9 * 3_600_000;
 
 export type PreOpenAutoArmStatus =
