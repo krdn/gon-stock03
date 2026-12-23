@@ -7,6 +7,7 @@ import {
   resolveConfirmedKrxHours,
   resolveSessionNotice,
 } from './krx-calendar.ts';
+import { addDays, type DailyCaptureWindow, type DailyRun } from './market-data.ts';
 
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, '시각은 HH:MM으로 입력하세요.');
 export const sessionWindow = z
@@ -75,11 +76,149 @@ export function krxHours(date: string, notice?: ExchangeNotice) {
   const session = resolveSessionNotice(date, notice);
   return session ? { open: session.open, close: session.close } : { open: '09:00', close: '15:30' };
 }
+/** 정규장 폐장 후 확정 일봉 수집 시작 오프셋 (`close + 10분`, 평일 `15:40 KST`). */
+export const REGULAR_POST_CLOSE_START_OFFSET_MS = 10 * 60_000;
+/** 정규장 폐장 후 확정 일봉 수집 종료 오프셋 (`close + 25분`, 평일 `15:55 KST` · 애프터마켓 16:00 전 안전 마진). */
+export const REGULAR_POST_CLOSE_END_OFFSET_MS = 25 * 60_000;
+/** 무표기 레거시 당일 수집본을 정규장 확정본으로 보수 인정하는 최대 오프셋 (`close + 30분`, 평일 `16:00 KST`). */
+export const LEGACY_REGULAR_POST_CLOSE_END_OFFSET_MS = 30 * 60_000;
+
+export type EffectiveDailyCaptureWindow = DailyCaptureWindow | 'legacy_confirmed' | 'morning';
+
 export function afterCloseBuffer(day: string, now: number, notice?: ExchangeNotice) {
   const confirmed = resolveConfirmedKrxHours(day, notice);
   if (!confirmed) return false;
   const iso = isoDay(day.trim());
-  return now >= Date.parse(iso + 'T' + confirmed.close + ':00+09:00') + 600000;
+  return now >= Date.parse(iso + 'T' + confirmed.close + ':00+09:00') + REGULAR_POST_CLOSE_START_OFFSET_MS;
+}
+
+/**
+ * 지정 거래일의 동적 정규장 확정 수집창(`[close + 10분, close + 25분)`) 내부인지 판정한다.
+ * - 평일(`15:30` 폐장): `15:40:00 <= now < 15:55:00 KST`
+ * - 수능일 등 특별 개장일(`16:30` 폐장): `16:40:00 <= now < 16:55:00 KST`
+ */
+export function isWithinRegularPostCloseWindow(day: string, now: number, notice?: ExchangeNotice): boolean {
+  const confirmed = resolveConfirmedKrxHours(day, notice);
+  if (!confirmed) return false;
+  const iso = isoDay(day.trim());
+  const closeMs = Date.parse(iso + 'T' + confirmed.close + ':00+09:00');
+  if (!Number.isFinite(closeMs)) return false;
+  return (
+    now >= closeMs + REGULAR_POST_CLOSE_START_OFFSET_MS &&
+    now < closeMs + REGULAR_POST_CLOSE_END_OFFSET_MS
+  );
+}
+
+/**
+ * 지정 거래일의 정규장 확정 수집창 종료 경계(`now >= close + 25분`)를 경과했는지 판정한다.
+ */
+export function isAfterRegularPostCloseWindow(day: string, now: number, notice?: ExchangeNotice): boolean {
+  const confirmed = resolveConfirmedKrxHours(day, notice);
+  if (!confirmed) return false;
+  const iso = isoDay(day.trim());
+  const closeMs = Date.parse(iso + 'T' + confirmed.close + ':00+09:00');
+  if (!Number.isFinite(closeMs)) return false;
+  return now >= closeMs + REGULAR_POST_CLOSE_END_OFFSET_MS;
+}
+
+/**
+ * 일봉 수집 완료 시점을 기준으로 `captureWindow` 등급을 결정론적으로 분류한다.
+ * - `captureDate > addDays(targetDate, 1)` 또는 `D+1 08:00:00 KST` 이후 완료 → `next_day_confirmed`
+ * - `captureDate === targetDate`이고 `[close + 10분, close + 25분)` 이내 완료 → `regular_post_close`
+ * - 그 외(당일 `close + 25분` 이후 애프터마켓 구간·경계 초과 완료·`D+1 00:00~07:59` 야간 배치 미확정 구간) → `after_market_provisional`
+ */
+export function classifyDailyCaptureWindow(params: {
+  targetDate: string;
+  captureDate: string;
+  completedAtMs: number;
+  notice?: ExchangeNotice;
+}): DailyCaptureWindow {
+  const targetCompact = params.targetDate.trim().replaceAll('-', '');
+  const captureCompact = params.captureDate.trim().replaceAll('-', '');
+  if (!/^\d{8}$/.test(targetCompact) || !/^\d{8}$/.test(captureCompact) || !Number.isFinite(params.completedAtMs)) {
+    return 'after_market_provisional';
+  }
+  const nextCalendarDay = addDays(targetCompact, 1);
+  if (captureCompact > nextCalendarDay) {
+    return 'next_day_confirmed';
+  }
+  if (captureCompact === nextCalendarDay) {
+    const nextDay0800Ms = Date.parse(`${isoDay(nextCalendarDay)}T08:00:00+09:00`);
+    return Number.isFinite(nextDay0800Ms) && params.completedAtMs >= nextDay0800Ms
+      ? 'next_day_confirmed'
+      : 'after_market_provisional';
+  }
+  if (captureCompact === targetCompact) {
+    return isWithinRegularPostCloseWindow(targetCompact, params.completedAtMs, params.notice)
+      ? 'regular_post_close'
+      : 'after_market_provisional';
+  }
+  return 'after_market_provisional';
+}
+
+/**
+ * 일봉 수집창 등급별 저장·조회 우선순위 점수를 반환한다.
+ * `next_day_confirmed(3) > regular_post_close(2) > legacy/morning(1) > after_market_provisional(0)`.
+ */
+export function captureWindowPriority(window: EffectiveDailyCaptureWindow): number {
+  switch (window) {
+    case 'next_day_confirmed':
+      return 3;
+    case 'regular_post_close':
+      return 2;
+    case 'legacy_confirmed':
+    case 'morning':
+      return 1;
+    case 'after_market_provisional':
+      return 0;
+  }
+}
+
+/**
+ * `DailyRun`의 명시 `captureWindow` 또는 무표기 레거시 필드를 보수적으로 분류한다.
+ * - 무표기 레거시: `captureDate > to`면 `legacy_confirmed`, `captureDate === to`면 완료 시각이 `< confirmed.close + 30분`일 때만 `legacy_confirmed`, 그 외는 `after_market_provisional`.
+ */
+export function resolveEffectiveDailyRunCaptureWindow(
+  run: Pick<DailyRun, 'to' | 'captureDate' | 'captureWindow' | 'startedAt' | 'status'>,
+  notice?: ExchangeNotice,
+): DailyCaptureWindow | 'legacy_confirmed' {
+  if (run.captureWindow) return run.captureWindow;
+  const targetCompact = run.to.trim().replaceAll('-', '');
+  const captureCompact = run.captureDate.trim().replaceAll('-', '');
+  if (captureCompact > targetCompact) {
+    return 'legacy_confirmed';
+  }
+  if (captureCompact === targetCompact) {
+    const completedIso = run.status?.observedAt ?? run.status?.lastSuccessAt ?? run.startedAt;
+    const completedMs = completedIso ? Date.parse(completedIso) : Number.NaN;
+    const confirmed = resolveConfirmedKrxHours(targetCompact, notice);
+    if (confirmed && Number.isFinite(completedMs)) {
+      const legacyCutoffMs =
+        Date.parse(`${isoDay(targetCompact)}T${confirmed.close}:00+09:00`) +
+        LEGACY_REGULAR_POST_CLOSE_END_OFFSET_MS;
+      if (Number.isFinite(legacyCutoffMs) && completedMs < legacyCutoffMs) {
+        return 'legacy_confirmed';
+      }
+    }
+  }
+  return 'after_market_provisional';
+}
+
+/**
+ * 특정 `DailyRun`에서 추출한 기준 봉(`barDate`)의 실질 확정 등급을 반환한다.
+ * `barDate < run.to`인 과거 봉은 최소 익일 이후 재수집된 확정 봉이므로 `next_day_confirmed`로 간주한다.
+ */
+export function resolveBarCaptureWindowFromRun(
+  run: Pick<DailyRun, 'to' | 'captureDate' | 'captureWindow' | 'startedAt' | 'status'>,
+  barDate: string,
+  notice?: ExchangeNotice,
+): DailyCaptureWindow | 'legacy_confirmed' {
+  const canonicalBarDate = barDate.trim().replaceAll('-', '');
+  const canonicalTo = run.to.trim().replaceAll('-', '');
+  if (canonicalBarDate < canonicalTo) {
+    return 'next_day_confirmed';
+  }
+  return resolveEffectiveDailyRunCaptureWindow(run, notice);
 }
 /**
  * 지정 일자(`YYYY-MM-DD`)가 한국 표준시(KST) 기준 주말(토·일)인지 판정한다.

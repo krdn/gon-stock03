@@ -14,9 +14,11 @@ import type {
 } from '../shared/paper-autopilot.ts';
 import type { ExchangeNotice } from '../shared/trading-policy.ts';
 import {
+  captureWindowPriority,
   compareQualifiedDailyRuns,
   isQualifiedRawDailyRun,
   normalizeCanonicalBarDate,
+  resolveBarCaptureWindowFromRun,
   sanitizeConfirmedBars,
   shouldReplaceConfirmedSeries,
 } from './confirmed-bars.ts';
@@ -154,15 +156,25 @@ function selectConfirmedSeriesForCode(
 
   let bestBars: StoredBar[] = [];
   let bestSource: 'daily_run' | 'morning_daily_bars' | 'none' = 'none';
+  let bestPriority = -1;
   let hadConflict = false;
 
   if (morningBars && morningBars.length > 0) {
     const sanitized = sanitizeConfirmedBars(morningBars, { beforeDayCompact: kstTodayCompact });
     if (!sanitized.ok) {
       hadConflict = true;
-    } else if (shouldReplaceConfirmedSeries(bestBars, sanitized.bars)) {
-      bestBars = sanitized.bars;
-      bestSource = 'morning_daily_bars';
+    } else {
+      const morningPriority = captureWindowPriority('morning');
+      if (
+        shouldReplaceConfirmedSeries(bestBars, sanitized.bars, {
+          existingPriority: bestPriority,
+          candidatePriority: morningPriority,
+        })
+      ) {
+        bestBars = sanitized.bars;
+        bestSource = 'morning_daily_bars';
+        bestPriority = morningPriority;
+      }
     }
   }
 
@@ -179,9 +191,19 @@ function selectConfirmedSeriesForCode(
       hadConflict = true;
       continue;
     }
-    if (shouldReplaceConfirmedSeries(bestBars, sanitized.bars)) {
+    if (sanitized.bars.length === 0) continue;
+    const runPriority = captureWindowPriority(
+      resolveBarCaptureWindowFromRun(run, sanitized.bars.at(-1)!.date, exchangeNotice),
+    );
+    if (
+      shouldReplaceConfirmedSeries(bestBars, sanitized.bars, {
+        existingPriority: bestPriority,
+        candidatePriority: runPriority,
+      })
+    ) {
       bestBars = sanitized.bars;
       bestSource = 'daily_run';
+      bestPriority = runPriority;
     }
   }
 
@@ -227,7 +249,7 @@ export function resolveConfirmedChartSeries(
   const runs = store
     .dailyRuns()
     .filter(r => r.code === code && isQualifiedRawDailyRun(r))
-    .sort(compareQualifiedDailyRuns);
+    .sort((a, b) => compareQualifiedDailyRuns(a, b, options?.exchangeNotice));
 
   return selectConfirmedSeriesForCode(
     code,
@@ -316,15 +338,28 @@ function computeSignalBookAligned(
   signalBook: PaperAutopilotSignalBook | null | undefined,
 ): boolean {
   if (!signalBook || series.bars.length === 0 || series.asOfDate === null) return false;
-  const sbCand = signalBook.candidates.find(c => c.code === code) ?? signalBook.candidates[0];
+  const sbCand = signalBook.candidates.find(c => c.code === code);
   if (!sbCand) return false;
   const sbDate = normalizeCanonicalBarDate(sbCand.asOfDate);
   if (!sbDate) return false;
-  if (series.asOfDate === sbDate) return true;
-  if (series.barScope === 'confirmed_latest' && series.bars.length >= 2) {
-    return series.bars[series.bars.length - 2]!.date === sbDate;
+  let targetBar: StoredBar | undefined;
+  if (series.asOfDate === sbDate) {
+    targetBar = series.bars.at(-1);
+  } else if (
+    series.barScope === 'confirmed_latest' &&
+    series.bars.length >= 2 &&
+    series.bars[series.bars.length - 2]!.date === sbDate
+  ) {
+    targetBar = series.bars[series.bars.length - 2];
+  } else {
+    return false;
   }
-  return false;
+  return (
+    targetBar !== undefined &&
+    targetBar.close === sbCand.lastClose &&
+    targetBar.low <= sbCand.lastClose &&
+    sbCand.lastClose <= targetBar.high
+  );
 }
 
 function toChartBarDto(bar: StoredBar): ChartBarDto {
@@ -424,7 +459,7 @@ export function getChartSymbolsPayload(params: {
     else runsByCode.set(run.code, [run]);
   }
   for (const list of runsByCode.values()) {
-    list.sort(compareQualifiedDailyRuns);
+    list.sort((a, b) => compareQualifiedDailyRuns(a, b, exchangeNotice));
   }
 
   const allCodes = new Set<string>([

@@ -1,4 +1,18 @@
 import type { DailyRun, StoredBar } from '../shared/market-data.ts';
+import {
+  captureWindowPriority,
+  resolveBarCaptureWindowFromRun,
+  resolveEffectiveDailyRunCaptureWindow,
+  type EffectiveDailyCaptureWindow,
+  type ExchangeNotice,
+} from '../shared/trading-policy.ts';
+
+export {
+  captureWindowPriority,
+  resolveBarCaptureWindowFromRun,
+  resolveEffectiveDailyRunCaptureWindow,
+  type EffectiveDailyCaptureWindow,
+};
 
 /** 확정 일봉 정규화 결과 타입. */
 export type SanitizedConfirmedBarsResult =
@@ -86,11 +100,14 @@ export function sanitizeConfirmedBars(
 
 /**
  * 서로 다른 저장원의 확정 일봉 시계열을 비교할 때,
- * 마지막 확정 거래일이 더 최신인 시계열을 우선 선택하며 동일 최신일에서는 더 긴 시계열을 선택한다.
+ * 마지막 확정 거래일이 더 최신인 시계열을 우선 선택하며
+ * 동일 최신일에서는 `captureWindow` 우선순위(`next_day_confirmed(3) > regular_post_close(2) > legacy/morning(1) > after_market_provisional(0)`)를 우선하고,
+ * 우선순위까지 같을 때만 더 긴 시계열을 선택한다.
  */
 export function shouldReplaceConfirmedSeries(
   existing: readonly StoredBar[] | undefined,
   candidate: readonly StoredBar[],
+  options?: { existingPriority?: number; candidatePriority?: number },
 ): boolean {
   if (candidate.length === 0) return false;
   if (!existing || existing.length === 0) return true;
@@ -98,6 +115,11 @@ export function shouldReplaceConfirmedSeries(
   const candidateLastDate = candidate.at(-1)!.date;
   if (candidateLastDate !== existingLastDate) {
     return candidateLastDate > existingLastDate;
+  }
+  const existingPriority = options?.existingPriority ?? 1;
+  const candidatePriority = options?.candidatePriority ?? 1;
+  if (candidatePriority !== existingPriority) {
+    return candidatePriority > existingPriority;
   }
   return candidate.length > existing.length;
 }
@@ -112,7 +134,13 @@ export function isQualifiedRawDailyRun(run: DailyRun): boolean {
   );
 }
 
-/** 검증 통과 `daily_run` 목록을 최신 종료일(`to`) 및 최신 시작시각(`startedAt`) 순으로 정렬한다. */
-export function compareQualifiedDailyRuns(a: DailyRun, b: DailyRun): number {
-  return b.to.localeCompare(a.to) || b.startedAt.localeCompare(a.startedAt);
+/** 검증 통과 `daily_run` 목록을 최신 종료일(`to`) · 확정창 우선순위(`captureWindowPriority`) · 최신 시작시각(`startedAt`) 순으로 정렬한다. */
+export function compareQualifiedDailyRuns(a: DailyRun, b: DailyRun, notice?: ExchangeNotice): number {
+  const toCmp = b.to.localeCompare(a.to);
+  if (toCmp !== 0) return toCmp;
+  const priCmp =
+    captureWindowPriority(resolveEffectiveDailyRunCaptureWindow(b, notice)) -
+    captureWindowPriority(resolveEffectiveDailyRunCaptureWindow(a, notice));
+  if (priCmp !== 0) return priCmp;
+  return b.startedAt.localeCompare(a.startedAt);
 }

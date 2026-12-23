@@ -87,6 +87,7 @@ import {
   buildAutopilotSignalBook,
   isConfirmedConnectionBalance,
   loadConfirmedPriorBars,
+  loadConfirmedPriorBarsWithMeta,
   mergeHoldingsForReclamp,
   reallocateSignalBookAfterSettlement,
   reclampSignalBook,
@@ -95,12 +96,32 @@ import {
   type SettlementReallocationResult,
 } from './signal-book.ts';
 import {
+  isQualifiedRawDailyRun,
+  resolveEffectiveDailyRunCaptureWindow,
+} from '../confirmed-bars.ts';
+import { previousKrxTradingDay } from '../store.ts';
+import {
   computeFilledBuyAmount,
   computeOpenBuyReserve,
   resolveAutopilotTradableCash,
   resolveAutopilotTradableCashSource,
   type OpenBuyReserveOrder,
 } from './tradable-cash.ts';
+
+/** `arm()` 내부 장전 확정 일봉 보정 인라인 최대 대기 시간 상한 (`10초`, `pre-open-auto-arm.ts` 25초 타임아웃 충돌 회피). */
+export const PRE_OPEN_ARM_BACKFILL_WAIT_MS = 10_000;
+/** `rolloverToNewTradingDay()` 장전 확정 일봉 보정 최대 bounded 대기 상한 (`90초`, 개장 2분 전 경계로 추가 절단). */
+export const PRE_OPEN_ROLLOVER_BACKFILL_WAIT_MS = 90_000;
+/** 유휴(`armed === false`) 상태 `08:00~08:30 KST` 장전 확정 보정 점검 타이머 주기 (`30초`). */
+export const IDLE_PRE_OPEN_BACKFILL_INTERVAL_MS = 30_000;
+/** 장전 확정 보정 허용 마감 버퍼 (개장 시각 `sessionOpenMs - 120_000`, 평일 `08:58 KST`). */
+export const PRE_OPEN_BACKFILL_OPEN_BUFFER_MS = 120_000;
+
+export interface PreOpenBackfillCheckResult {
+  needed: boolean;
+  expectedPriorCompact: string | null;
+  reason: string;
+}
 
 /** item:570 PR-A2 설계 C: 체결 정산 재배분 1회 실행 결과(감사·테스트용). */
 export type SettlementReallocationRunStatus =
@@ -551,6 +572,10 @@ export interface PaperAutopilotOptions {
   readPromotedStudioCandidates?: () => readonly PromotedStudioCandidateInput[];
   accountLease?: AccountLeaseManager;
   notifier?: P0AlertNotifier;
+  /** `arm()` 내부 장전 보정 동기화 인라인 최대 대기 상한(ms, 기본 `10_000`). */
+  preOpenArmBackfillWaitMs?: number;
+  /** `rolloverToNewTradingDay()` 장전 보정 동기화 최대 대기 상한(ms, 기본 `90_000`). */
+  preOpenRolloverBackfillWaitMs?: number;
 }
 
 export class PaperAutopilot {
@@ -566,6 +591,8 @@ export class PaperAutopilot {
   private readonly readPromotedStudioCandidates?: () => readonly PromotedStudioCandidateInput[];
   private readonly accountLease: AccountLeaseManager;
   private readonly notifier?: P0AlertNotifier;
+  private readonly preOpenArmBackfillWaitMs: number;
+  private readonly preOpenRolloverBackfillWaitMs: number;
   private readonly sessionId = randomUUID();
   private readonly queue = new PrioritySerialQueue();
 
@@ -594,6 +621,10 @@ export class PaperAutopilot {
   private liveWsEstablishedAtMs = -Infinity;
   private wsReconnectAttempts = 0;
   private readonly activePostCloseSyncWatchers = new Map<string, symbol>();
+  private readonly preOpenBackfillAttemptedKeys = new Set<string>();
+  private readonly activePreOpenRebuildWatchers = new Map<string, symbol>();
+  private readonly activePreOpenRebuildPromises = new Set<Promise<void>>();
+  private idlePreOpenBackfillTimer?: ReturnType<typeof setInterval>;
   private supervisorFailureCount = 0;
   private supervisorErrorSeq = 0;
   private nextSupervisorRetryAtMs = -Infinity;
@@ -678,6 +709,14 @@ export class PaperAutopilot {
     this.readPromotedStudioCandidates = options.readPromotedStudioCandidates;
     this.accountLease = options.accountLease ?? options.store.accountLease;
     this.notifier = options.notifier;
+    this.preOpenArmBackfillWaitMs = Math.max(
+      0,
+      Math.trunc(options.preOpenArmBackfillWaitMs ?? PRE_OPEN_ARM_BACKFILL_WAIT_MS),
+    );
+    this.preOpenRolloverBackfillWaitMs = Math.max(
+      0,
+      Math.trunc(options.preOpenRolloverBackfillWaitMs ?? PRE_OPEN_ROLLOVER_BACKFILL_WAIT_MS),
+    );
     if (this.notice) {
       this.paper.setEnvExchangeNotice(this.notice);
       this.realtime.setEnvExchangeNotice(this.notice);
@@ -1510,6 +1549,7 @@ export class PaperAutopilot {
     this.liveWsEstablishedAtMs = -Infinity;
     this.pendingWsResubscribe = null;
     this.activePostCloseSyncWatchers.clear();
+    this.activePreOpenRebuildWatchers.clear();
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
       this.haltReason = null;
@@ -1713,6 +1753,359 @@ export class PaperAutopilot {
     this.clearPostCloseJitterTimer();
   }
 
+  /**
+   * 유휴(`armed === false`) 상태에서도 영업일 `08:00~08:30 KST` 창에 전일 확정 일봉 누락/provisional을
+   * 백그라운드 1회 선행 보정하는 경량 타이머를 시작한다(`unref` 처리, `close()`에서 정리).
+   */
+  startIdlePreOpenBackfillTimer(intervalMs = IDLE_PRE_OPEN_BACKFILL_INTERVAL_MS): void {
+    if (this.dedicatedRun || this.closed) return;
+    if (this.idlePreOpenBackfillTimer) {
+      clearInterval(this.idlePreOpenBackfillTimer);
+      this.idlePreOpenBackfillTimer = undefined;
+    }
+    this.idlePreOpenBackfillTimer = setInterval(() => {
+      try {
+        this.runIdlePreOpenBackfillIfDue();
+      } catch (err) {
+        this.handleSupervisorError(err, '장전 유휴 확정 일봉 보정 점검 예외');
+      }
+    }, Math.max(50, Math.trunc(intervalMs)));
+    this.idlePreOpenBackfillTimer.unref();
+  }
+
+  stopIdlePreOpenBackfillTimer(): void {
+    if (this.idlePreOpenBackfillTimer) {
+      clearInterval(this.idlePreOpenBackfillTimer);
+      this.idlePreOpenBackfillTimer = undefined;
+    }
+  }
+
+  private resolvePreOpenBackfillWindow(
+    day: string,
+    nowMs: number,
+  ): {
+    windowStartMs: number;
+    idleEndMs: number;
+    windowEndMs: number;
+    sessionOpenMs: number;
+    openTime: string;
+  } | null {
+    if (!isKrxTradingDay(day)) return null;
+    const confirmed = resolveConfirmedKrxHours(day, this.effectiveNoticeFor(day));
+    if (!confirmed) return null;
+    const windowStartMs = Date.parse(`${day}T08:00:00+09:00`);
+    const sessionOpenMs = Date.parse(`${day}T${confirmed.open}:00+09:00`);
+    if (!Number.isFinite(windowStartMs) || !Number.isFinite(sessionOpenMs)) return null;
+    const windowEndMs = sessionOpenMs - PRE_OPEN_BACKFILL_OPEN_BUFFER_MS;
+    const idleEndMs = Math.min(Date.parse(`${day}T08:30:00+09:00`), windowEndMs);
+    if (!Number.isFinite(nowMs) || windowEndMs <= windowStartMs) return null;
+    return { windowStartMs, idleEndMs, windowEndMs, sessionOpenMs, openTime: confirmed.open };
+  }
+
+  /**
+   * 당일(`day`) 기준 직전 KRX 거래일(`expectedPriorCompact`) 확정 일봉의 누락 또는 `after_market_provisional` 오염 여부를 판정한다.
+   */
+  evaluatePreOpenBackfillNeed(day: string): PreOpenBackfillCheckResult {
+    const expectedPriorIso = previousKrxTradingDay(day);
+    if (!expectedPriorIso) {
+      return { needed: false, expectedPriorCompact: null, reason: 'calendar_stale' };
+    }
+    const expectedPriorCompact = expectedPriorIso.replaceAll('-', '');
+    const dayCompact = day.replaceAll('-', '');
+    const notice = this.effectiveNoticeFor(day);
+    const priorSeries = loadConfirmedPriorBarsWithMeta(this.store, dayCompact, notice);
+
+    // 1) 직전 거래일 봉이 after_market_provisional인 종목이 1개라도 있으면 즉시 보정 대상
+    for (const entry of priorSeries.values()) {
+      if (
+        entry.bars.at(-1)?.date === expectedPriorCompact &&
+        entry.captureWindow === 'after_market_provisional'
+      ) {
+        return { needed: true, expectedPriorCompact, reason: 'provisional_prior_bars' };
+      }
+    }
+
+    // 2) daily_runs에 직전 거래일 provisional 수집본만 존재하고 확정본이 없는 종목 감지
+    const runs = this.store.dailyRuns().filter((r) => isQualifiedRawDailyRun(r));
+    const confirmedCodes = new Set<string>();
+    const provisionalCodes = new Set<string>();
+    for (const r of runs) {
+      if (r.to > expectedPriorCompact) {
+        confirmedCodes.add(r.code);
+      } else if (r.to === expectedPriorCompact) {
+        const eff = resolveEffectiveDailyRunCaptureWindow(r, notice);
+        if (eff === 'after_market_provisional') provisionalCodes.add(r.code);
+        else confirmedCodes.add(r.code);
+      }
+    }
+    for (const code of provisionalCodes) {
+      if (!confirmedCodes.has(code)) {
+        return { needed: true, expectedPriorCompact, reason: 'provisional_prior_bars' };
+      }
+    }
+
+    // 3) 기준 ETF(069500) 마스터·저장 이력이 존재하는데 직전 거래일 확정 일봉이 누락된 경우 보정 대상
+    const hasRefMaster = this.store.masterData().instruments.some((i) => i.code === '069500');
+    const refSeries = priorSeries.get('069500');
+    const refConfirmed =
+      refSeries !== undefined &&
+      refSeries.bars.at(-1)?.date === expectedPriorCompact &&
+      refSeries.captureWindow !== 'after_market_provisional';
+    if (!refConfirmed && (hasRefMaster || priorSeries.size > 0)) {
+      return { needed: true, expectedPriorCompact, reason: 'missing_prior_confirmed_bars' };
+    }
+
+    // 4) 기존 추적·보유 종목 중 직전 거래일 확정 일봉이 누락(stale)된 종목 감지
+    if (hasRefMaster && priorSeries.size > 0) {
+      for (const entry of priorSeries.values()) {
+        if (entry.bars.at(-1)?.date !== expectedPriorCompact) {
+          return { needed: true, expectedPriorCompact, reason: 'stale_prior_bars' };
+        }
+      }
+    }
+
+    return { needed: false, expectedPriorCompact, reason: 'already_confirmed' };
+  }
+
+  /**
+   * `armed === false` 유휴 상태에서 영업일 `08:00~08:30 KST` 창 내 전일 확정 일봉 누락/provisional을
+   * 감지하면 세션당 1회 멱등 래치 하에 백그라운드 확정 보정(`trigger: 'post_close'`)을 선행 실행한다.
+   */
+  runIdlePreOpenBackfillIfDue(): {
+    triggered: boolean;
+    reason: string;
+    expectedPriorCompact: string | null;
+  } {
+    if (this.closed || this.dedicatedRun || this.isArmed() || !this.kis.configured() || !this.store.isOpen) {
+      return { triggered: false, reason: 'not_eligible', expectedPriorCompact: null };
+    }
+    const nowMs = this.now();
+    const day = seoulDay(nowMs);
+    const win = this.resolvePreOpenBackfillWindow(day, nowMs);
+    if (!win || nowMs < win.windowStartMs || nowMs >= win.idleEndMs) {
+      return { triggered: false, reason: 'outside_idle_window', expectedPriorCompact: null };
+    }
+    const check = this.evaluatePreOpenBackfillNeed(day);
+    if (!check.needed || !check.expectedPriorCompact) {
+      return { triggered: false, reason: check.reason, expectedPriorCompact: check.expectedPriorCompact };
+    }
+    const latchKey = `${day}:${check.expectedPriorCompact}`;
+    if (this.sync.running) {
+      return { triggered: false, reason: 'sync_already_running', expectedPriorCompact: check.expectedPriorCompact };
+    }
+    if (this.preOpenBackfillAttemptedKeys.has(latchKey)) {
+      return { triggered: false, reason: 'already_attempted', expectedPriorCompact: check.expectedPriorCompact };
+    }
+    this.preOpenBackfillAttemptedKeys.add(latchKey);
+    try {
+      const res = this.sync.start({
+        trigger: 'post_close',
+        targetDate: check.expectedPriorCompact,
+        includeMaster: false,
+      });
+      if (res.code === 202) {
+        this.recordEvent(
+          'info',
+          'signal_book',
+          '장전 유휴 직전 거래일 확정 일봉 보정 시작',
+          `대상일 ${check.expectedPriorCompact} · 사유 ${check.reason}`,
+        );
+        return { triggered: true, reason: check.reason, expectedPriorCompact: check.expectedPriorCompact };
+      }
+      return { triggered: false, reason: `sync_code_${res.code}`, expectedPriorCompact: check.expectedPriorCompact };
+    } catch {
+      return { triggered: false, reason: 'sync_start_error', expectedPriorCompact: check.expectedPriorCompact };
+    }
+  }
+
+  /**
+   * `sync.waitForIdle()` 완료를 최대 `maxWaitMs`까지만 대기한다.
+   * 시간 내 완료되면 `true`, 아직 진행 중이면 `false`를 반환한다.
+   */
+  private async waitForSyncBounded(maxWaitMs: number): Promise<boolean> {
+    if (!this.sync.running) return true;
+    const boundedMs = Math.max(0, Math.trunc(maxWaitMs));
+    if (boundedMs === 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        this.sync.waitForIdle(),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, boundedMs);
+          timer.unref?.();
+        }),
+      ]);
+      return !timedOut && !this.sync.running;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * `arm()` 또는 `rolloverToNewTradingDay()` 진입 시 `08:00 <= now < sessionOpenMs - 120_000` 창에서
+   * 전일 확정 일봉 보정 동기화를 세션당 1회 멱등 트리거하고 상한(`maxWaitMs`)만큼 bounded 대기한다.
+   * 상한 내 미완료 시 `pendingRebuild: true`를 반환해 Fail-Closed 진입 후 사후 원자 재구축을 연계한다.
+   */
+  private async runPreOpenBackfillWithBoundedWait(params: {
+    day: string;
+    maxWaitMs: number;
+    mode: 'arm' | 'rollover';
+  }): Promise<{ pendingRebuild: boolean; expectedPriorCompact: string | null }> {
+    if (this.closed || this.dedicatedRun || !this.kis.configured() || !this.store.isOpen) {
+      return { pendingRebuild: false, expectedPriorCompact: null };
+    }
+    const nowMs = this.now();
+    const win = this.resolvePreOpenBackfillWindow(params.day, nowMs);
+    if (!win || nowMs < win.windowStartMs || nowMs >= win.windowEndMs) {
+      return { pendingRebuild: false, expectedPriorCompact: null };
+    }
+    const check = this.evaluatePreOpenBackfillNeed(params.day);
+    if (!check.needed || !check.expectedPriorCompact) {
+      return { pendingRebuild: false, expectedPriorCompact: check.expectedPriorCompact };
+    }
+    const latchKey = `${params.day}:${check.expectedPriorCompact}`;
+    let syncActive = this.sync.running;
+    if (!syncActive && !this.preOpenBackfillAttemptedKeys.has(latchKey)) {
+      this.preOpenBackfillAttemptedKeys.add(latchKey);
+      try {
+        const res = this.sync.start({
+          trigger: 'post_close',
+          targetDate: check.expectedPriorCompact,
+          includeMaster: false,
+        });
+        syncActive = res.code === 202;
+        if (syncActive) {
+          this.recordEvent(
+            'info',
+            'signal_book',
+            `장전 직전 거래일 확정 일봉 보정 시작 (${params.mode})`,
+            `대상일 ${check.expectedPriorCompact} · 사유 ${check.reason}`,
+          );
+        }
+      } catch {
+        syncActive = false;
+      }
+    }
+    if (!syncActive) {
+      return { pendingRebuild: false, expectedPriorCompact: check.expectedPriorCompact };
+    }
+    const remainingToCutoffMs = Math.max(0, win.windowEndMs - this.now());
+    const effectiveWaitMs = Math.min(params.maxWaitMs, remainingToCutoffMs);
+    const finished = await this.waitForSyncBounded(effectiveWaitMs);
+    return {
+      pendingRebuild: !finished && this.sync.running,
+      expectedPriorCompact: check.expectedPriorCompact,
+    };
+  }
+
+  /**
+   * bounded 대기 초과로 Fail-Closed `SignalBook`에 선진입한 상태에서 백그라운드 확정 보정(`sync.waitForIdle()`)이
+   * 완료되면 `armed && expectedGen && 개장 전` 조건 하에 `SignalBook`을 1회 원자 재구축한다.
+   */
+  private attachPreOpenBackfillRebuildWatcher(params: {
+    account: string;
+    day: string;
+    expectedGen: number;
+    expectedPriorCompact: string;
+  }): void {
+    if (typeof this.sync.waitForIdle !== 'function') return;
+    const watcherKey = `${params.account}:${params.day}:${params.expectedGen}`;
+    if (this.activePreOpenRebuildWatchers.has(watcherKey)) return;
+    const watcherToken = Symbol(watcherKey);
+    this.activePreOpenRebuildWatchers.set(watcherKey, watcherToken);
+    const rebuildPromise = this.sync
+      .waitForIdle()
+      .then(async () => {
+        if (
+          this.closed ||
+          !this.store.isOpen ||
+          this.activePreOpenRebuildWatchers.get(watcherKey) !== watcherToken
+        ) {
+          return;
+        }
+        await this.queue.enqueue(2, async () => {
+          if (
+            this.closed ||
+            !this.store.isOpen ||
+            !this.armed ||
+            this.armGeneration !== params.expectedGen ||
+            this.protectiveOnlyLatch
+          ) {
+            return;
+          }
+          const rebuildNowMs = this.now();
+          if (seoulDay(rebuildNowMs) !== params.day) return;
+          const confirmedHours = resolveConfirmedKrxHours(
+            params.day,
+            this.effectiveNoticeFor(params.day),
+          );
+          if (!confirmedHours) return;
+          const sessionOpenMs = Date.parse(`${params.day}T${confirmedHours.open}:00+09:00`);
+          if (!Number.isFinite(sessionOpenMs) || rebuildNowMs >= sessionOpenMs) return;
+
+          const cfg = this.store.autopilotConfig();
+          const promoted = cfg.policy.useStudioCandidates
+            ? (this.readPromotedStudioCandidates?.() ?? [])
+            : [];
+          const buildStartRiskRev = this.observeCurrentRisk().observedRev;
+          const connection = this.kis.connection();
+          const freshBook = await buildAutopilotSignalBook({
+            store: this.store,
+            kis: this.kis,
+            account: params.account,
+            day: params.day,
+            nowMs: rebuildNowMs,
+            openTime: confirmedHours.open,
+            policy: cfg.policy,
+            connection,
+            promotedStudioCandidates: promoted,
+            exchangeNotice: this.effectiveNoticeFor(params.day),
+          });
+          const commitNowMs = this.now();
+          if (
+            this.closed ||
+            !this.store.isOpen ||
+            !this.armed ||
+            this.armGeneration !== params.expectedGen ||
+            this.protectiveOnlyLatch ||
+            seoulDay(commitNowMs) !== params.day ||
+            commitNowMs >= sessionOpenMs
+          ) {
+            return;
+          }
+          const saved = this.commitSignalBookWithRiskGuard({
+            account: params.account,
+            day: params.day,
+            candidateBook: freshBook,
+            buildPolicy: cfg.policy,
+            buildStartRiskRev,
+            connection,
+            nowIso: new Date(commitNowMs).toISOString(),
+          });
+          this.recordEvent(
+            'info',
+            'signal_book',
+            '장전 확정 일봉 보정 완료 및 SignalBook 원자 재구축',
+            `대상일 ${params.expectedPriorCompact} · 입력해시 ${saved.inputsHash.slice(0, 12)} · 후보 ${saved.candidates.length}종목`,
+          );
+        });
+      })
+      .catch((err) => {
+        this.handleSupervisorError(err, '장전 보정 후 SignalBook 원자 재구축 예외');
+      })
+      .finally(() => {
+        this.activePreOpenRebuildPromises.delete(rebuildPromise);
+        if (this.activePreOpenRebuildWatchers.get(watcherKey) === watcherToken) {
+          this.activePreOpenRebuildWatchers.delete(watcherKey);
+        }
+      });
+    this.activePreOpenRebuildPromises.add(rebuildPromise);
+  }
+
   private startSupervisorTimer(): void {
     if (this.supervisorTimer) {
       clearInterval(this.supervisorTimer);
@@ -1774,6 +2167,7 @@ export class PaperAutopilot {
     ++this.armGeneration;
     this.armInFlight = null;
     this.stopSupervisorTimer();
+    this.stopIdlePreOpenBackfillTimer();
     this.stopPendingPersistenceTimer();
     this.armed = false;
     this.armedAt = null;
@@ -1791,6 +2185,7 @@ export class PaperAutopilot {
     this.liveWsEstablishedAtMs = -Infinity;
     this.pendingWsResubscribe = null;
     this.activePostCloseSyncWatchers.clear();
+    this.activePreOpenRebuildWatchers.clear();
     if (!this.dedicatedRun && this.phase !== 'halted') {
       this.phase = 'disarmed';
     }
@@ -4754,6 +5149,14 @@ export class PaperAutopilot {
         });
       }
 
+      const armBackfill = await this.runPreOpenBackfillWithBoundedWait({
+        day,
+        maxWaitMs: this.preOpenArmBackfillWaitMs,
+        mode: 'arm',
+      });
+      const afterBackfillCancelled = this.abortCancelledArmIfNeeded(myGen);
+      if (afterBackfillCancelled) return afterBackfillCancelled;
+
       const promoted = latestCfg.policy.useStudioCandidates
         ? (this.readPromotedStudioCandidates?.() ?? [])
         : [];
@@ -4769,6 +5172,7 @@ export class PaperAutopilot {
         policy: latestCfg.policy,
         connection: refreshed.connection,
         promotedStudioCandidates: promoted,
+        exchangeNotice: this.effectiveNoticeFor(day),
       });
 
       const afterBookCancelled = this.abortCancelledArmIfNeeded(myGen);
@@ -4986,6 +5390,14 @@ export class PaperAutopilot {
         this.ensurePostOpenBaselineStatePersisted(account, settledDay, settledNowMs);
       }
       this.startSupervisorTimer();
+      if (armBackfill.pendingRebuild && armBackfill.expectedPriorCompact) {
+        this.attachPreOpenBackfillRebuildWatcher({
+          account,
+          day,
+          expectedGen: myGen,
+          expectedPriorCompact: armBackfill.expectedPriorCompact,
+        });
+      }
       return this.snapshot();
     } catch (err) {
       // R6 Blocker 1 (handoff-fail):
@@ -5128,6 +5540,7 @@ export class PaperAutopilot {
     this.liveWsEstablishedAtMs = -Infinity;
     this.pendingWsResubscribe = null;
     this.activePostCloseSyncWatchers.clear();
+    this.activePreOpenRebuildWatchers.clear();
     if (!this.dedicatedRun) {
       this.phase = 'disarmed';
     }
@@ -5546,6 +5959,13 @@ export class PaperAutopilot {
       });
     }
 
+    const rollBackfill = await this.runPreOpenBackfillWithBoundedWait({
+      day,
+      maxWaitMs: this.preOpenRolloverBackfillWaitMs,
+      mode: 'rollover',
+    });
+    if (!this.armed || expectedGen !== this.armGeneration) return;
+
     const promoted = cfg.policy.useStudioCandidates
       ? (this.readPromotedStudioCandidates?.() ?? [])
       : [];
@@ -5560,6 +5980,7 @@ export class PaperAutopilot {
       policy: cfg.policy,
       connection: refreshed.connection,
       promotedStudioCandidates: promoted,
+      exchangeNotice: this.effectiveNoticeFor(day),
     });
     if (!this.armed || expectedGen !== this.armGeneration) return;
 
@@ -5572,6 +5993,14 @@ export class PaperAutopilot {
       connection: refreshed.connection,
       nowIso,
     });
+    if (rollBackfill.pendingRebuild && rollBackfill.expectedPriorCompact) {
+      this.attachPreOpenBackfillRebuildWatcher({
+        account,
+        day,
+        expectedGen,
+        expectedPriorCompact: rollBackfill.expectedPriorCompact,
+      });
+    }
     this.recordOpeningHoldingsSnapshot(
       account,
       day,
@@ -5879,6 +6308,7 @@ export class PaperAutopilot {
     if (this.supervisorRunning) return;
     if (!this.armed) {
       this.tryFlushPendingPersistence();
+      this.runIdlePreOpenBackfillIfDue();
       return;
     }
     this.supervisorRunning = true;
@@ -9572,11 +10002,15 @@ export class PaperAutopilot {
   }
 
   /**
-   * 테스트 및 종료 시 직렬 우선순위 큐와 장후 동기화 진행 중 작업 완료를 대기한다.
+   * 테스트 및 종료 시 직렬 우선순위 큐와 장후 동기화·장전 보정 재구축 진행 중 작업 완료를 대기한다.
    */
   async flushQueue(): Promise<void> {
     await this.queue.drain();
     await this.sync.waitForIdle();
+    while (this.activePreOpenRebuildPromises.size > 0) {
+      await Promise.all([...this.activePreOpenRebuildPromises].map((p) => p.catch(() => {})));
+    }
+    await this.queue.drain();
   }
 }
 

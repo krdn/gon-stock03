@@ -99,7 +99,7 @@ function seed(store: Store) {
 }
 const headers = { 'x-workbench': 'local', 'content-type': 'application/json' };
 test('concurrent HTTP calls share one serial run with stale configured credentials and atomic morning projection', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-26T16:00:00+09:00') });
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-26T15:45:00+09:00') });
   const store = new Store(':memory:');
   seed(store);
   let release!: () => void;
@@ -598,7 +598,7 @@ const EXPECTED_CORE_28_UNIVERSE: ReadonlyArray<{
 ];
 
 test('item 535 PR-1 [1]: empty daily_bars DB + 28 core symbols -> 1 sync loads >= 80 bars for all 28, 0 <20-bar vetoes, and activates 10/10 strategy rules', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T18:00:00+09:00') });
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T15:45:00+09:00') });
   const universeCodes = (sharedMarketData as Record<string, unknown>).DEFAULT_SYNC_UNIVERSE_CODES as
     | readonly string[]
     | undefined;
@@ -807,7 +807,7 @@ test('item 535 PR-1 [1]: empty daily_bars DB + 28 core symbols -> 1 sync loads >
 });
 
 test('item 535 PR-1 [2]: multi-page 3-way termination guards (non-monotonic cursor, < from lower bound, maxPages=3 cap, duplicate bar dedup) & Page-2 failure Fail-Closed', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T18:00:00+09:00') });
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T15:45:00+09:00') });
 
   // (A) Page-2 실패 시 부분 DailyRun이 최신 완료 run으로 승격되지 않고 기존 준비 봉 부족 Fail-Closed 보존
   {
@@ -842,12 +842,12 @@ test('item 535 PR-1 [2]: multi-page 3-way termination guards (non-monotonic curs
           source: 'kis-rest',
           exchange: 'KRX',
           endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
-          startedAt: '2026-12-07T08:00:00.000Z',
+          startedAt: '2026-12-07T06:45:00.000Z',
           captureDate: '20261207',
           nextDate: null,
           coverageComplete: true,
           calendar: { source: 'https://open.krx.co.kr', dates: priorDates },
-          status: { environment: 'kis-paper', phase: 'ready', source: 'kis-rest', complete: true, observedAt: '2026-12-07T08:00:00.000Z', lastSuccessAt: '2026-12-07T08:00:00.000Z', staleAfterMs: 86400000, error: null, pages: 1 },
+          status: { environment: 'kis-paper', phase: 'ready', source: 'kis-rest', complete: true, observedAt: '2026-12-07T06:45:00.000Z', lastSuccessAt: '2026-12-07T06:45:00.000Z', staleAfterMs: 86400000, error: null, pages: 1 },
           quality: { state: 'passed', missingDates: [], unexpectedDates: [], candidateMissingDates: [], duplicates: 0, emptyWindows: [] },
         },
         priorDates.map((date) => ({

@@ -15,7 +15,13 @@ import {
 } from '../shared/market-data.ts';
 import { isPortfolioRule, portfolioCodes } from '../shared/portfolio-rules.ts';
 import type { SyncInventory } from '../shared/data-inventory.ts';
-import { afterCloseBuffer } from '../shared/trading-policy.ts';
+import {
+  afterCloseBuffer,
+  isAfterRegularPostCloseWindow,
+  resolveEffectiveDailyRunCaptureWindow,
+  type ExchangeNotice,
+} from '../shared/trading-policy.ts';
+import { isQualifiedRawDailyRun } from './confirmed-bars.ts';
 import { koreaDate, type KisClient } from './kis.ts';
 import type { Store } from './store.ts';
 import { MarketDataClosedError, type MarketData } from './market-data.ts';
@@ -55,6 +61,8 @@ export function deduplicateDailyBars<T extends DailyPrice>(bars: readonly T[]): 
 export class MarketDataSync {
   private active: SyncRun | null = null;
   private activeJob: Promise<void> | null = null;
+  private readonly detachedPostSyncJobs = new Set<Promise<void>>();
+  private readonly deferredPostSyncTriggeredDates = new Set<string>();
   private persistedFinalRunId: string | null = null;
   private closed = false;
   get running() {
@@ -77,6 +85,9 @@ export class MarketDataSync {
   async waitForIdle(): Promise<void> {
     if (this.activeJob) {
       await this.activeJob.catch(() => {});
+    }
+    while (this.detachedPostSyncJobs.size > 0) {
+      await Promise.all([...this.detachedPostSyncJobs].map((job) => job.catch(() => {})));
     }
   }
   constructor(
@@ -135,6 +146,57 @@ export class MarketDataSync {
       serverNow: new Date().toISOString(),
     };
   }
+  /**
+   * 지정 거래일(`targetDate`)에 대해 애프터마켓 오염본(`after_market_provisional`)이 아닌
+   * 검증 통과 원시(`raw`) 확정 일봉이 이미 저장되어 있는지 판정한다.
+   */
+  private hasConfirmedDailyRunForDate(targetDate: string, notice?: ExchangeNotice): boolean {
+    for (const r of this.store.dailyRuns()) {
+      if (!isQualifiedRawDailyRun(r)) continue;
+      if (r.to > targetDate) return true;
+      if (r.to === targetDate && resolveEffectiveDailyRunCaptureWindow(r, notice) !== 'after_market_provisional') {
+        return true;
+      }
+    }
+    return false;
+  }
+  /**
+   * 일봉 동기화가 야간 애프터마켓 창(`AFTER_MARKET_WINDOW_DEFERRED`)으로 연기되더라도
+   * 주식 애프터마켓과 무관한 `onPostSync`(`etfPdfSync.sync`)를 당일 1회 비차단 분리 실행한다.
+   */
+  private triggerDetachedPostSync(run: SyncRun): void {
+    if (!this.onPostSync || !this.canWriteStore()) return;
+    if (this.deferredPostSyncTriggeredDates.has(run.targetDate)) return;
+    this.deferredPostSyncTriggeredDates.add(run.targetDate);
+    const hook = this.onPostSync;
+    const job = (async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const boundedTimeoutMs = Math.max(1, Math.trunc(this.postSyncTimeoutMs));
+        await Promise.race([
+          Promise.resolve(
+            hook({
+              runId: run.runId,
+              targetDate: run.targetDate,
+              trigger: run.trigger,
+            }),
+          ),
+          new Promise<void>((resolveTimeout) => {
+            timer = setTimeout(resolveTimeout, boundedTimeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+      } catch {
+        // 비치명적 후속 연계: ETF PDF 수집 예외·시간 초과가 일봉 연기 응답을 실패시키지 않는다.
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    })();
+    this.detachedPostSyncJobs.add(job);
+    void job.finally(() => {
+      this.detachedPostSyncJobs.delete(job);
+    });
+  }
   start(input: unknown) {
     if (!this.canWriteStore()) {
       return {
@@ -158,15 +220,38 @@ export class MarketDataSync {
     if (targetDate > today) throw Error('미래일을 수집할 수 없습니다.');
     this.persistFinished();
     if (this.active) return { code: 202, body: { ...this.active, scopeNotice, deduplicated: true } };
+    const nowMs = Date.now();
+    const todayNotice = this.market.noticeFor(today);
+    const afterRegularWindow =
+      targetDate === today && isAfterRegularPostCloseWindow(today, nowMs, todayNotice);
     const reasonCode =
-      targetDate === today && !afterCloseBuffer(today, Date.now(), this.market.noticeFor(today))
+      targetDate === today && !afterCloseBuffer(today, nowMs, todayNotice)
         ? 'BEFORE_CLOSE_BUFFER'
         : this.kis.connection().configured === false
           ? 'KIS_UNCONFIGURED'
-          : null;
+          : trigger === 'post_close' && afterRegularWindow
+            ? 'AFTER_MARKET_WINDOW_DEFERRED'
+            : null;
     if (!reasonCode && (this.scanning() || this.market.busy))
       return { code: 409, body: { reasonCode: 'COLLECTION_ACTIVE', error:'다른 시세 수집이 진행 중입니다.', scopeNotice } };
-    const startedAt = new Date().toISOString();
+    if (!reasonCode && trigger === 'manual' && afterRegularWindow) {
+      if (this.hasConfirmedDailyRunForDate(targetDate, todayNotice)) {
+        return {
+          code: 409,
+          body: {
+            reasonCode: 'AFTER_MARKET_WINDOW_GUARD',
+            error:
+              '당일 정규장 확정 일봉이 이미 존재하여 애프터마켓 이후 덮어쓰기를 차단했습니다.',
+            scopeNotice,
+          },
+        };
+      }
+    }
+    const manualProvisionalWarning =
+      !reasonCode && trigger === 'manual' && afterRegularWindow
+        ? '정규장 확정창(폐장+25분) 이후 수동 수집으로 after_market_provisional 격리 저장되며 morning_daily_bars 투영이 차단됩니다.'
+        : undefined;
+    const startedAt = new Date(nowMs).toISOString();
     const run: SyncRun = {
       runId: randomUUID(),
       trigger,
@@ -192,10 +277,16 @@ export class MarketDataSync {
         halted: [],
         mismatch: [],
         failures: [],
+        ...(manualProvisionalWarning ? { message: manualProvisionalWarning } : {}),
       },
     };
     this.store.saveSync(run);
-    if (reasonCode) return { code: 200, body: { ...run, scopeNotice } };
+    if (reasonCode) {
+      if (reasonCode === 'AFTER_MARKET_WINDOW_DEFERRED') {
+        this.triggerDetachedPostSync(run);
+      }
+      return { code: 200, body: { ...run, scopeNotice } };
+    }
     this.active = run;
     const job = Promise.resolve()
       .then(() => this.collect(run, includeMaster, hasExplicitNarrowLimit))
@@ -223,7 +314,15 @@ export class MarketDataSync {
         }
       });
     this.activeJob = job;
-    return { code: 202, body: { ...run, scopeNotice, deduplicated: false } };
+    return {
+      code: 202,
+      body: {
+        ...run,
+        scopeNotice,
+        deduplicated: false,
+        ...(manualProvisionalWarning ? { provisional: true, warning: manualProvisionalWarning } : {}),
+      },
+    };
   }
   private symbols(run: SyncRun, hasExplicitNarrowLimit = false) {
     const day = isoDay(run.targetDate),

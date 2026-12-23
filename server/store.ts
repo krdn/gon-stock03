@@ -36,7 +36,13 @@ import {
   type PaperAutopilotPositionState,
   type PaperAutopilotSignalBook,
 } from '../shared/paper-autopilot.ts';
-import { approvalBinding, type ExchangeNoticeOrigin, type OncePolicy } from '../shared/trading-policy.ts';
+import {
+  approvalBinding,
+  captureWindowPriority,
+  resolveEffectiveDailyRunCaptureWindow,
+  type ExchangeNoticeOrigin,
+  type OncePolicy,
+} from '../shared/trading-policy.ts';
 import { calcDemoFee, calcKrStockTax } from '../shared/contracts.ts';
 import type { PaperKrxSession } from './paper.ts';
 import type { PlanKind, PlanRecord } from '../shared/trading-plan.ts';
@@ -1550,14 +1556,21 @@ export class Store {
   dailyRun(id: string): DailyRun | undefined { const row = this.db.prepare('SELECT body FROM daily_runs WHERE id=?').get(id); return row ? JSON.parse(row.body as string) as DailyRun : undefined; }
   dailyBars(id: string): StoredBar[] { return this.db.prepare('SELECT body FROM daily_bars WHERE run_id=? ORDER BY date').all(id).map(row => JSON.parse(row.body as string) as StoredBar); }
   private pruneCompletedSyncDaily(run: DailyRun) {
-    // Keep the latest attempt and the freshest usable data, including on historical reruns.
+    // 최신 시도(recency=1), 최고 활용도(usability=1, captureWindow 우선순위 반영), 그리고 최고 확정본(confirmed)은 절대 프루닝하지 않는다.
     const obsolete = this.db.prepare(`WITH completed AS (
       SELECT id, ROW_NUMBER() OVER (ORDER BY body->>'$.startedAt' DESC, rowid DESC) AS recency,
         ROW_NUMBER() OVER (ORDER BY
           CASE WHEN EXISTS (SELECT 1 FROM daily_bars WHERE run_id=daily_runs.id)
             THEN CASE body->>'$.quality.state' WHEN 'passed' THEN 2 WHEN 'unverified' THEN 1 ELSE 0 END
             ELSE 0 END DESC,
-          body->>'$.to' DESC, body->>'$.startedAt' DESC, rowid DESC) AS usability
+          body->>'$.to' DESC,
+          CASE body->>'$.captureWindow'
+            WHEN 'next_day_confirmed' THEN 3
+            WHEN 'regular_post_close' THEN 2
+            WHEN 'after_market_provisional' THEN 0
+            ELSE 1
+          END DESC,
+          body->>'$.startedAt' DESC, rowid DESC) AS usability
       FROM daily_runs WHERE body->>'$.triggerSource' IN ('manual_sync','post_close_sync')
         AND body->>'$.code'=? AND body->>'$.adjustment'=?
         AND body->>'$.coverageComplete'=1 AND body->>'$.nextDate' IS NULL
@@ -1567,10 +1580,48 @@ export class Store {
         WHERE body->>'$.snapshot.input.runId'=completed.id OR body->>'$.snapshot.collection.id'=completed.id
           OR EXISTS (SELECT 1 FROM json_each(body,'$.snapshot.input.runs') r WHERE r.value->>'$.runId'=completed.id)
           OR EXISTS (SELECT 1 FROM json_each(body,'$.snapshot.legs') l WHERE l.value->>'$.collection.id'=completed.id))`)
-      .all(run.code, run.adjustment);
+      .all(run.code, run.adjustment) as { id: string }[];
+    if (obsolete.length === 0) return;
+
+    // 무표기 레거시(captureDate===to, >= close+30분) 포함 확정본 중 최우선 1건은 provisional 실행에 의해 삭제되지 않도록 추가 보호한다.
+    const allCompleted = this.db.prepare(`SELECT id, body FROM daily_runs
+      WHERE body->>'$.triggerSource' IN ('manual_sync','post_close_sync')
+        AND body->>'$.code'=? AND body->>'$.adjustment'=?
+        AND body->>'$.coverageComplete'=1 AND body->>'$.nextDate' IS NULL
+        AND body->>'$.status.phase'!='loading'
+        AND EXISTS (SELECT 1 FROM daily_bars WHERE run_id=daily_runs.id)
+      ORDER BY rowid DESC`)
+      .all(run.code, run.adjustment) as { id: string; body: string }[];
+    let bestConfirmedId: string | null = null;
+    let bestConfirmedKey: { quality: number; to: string; pri: number; startedAt: string } | null = null;
+    for (const row of allCompleted) {
+      const parsed = JSON.parse(row.body) as DailyRun;
+      const effectiveWindow = resolveEffectiveDailyRunCaptureWindow(parsed);
+      if (effectiveWindow === 'after_market_provisional') continue;
+      const quality =
+        parsed.quality.state === 'passed' ? 2 : parsed.quality.state === 'unverified' ? 1 : 0;
+      const pri = captureWindowPriority(effectiveWindow);
+      if (
+        !bestConfirmedKey ||
+        quality > bestConfirmedKey.quality ||
+        (quality === bestConfirmedKey.quality && parsed.to > bestConfirmedKey.to) ||
+        (quality === bestConfirmedKey.quality &&
+          parsed.to === bestConfirmedKey.to &&
+          pri > bestConfirmedKey.pri) ||
+        (quality === bestConfirmedKey.quality &&
+          parsed.to === bestConfirmedKey.to &&
+          pri === bestConfirmedKey.pri &&
+          parsed.startedAt > bestConfirmedKey.startedAt)
+      ) {
+        bestConfirmedId = row.id;
+        bestConfirmedKey = { quality, to: parsed.to, pri, startedAt: parsed.startedAt };
+      }
+    }
+
     const removeBars = this.db.prepare('DELETE FROM daily_bars WHERE run_id=?');
     const removeRun = this.db.prepare('DELETE FROM daily_runs WHERE id=?');
     for (const { id } of obsolete) {
+      if (bestConfirmedId !== null && id === bestConfirmedId) continue;
       removeBars.run(id);
       removeRun.run(id);
     }
@@ -1587,8 +1638,11 @@ export class Store {
       }
       if (projection && run.quality.state === 'passed') {
         this.db.prepare('UPDATE market_sync_runs SET succeeded_symbols=succeeded_symbols+1 WHERE id=?').run(projection.syncId);
-        const existing = this.db.prepare('SELECT to_date FROM morning_scan_meta WHERE code=?').get(run.code);
-        if (!existing || String(existing.to_date) <= run.to) this.writeMorningBars(run.code,run.to,projection.hash,'passed',this.dailyBars(run.id),projection.source);
+        // 애프터마켓 이후 임시 수집본(after_market_provisional)은 morning_daily_bars 투영을 금지해 확정 일봉 오염을 차단한다.
+        if (resolveEffectiveDailyRunCaptureWindow(run) !== 'after_market_provisional') {
+          const existing = this.db.prepare('SELECT to_date FROM morning_scan_meta WHERE code=?').get(run.code);
+          if (!existing || String(existing.to_date) <= run.to) this.writeMorningBars(run.code,run.to,projection.hash,'passed',this.dailyBars(run.id),projection.source);
+        }
       }
       this.db.exec('COMMIT');
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }

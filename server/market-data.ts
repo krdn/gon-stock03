@@ -1,5 +1,5 @@
 import { isoDay } from '../shared/krx-calendar.ts';
-import { afterCloseBuffer, exchangeNotice, type ExchangeNotice } from '../shared/trading-policy.ts';
+import { afterCloseBuffer, classifyDailyCaptureWindow, exchangeNotice, type ExchangeNotice } from '../shared/trading-policy.ts';
 import { createHash } from 'node:crypto';
 import {
   addDays,
@@ -330,7 +330,8 @@ export class MarketData {
       }
       const existingBars = this.store.dailyBars(id);
       const existingByDate = new Map(existingBars.map(bar => [bar.date, bar]));
-      const now = new Date().toISOString();
+      const completedAtMs = Date.now();
+      const now = new Date(completedAtMs).toISOString();
       const newRows: DailyPrice[] = [];
       for (const row of [...unique.values()].sort((a, b) => a.date.localeCompare(b.date))) {
         const prior = existingByDate.get(row.date);
@@ -351,7 +352,13 @@ export class MarketData {
       }
       const bars = newRows.map(row => ({ ...row, code: run.code, adjustment: run.adjustment, source: 'kis-rest' as const, collectedAt: now }));
       const allBars = [...existingBars, ...bars].sort((a, b) => a.date.localeCompare(b.date));
-      const next: DailyRun = { ...run, nextDate: to === run.to ? null : addDays(to, 1), coverageComplete: to === run.to,
+      const captureWindow = classifyDailyCaptureWindow({
+        targetDate: run.to,
+        captureDate: run.captureDate,
+        completedAtMs,
+        notice: this.noticeFor(run.to),
+      });
+      const next: DailyRun = { ...run, captureWindow, nextDate: to === run.to ? null : addDays(to, 1), coverageComplete: to === run.to,
         quality: { ...run.quality, duplicates: run.quality.duplicates + duplicates, emptyWindows: unique.size ? run.quality.emptyWindows : [...run.quality.emptyWindows, { from, to }] } };
       if (sync) next.calendar = sync.calendar(allBars, next.coverageComplete);
       next.quality = evaluateDailyRunQuality(next, allBars.map(bar => bar.date));

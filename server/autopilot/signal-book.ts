@@ -37,12 +37,16 @@ import {
 } from '../../shared/strategy-rules.ts';
 import { KisFailure, type KisClient } from '../kis.ts';
 import {
+  captureWindowPriority,
   compareQualifiedDailyRuns,
   isQualifiedRawDailyRun,
   normalizeCanonicalBarDate,
+  resolveBarCaptureWindowFromRun,
   sanitizeConfirmedBars,
   shouldReplaceConfirmedSeries,
+  type EffectiveDailyCaptureWindow,
 } from '../confirmed-bars.ts';
+import type { ExchangeNotice } from '../../shared/trading-policy.ts';
 import { MAX_REDACT_INPUT_LENGTH, redactSensitive } from '../redact.ts';
 import { previousKrxTradingDay, type Store } from '../store.ts';
 import { computeMinOneShareRequiredBudget } from './execution-planner.ts';
@@ -125,6 +129,7 @@ export interface BuildSignalBookOptions {
   promotedStudioCandidates?: readonly PromotedStudioCandidateInput[];
   extraDisclosures?: readonly MorningItem[];
   extraIndicators?: MorningReport['indicators'];
+  exchangeNotice?: ExchangeNotice;
   /** AI Alpha Shadow 관측 입력 (절대 불변: `shadowOnly: true`, 발주 점수 기여 `0`, 반환 `PaperAutopilotSignalBook` 및 `inputsHash` 무변경). */
   aiAlphaShadow?: AiAlphaShadowAdapterParams;
   /** AI Alpha Shadow 관측 결과 수신 콜백 (동기 throw 및 비동기 Promise rejection은 완전 격리). */
@@ -212,41 +217,91 @@ export function evaluateSafeRule(
 const ETF_WEIGHT_SUM_MIN = 0.995;
 const ETF_WEIGHT_SUM_MAX = 1.005;
 
+export interface ConfirmedPriorBarSeries {
+  bars: StoredBar[];
+  captureWindow: EffectiveDailyCaptureWindow;
+  source: 'morning_daily_bars' | 'daily_run';
+}
+
 /**
- * 종목별 직전 거래일 확정 일봉(`bar.date < dayCompact`)을 수집한다.
- * 장 시작(09:00) 이후 중도 가동 시에도 당일 미확정 봉을 배제하고 직전 거래일 확정 일봉만 결정론적으로 사용한다.
- * 두 저장원(`morningBars`, `dailyRun`) 입구에서 날짜를 `YYYYMMDD`로 정규화·검증하고 동일 날짜 OHLCV 충돌 시 거부한다.
- * 서로 다른 저장원이 존재할 때는 마지막 확정 거래일이 더 최신인 시계열을 우선 선택하며,
- * 최신 거래일이 동일한 경우에만 더 긴 시계열을 선택한다.
+ * 종목별 직전 거래일 확정 일봉(`bar.date < dayCompact`)과 출처 확정 등급(`captureWindow`)을 함께 수집한다.
+ * 동일 최신일에서는 `next_day_confirmed(3) > regular_post_close(2) > legacy/morning(1) > after_market_provisional(0)` 우선순위를 적용한다.
  */
-export function loadConfirmedPriorBars(store: Store, dayCompact: string): Map<string, StoredBar[]> {
+export function loadConfirmedPriorBarsWithMeta(
+  store: Store,
+  dayCompact: string,
+  notice?: ExchangeNotice,
+): Map<string, ConfirmedPriorBarSeries> {
   const canonicalDay = normalizeCanonicalBarDate(dayCompact) ?? dayCompact.replaceAll('-', '');
-  const result = new Map<string, StoredBar[]>();
+  const result = new Map<string, ConfirmedPriorBarSeries>();
   const farFutureCutoff = '9999-12-31T23:59:59.999Z';
   const morningBars = store.morningRecentBars(addDays(canonicalDay, -380), canonicalDay, farFutureCutoff);
   for (const [code, bars] of morningBars) {
     if (!/^\d{6}$/.test(code)) continue;
     const sanitized = sanitizeConfirmedBars(bars, { beforeDayCompact: canonicalDay });
-    if (!sanitized.ok) continue;
-    if (shouldReplaceConfirmedSeries(result.get(code), sanitized.bars)) {
-      result.set(code, sanitized.bars);
+    if (!sanitized.ok || sanitized.bars.length === 0) continue;
+    const existing = result.get(code);
+    const candidatePriority = captureWindowPriority('morning');
+    if (
+      shouldReplaceConfirmedSeries(existing?.bars, sanitized.bars, {
+        existingPriority: existing ? captureWindowPriority(existing.captureWindow) : -1,
+        candidatePriority,
+      })
+    ) {
+      result.set(code, {
+        bars: sanitized.bars,
+        captureWindow: 'morning',
+        source: 'morning_daily_bars',
+      });
     }
   }
 
   const runs = store
     .dailyRuns()
     .filter((r) => /^\d{6}$/.test(r.code) && isQualifiedRawDailyRun(r))
-    .sort(compareQualifiedDailyRuns);
+    .sort((a, b) => compareQualifiedDailyRuns(a, b, notice));
 
   for (const run of runs) {
     const existing = result.get(run.code);
     const sanitized = sanitizeConfirmedBars(store.dailyBars(run.id), {
       beforeDayCompact: canonicalDay,
     });
-    if (!sanitized.ok) continue;
-    if (shouldReplaceConfirmedSeries(existing, sanitized.bars)) {
-      result.set(run.code, sanitized.bars);
+    if (!sanitized.ok || sanitized.bars.length === 0) continue;
+    const lastBarDate = sanitized.bars.at(-1)!.date;
+    const effectiveWindow = resolveBarCaptureWindowFromRun(run, lastBarDate, notice);
+    const candidatePriority = captureWindowPriority(effectiveWindow);
+    if (
+      shouldReplaceConfirmedSeries(existing?.bars, sanitized.bars, {
+        existingPriority: existing ? captureWindowPriority(existing.captureWindow) : -1,
+        candidatePriority,
+      })
+    ) {
+      result.set(run.code, {
+        bars: sanitized.bars,
+        captureWindow: effectiveWindow,
+        source: 'daily_run',
+      });
     }
+  }
+  return result;
+}
+
+/**
+ * 종목별 직전 거래일 확정 일봉(`bar.date < dayCompact`)을 수집한다.
+ * 장 시작(09:00) 이후 중도 가동 시에도 당일 미확정 봉을 배제하고 직전 거래일 확정 일봉만 결정론적으로 사용한다.
+ * 두 저장원(`morningBars`, `dailyRun`) 입구에서 날짜를 `YYYYMMDD`로 정규화·검증하고 동일 날짜 OHLCV 충돌 시 거부한다.
+ * 서로 다른 저장원이 존재할 때는 마지막 확정 거래일이 더 최신인 시계열을 우선 선택하며,
+ * 최신 거래일이 동일한 경우에는 `captureWindow` 우선순위, 그다음 더 긴 시계열을 선택한다.
+ */
+export function loadConfirmedPriorBars(
+  store: Store,
+  dayCompact: string,
+  notice?: ExchangeNotice,
+): Map<string, StoredBar[]> {
+  const withMeta = loadConfirmedPriorBarsWithMeta(store, dayCompact, notice);
+  const result = new Map<string, StoredBar[]>();
+  for (const [code, entry] of withMeta) {
+    result.set(code, entry.bars);
   }
   return result;
 }
@@ -2145,7 +2200,11 @@ export async function buildAutopilotSignalBook(
   const masterMap = new Map<string, MasterInstrument>(master.instruments.map((i) => [i.code, i]));
   const seedMap = new Map(state.instruments.map((i) => [i.code, i]));
   const morningReport = store.morning(account, day);
-  const barsByCode = loadConfirmedPriorBars(store, dayCompact);
+  const priorSeriesByCode = loadConfirmedPriorBarsWithMeta(store, dayCompact, options.exchangeNotice);
+  const barsByCode = new Map<string, StoredBar[]>();
+  for (const [code, entry] of priorSeriesByCode) {
+    barsByCode.set(code, entry.bars);
+  }
   const expectedPriorIso = previousKrxTradingDay(day);
   const expectedPriorCompact = expectedPriorIso ? expectedPriorIso.replaceAll('-', '') : null;
   const calendarStale = expectedPriorCompact === null;
@@ -2413,6 +2472,8 @@ export async function buildAutopilotSignalBook(
   const rawCandidates: PaperAutopilotCandidate[] = [];
   const usedStudioIds = new Set<string>();
   const portfolioSkipWarnings = new Set<string>();
+  const provisionalBarCodes: string[] = [];
+  const outOfRangeCloseCodes: string[] = [];
 
   for (const [code, tags] of sourceTags) {
     const freshBars = freshBarsByCode.get(code) ?? [];
@@ -2432,6 +2493,14 @@ export async function buildAutopilotSignalBook(
     const asOfDate = lastBar?.date ?? expectedPriorCompact ?? addDays(dayCompact, -1);
     const lastClose =
       lastBar?.close ?? held?.price ?? (held && held.average > 0 ? Math.round(held.average) : 10_000);
+    const selectedMeta = priorSeriesByCode.get(code);
+    const isProvisionalSource =
+      !calendarStale &&
+      !isStaleSymbol &&
+      bars.length > 0 &&
+      selectedMeta?.captureWindow === 'after_market_provisional';
+    const isCloseOutsideBarRange =
+      lastBar !== undefined && (lastClose < lastBar.low || lastClose > lastBar.high);
 
     const holdingCtx: Holding | undefined =
       heldQty > 0
@@ -2531,6 +2600,14 @@ export async function buildAutopilotSignalBook(
     if (!calendarStale && !isStaleSymbol && bars.length < 20) {
       vetoReasons.push('검증된 확정 일봉 표본 부족(20봉 미만)');
     }
+    if (isProvisionalSource) {
+      vetoReasons.push('확정 일봉 미검증(after_market_provisional · 애프터마켓 이후 임시 수집본)');
+      provisionalBarCodes.push(code);
+    }
+    if (isCloseOutsideBarRange) {
+      vetoReasons.push('확정 일봉 기준가 범위 이탈(lastClose가 확정 봉 [low, high] 범위 밖)');
+      outOfRangeCloseCodes.push(code);
+    }
 
     let atrVal: number | null = null;
     let chandelierStop: number | null = null;
@@ -2596,6 +2673,22 @@ export async function buildAutopilotSignalBook(
     });
   }
 
+  if (provisionalBarCodes.length > 0) {
+    const sortedCodes = [...new Set(provisionalBarCodes)].sort((a, b) => a.localeCompare(b));
+    const preview = sortedCodes.slice(0, 10).join(', ');
+    const extra = sortedCodes.length > 10 ? ` 외 ${sortedCodes.length - 10}건` : '';
+    warnings.push(
+      `애프터마켓 이후 임시 수집(after_market_provisional) 일봉 ${sortedCodes.length}개 종목 신규 진입 보류: ${preview}${extra}`,
+    );
+  }
+  if (outOfRangeCloseCodes.length > 0) {
+    const sortedCodes = [...new Set(outOfRangeCloseCodes)].sort((a, b) => a.localeCompare(b));
+    const preview = sortedCodes.slice(0, 10).join(', ');
+    const extra = sortedCodes.length > 10 ? ` 외 ${sortedCodes.length - 10}건` : '';
+    warnings.push(
+      `확정 일봉 기준가 범위 이탈(lastClose ∉ [low, high]) ${sortedCodes.length}개 종목 신규 진입 보류: ${preview}${extra}`,
+    );
+  }
   for (const warn of [...portfolioSkipWarnings].sort((a, b) => a.localeCompare(b))) {
     warnings.push(warn);
   }
