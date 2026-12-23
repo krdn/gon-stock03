@@ -222,6 +222,9 @@ export async function startConfiguredServer(
       }
     },
     onReady: () => {
+      if (options.demoOfflineOnly) {
+        return;
+      }
       void evaluateStartupProtectiveResume(server.autopilot).catch((err) => {
         const safeMsg = err instanceof Error ? kis.redactSensitive(err.message) : '알 수 없는 오류';
         console.warn(`[ProtectiveResume] 기동 평가 중 예외 격리: ${safeMsg}`);

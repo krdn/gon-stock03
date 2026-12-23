@@ -30,11 +30,13 @@ test-results/
 *.cer
 *.der
 *.sqlite
+*.sqlite*
 *.sqlite3
 *.sqlite-shm
 *.sqlite-wal
 *.sqlite-journal
 **/*.sqlite
+**/*.sqlite*
 **/*.sqlite3
 **/*.sqlite-*
 ml/

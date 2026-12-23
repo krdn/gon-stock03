@@ -741,7 +741,7 @@ export function makeServer(
     readPromotedStudioCandidates,
     notifier,
   });
-  if (!approval && !contract) {
+  if (!demoOfflineOnly && !approval && !contract) {
     autopilot.startIdlePreOpenBackfillTimer();
   }
   const emitSafeRiskHookWarningLine = (line: string): void => {
