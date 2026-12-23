@@ -53,11 +53,15 @@ import {
   computeOverallDashboardStatus,
   evaluateSafeOrderQty,
   formatKoreanMoney,
+  parseLiveStateSnapshot,
+  resolvePostToggleBanner,
   summarizeHeadToHeadEasy,
   validateToggleSnapshotFreshness,
   type EasyCandidateCardModel,
   type EasyMyStrategyCardModel,
   type EasyPresetItem,
+  type LiveStateToggleCheckSnapshot,
+  type MasterLoadStatus,
 } from './easy-strategy-model';
 import {
   EASY_STYLE_LABELS,
@@ -102,17 +106,16 @@ export function EasyStrategiesView() {
   const [researchLoading, setResearchLoading] = useState<boolean>(false);
   const [researchNotice, setResearchNotice] = useState<string | null>(null);
   const [masterData, setMasterData] = useState<MasterDataSnapshot | null>(null);
-  const masterLoadedRef = useRef(false);
-  const masterInFlightRef = useRef(false);
+  const [masterStatus, setMasterStatus] = useState<MasterLoadStatus>('idle');
+  const masterStatusRef = useRef<MasterLoadStatus>('idle');
+  masterStatusRef.current = masterStatus;
+  const masterAbortRef = useRef<AbortController | null>(null);
+  const masterGenRef = useRef(0);
 
   // 2단계 확인 모달 & 상세 슬라이드 패널 상태
   const [confirmRequest, setConfirmRequest] = useState<EasyConfirmRequest | null>(null);
   const [confirmSubmitting, setConfirmSubmitting] = useState<boolean>(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
-  const [pendingToggleAck, setPendingToggleAck] = useState<{
-    strategyId: string;
-    strategyName: string;
-  } | null>(null);
   const [drawerTarget, setDrawerTarget] = useState<EasyDrawerTarget | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<{
     tone: 'good' | 'danger';
@@ -120,10 +123,10 @@ export function EasyStrategiesView() {
   } | null>(null);
 
   const presetsSectionRef = useRef<HTMLElement>(null);
+  const feedbackBannerRef = useRef<HTMLDivElement>(null);
+  const safeFocusHeadingRef = useRef<HTMLHeadingElement>(null);
   const fetchGenRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
-  const latestStrategiesRef = useRef(state.strategies);
-  latestStrategiesRef.current = state.strategies;
 
   /** 환경 전환 (URL `?environment=demo|kis-paper` 동기화). */
   const handleSelectEnvironment = useCallback(
@@ -202,6 +205,53 @@ export function EasyStrategiesView() {
     setResearchLoading(false);
   }, []);
 
+  /** KRX 종목 마스터를 조회·재시도한다 (`server/http.ts`와 동일 적격 판정 기준). */
+  const loadMasterData = useCallback(async () => {
+    masterAbortRef.current?.abort();
+    const controller = new AbortController();
+    masterAbortRef.current = controller;
+    const gen = ++masterGenRef.current;
+
+    setMasterStatus('loading');
+    try {
+      const response = await fetch('/api/data/master', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        if (!controller.signal.aborted && gen === masterGenRef.current) {
+          setMasterStatus('error');
+        }
+        return;
+      }
+      const raw = await response.json().catch(() => null);
+      if (controller.signal.aborted || gen !== masterGenRef.current) return;
+      const parsed = raw ? masterDataSchema.safeParse(raw) : null;
+      if (parsed?.success) {
+        setMasterData(parsed.data);
+        setMasterStatus('ready');
+      } else {
+        setMasterStatus('error');
+      }
+    } catch {
+      if (!controller.signal.aborted && gen === masterGenRef.current) {
+        setMasterStatus('error');
+      }
+    }
+  }, []);
+
+  /** 실시간 `GET /api/state`를 캐시 없이 직접 조회한다 (토글 사전·사후 상태 검증용). */
+  const fetchLiveStateSnapshot = useCallback(async (): Promise<LiveStateToggleCheckSnapshot | null> => {
+    try {
+      const response = await fetch('/api/state', { cache: 'no-store' });
+      if (!response.ok) return null;
+      const raw = await response.json().catch(() => null);
+      return parseLiveStateSnapshot(raw);
+    } catch {
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     void loadResearchData();
     return () => {
@@ -209,52 +259,19 @@ export function EasyStrategiesView() {
     };
   }, [loadResearchData]);
 
-  // KIS 모의 등록 가능 여부 판정용 종목 마스터 1회 조회 (`server/http.ts`와 동일 기준 적용)
+  // 초기 연결 시 및 KIS 모의 전환 시 실패한 마스터 자동 재시도
   useEffect(() => {
-    if (!available || masterLoadedRef.current || masterInFlightRef.current) return;
-    masterInFlightRef.current = true;
-    const controller = new AbortController();
-    fetch('/api/data/master', { signal: controller.signal })
-      .then(res => (res.ok ? res.json() : null))
-      .then(raw => {
-        if (controller.signal.aborted) return;
-        const parsed = raw ? masterDataSchema.safeParse(raw) : null;
-        if (parsed?.success) {
-          masterLoadedRef.current = true;
-          setMasterData(parsed.data);
-        }
-        masterInFlightRef.current = false;
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          masterInFlightRef.current = false;
-        }
-      });
-    return () => {
-      controller.abort();
-      masterInFlightRef.current = false;
-    };
-  }, [available]);
-
-  // 토글 성공 응답 후 최신 state.strategies 반영 결과를 기준으로 정합성 있는 안내 문구 표시
-  useEffect(() => {
-    if (!pendingToggleAck) return;
-    const refreshed = state.strategies.find(s => s.id === pendingToggleAck.strategyId);
-    if (refreshed) {
-      setFeedbackBanner({
-        tone: 'good',
-        text: refreshed.active
-          ? `'${refreshed.name}' 전략을 연습용 DEMO에서 켰습니다. (현재 실행 중)`
-          : `'${refreshed.name}' 전략을 안전하게 껐습니다. (현재 꺼짐)`,
-      });
-    } else {
-      setFeedbackBanner({
-        tone: 'good',
-        text: `'${pendingToggleAck.strategyName}' 전략 상태를 최신 서버 기준으로 갱신했습니다.`,
-      });
+    if (!available) return;
+    if (masterStatusRef.current === 'idle' || (isKis && masterStatusRef.current === 'error')) {
+      void loadMasterData();
     }
-    setPendingToggleAck(null);
-  }, [pendingToggleAck, state.strategies]);
+  }, [available, isKis, loadMasterData]);
+
+  useEffect(() => {
+    return () => {
+      masterAbortRef.current?.abort();
+    };
+  }, []);
 
   const instruments = server ? state.instruments : [];
   const availableDemoCodes = useMemo(
@@ -286,6 +303,7 @@ export function EasyStrategiesView() {
         availableDemoCodes,
         riskHalted: isRiskHalted,
         masterData,
+        masterStatus: masterStatus === 'idle' ? undefined : masterStatus,
       }),
     [
       candidates,
@@ -296,6 +314,7 @@ export function EasyStrategiesView() {
       availableDemoCodes,
       isRiskHalted,
       masterData,
+      masterStatus,
     ],
   );
 
@@ -484,36 +503,58 @@ export function EasyStrategiesView() {
   /** 2단계 확인 모달 최종 승인 실행. */
   const handleConfirmSubmit = useCallback(async () => {
     if (!confirmRequest || isRiskHalted || confirmSubmitting) return;
-
-    // DEMO 토글 직전 최신 상태와 확인창 스냅샷 일치 재검증 (폴링·타 탭 변경 역전 차단)
-    if (confirmRequest.kind === 'toggle') {
-      const freshness = validateToggleSnapshotFreshness(
-        latestStrategiesRef.current,
-        confirmRequest.strategyId,
-        confirmRequest.currentActive,
-      );
-      if (!freshness.ok) {
-        setConfirmRequest(null);
-        setConfirmError(null);
-        setFeedbackBanner({
-          tone: 'danger',
-          text: freshness.message,
-        });
-        return;
-      }
-    }
-
     setConfirmSubmitting(true);
     setConfirmError(null);
 
     try {
       if (confirmRequest.kind === 'toggle') {
+        // 1) 제출 직전 실시간 GET /api/state로 서버 최신 상태 직접 재검증 (3초 폴링 캐시 틈새 제거)
+        const liveBefore = await fetchLiveStateSnapshot();
+        if (!liveBefore) {
+          setConfirmError(
+            '최신 서버 상태를 확인하지 못해 토글 요청을 보내지 않았습니다. 잠시 후 다시 시도해 주세요.',
+          );
+          return;
+        }
+        if (liveBefore.halted) {
+          await refresh();
+          setFeedbackBanner({
+            tone: 'danger',
+            text: '전역 긴급정지가 활성화되어 요청을 취소했습니다. 위험관리 화면에서 상태를 확인해 주세요.',
+          });
+          setConfirmError(null);
+          setConfirmRequest(null);
+          return;
+        }
+        const freshness = validateToggleSnapshotFreshness(
+          liveBefore.strategies,
+          confirmRequest.strategyId,
+          confirmRequest.currentActive,
+        );
+        if (!freshness.ok) {
+          await refresh();
+          setFeedbackBanner({
+            tone: 'danger',
+            text: freshness.message,
+          });
+          setConfirmError(null);
+          setConfirmRequest(null);
+          return;
+        }
+
+        // 2) 실시간 사전 검증 통과 시에만 DEMO 토글 요청 전송
         await act('strategies/toggle', { id: confirmRequest.strategyId });
-        await refresh();
-        setPendingToggleAck({
-          strategyId: confirmRequest.strategyId,
-          strategyName: confirmRequest.strategyName,
-        });
+
+        // 3) 토글 직후 실시간 GET /api/state로 실제 서버 상태 재확인 후 정합성 있는 안내 표시
+        const liveAfter = await fetchLiveStateSnapshot();
+        void refresh();
+        setFeedbackBanner(
+          resolvePostToggleBanner({
+            strategyId: confirmRequest.strategyId,
+            strategyName: confirmRequest.strategyName,
+            postState: liveAfter,
+          }),
+        );
         setConfirmRequest(null);
       } else {
         await act('strategies', confirmRequest.payload);
@@ -534,7 +575,14 @@ export function EasyStrategiesView() {
     } finally {
       setConfirmSubmitting(false);
     }
-  }, [confirmRequest, isRiskHalted, confirmSubmitting, act, refresh]);
+  }, [
+    confirmRequest,
+    isRiskHalted,
+    confirmSubmitting,
+    fetchLiveStateSnapshot,
+    act,
+    refresh,
+  ]);
 
   const scrollToPresets = useCallback(() => {
     presetsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -562,7 +610,9 @@ export function EasyStrategiesView() {
       <header className="easy-top-bar">
         <div className="easy-top-copy">
           <span className="eyebrow">EASY STRATEGY DASHBOARD · 모의 전용</span>
-          <h2>자동차 계기판처럼 한눈에 보는 쉬운 전략</h2>
+          <h2 ref={safeFocusHeadingRef} tabIndex={-1} data-testid="easy-safe-focus-heading">
+            자동차 계기판처럼 한눈에 보는 쉬운 전략
+          </h2>
           <p>
             어려운 통계 용어 대신 신호등과 원금 기준 금액으로 전략을 비교하고, 2단계 확인을
             거쳐 연습용 DEMO 또는 KIS 모의계좌에 안전하게 담아 보세요.
@@ -572,7 +622,12 @@ export function EasyStrategiesView() {
           <button
             type="button"
             className="button secondary"
-            onClick={() => void loadResearchData()}
+            onClick={() => {
+              void loadResearchData();
+              if (available && masterStatus !== 'ready') {
+                void loadMasterData();
+              }
+            }}
             disabled={researchLoading}
           >
             <RefreshCw size={15} className={researchLoading ? 'easy-spin' : ''} aria-hidden="true" />
@@ -606,11 +661,13 @@ export function EasyStrategiesView() {
         </div>
       )}
 
-      {/* 작업 완료 피드백 배너 */}
+      {/* 작업 완료·충돌 피드백 배너 */}
       {feedbackBanner && (
         <div
+          ref={feedbackBannerRef}
+          tabIndex={-1}
           className={`easy-feedback-banner ${feedbackBanner.tone}`}
-          role="status"
+          role={feedbackBanner.tone === 'danger' ? 'alert' : 'status'}
           data-testid="easy-feedback-banner"
         >
           <CheckCircle2 size={16} aria-hidden="true" />
@@ -621,6 +678,24 @@ export function EasyStrategiesView() {
             onClick={() => setFeedbackBanner(null)}
           >
             닫기
+          </button>
+        </div>
+      )}
+
+      {/* KIS 종목 마스터 조회 실패 복구 배너 */}
+      {isKis && masterStatus === 'error' && (
+        <div className="easy-master-error-banner" role="alert" data-testid="easy-master-error-banner">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <span>
+            종목 목록을 불러오지 못했습니다. KIS 모의 추천 후보 등록은 종목 마스터 확인 후 열립니다.
+          </span>
+          <button
+            type="button"
+            className="button secondary small-button"
+            onClick={() => void loadMasterData()}
+            data-testid="easy-master-retry-btn"
+          >
+            종목 마스터 조회 실패 — 다시 불러오기
           </button>
         </div>
       )}
@@ -1157,6 +1232,7 @@ export function EasyStrategiesView() {
         target={drawerTarget}
         environment={environment}
         onClose={handleCloseDrawer}
+        fallbackFocusRef={safeFocusHeadingRef}
       />
 
       {/* 2단계 안전 확인 모달 */}
@@ -1167,6 +1243,8 @@ export function EasyStrategiesView() {
         errorText={confirmError}
         onCancel={handleCancelConfirm}
         onConfirm={() => void handleConfirmSubmit()}
+        fallbackFocusRef={feedbackBannerRef}
+        secondaryFallbackFocusRef={safeFocusHeadingRef}
       />
     </div>
   );

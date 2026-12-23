@@ -113,6 +113,24 @@
   color: inherit;
 }
 
+.easy-master-error-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: #fff6e7;
+  border: 1px solid #ebd7b2;
+  color: #7e5210;
+  border-radius: 8px;
+  padding: 12px 16px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.easy-master-error-banner button {
+  margin-left: auto;
+}
+
 /* A. 상단 안전 계기판 & 원금 시뮬레이터 */
 .easy-cockpit {
   display: flex;

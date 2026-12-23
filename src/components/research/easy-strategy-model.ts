@@ -5,6 +5,7 @@
  * - 지표가 없을 때는 임의 수치를 날조하지 않고 솔직한 표본 수집 안내를 반환한다.
  * - 초보용 추천 프리셋 5종은 기존 `POST /api/strategies` (`strategyInput` + `assertCloseOnly`) 계약과 100% 호환된다.
  */
+import { stateSnapshotSchema } from '../../../shared/contracts.ts';
 import {
   DEFAULT_SYNC_UNIVERSE_CODES,
   type MasterDataSnapshot,
@@ -750,6 +751,59 @@ export function buildPresetStrategyPayload(input: {
   };
 }
 
+/** 실시간 `/api/state` 재조회 스냅샷 파싱 결과. */
+export interface LiveStateToggleCheckSnapshot {
+  readonly strategies: readonly Strategy[];
+  readonly halted: boolean;
+}
+
+/**
+ * 실시간 `GET /api/state` 응답 JSON을 계약(`stateSnapshotSchema`)으로 검증해
+ * 토글 사전·사후 확인에 필요한 전략 목록과 긴급정지 상태를 추출한다.
+ */
+export function parseLiveStateSnapshot(raw: unknown): LiveStateToggleCheckSnapshot | null {
+  const parsed = stateSnapshotSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  return {
+    strategies: parsed.data.strategies,
+    halted: parsed.data.risk.halted === true,
+  };
+}
+
+/**
+ * 토글 요청 전송 이후 실시간 `GET /api/state` 재조회 결과를 기반으로
+ * 실제 서버 상태와 100% 일치하는 피드백 배너 문구를 결정한다.
+ * 사후 조회가 실패하면 켜짐/꺼짐을 임의로 단정하지 않고 정직한 재확인 안내를 반환한다.
+ */
+export function resolvePostToggleBanner(input: {
+  strategyId: string;
+  strategyName: string;
+  postState: LiveStateToggleCheckSnapshot | null;
+}): { tone: 'good' | 'danger'; text: string } {
+  if (!input.postState) {
+    return {
+      tone: 'danger',
+      text: '요청을 전송했지만 최신 상태 확인에 실패했습니다. 새로고침해 상태를 확인해 주세요.',
+    };
+  }
+  const latest = input.postState.strategies.find(s => s.id === input.strategyId);
+  if (!latest) {
+    return {
+      tone: 'danger',
+      text: `'${input.strategyName}' 전략이 최신 목록에서 확인되지 않았습니다. 새로고침해 상태를 확인해 주세요.`,
+    };
+  }
+  return {
+    tone: 'good',
+    text: latest.active
+      ? `'${latest.name}' 전략을 연습용 DEMO에서 켰습니다. (현재 실행 중)`
+      : `'${latest.name}' 전략을 안전하게 껐습니다. (현재 꺼짐)`,
+  };
+}
+
+/** KRX 종목 마스터 조회 상태. */
+export type MasterLoadStatus = 'idle' | 'loading' | 'ready' | 'error';
+
 /** `server/http.ts`의 `isEligibleMasterStrategyInstrument`와 동일한 KRX 마스터 적격 기준. */
 function isEligibleKisMasterRow(
   row: Pick<MasterInstrument, 'group' | 'tradingHalted' | 'liquidation'> | undefined,
@@ -764,13 +818,27 @@ function isEligibleKisMasterRow(
 
 /**
  * `server/http.ts`의 `validateStrategyEnvironmentAndCode`(`kis-paper` 분기)와 동일한 기준으로
- * 종목 마스터 등재·거래정지·정리매매·제외 여부를 판정한다.
+ * 종목 마스터 등재·거래정지·정리매매·제외 여부 및 마스터 로딩·오류 상태를 판정한다.
  */
 export function checkKisMasterStrategyEligibility(
   payload: CompatibleContractDto['strategyPayload'],
   availableStateCodes: ReadonlySet<string>,
   masterData?: MasterDataSnapshot | null,
+  masterStatus?: MasterLoadStatus,
 ): { eligible: boolean; reason: string } {
+  if (masterStatus === 'loading') {
+    return {
+      eligible: false,
+      reason: '종목 목록을 불러오는 중입니다. 잠시 후 다시 확인해 주세요.',
+    };
+  }
+  if (masterStatus === 'error') {
+    return {
+      eligible: false,
+      reason: '종목 목록을 불러오지 못했습니다. 다시 시도해 주세요.',
+    };
+  }
+
   const master = masterData?.instruments ?? [];
   const removed = masterData?.removed ?? [];
 
@@ -839,6 +907,7 @@ export function checkCandidateRegistrationEligibility(
   environment: StrategyEnvironment,
   availableDemoCodes: ReadonlySet<string>,
   masterData?: MasterDataSnapshot | null,
+  masterStatus?: MasterLoadStatus,
 ): {
   canRegister: boolean;
   switchToKisSuggested: boolean;
@@ -856,6 +925,7 @@ export function checkCandidateRegistrationEligibility(
     payload,
     availableDemoCodes,
     masterData,
+    masterStatus,
   );
   if (environment === 'kis-paper') {
     return {
@@ -1056,6 +1126,7 @@ export function buildEasyCandidateCardModels(input: {
   availableDemoCodes: ReadonlySet<string>;
   riskHalted: boolean;
   masterData?: MasterDataSnapshot | null;
+  masterStatus?: MasterLoadStatus;
 }): EasyCandidateCardModel[] {
   const genomeMap = new Map<string, ResearchGenomeRecord>();
   for (const g of input.genomes) {
@@ -1113,6 +1184,7 @@ export function buildEasyCandidateCardModels(input: {
       input.environment,
       input.availableDemoCodes,
       input.masterData,
+      input.masterStatus,
     );
 
     cards.push({
@@ -1198,6 +1270,7 @@ export function buildEasyCandidateCardModels(input: {
       input.environment,
       input.availableDemoCodes,
       input.masterData,
+      input.masterStatus,
     );
 
     cards.push({

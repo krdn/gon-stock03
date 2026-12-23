@@ -4,7 +4,7 @@
  *   환경·종목·영향·모의 전용 안전 주의사항을 한 번 더 확인받는다.
  * - `Escape` 닫기, 배경 클릭 닫기, 포커스 관리, `role="dialog"`, `aria-modal="true"`를 준수한다.
  */
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useRef, type RefObject } from 'react';
 import { AlertTriangle, CheckCircle2, Power, ShieldCheck, X } from 'lucide-react';
 import type { StrategyEnvironment } from '../../pages/research-rule-form';
 import { formatKoreanMoney } from './easy-strategy-model';
@@ -42,6 +42,36 @@ function getVisibleFocusableElements(container: HTMLElement): HTMLElement[] {
   );
 }
 
+/**
+ * 모달이 닫힐 때 원래 트리거가 DOM에서 제거되었거나 비활성(`disabled`/`aria-disabled`) 상태이면
+ * 상단 안내 배너 또는 안전 영역으로 포커스를 폴백 이동시킨다.
+ */
+function restoreModalFocusSafely(
+  previousEl: HTMLElement | null,
+  fallbackTargets: readonly (RefObject<HTMLElement | null> | undefined)[],
+) {
+  const canFocusPrevious = Boolean(
+    previousEl &&
+      previousEl.isConnected &&
+      !('disabled' in previousEl && (previousEl as HTMLButtonElement).disabled) &&
+      previousEl.getAttribute('aria-disabled') !== 'true' &&
+      previousEl.getClientRects().length > 0,
+  );
+  if (canFocusPrevious && previousEl) {
+    previousEl.focus();
+    return;
+  }
+  for (const ref of fallbackTargets) {
+    const el = ref?.current;
+    if (el && el.isConnected) {
+      el.focus();
+      return;
+    }
+  }
+  const mainEl = document.getElementById('main');
+  if (mainEl) mainEl.focus();
+}
+
 export function EasyConfirmModal({
   request,
   riskHalted,
@@ -49,6 +79,8 @@ export function EasyConfirmModal({
   errorText,
   onCancel,
   onConfirm,
+  fallbackFocusRef,
+  secondaryFallbackFocusRef,
 }: {
   request: EasyConfirmRequest | null;
   riskHalted: boolean;
@@ -56,6 +88,8 @@ export function EasyConfirmModal({
   errorText: string | null;
   onCancel: () => void;
   onConfirm: () => void;
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
+  secondaryFallbackFocusRef?: RefObject<HTMLElement | null>;
 }) {
   const titleId = useId();
   const descId = useId();
@@ -64,8 +98,12 @@ export function EasyConfirmModal({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCancelRef = useRef(onCancel);
   const submittingRef = useRef(submitting);
+  const fallbackRef = useRef(fallbackFocusRef);
+  const secondaryFallbackRef = useRef(secondaryFallbackFocusRef);
   onCancelRef.current = onCancel;
   submittingRef.current = submitting;
+  fallbackRef.current = fallbackFocusRef;
+  secondaryFallbackRef.current = secondaryFallbackFocusRef;
 
   const isOpen = request !== null;
 
@@ -103,7 +141,10 @@ export function EasyConfirmModal({
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
-      previousFocusRef.current?.focus?.();
+      restoreModalFocusSafely(previousFocusRef.current, [
+        fallbackRef.current,
+        secondaryFallbackRef.current,
+      ]);
     };
   }, [isOpen]);
 

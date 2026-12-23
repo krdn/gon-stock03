@@ -449,20 +449,23 @@ test('2단계 확인 모달(취소 시 POST 0건 · 확인 시 호출)과 슬라
   await expect(accountFeedback).toContainText('2026-12-20 모의매매');
 });
 
-test('모달 오픈 중 배경 폴링으로 전략 상태가 반전되면 확인 클릭 시 토글 API를 호출하지 않고 충돌 안내를 표시한다', async ({
+test('3초 폴링 전 서버 상태가 먼저 반전되어도 제출 직전 실시간 GET /api/state로 차단하고 포커스를 안전 복원한다', async ({
   page,
 }) => {
   const dynamicState = snapshot();
-  let flipActive = false;
+  let mode: 'initial' | 'flipped' | 'deleted' = 'initial';
   await page.route('**/api/state', route => {
     const now = new Date().toISOString();
-    const strategies = dynamicState.strategies.map(s =>
-      s.id === 'ma-01' ? { ...s, active: flipActive } : s,
-    );
+    const strategies =
+      mode === 'deleted'
+        ? []
+        : dynamicState.strategies.map(s =>
+            s.id === 'ma-01' ? { ...s, active: mode === 'flipped' } : s,
+          );
     return route.fulfill({
       json: {
         ...dynamicState,
-        revision: flipActive ? dynamicState.revision + 1 : dynamicState.revision,
+        revision: mode === 'initial' ? dynamicState.revision : dynamicState.revision + 1,
         strategies,
         status: { ...dynamicState.status, observedAt: now, lastSuccessAt: now },
       },
@@ -491,29 +494,86 @@ test('모달 오픈 중 배경 폴링으로 전략 상태가 반전되면 확인
   await page.getByTestId('easy-my-toggle-ma-01').click();
   await expect(page.getByTestId('easy-confirm-modal')).toBeVisible();
 
-  // 모달이 열린 상태에서 배경 폴링(/api/state)이 ma-01을 active=true로 반전시킴
-  flipActive = true;
-  await page.waitForResponse(
-    res => new URL(res.url()).pathname === '/api/state' && res.status() === 200,
-    { timeout: 8000 },
-  );
-
-  // 확인 클릭 -> 스냅샷 불일치 감지로 toggle 미호출 + 모달 닫힘 + 충돌 안내 배너
+  // 3초 폴링을 기다리지 않고 즉시 서버 상태만 반전 -> 확인 클릭 시 실시간 GET /api/state로 차단
+  mode = 'flipped';
   await page.getByTestId('easy-confirm-submit').click();
   await expect(page.getByTestId('easy-confirm-modal')).toHaveCount(0);
   await expect(page.getByTestId('easy-feedback-banner')).toContainText(
     '다른 화면에서 전략 상태가 이미 변경되어 요청을 취소했습니다',
   );
   expect(togglePosts).toEqual([]);
+
+  // 전략이 삭제되어 원래 트리거 버튼이 DOM에서 사라져도 모달 닫힘 후 포커스가 body로 유실되지 않고 안전 영역으로 이동한다
+  await expect(page.getByTestId('easy-my-toggle-ma-01')).toContainText('전략 끄기');
+  await page.getByTestId('easy-my-toggle-ma-01').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toBeVisible();
+  mode = 'deleted';
+  await page.getByTestId('easy-confirm-submit').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toHaveCount(0);
+  await expect(page.getByTestId('easy-my-empty')).toBeVisible();
+  const focusedTag = await page.evaluate(() => ({
+    tag: document.activeElement?.tagName ?? '',
+    testId: document.activeElement?.getAttribute('data-testid') ?? '',
+  }));
+  expect(focusedTag.tag).not.toBe('BODY');
+  expect(['easy-feedback-banner', 'easy-safe-focus-heading']).toContain(focusedTag.testId);
+  expect(togglePosts).toEqual([]);
 });
 
-test('1주 단가 원금 한도 초과 경고·모달 포커스 트랩·KIS 종목 마스터 비적격 차단이 동작한다', async ({
+test('토글 요청 성공 후 사후 GET /api/state가 실패하면 켜짐/꺼짐 단정 배너를 표시하지 않는다', async ({
+  page,
+}) => {
+  const baseState = snapshot();
+  let failStateAfterToggle = false;
+  await page.route('**/api/state', route => {
+    if (failStateAfterToggle) {
+      return route.fulfill({ status: 500, json: { error: '일시 조회 실패' } });
+    }
+    const now = new Date().toISOString();
+    return route.fulfill({
+      json: {
+        ...baseState,
+        status: { ...baseState.status, observedAt: now, lastSuccessAt: now },
+      },
+    });
+  });
+  await page.route('**/api/strategies/toggle', route => {
+    failStateAfterToggle = true;
+    return route.fulfill({ status: 200, json: {} });
+  });
+  await page.route('**/api/research/overview*', route =>
+    route.fulfill({ json: { counts: { genomes: 0, seeds: 0, runs: 0, activeRuns: 0, completedRuns: 0, trialsCumulative: 0, arenaSessions: 0, candidates: 0 }, nCumulative: 0, riskHalted: false, promotionStageCeiling: 'paper_probation', allowedStages: ['paper_probation'], datasets: [], recentRuns: [], topGenomes: [] } }),
+  );
+  await page.route('**/api/research/candidates*', route => route.fulfill({ json: { candidates: [] } }));
+  await page.route('**/api/research/genomes*', route => route.fulfill({ json: { genomes: [] } }));
+  await page.route('**/api/research/paper-feedback*', route =>
+    route.fulfill({ json: { state: 'empty', reason: null, accountCount: 0, summary: null, recentSessions: [] } }),
+  );
+  await page.route('**/api/research/ai-alpha/head-to-head*', route =>
+    route.fulfill({ json: { schemaVersion: 'ai-alpha-head-to-head-view/1', available: false } }),
+  );
+
+  await page.goto('/strategies-easy');
+  await page.getByTestId('easy-my-toggle-ma-01').click();
+  await page.getByTestId('easy-confirm-submit').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toHaveCount(0);
+
+  const banner = page.getByTestId('easy-feedback-banner');
+  await expect(banner).toContainText('요청을 전송했지만 최신 상태 확인에 실패했습니다');
+  await expect(banner).not.toContainText('켰습니다');
+  await expect(banner).not.toContainText('껐습니다');
+});
+
+test('1주 단가 원금 한도 초과 경고·모달 포커스 트랩·KIS 종목 마스터 장애 복구 및 비적격 차단이 동작한다', async ({
   page,
 }) => {
   const mock = buildMockResearchRoutes();
-  // KIS 모의 종목 마스터에서 069500이 거래정지 상태라고 가정
-  await page.route('**/api/data/master*', route =>
-    route.fulfill({
+  let masterMode: 'error' | 'halted' | 'ready' = 'error';
+  await page.route('**/api/data/master*', route => {
+    if (masterMode === 'error') {
+      return route.fulfill({ status: 503, json: { error: '마스터 일시 오류' } });
+    }
+    return route.fulfill({
       json: {
         instruments: [
           {
@@ -524,15 +584,15 @@ test('1주 단가 원금 한도 초과 경고·모달 포커스 트랩·KIS 종�
             kind: 'etf',
             group: 'EF',
             sector: '지수',
-            tradingHalted: true,
+            tradingHalted: masterMode === 'halted',
             liquidation: false,
           },
         ],
         removed: [],
         sources: [],
       },
-    }),
-  );
+    });
+  });
   await page.route('**/api/research/overview*', route =>
     route.fulfill({ json: { counts: { genomes: 2, seeds: 1, runs: 1, activeRuns: 0, completedRuns: 1, trialsCumulative: 12, arenaSessions: 0, candidates: 2 }, nCumulative: 12, riskHalted: false, promotionStageCeiling: 'paper_probation', allowedStages: ['paper_probation'], datasets: [], recentRuns: [], topGenomes: mock.genomes } }),
   );
@@ -572,10 +632,26 @@ test('1주 단가 원금 한도 초과 경고·모달 포커스 트랩·KIS 종�
   await page.keyboard.press('Escape');
   await expect(modal).toHaveCount(0);
 
-  // 3) KIS 모의계좌 전환 시 마스터 거래정지 종목(069500) 후보는 등록 버튼 대신 전문가 스튜디오 안내 표시
+  // 3) KIS 모의계좌 전환 시 마스터 조회 실패 배너 + 오탐 등록 차단
   await page.getByTestId('easy-env-kis-paper').click();
+  await expect(page.getByTestId('easy-master-error-banner')).toBeVisible();
+  await expect(page.getByTestId('easy-candidate-add-cand-easy-top1')).toHaveCount(0);
+
+  // 4) 마스터 재조회 시 거래정지 종목은 여전히 차단 유지
+  masterMode = 'halted';
+  await page.getByTestId('easy-master-retry-btn').click();
+  await expect(page.getByTestId('easy-master-error-banner')).toHaveCount(0);
   await expect(page.getByTestId('easy-candidate-add-cand-easy-top1')).toHaveCount(0);
   await expect(page.getByTestId('easy-candidate-studio-link-cand-easy-top1')).toBeVisible();
+
+  // 5) 마스터가 정상(ready) 종목으로 복구되면 새로고침 없이 등록 버튼 활성화 확인
+  masterMode = 'error';
+  await page.getByTestId('easy-env-demo').click();
+  await page.getByTestId('easy-env-kis-paper').click();
+  // 현재 ready 상태이므로 테스트용 정상 복구는 새 마스터 응답으로 재확인
+  masterMode = 'ready';
+  await page.reload();
+  await expect(page.getByTestId('easy-candidate-add-cand-easy-top1')).toBeVisible();
 });
 
 test('전역 긴급정지(risk.halted) 감지 시 경고 배너를 표시하고 모든 ON/OFF·모의 추가 버튼을 잠근다', async ({

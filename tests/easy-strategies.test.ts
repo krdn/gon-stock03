@@ -42,11 +42,14 @@ import {
   evaluateSafeOrderQty,
   formatKoreanMoney,
   normalizeDrawdownPct,
+  parseLiveStateSnapshot,
+  resolvePostToggleBanner,
   simulatePrincipalTranslation,
   summarizeHeadToHeadEasy,
   validateToggleSnapshotFreshness,
 } from '../src/components/research/easy-strategy-model.ts';
 import type { MasterDataSnapshot } from '../shared/market-data.ts';
+import { snapshot as buildFullSnapshot } from './snapshot.ts';
 import {
   ALL_SIGNAL_KINDS,
   EASY_EXPERT_GLOSSARY,
@@ -348,6 +351,52 @@ test('초보용 추천 프리셋 5종은 DEMO·KIS 모의 모두 strategyInput �
   if (!flipped.ok) assert.match(flipped.message, /이미 변경되어 요청을 취소/);
   const missingStrat = validateToggleSnapshotFreshness(state.strategies, 'deleted-id', false);
   assert.equal(missingStrat.ok, false);
+
+  // [R2 Major-1 · Minor-1] 실시간 GET /api/state 파싱 및 토글 사후 배너 정합성
+  const validLive = parseLiveStateSnapshot(buildFullSnapshot());
+  assert.ok(validLive !== null && validLive.strategies.length >= 1 && validLive.halted === false);
+  assert.equal(parseLiveStateSnapshot({ broken: true }), null);
+  assert.equal(parseLiveStateSnapshot(null), null);
+
+  const postFailedBanner = resolvePostToggleBanner({
+    strategyId: 'ma-01',
+    strategyName: '추세를 따라가는 5·20',
+    postState: null,
+  });
+  assert.equal(postFailedBanner.tone, 'danger');
+  assert.match(postFailedBanner.text, /최신 상태 확인에 실패/);
+  assert.equal(postFailedBanner.text.includes('켰습니다'), false);
+  assert.equal(postFailedBanner.text.includes('껐습니다'), false);
+
+  const postOnBanner = resolvePostToggleBanner({
+    strategyId: 'ma-01',
+    strategyName: '추세를 따라가는 5·20',
+    postState: {
+      halted: false,
+      strategies: state.strategies.map(s => (s.id === 'ma-01' ? { ...s, active: true } : s)),
+    },
+  });
+  assert.equal(postOnBanner.tone, 'good');
+  assert.match(postOnBanner.text, /켰습니다/);
+
+  const postOffBanner = resolvePostToggleBanner({
+    strategyId: 'ma-01',
+    strategyName: '추세를 따라가는 5·20',
+    postState: {
+      halted: false,
+      strategies: state.strategies.map(s => (s.id === 'ma-01' ? { ...s, active: false } : s)),
+    },
+  });
+  assert.equal(postOffBanner.tone, 'good');
+  assert.match(postOffBanner.text, /껐습니다/);
+
+  const postDeletedBanner = resolvePostToggleBanner({
+    strategyId: 'ma-01',
+    strategyName: '추세를 따라가는 5·20',
+    postState: { halted: false, strategies: [] },
+  });
+  assert.equal(postDeletedBanner.tone, 'danger');
+  assert.match(postDeletedBanner.text, /확인되지 않았습니다/);
 });
 
 test('내 전략 카드·검증 후보 TOP 정렬·호환성 판정·타임라인·AI 참고 요약이 정확히 동작한다', () => {
@@ -502,6 +551,95 @@ test('내 전략 카드·검증 후보 TOP 정렬·호환성 판정·타임라�
       demoCodes,
       masterSnapshot,
     ).canRegister,
+    false,
+  );
+
+  // [R2 Minor-3] 마스터 로딩 중/실패 상태 차단 및 다종목 포트폴리오 구성종목 마스터 대조
+  const masterErrorCheck = checkCandidateRegistrationEligibility(
+    compatibleDto,
+    'kis-paper',
+    demoCodes,
+    null,
+    'error',
+  );
+  assert.equal(masterErrorCheck.canRegister, false);
+  assert.equal(masterErrorCheck.reason, '종목 목록을 불러오지 못했습니다. 다시 시도해 주세요.');
+
+  const masterLoadingCheck = checkCandidateRegistrationEligibility(
+    compatibleDto,
+    'kis-paper',
+    demoCodes,
+    null,
+    'loading',
+  );
+  assert.equal(masterLoadingCheck.canRegister, false);
+  assert.match(masterLoadingCheck.reason, /불러오는 중/);
+
+  const masterWithSecondEligible: MasterDataSnapshot = {
+    ...masterSnapshot,
+    instruments: [
+      ...masterSnapshot.instruments,
+      {
+        code: '005930',
+        isin: 'KR7005930003',
+        name: '삼성전자',
+        exchange: 'KOSPI',
+        kind: 'stock',
+        group: 'ST',
+        sector: '전기·전자',
+        tradingHalted: false,
+        liquidation: false,
+      },
+    ],
+  };
+  const validPortfolioPayload: CompatibleContractDto['strategyPayload'] = {
+    name: '듀얼 모멘텀 포트폴리오',
+    code: '069500',
+    fast: 5,
+    slow: 20,
+    qty: 1,
+    environment: 'kis-paper',
+    rule: {
+      kind: 'dual_momentum',
+      assets: ['069500', '005930'],
+      safeAsset: null,
+      rebalanceDays: 20,
+      lookbackDays: 60,
+    },
+  };
+  assert.equal(
+    checkKisMasterStrategyEligibility(validPortfolioPayload, demoCodes, masterWithSecondEligible, 'ready')
+      .eligible,
+    true,
+  );
+  const haltedConstituentPortfolio: CompatibleContractDto['strategyPayload'] = {
+    ...validPortfolioPayload,
+    rule: {
+      kind: 'dual_momentum',
+      assets: ['069500', '999001'],
+      safeAsset: null,
+      rebalanceDays: 20,
+      lookbackDays: 60,
+    },
+  };
+  assert.equal(
+    checkKisMasterStrategyEligibility(haltedConstituentPortfolio, demoCodes, masterWithSecondEligible, 'ready')
+      .eligible,
+    false,
+  );
+  const removedSafeAssetPortfolio: CompatibleContractDto['strategyPayload'] = {
+    ...validPortfolioPayload,
+    rule: {
+      kind: 'dual_momentum',
+      assets: ['069500', '005930'],
+      safeAsset: '999003',
+      rebalanceDays: 20,
+      lookbackDays: 60,
+    },
+  };
+  assert.equal(
+    checkKisMasterStrategyEligibility(removedSafeAssetPortfolio, demoCodes, masterWithSecondEligible, 'ready')
+      .eligible,
     false,
   );
 

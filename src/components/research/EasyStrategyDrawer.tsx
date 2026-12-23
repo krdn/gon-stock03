@@ -7,7 +7,7 @@
  *      하단에 전문가 스튜디오(`/strategies?tab=...`) 직행 링크 버튼 배치
  * - `Escape` 닫기, 배경 클릭 닫기, 포커스 관리, `role="dialog"`, `aria-modal="true"` 지원.
  */
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useRef, type RefObject } from 'react';
 import { Link } from 'react-router-dom';
 import {
   ArrowUpRight,
@@ -87,17 +87,21 @@ export function EasyStrategyDrawer({
   target,
   environment,
   onClose,
+  fallbackFocusRef,
 }: {
   target: EasyDrawerTarget | null;
   environment: StrategyEnvironment;
   onClose: () => void;
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
 }) {
   const titleId = useId();
   const drawerRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
+  const fallbackRef = useRef(fallbackFocusRef);
   onCloseRef.current = onClose;
+  fallbackRef.current = fallbackFocusRef;
 
   const targetId = target?.id ?? null;
 
@@ -135,7 +139,21 @@ export function EasyStrategyDrawer({
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
-      previousFocusRef.current?.focus?.();
+      const prev = previousFocusRef.current;
+      const canRestore = Boolean(
+        prev &&
+          prev.isConnected &&
+          !('disabled' in prev && (prev as HTMLButtonElement).disabled) &&
+          prev.getAttribute('aria-disabled') !== 'true' &&
+          prev.getClientRects().length > 0,
+      );
+      if (canRestore && prev) {
+        prev.focus();
+      } else if (fallbackRef.current?.current?.isConnected) {
+        fallbackRef.current.current.focus();
+      } else {
+        document.getElementById('main')?.focus();
+      }
     };
   }, [targetId]);
 
