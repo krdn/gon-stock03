@@ -1,0 +1,20 @@
+{
+  "id": "evt-pending-strategies-easy-page",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-23",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "feat",
+  "status": "done",
+  "affectedNodes": [
+    "screen-strategy-studio"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "초보자용 쉬운 전략(/strategies-easy) 독립 페이지와 20종 신호·16종 규칙 번역기를 추가했습니다.",
+    "why": "기존 8탭 전략 스튜디오(/strategies)는 보존하면서 신호등·100점 점수·원금 시뮬레이터로 안전하게 모의 전략을 관리하기 위함입니다.",
+    "impact": "DEMO/KIS 모의 등록·DEMO 2단계 ON/OFF·긴급정지 잠금·실거래 영구 차단과 상호 전환을 제공합니다."
+  },
+  "before": "",
+  "after": ""
+}

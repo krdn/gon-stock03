@@ -29,3 +29,48 @@ export const screens: ScreenSpec[] = [
   { id: 'design', work: {"issue": 24, "stage": "01 기반", "current": "15개 화면의 설계·이슈·단계·구현 근거와 프로젝트 지도 초안을 탐색한다.", "boundary": "진행 상태와 수용 증거는 GitHub에서 확인한다. 초안 저장·복사·다운로드는 AI 실행·승인이 아니다.", "evidence": "src/pages/Design.tsx"}, title: '설계실', group: '프로젝트', subtitle: '무엇을, 왜, 어떤 순서로 만드는가', purpose: '15개 화면의 목표 계약과 현재 동작을 이슈·단계·API·완료 기준·근거로 연결한다.', actions: ['전체 화면과 연결 이슈·구현 근거 탐색', '키보드·모바일로 설계 주제·주문 단계 선택', '공식 출처·개발 계획·GitHub 진행 상태 확인', '프로젝트 지도에서 로컬 수정 요청 초안 저장'], data: ['사용자 확정 요구', '공식 조사·설계 판단·현재 코드의 동작 범위', '화면별 GitHub 이슈·단계·후속 검증 경계'], failure: ['목표 계약·코드 존재를 KIS 실증이나 완료로 오인하지 않음', '진행 상태는 GitHub에서만 확인', '잘못된 주제·단계 URL은 기본 선택으로 복구', '지도 저장 제한 시 입력을 유지하고 다운로드 안내'], acceptance: ['15개 화면과 15개 이슈·단계·API·완료 기준·근거 연결', 'DEMO/KIS/후속 작업과 현재 동작을 구분', '초안 저장·복사·다운로드는 AI 실행·승인 아님', '키보드·모바일 선택과 새로고침 탐색 유지', '화면 수용 형태와 대상 SHA는 #24, 장중 통합 수용은 #25에 기록'], api: ['정적 설계 레지스트리', 'GitHub 이슈·Project 외부 링크', '프로젝트 지도 localStorage (AI·주문 API 호출 없음)'], phase: '설계·추적' },
   { id: 'paper', work: { issue: 14, stage: '04 주문·위험', current: 'KIS 모의 주문 확인·요청 보존·저장 원장·명시적 불명 복구를 제공한다.', boundary: '웹 정정취소는409 차단 유지. 실제 장중 접수·체결·부분체결·불명 복구와 사용자 수용은 #25에서 별도 확인한다.', evidence: 'src/pages/Paper.tsx' }, title: 'KIS 모의 매매', group: 'KIS 연결', subtitle: '실제 모의 계좌와 시세를 별도로 연결', purpose: 'DEMO와 분리한 KIS 모의 주문 입력·접수·원장 대조 및 불명 복구의 확인 화면이다.', actions: ['종목 맥락을 유지한 수동 시세·계좌·주문 조회', '고유 요청 ID와 고정 주문 내용을 확인 후 전송', '응답 미확인 요청의 저장 원장 대조·동일 요청 확인', '원래 거래일의 유일 후보를 앱과 확인한 뒤 명시적 불명 복구', '서버 당일 설정 후 실시간 수신 시작·정지·REST 대조'], data: ['시세 수신 시각·일봉 거래일·계좌 성공값', '요청 ID·주문번호·거래일·접수/부분체결/체결/취소/거부/불명', '복구 근거 시각·후보 주문 내용·체결/잔량'], failure: ['조회 중 편집 가격·수량 보존, 이전 종목 응답 폐기', '응답 미확인 요청은 탭 저장소에 내용과 ID 보존, 새 주문 차단', '자동 재전송 없음; 명시적 동일 요청은 서버 멱등 처리', '원장 오류·저장소 오류 시 새 주문 차단', '복구 후보 없음·다수·만료·불일치는 불명 유지', '웹 정정취소409·실전 전환 없음·기존 고정 승인 유지', '실시간 시작 후 끊김·재시작·지연·대조 중 신규 주문 차단', '구독 종목 불일치·거래정지 시 주문 확인/전송 비활성화; 큐에서 만료된 신호 전송 차단'], acceptance: ['격리 브라우저에서 요청 내용·ID 새로고침 보존 및 입력 보존', 'fake transport/격리DB로 동일 ID 중복 방지·재시작·상태 전이·복구 확인', '모바일 확인 조작·오류와 빈 결과 구분', '실제 KIS 대조·체결 증거 및 사용자 수용은 별도 기록'], api: ['GET /api/kis/ledger (로컬 저장 원장)', 'POST /api/kis/market, /api/kis/orders, /api/kis/order', 'POST /api/kis/recovery/inspect, /api/kis/recovery/confirm', 'C03 모의 서비스; 웹 cancel/revise409 유지', 'POST /api/kis/realtime/start·stop·reconcile; GET /api/state의 realtime'], phase: 'KIS 모의 주문·대조·복구' },
 ];
+
+/** 초보자용 쉬운 전략(`/strategies-easy`) 독립 화면 명세(기존 15개 설계실 기준 `screens` 배열은 불변 유지). */
+export const easyStrategiesScreenSpec: ScreenSpec = {
+  id: 'strategies-easy',
+  title: '쉬운 전략',
+  group: '전략 연구',
+  subtitle: '자동차 계기판처럼 한눈에 보고, 쉬운 말로 이해하고, 모의 계좌에 안전하게 담아 보세요',
+  purpose: '전문 퀀트 용어 없이 신호등·균형형 100점 점수·원금 시뮬레이터로 전략을 이해하고, 2단계 확인으로 연습용 DEMO와 KIS 모의계좌에 전략을 등록·관리한다.',
+  actions: [
+    '연습용 DEMO ↔ KIS 모의계좌 환경 전환 및 URL 동기화',
+    '즉시 반응형 원금 시뮬레이터(500만/1,000만/3,000만 원 프리셋 및 직접 입력)',
+    '2단계 확인 모달 기반 DEMO 전략 ON/OFF 및 초보용 프리셋·검증 후보 모의 등록',
+    '오른쪽 슬라이드 상세 패널(3줄 번역·매매 이유 타임라인·전문가 수치 접힘 영역)',
+    '전문가 스튜디오(`/strategies`) 상호 전환',
+  ],
+  data: [
+    'GET /api/state 등록 전략·긴급정지·종목 기준가',
+    'GET /api/research/overview · /candidates · /genomes · /paper-feedback · /ai-alpha/head-to-head',
+  ],
+  failure: [
+    '전역 긴급정지(risk.halted) 활성 시 경고 배너 표시 및 모든 ON/OFF·추가 버튼 잠금',
+    '성적 표본이 없을 때 임의 수치 날조 없이 정직한 표본 수집 안내 표시',
+    '실거래 승격(Plane L) 영구 잠금 배지 및 전문가 스튜디오 링크 안내',
+  ],
+  acceptance: [
+    '기존 `/strategies` 8개 탭·API 계약 100% 무회귀 유지',
+    '20종 신호·16종 규칙 3줄 일상 한국어 번역 누락 0건',
+    '2단계 확인 취소 시 POST 0건·확인 시에만 호출',
+    '1440px 데스크톱·390px 모바일 가로 넘침 0px 및 콘솔 오류 0건',
+  ],
+  api: [
+    'GET /api/state',
+    'GET /api/research/overview · /candidates · /genomes · /paper-feedback · /ai-alpha/head-to-head',
+    'POST /api/strategies/toggle',
+    'POST /api/strategies',
+  ],
+  phase: '초보자용 쉬운 전략 대시보드',
+  work: {
+    issue: 22,
+    stage: '05 자동매매',
+    current: '자동차 계기판·원금 시뮬레이터·초보용 프리셋·검증 통과 추천 후보·슬라이드 3줄 해설을 제공한다.',
+    boundary: '실거래(Plane L) 조작 및 KIS 실시간 주문 실행 API 호출을 금지하며, 모의 환경(DEMO/KIS 모의) 등록과 DEMO ON/OFF만 수행한다.',
+    evidence: 'src/pages/EasyStrategies.tsx',
+  },
+};

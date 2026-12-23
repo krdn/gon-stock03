@@ -15,7 +15,7 @@ import {
   type SetStateAction,
 } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { BookOpen, Lock, Plus, ShieldAlert } from 'lucide-react';
+import { BookOpen, Lock, Plus, ShieldAlert, Sparkles } from 'lucide-react';
 import { masterDataSchema, type MasterDataSnapshot } from '../../../shared/market-data';
 import type { Strategy } from '../../../shared/model';
 import { useWorkbench } from '../../context';
@@ -533,6 +533,14 @@ export function Strategies() {
             </p>
           </div>
           <div className="sv2-header-actions">
+            <Link
+              className="button secondary"
+              to={`/strategies-easy?environment=${encodeURIComponent(environment)}`}
+              data-testid="strategies-open-easy-link"
+            >
+              <Sparkles size={15} aria-hidden="true" />
+              쉬운 전략 보기
+            </Link>
             <button
               ref={helpToggleRef}
               type="button"
