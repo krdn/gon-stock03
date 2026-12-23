@@ -15,7 +15,7 @@ import {
   type SetStateAction,
 } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { BookOpen, Lock, Plus, ShieldAlert, Sparkles } from 'lucide-react';
+import { BookOpen, Compass, Lock, Plus, ShieldAlert, Sparkles } from 'lucide-react';
 import { masterDataSchema, type MasterDataSnapshot } from '../../../shared/market-data';
 import type { Strategy } from '../../../shared/model';
 import { useWorkbench } from '../../context';
@@ -85,7 +85,13 @@ import { AiAlphaLabTab } from './AiAlphaLabTab';
 import { ResearchHelpPanel } from './ResearchHelpPanel';
 import { StrategyCard } from './StrategyCard';
 import { StrategyEditor } from './StrategyEditor';
+import { StudioOnboardingBanner } from './StudioOnboardingBanner';
+import { StudioTabGuideStrip } from './StudioTabGuideStrip';
 import { ValidationTab } from './ValidationTab';
+import {
+  readStudioOnboardingOpen,
+  writeStudioOnboardingOpen,
+} from './studio-onboarding';
 
 /** 전략 스튜디오 v2 최상위 페이지 (`/strategies`). */
 export function Strategies() {
@@ -103,6 +109,9 @@ export function Strategies() {
   const [helpOpen, setHelpOpen] = useState(false);
   const helpPanelId = useId();
   const helpToggleRef = useRef<HTMLButtonElement>(null);
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => readStudioOnboardingOpen());
+  const onboardingPanelId = useId();
+  const onboardingToggleRef = useRef<HTMLButtonElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const consumedDraftKey = useRef(routerDraft ? location.key : '');
 
@@ -542,6 +551,24 @@ export function Strategies() {
               쉬운 전략 보기
             </Link>
             <button
+              ref={onboardingToggleRef}
+              type="button"
+              className={'button ' + (onboardingOpen ? 'primary' : 'secondary')}
+              aria-expanded={onboardingOpen}
+              aria-controls={onboardingOpen ? onboardingPanelId : undefined}
+              data-testid="studio-onboarding-toggle"
+              onClick={() => {
+                setOnboardingOpen(prev => {
+                  const next = !prev;
+                  writeStudioOnboardingOpen(next);
+                  return next;
+                });
+              }}
+            >
+              <Compass size={15} aria-hidden="true" />
+              처음 안내 보기
+            </button>
+            <button
               ref={helpToggleRef}
               type="button"
               className={'button ' + (helpOpen ? 'primary' : 'secondary')}
@@ -590,6 +617,20 @@ export function Strategies() {
       </header>
 
       {helpOpen && <ResearchHelpPanel panelId={helpPanelId} onClose={closeHelp} />}
+
+      {onboardingOpen && (
+        <StudioOnboardingBanner
+          panelId={onboardingPanelId}
+          environment={environment}
+          activeTab={activeTab}
+          onSelectTab={nextTab => selectTab(nextTab)}
+          onDismiss={() => {
+            setOnboardingOpen(false);
+            writeStudioOnboardingOpen(false);
+            onboardingToggleRef.current?.focus();
+          }}
+        />
+      )}
 
       {/* 8개 탭 내비게이션 바 (WAI-ARIA roving tabindex) */}
       <div className="sv2-tablist-wrap sv2-research-scope">
@@ -642,6 +683,7 @@ export function Strategies() {
             hidden={!isCurrent}
             className="sv2-tabpanel"
           >
+            {isCurrent && <StudioTabGuideStrip tabId={tab.id} />}
             {isCurrent && tab.id === 'overview' && (
               <OverviewTab
                 overview={overview}

@@ -777,3 +777,101 @@ test('전역 긴급정지(risk.halted) 감지 시 경고 배너를 표시하고 
   await expect(page.getByTestId('easy-preset-add-preset-stable-kodex200-ma')).toBeDisabled();
   await expect(page.getByTestId('easy-candidate-add-cand-easy-top1')).toBeDisabled();
 });
+
+test('사이드바 전략 연구 1순위(쉬운 전략) · /strategies 초보자 온보딩 배너 · 8개 탭 안내 바 · 모바일 무오버플로가 정상 동작한다', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const aiAlphaRequests: string[] = [];
+  page.on('console', msg => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', err => pageErrors.push(err.message));
+  page.on('request', req => {
+    const pathname = new URL(req.url()).pathname;
+    if (pathname.startsWith('/api/research/ai-alpha/')) {
+      aiAlphaRequests.push(pathname);
+    }
+  });
+
+  await page.route('**/api/research/ai-alpha/*', route =>
+    route.fulfill({ json: { schemaVersion: 'ai-alpha-head-to-head-view/1', available: false } }),
+  );
+  // 초기 :memory: DB에서 가드레일 탭 자동 조회 시 발생하는 정상 ABLATION_NOT_COMPUTED(404) 콘솔 로그 격리
+  await page.route('**/api/research/genomes*', route => route.fulfill({ json: { genomes: [] } }));
+
+  await page.goto('/strategies');
+
+  // 1) 사이드바 "전략 연구" 그룹에서 쉬운 전략이 전략 스튜디오보다 먼저(1순위) 배치된다.
+  const strategyGroupLinks = await page
+    .getByRole('navigation', { name: '주 메뉴' })
+    .locator('a[href="/strategies-easy"], a[href="/strategies"]')
+    .evaluateAll(nodes =>
+      nodes.map(el => ({
+        href: el.getAttribute('href'),
+        text: (el.textContent ?? '').trim(),
+      })),
+    );
+  expect(strategyGroupLinks).toEqual([
+    { href: '/strategies-easy', text: '쉬운 전략' },
+    { href: '/strategies', text: '전략 스튜디오' },
+  ]);
+
+  // 2) 초기 개요 탭 로드 시 AI Alpha API 0호출 불변식 + 온보딩 배너 기본 펼침 확인
+  const banner = page.getByTestId('studio-onboarding-banner');
+  const toggleBtn = page.getByTestId('studio-onboarding-toggle');
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('처음이신가요? 3단계 빠른 안내');
+  await expect(banner).toContainText('paper_probation');
+  await expect(banner).toContainText('실제 주문 0건');
+  await expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+  expect(aiAlphaRequests).toEqual([]);
+
+  // 3) 3묶음 한눈에 지도 원클릭 이동 + 8개 탭 상단 1줄 역할 안내 바 검증
+  const expectedTabs = [
+    { id: 'overview', safety: 'DEMO·모의 조작 · 실거래 잠금', rec: '매일 추천' },
+    { id: 'operations', safety: 'DEMO·모의 조작 · 실거래 잠금', rec: '매일 추천' },
+    { id: 'evolution', safety: '읽기·실험 전용 · 주문 0건', rec: '심화 연구용' },
+    { id: 'genomes', safety: '읽기·실험 전용 · 주문 0건', rec: '심화 연구용' },
+    { id: 'guardrails', safety: '읽기·실험 전용 · 주문 0건', rec: '심화 연구용' },
+    { id: 'validation', safety: '읽기·실험 전용 · 주문 0건', rec: '심화 연구용' },
+    { id: 'arena', safety: '읽기·실험 전용 · 주문 0건', rec: '심화 연구용' },
+    { id: 'ai-alpha', safety: '읽기·실험 전용 · 주문 0건', rec: '관찰용' },
+  ] as const;
+
+  for (const item of expectedTabs) {
+    await page.getByTestId(`studio-onboarding-jump-${item.id}`).click();
+    const strip = page.getByTestId(`studio-tab-guide-${item.id}`);
+    await expect(strip).toBeVisible();
+    await expect(strip).toContainText('이 탭은 무엇을 하는 곳인가요?');
+    await expect(strip).toContainText(item.safety);
+    await expect(strip).toContainText(item.rec);
+  }
+
+  // 4) 닫기 -> 새로고침 유지 -> 헤더 '처음 안내 보기' 재열기 -> 쉬운 전략 CTA 이동
+  await page.getByTestId('studio-onboarding-dismiss').click();
+  await expect(banner).toHaveCount(0);
+  await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+  await expect(toggleBtn).toBeFocused();
+
+  await page.reload();
+  await expect(banner).toHaveCount(0);
+  await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+
+  await toggleBtn.click();
+  await expect(banner).toBeVisible();
+  await expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+
+  // 5) 390px 모바일 가로 오버플로 0px 확인 후 쉬운 전략 CTA 이동
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+  ).toBe(true);
+
+  await page.getByTestId('studio-onboarding-easy-cta').click();
+  await expect(page).toHaveURL(/\/strategies-easy\?environment=demo/);
+  await expect(page.getByRole('heading', { level: 1, name: '쉬운 전략.' })).toBeVisible();
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});

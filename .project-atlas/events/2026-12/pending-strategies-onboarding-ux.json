@@ -1,0 +1,21 @@
+{
+  "id": "evt-pending-strategies-onboarding-ux",
+  "pr": "pending",
+  "commitSha": null,
+  "date": "2026-12-23",
+  "milestoneId": "m7-project-atlas-adoption",
+  "type": "feat",
+  "status": "done",
+  "affectedNodes": [
+    "screen-strategy-studio",
+    "screen-shell-dashboard"
+  ],
+  "decisionRefs": [],
+  "easy": {
+    "oneLine": "사이드바 전략 연구 1순위를 쉬운 전략으로 바꾸고 /strategies 상단에 3단계 초보자 온보딩 배너와 8개 탭 역할 안내 바를 추가했습니다.",
+    "why": "처음 /strategies에 들어온 사용자가 8개 퀀트 탭에서 길을 잃지 않고 쉬운 전략 이동·핵심 탭·실거래 잠금 경계를 바로 파악하도록 하기 위함입니다.",
+    "impact": "기존 8탭·API·screens 15개 불변식을 보존하며 localStorage 닫힘 기억, 원클릭 탭 이동, 탭별 안전·권장 배지를 제공합니다."
+  },
+  "before": "",
+  "after": ""
+}
