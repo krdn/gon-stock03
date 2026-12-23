@@ -20,3 +20,5 @@ test-results/
 .project-atlas/dist/
 ml/alpha-factory/.venv/
 ml/alpha-factory/.pytest_cache/
+# SpannerCG 로컬 캐시 DB
+.spannercg/
