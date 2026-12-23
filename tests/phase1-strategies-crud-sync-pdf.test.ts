@@ -548,7 +548,7 @@ test('1-C. 활성 StrategyContract(createHttpServer contract / store.bindStrateg
 });
 
 test('2. market-sync: 코어 외 단일·다종목(PortfolioRule) 저장 전략 12개 + 비코어 보유 10종목 추가 시에도 코어 28종목·보유 종목 100% 최우선 보존 및 scopeLimit 하한 자동 확장', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T18:00:00+09:00') });
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T15:45:00+09:00') });
   const store = new Store(':memory:');
   try {
     const heldNonCoreCodes = Array.from({ length: 10 }, (_, idx) => `4100${String(idx).padStart(2, '0')}`);
@@ -576,7 +576,7 @@ test('2. market-sync: 코어 외 단일·다종목(PortfolioRule) 저장 전략 
         exchange: 'KOSPI',
         source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
         sha256: 'e'.repeat(64),
-        collectedAt: '2026-12-08T08:00:00.000Z',
+        collectedAt: '2026-12-08T06:45:00.000Z',
         rows: [...buildCore28MasterRows(), ...extraMasterRows],
       },
     ]);
@@ -654,8 +654,8 @@ test('2. market-sync: 코어 외 단일·다종목(PortfolioRule) 저장 전략 
         environment: 'kis-paper' as const,
         source: 'kis-rest' as const,
         phase: 'ready' as const,
-        observedAt: '2026-12-08T08:00:00.000Z',
-        lastSuccessAt: '2026-12-08T08:00:00.000Z',
+        observedAt: '2026-12-08T06:45:00.000Z',
+        lastSuccessAt: '2026-12-08T06:45:00.000Z',
         staleAfterMs: 60_000,
         complete: true,
         error: null,
@@ -664,8 +664,8 @@ test('2. market-sync: 코어 외 단일·다종목(PortfolioRule) 저장 전략 
       injection: { phase: 'present' as const, missing: [] },
       authentication: {
         phase: 'ready' as const,
-        lastSuccessAt: '2026-12-08T08:00:00.000Z',
-        validUntil: '2026-12-09T08:00:00.000Z',
+        lastSuccessAt: '2026-12-08T06:45:00.000Z',
+        validUntil: '2026-12-09T06:45:00.000Z',
         retryAt: null,
         failure: null,
       },
