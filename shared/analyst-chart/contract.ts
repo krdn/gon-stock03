@@ -256,6 +256,7 @@ export const chartSymbolResponseSchema = z.strictObject({
   barScope: z.enum(['prior_confirmed', 'confirmed_latest', 'none']),
   includesSessionDate: z.boolean(),
   signalBookAligned: z.boolean(),
+  provisional: z.boolean().optional(),
   barCount: z.number().int().nonnegative(),
   truncated: z.boolean(),
   unadjustedSplitWarning: z.boolean(),

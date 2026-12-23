@@ -198,6 +198,10 @@ function withTempStore(fn: (store: Store, dir: string, t: TestContext) => Promis
 // ============================================================================
 
 function makeDailyRun(id: string, code: string, bars: readonly StoredBar[], startedAt: string): DailyRun {
+  const startedKstDate = new Date(Date.parse(startedAt) + 9 * 60 * 60 * 1_000)
+    .toISOString()
+    .slice(0, 10)
+    .replaceAll('-', '');
   return {
     id,
     code,
@@ -208,7 +212,7 @@ function makeDailyRun(id: string, code: string, bars: readonly StoredBar[], star
     exchange: 'KRX',
     endpoint: '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
     startedAt,
-    captureDate: bars.at(-1)!.date,
+    captureDate: startedKstDate,
     nextDate: null,
     coverageComplete: true,
     status: {

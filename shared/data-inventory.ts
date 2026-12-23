@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import { dataStatusSchema } from './contracts.ts';
-import { dailyInput, marketDate, masterCodeSchema, type DailyRun } from './market-data.ts';
+import { dailyCaptureWindowSchema, dailyInput, marketDate, masterCodeSchema, type DailyRun } from './market-data.ts';
 
 export const dailyRunSchema = dailyInput.safeExtend({
   triggerSource: z.enum(['manual', 'post_close_sync', 'manual_sync']).optional(),
   syncRunId: z.uuid().optional(),
+  captureWindow: dailyCaptureWindowSchema.optional(),
   source: z.literal('kis-rest'), exchange: z.literal('KRX'), endpoint: z.string(), startedAt: z.iso.datetime(), captureDate: marketDate,
   nextDate: marketDate.nullable(), coverageComplete: z.boolean(),
   status: dataStatusSchema.extend({ environment: z.literal('kis-paper'), source: z.literal('kis-rest') }),
