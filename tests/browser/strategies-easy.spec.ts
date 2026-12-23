@@ -1,0 +1,479 @@
+/**
+ * 쉬운 전략(`/strategies-easy`) 신규 페이지 및 기존 `/strategies` 무회귀 Playwright E2E 검증.
+ * - 실제 KIS API 호출·주문 전송 없이 격리 E2E 서버 + 모킹된 `/api/research/*` 응답으로 검증한다.
+ */
+import { expect, test } from '@playwright/test';
+import { snapshot } from '../snapshot';
+
+const FORBIDDEN_FRONT_TERMS = [
+  'Plane R',
+  'DSR',
+  'PSR',
+  'Purged WFO',
+  'Ablation',
+  'Pareto',
+  'Genome',
+  'N_cumulative',
+];
+
+function buildMockResearchRoutes() {
+  const compatibleCandidate = {
+    id: 'cand-easy-top1',
+    runId: 'run-easy-1',
+    genomeId: 'gen-easy-top1',
+    artifactHash: 'a'.repeat(64),
+    eligible: true,
+    recommendedStage: 'paper_probation',
+    primaryReason: null,
+    reasons: [],
+    compatibleContractDto: {
+      readOnly: true,
+      projectionKind: 'single',
+      code: '069500',
+      rule: { kind: 'ma_crossover', maType: 'sma', fast: 10, slow: 30 },
+      strategyPayload: {
+        name: '코스피200 검증 추세형',
+        code: '069500',
+        fast: 10,
+        slow: 30,
+        qty: 2,
+        environment: 'kis-paper',
+        rule: { kind: 'ma_crossover', maType: 'sma', fast: 10, slow: 30 },
+      },
+      tradingSettingsDraftTemplate: {
+        expectedId: null,
+        terms: {
+          kind: 'strategy',
+          strategyId: '',
+          revision: 1,
+          startsAt: '',
+          endsAt: '',
+          maxOrderAmount: 1_000_000,
+          maxAttempts: 3,
+          maxTotalAmount: 3_000_000,
+          sellPolicy: 'account',
+        },
+      },
+    },
+    evidence: {},
+    createdAt: '2026-12-20T00:00:00.000Z',
+  };
+
+  const studioOnlyCandidate = {
+    id: 'cand-easy-top2',
+    runId: 'run-easy-1',
+    genomeId: 'gen-easy-top2',
+    artifactHash: 'b'.repeat(64),
+    eligible: true,
+    recommendedStage: 'paper_probation',
+    primaryReason: null,
+    reasons: [],
+    compatibleContractDto: null,
+    evidence: {},
+    createdAt: '2026-12-20T00:00:00.000Z',
+  };
+
+  const genomes = [
+    {
+      genomeId: 'gen-easy-top1',
+      parentGenomeId: null,
+      lineageId: 'lin-1',
+      stage: 'paper_probation',
+      family: 'single_rule',
+      unconstrained: false,
+      genome: {
+        schemaVersion: 'strategy-genome/1',
+        id: 'gen-easy-top1',
+        parentId: null,
+        family: 'single_rule',
+        signal: { kind: 'ma_crossover', maType: 'sma', fast: 10, slow: 30 },
+        universe: { codes: ['069500'] },
+        execution: { timing: 'next_open' },
+        sizing: { kind: 'fixed_fraction', fraction: 0.5 },
+        risk: {
+          unconstrained: false,
+          rules: [{ kind: 'stop_pct', params: { pct: 6 }, provenance: { origin: 'manual_preset' } }],
+        },
+        parents: [],
+        provenance: { origin: 'test' },
+      },
+      latestMetrics: {
+        metrics: {
+          totalReturnPct: 12,
+          cagr: 0.12,
+          sharpe: 1.52,
+          sortino: 2.1,
+          calmar: 2.4,
+          maxDrawdown: 0.045,
+          cvar95: 0.018,
+          turnover: 1.8,
+          timeWeightedExposure: 0.65,
+          independentRoundTrips: 20,
+          distinctTradeDays: 42,
+          totalCost: 12000,
+          grossProfit: 300000,
+          costRatioToGrossProfit: 0.04,
+          skewness: 0.2,
+          kurtosis: 3.1,
+          sampleDays: 300,
+          winRate: 0.62,
+          profitFactor: 1.85,
+          psr: 0.93,
+          dsrBudget: 0.88,
+          dsrCumulative: 0.84,
+          expectedMaxSharpeBudget: 0.4,
+          expectedMaxSharpeCumulative: 0.55,
+          trialsVarianceSource: 'empirical',
+          trialsVarianceUsed: 0.02,
+        },
+        metricVector: {
+          dsrQuality: 0.84,
+          netEdgeQuality: 0.8,
+          tailRiskQuality: 0.9,
+          stressRobustQuality: 0.85,
+          stabilityQuality: 0.85,
+          activityParsimonyQuality: 0.8,
+        },
+        hardGatesPassed: true,
+        gateFailures: [],
+        totalScore: 86,
+        deterministicScore: 86,
+        nBudget: 12,
+        nCumulative: 12,
+        trialsVarianceSource: 'empirical',
+        oosPositiveFoldRatio: 0.8,
+      },
+      ablation: null,
+      guardrailEvidence: null,
+      wfo: {
+        folds: [],
+        holdoutStart: 0,
+        holdoutEnd: 100,
+        oosPositiveFoldRatio: 0.8,
+        meanOosReturnPct: 4.5,
+        medianOosReturnPct: 4.1,
+        combinedOosDates: [],
+        combinedOosReturns: [],
+      },
+      cpcv: null,
+      stress: null,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+    },
+    {
+      genomeId: 'gen-easy-top2',
+      parentGenomeId: null,
+      lineageId: 'lin-2',
+      stage: 'paper_probation',
+      family: 'p1_alpha',
+      unconstrained: false,
+      genome: {
+        schemaVersion: 'strategy-genome/1',
+        id: 'gen-easy-top2',
+        parentId: null,
+        family: 'p1_alpha',
+        signal: {
+          kind: 'ibs_reversion',
+          entryIbs: 0.2,
+          exitIbs: 0.8,
+          trendMaPeriod: 120,
+          maxHoldDays: 5,
+        },
+        universe: { codes: ['005930'] },
+        execution: { timing: 'next_open' },
+        sizing: { kind: 'fixed_fraction', fraction: 0.5 },
+        risk: { unconstrained: false, rules: [] },
+        parents: [],
+        provenance: { origin: 'test' },
+      },
+      latestMetrics: {
+        metrics: {
+          totalReturnPct: 22,
+          cagr: 0.22,
+          sharpe: 1.25,
+          sortino: 1.6,
+          calmar: 1.1,
+          maxDrawdown: 0.2,
+          cvar95: 0.04,
+          turnover: 4.2,
+          timeWeightedExposure: 0.45,
+          independentRoundTrips: 35,
+          distinctTradeDays: 70,
+          totalCost: 22000,
+          grossProfit: 450000,
+          costRatioToGrossProfit: 0.05,
+          skewness: 0.1,
+          kurtosis: 3.4,
+          sampleDays: 300,
+          winRate: 0.55,
+          profitFactor: 1.45,
+          psr: 0.82,
+          dsrBudget: 0.72,
+          dsrCumulative: 0.68,
+          expectedMaxSharpeBudget: 0.4,
+          expectedMaxSharpeCumulative: 0.55,
+          trialsVarianceSource: 'empirical',
+          trialsVarianceUsed: 0.02,
+        },
+        metricVector: {
+          dsrQuality: 0.68,
+          netEdgeQuality: 0.75,
+          tailRiskQuality: 0.6,
+          stressRobustQuality: 0.7,
+          stabilityQuality: 0.7,
+          activityParsimonyQuality: 0.7,
+        },
+        hardGatesPassed: true,
+        gateFailures: [],
+        totalScore: 71,
+        deterministicScore: 71,
+        nBudget: 12,
+        nCumulative: 12,
+        trialsVarianceSource: 'empirical',
+        oosPositiveFoldRatio: 0.65,
+      },
+      ablation: null,
+      guardrailEvidence: null,
+      wfo: null,
+      cpcv: null,
+      stress: null,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      updatedAt: '2026-12-20T00:00:00.000Z',
+    },
+  ];
+
+  const paperFeedback = {
+    state: 'ok',
+    reason: null,
+    accountCount: 1,
+    summary: null,
+    recentSessions: [
+      {
+        day: '2026-12-20',
+        completeness: 'complete',
+        closingEquity: 10_180_000,
+        pnlAmount: 180_000,
+        pnlPct: 1.8,
+        ordersCount: 2,
+        filledBuyCount: 1,
+        filledSellCount: 1,
+      },
+    ],
+  };
+
+  return {
+    candidates: [compatibleCandidate, studioOnlyCandidate],
+    genomes,
+    paperFeedback,
+  };
+}
+
+test('쉬운 전략(/strategies-easy) 라우팅·상호전환·원금 시뮬레이터·전문용어 배제·모바일 반응형이 정상 동작한다', async ({
+  page,
+}) => {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', msg => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  const mock = buildMockResearchRoutes();
+  await page.route('**/api/research/overview*', route =>
+    route.fulfill({ json: { counts: { genomes: 2, seeds: 1, runs: 1, activeRuns: 0, completedRuns: 1, trialsCumulative: 12, arenaSessions: 0, candidates: 2 }, nCumulative: 12, riskHalted: false, promotionStageCeiling: 'paper_probation', allowedStages: ['paper_probation'], datasets: [], recentRuns: [], topGenomes: mock.genomes } }),
+  );
+  await page.route('**/api/research/candidates*', route =>
+    route.fulfill({ json: { candidates: mock.candidates } }),
+  );
+  await page.route('**/api/research/genomes*', route =>
+    route.fulfill({ json: { genomes: mock.genomes } }),
+  );
+  await page.route('**/api/research/paper-feedback*', route =>
+    route.fulfill({ json: mock.paperFeedback }),
+  );
+  await page.route('**/api/research/ai-alpha/head-to-head*', route =>
+    route.fulfill({ json: { schemaVersion: 'ai-alpha-head-to-head-view/1', available: false } }),
+  );
+
+  // 1) 사이드바 전략 연구 그룹 확인 + /strategies-easy 진입
+  await page.goto('/strategies-easy');
+  const nav = page.getByRole('navigation', { name: '주 메뉴' });
+  await expect(nav.getByRole('link', { name: '전략 스튜디오', exact: true })).toBeVisible();
+  await expect(nav.getByRole('link', { name: '쉬운 전략', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: '쉬운 전략.' })).toBeVisible();
+
+  // 실거래 승격 잠금 배지 및 아레나 링크
+  const liveLock = page.getByTestId('easy-live-locked');
+  await expect(liveLock).toBeVisible();
+  await expect(liveLock).toHaveAttribute('aria-disabled', 'true');
+  await expect(page.getByTestId('easy-live-arena-link')).toHaveAttribute(
+    'href',
+    '/strategies?tab=arena&environment=demo',
+  );
+
+  // 2) 환경 전환 스위치 URL 동기화 & 전문가 스튜디오 상호 전환
+  await page.getByTestId('easy-env-kis-paper').click();
+  await expect(page).toHaveURL(/\/strategies-easy\?environment=kis-paper/);
+  await expect(page.getByTestId('easy-open-studio-link')).toHaveAttribute(
+    'href',
+    '/strategies?tab=overview&environment=kis-paper',
+  );
+  await page.getByTestId('easy-open-studio-link').click();
+  await expect(page).toHaveURL(/\/strategies\?tab=overview&environment=kis-paper/);
+  await expect(page.getByRole('tablist', { name: '전략 스튜디오 영역' })).toBeVisible();
+  await expect(page.getByTestId('strategies-open-easy-link')).toHaveAttribute(
+    'href',
+    '/strategies-easy?environment=kis-paper',
+  );
+  await page.getByTestId('strategies-open-easy-link').click();
+  await expect(page).toHaveURL(/\/strategies-easy\?environment=kis-paper/);
+  await page.getByTestId('easy-env-demo').click();
+  await expect(page).toHaveURL(/\/strategies-easy\?environment=demo/);
+
+  // 3) 원금 시뮬레이터 즉시 재계산 & 카드 앞면 전문 퀀트 용어 0건 확인
+  const top1Card = page.getByTestId('easy-candidate-card-cand-easy-top1');
+  await expect(top1Card).toContainText('1,000만 원 넣었다면 예상 +120만 원 · 가장 크게 빠졌을 때 -45만 원');
+
+  await page.getByTestId('easy-principal-preset-3000').click();
+  await expect(page.getByTestId('easy-principal-display')).toHaveText('3,000만 원');
+  await expect(top1Card).toContainText('3,000만 원 넣었다면 예상 +360만 원 · 가장 크게 빠졌을 때 -135만 원');
+
+  await page.getByTestId('easy-principal-input').fill('500');
+  await expect(top1Card).toContainText('500만 원 넣었다면 예상 +60만 원 · 가장 크게 빠졌을 때 -23만 원');
+
+  const frontText = (await page.getByTestId('easy-candidates-list').textContent()) ?? '';
+  for (const term of FORBIDDEN_FRONT_TERMS) {
+    expect(frontText.includes(term), `카드 앞면에 금지 전문용어(${term}) 노출`).toBe(false);
+  }
+
+  // 4) 성격 필터 동작 (안정형 -> top1만, 적극형 -> top2만)
+  await page.getByTestId('easy-style-filter-stable').click();
+  await expect(page.getByTestId('easy-candidate-card-cand-easy-top1')).toBeVisible();
+  await expect(page.getByTestId('easy-candidate-card-cand-easy-top2')).toHaveCount(0);
+
+  await page.getByTestId('easy-style-filter-aggressive').click();
+  await expect(page.getByTestId('easy-candidate-card-cand-easy-top2')).toBeVisible();
+  await expect(page.getByTestId('easy-candidate-studio-link-cand-easy-top2')).toHaveAttribute(
+    'href',
+    '/strategies?tab=arena&environment=demo',
+  );
+  await page.getByTestId('easy-style-filter-all').click();
+
+  // 5) 모바일 390px 가로 넘침 0px 검증
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+  ).toBe(true);
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
+test('2단계 확인 모달(취소 시 POST 0건 · 확인 시 호출)과 슬라이드 패널 Escape 닫기가 동작한다', async ({
+  page,
+}) => {
+  const mock = buildMockResearchRoutes();
+  await page.route('**/api/research/overview*', route =>
+    route.fulfill({ json: { counts: { genomes: 2, seeds: 1, runs: 1, activeRuns: 0, completedRuns: 1, trialsCumulative: 12, arenaSessions: 0, candidates: 2 }, nCumulative: 12, riskHalted: false, promotionStageCeiling: 'paper_probation', allowedStages: ['paper_probation'], datasets: [], recentRuns: [], topGenomes: mock.genomes } }),
+  );
+  await page.route('**/api/research/candidates*', route =>
+    route.fulfill({ json: { candidates: mock.candidates } }),
+  );
+  await page.route('**/api/research/genomes*', route =>
+    route.fulfill({ json: { genomes: mock.genomes } }),
+  );
+  await page.route('**/api/research/paper-feedback*', route =>
+    route.fulfill({ json: mock.paperFeedback }),
+  );
+  await page.route('**/api/research/ai-alpha/head-to-head*', route =>
+    route.fulfill({ json: { schemaVersion: 'ai-alpha-head-to-head-view/1', available: false } }),
+  );
+
+  const posts: string[] = [];
+  page.on('request', req => {
+    if (req.method() === 'POST') posts.push(new URL(req.url()).pathname);
+  });
+
+  await page.goto('/strategies-easy');
+
+  // 1) 내 전략 ON/OFF 2단계 확인 — 취소 시 POST 0건
+  await page.getByTestId('easy-my-toggle-ma-01').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toBeVisible();
+  await page.getByTestId('easy-confirm-cancel').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toHaveCount(0);
+  expect(posts).toEqual([]);
+
+  // 2) 내 전략 ON/OFF 2단계 확인 — 최종 확인 시 POST /api/strategies/toggle 1건
+  await page.getByTestId('easy-my-toggle-ma-01').click();
+  await page.getByTestId('easy-confirm-submit').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toHaveCount(0);
+  await expect(page.getByTestId('easy-feedback-banner')).toContainText('켰습니다');
+  expect(posts).toEqual(['/api/strategies/toggle']);
+
+  // 3) 추천 프리셋 2단계 추가 — 취소 시 추가 POST 없음, 확인 시 POST /api/strategies 1건
+  await page.getByTestId('easy-preset-add-preset-stable-kodex200-ma').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toBeVisible();
+  await page.getByTestId('easy-confirm-cancel').click();
+  expect(posts).toEqual(['/api/strategies/toggle']);
+
+  await page.getByTestId('easy-preset-add-preset-stable-kodex200-ma').click();
+  await page.getByTestId('easy-confirm-submit').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toHaveCount(0);
+  await expect(page.getByTestId('easy-feedback-banner')).toContainText('추가했습니다');
+  expect(posts).toEqual(['/api/strategies/toggle', '/api/strategies']);
+
+  // 4) 오른쪽 슬라이드 상세 패널: 3줄 번역 + 타임라인 + 기본 접힘 전문가 수치 + Escape 닫기
+  await page.getByTestId('easy-candidate-detail-cand-easy-top1').click();
+  const drawer = page.getByTestId('easy-strategy-drawer');
+  await expect(drawer).toBeVisible();
+  await expect(drawer).toContainText('언제 사고·언제 파는지 3줄 번역');
+  await expect(drawer.getByTestId('easy-timeline-list')).toContainText('2026-12-20 모의매매');
+
+  const expertDetails = drawer.getByTestId('easy-expert-details');
+  await expect(expertDetails).not.toHaveAttribute('open', '');
+  await expertDetails.locator('summary').click();
+  await expect(expertDetails).toHaveAttribute('open', '');
+  await expect(expertDetails).toContainText('최대 낙폭 (MDD)');
+  await expect(expertDetails).toContainText('DSR (우연 배제 점수)');
+
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('easy-strategy-drawer')).toHaveCount(0);
+});
+
+test('전역 긴급정지(risk.halted) 감지 시 경고 배너를 표시하고 모든 ON/OFF·모의 추가 버튼을 잠근다', async ({
+  page,
+}) => {
+  const haltedState = snapshot();
+  haltedState.risk.halted = true;
+  await page.route('**/api/state', route => {
+    const now = new Date().toISOString();
+    return route.fulfill({
+      json: {
+        ...haltedState,
+        status: { ...haltedState.status, observedAt: now, lastSuccessAt: now },
+      },
+    });
+  });
+
+  const mock = buildMockResearchRoutes();
+  await page.route('**/api/research/overview*', route =>
+    route.fulfill({ json: { counts: { genomes: 2, seeds: 1, runs: 1, activeRuns: 0, completedRuns: 1, trialsCumulative: 12, arenaSessions: 0, candidates: 2 }, nCumulative: 12, riskHalted: true, promotionStageCeiling: 'paper_probation', allowedStages: ['paper_probation'], datasets: [], recentRuns: [], topGenomes: mock.genomes } }),
+  );
+  await page.route('**/api/research/candidates*', route =>
+    route.fulfill({ json: { candidates: mock.candidates } }),
+  );
+  await page.route('**/api/research/genomes*', route =>
+    route.fulfill({ json: { genomes: mock.genomes } }),
+  );
+  await page.route('**/api/research/paper-feedback*', route =>
+    route.fulfill({ json: mock.paperFeedback }),
+  );
+  await page.route('**/api/research/ai-alpha/head-to-head*', route =>
+    route.fulfill({ json: { schemaVersion: 'ai-alpha-head-to-head-view/1', available: false } }),
+  );
+
+  await page.goto('/strategies-easy');
+  await expect(page.getByTestId('easy-risk-halt-banner')).toBeVisible();
+  await expect(page.getByTestId('easy-my-toggle-ma-01')).toBeDisabled();
+  await expect(page.getByTestId('easy-preset-add-preset-stable-kodex200-ma')).toBeDisabled();
+  await expect(page.getByTestId('easy-candidate-add-cand-easy-top1')).toBeDisabled();
+});
