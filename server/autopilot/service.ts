@@ -2181,7 +2181,26 @@ export class PaperAutopilot {
             if (this.sync.running && !this.isSyncCoveringBackfill(params.expectedPriorCompact)) {
               await this.sync.waitForIdle();
             }
-            if (!this.sync.running && !this.preOpenBackfillAttemptedKeys.has(latchKey)) {
+            // 두 번째 waitForIdle() 직후 시각 컷오프(08:58)·무장/세대/워처 토큰/보호전용/보정 필요성을 전량 재검증한다.
+            const recheckNow = this.now();
+            const recheckWin = this.resolvePreOpenBackfillWindow(params.day, recheckNow);
+            const canStartBackfillNow =
+              !this.closed &&
+              this.store.isOpen &&
+              this.activePreOpenRebuildWatchers.get(watcherKey) === watcherToken &&
+              this.armed &&
+              this.armGeneration === params.expectedGen &&
+              !this.protectiveOnlyLatch &&
+              seoulDay(recheckNow) === params.day &&
+              recheckWin !== null &&
+              recheckNow >= recheckWin.windowStartMs &&
+              recheckNow < recheckWin.windowEndMs &&
+              !this.sync.running &&
+              !this.preOpenBackfillAttemptedKeys.has(latchKey);
+            const recheckNeed = canStartBackfillNow
+              ? this.evaluatePreOpenBackfillNeed(params.day)
+              : null;
+            if (canStartBackfillNow && recheckNeed?.needed) {
               try {
                 const res = this.sync.start({
                   trigger: 'post_close',
@@ -2199,7 +2218,7 @@ export class PaperAutopilot {
                     'info',
                     'signal_book',
                     '장전 직전 거래일 확정 일봉 보정 시작 (선행 동기화 종료 후)',
-                    `대상일 ${params.expectedPriorCompact} · 사유 ${check.reason}`,
+                    `대상일 ${params.expectedPriorCompact} · 사유 ${recheckNeed.reason}`,
                   );
                   await this.waitForDailyBarsSyncIdle();
                 } else if (res.code !== 409 && !(res.code === 202 && deduplicated)) {

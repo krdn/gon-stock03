@@ -1419,3 +1419,267 @@ test('1R 감사 보완 [Major 2 + Minor 2]: 무관한 타 날짜 동기화·일�
     }
   }
 });
+
+test('R2 감사 보완 [Major 1 + Minor 1]: 협소 post_close(limit:1) 래치 미소비·전체 보정 수행 및 워처 두 번째 waitForIdle 후 08:58 컷오프·disarm 가드 재확인', async (t) => {
+  let nowMs = Date.parse('2026-12-23T08:40:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  const setClock = (iso: string) => {
+    nowMs = Date.parse(iso);
+    t.mock.timers.setTime(nowMs);
+  };
+
+  const prov5930 = makeTradingBars('005930', '20261001', '20261222', { lastClose: 177_600 });
+
+  // (1) Major 1: 같은 targetDate(20261222)로 limit:1(기본 trigger='post_close') 협소 동기화가 실행 중일 때
+  //     isCoveringPreOpenBackfill('20261222') === false이며 래치 미소비 → 종료 후 전체 장전 보정이 실행되어 005930까지 확정 복구
+  {
+    const leaseDir1 = mkdtempSync(join(tmpdir(), 'gon-stock03-532-r2m1-'));
+    const store1 = new Store(':memory:', {
+      now: () => nowMs,
+      leaseOptions: { now: () => nowMs, leaseDir: leaseDir1 },
+    });
+    seedCoreMasters(store1);
+    store1.saveDaily(
+      makePassedDailyRun({
+        code: '005930',
+        bars: prov5930,
+        captureDate: '20261222',
+        startedAt: '2026-12-22T12:59:00.000Z',
+        captureWindow: 'after_market_provisional',
+      }),
+      prov5930,
+    );
+
+    const fetchedCodes: string[] = [];
+    let delayFirstRefCall = true;
+    const kis1 = new KisClient(
+      testCreds,
+      async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/tokenP')) return Response.json({ access_token: 'tok-r2m1', expires_in: 86_400 });
+        if (u.pathname.endsWith('/inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000000', prvs_rcdl_excc_amt: '10000000', nxdy_excc_amt: '10000000', tot_evlu_amt: '10000000' }],
+          });
+        }
+        if (u.pathname.endsWith('/inquire-daily-ccld') || u.pathname.endsWith('/inquire-psbl-rvsecncl')) {
+          return Response.json({ rt_cd: '0', output: [], output1: [], output2: {} });
+        }
+        if (u.pathname.endsWith('/inquire-daily-itemchartprice')) {
+          const code = u.searchParams.get('FID_INPUT_ISCD')!;
+          fetchedCodes.push(code);
+          if (delayFirstRefCall && code === '069500') {
+            delayFirstRefCall = false;
+            await new Promise<void>((r) => setTimeout(r, 80));
+          }
+          const from = u.searchParams.get('FID_INPUT_DATE_1')!;
+          const to = u.searchParams.get('FID_INPUT_DATE_2')!;
+          const dates = krxTradingDates(from, to);
+          return Response.json({
+            rt_cd: '0',
+            output2: dates.map((d) => ({
+              stck_bsop_date: d,
+              stck_oprc: code === '005930' ? '183900' : '80000',
+              stck_hgpr: code === '005930' ? '185600' : '82475',
+              stck_lwpr: code === '005930' ? '178000' : '79885',
+              stck_clpr: code === '005930' ? '178900' : '80160',
+              acml_vol: '14124846',
+            })),
+          });
+        }
+        if (u.pathname.endsWith('/inquire-component-stock-price')) {
+          return Response.json({
+            rt_cd: '0',
+            output2: [{ stck_shrn_iscd: '005930', etf_cnfg_issu_rlim: '100.0' }],
+          });
+        }
+        return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+      },
+      0,
+    );
+    const market1 = new MarketData(store1, kis1);
+    const sync1 = new MarketDataSync(store1, kis1, market1, () => false);
+    const paper1 = new PaperBroker(store1, kis1);
+    const realtime1 = new Realtime(store1, paper1, Realtime.configuration(), undefined, () => nowMs);
+    const autopilot1 = new PaperAutopilot({
+      store: store1,
+      kis: kis1,
+      paper: paper1,
+      realtime: realtime1,
+      sync: sync1,
+      dedicatedRun: false,
+      now: () => nowMs,
+      preOpenArmBackfillWaitMs: 20,
+    });
+    try {
+      setClock('2026-12-23T08:40:00+09:00');
+      // 기본 trigger='post_close', 같은 targetDate='20261222'이지만 limit:1(069500만 수집하는 협소 요청)
+      const narrow = sync1.start({ targetDate: '20261222', includeMaster: false, limit: 1 });
+      assert.equal(narrow.code, 202);
+      assert.equal(
+        sync1.isCoveringPreOpenBackfill('20261222'),
+        false,
+        '협소 limit:1 post_close 동기화는 전체 장전 보정 커버로 간주되면 안 된다',
+      );
+
+      const snap1 = await autopilot1.arm();
+      assert.equal(snap1.armed, true);
+
+      // 협소 동기화(limit:1, 069500 단독) 종료 후 전체 장전 보정(scopeLimit>=35)이 자동 실행되어 005930까지 next_day_confirmed로 복구 + SignalBook 재구축
+      await autopilot1.flushQueue();
+      const runsFor22 = store1.syncRuns(10).filter((r) => r.targetDate === '20261222' && r.status === 'succeeded');
+      assert.ok(
+        runsFor22.some((r) => r.scopeLimit === 1 && r.totalSymbols === 1),
+        '선행 협소 limit:1 동기화가 존재해야 한다',
+      );
+      assert.ok(
+        runsFor22.some((r) => r.scopeLimit >= 35 && r.totalSymbols >= 2),
+        '협소 limit:1 종료 후 전체 장전 보정(scopeLimit>=35)이 래치 미소비로 정상 실행되어야 한다',
+      );
+      assert.ok(fetchedCodes.includes('005930'), '협소 동기화 종료 후 005930 포함 전체 장전 보정이 실행되어야 한다');
+      const rebuilt = autopilot1.snapshot().signalBook?.candidates.find((c) => c.code === '005930');
+      assert.equal(rebuilt?.lastClose, 178_900);
+      assert.equal(rebuilt?.vetoed, false);
+    } finally {
+      autopilot1.close();
+      await autopilot1.flushQueue();
+      store1.close();
+      rmSync(leaseDir1, { recursive: true, force: true });
+    }
+  }
+
+  // (2) Minor 1: 워처의 두 번째 waitForIdle() 도중 (a) 08:58 컷오프 초과 또는 (b) disarm 발생 시 sync.start() 미호출 검증
+  for (const mode of ['cutoff_0858', 'disarm'] as const) {
+    const leaseDir2 = mkdtempSync(join(tmpdir(), `gon-stock03-532-r2n1-${mode}-`));
+    const store2 = new Store(':memory:', {
+      now: () => nowMs,
+      leaseOptions: { now: () => nowMs, leaseDir: leaseDir2 },
+    });
+    seedCoreMasters(store2);
+    store2.saveDaily(
+      makePassedDailyRun({
+        code: '005930',
+        bars: prov5930,
+        captureDate: '20261222',
+        startedAt: '2026-12-22T12:59:00.000Z',
+        captureWindow: 'after_market_provisional',
+      }),
+      prov5930,
+    );
+
+    const kis2 = new KisClient(
+      testCreds,
+      async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/tokenP')) return Response.json({ access_token: 'tok-r2n1', expires_in: 86_400 });
+        if (u.pathname.endsWith('/inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000000', prvs_rcdl_excc_amt: '10000000', nxdy_excc_amt: '10000000', tot_evlu_amt: '10000000' }],
+          });
+        }
+        if (u.pathname.endsWith('/inquire-daily-ccld') || u.pathname.endsWith('/inquire-psbl-rvsecncl')) {
+          return Response.json({ rt_cd: '0', output: [], output1: [], output2: {} });
+        }
+        if (u.pathname.endsWith('/inquire-component-stock-price')) {
+          return Response.json({
+            rt_cd: '0',
+            output2: [{ stck_shrn_iscd: '005930', etf_cnfg_issu_rlim: '100.0' }],
+          });
+        }
+        return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+      },
+      0,
+    );
+
+    let waitCalls = 0;
+    let fakeRunning = true;
+    let syncStartCalls = 0;
+    const wait2Gate: { release: (() => void) | null } = { release: null };
+    const fakeSync = {
+      get running() {
+        return fakeRunning;
+      },
+      get dailyBarsRunning() {
+        return fakeRunning;
+      },
+      isCoveringPreOpenBackfill: () => false,
+      start: () => {
+        syncStartCalls += 1;
+        return { code: 202, body: { status: 'running' } };
+      },
+      waitForDailyBarsIdle: async () => {
+        await fakeSync.waitForIdle();
+      },
+      waitForIdle: async () => {
+        waitCalls += 1;
+        if (waitCalls === 1) {
+          // arm() 내부 bounded wait(10ms)를 초과하도록 40ms 지연
+          await new Promise<void>((r) => setTimeout(r, 40));
+          return;
+        }
+        if (waitCalls === 2) {
+          // 워처의 첫 번째 waitForIdle(): 여전히 무관한 sync가 잡혀 있는 상태로 전환해 두 번째 waitForIdle() 진입 유도
+          await new Promise<void>((r) => setTimeout(r, 20));
+          fakeRunning = true;
+          return;
+        }
+        if (waitCalls === 3) {
+          // 워처의 두 번째 waitForIdle(): 여기서 08:58 경과 또는 disarm을 발생시킨 뒤 fakeRunning 해제!
+          await new Promise<void>((resolve) => {
+            wait2Gate.release = () => {
+              fakeRunning = false;
+              resolve();
+            };
+          });
+        }
+      },
+    } as unknown as MarketDataSync;
+
+    const paper2 = new PaperBroker(store2, kis2);
+    const realtime2 = new Realtime(store2, paper2, Realtime.configuration(), undefined, () => nowMs);
+    const autopilot2 = new PaperAutopilot({
+      store: store2,
+      kis: kis2,
+      paper: paper2,
+      realtime: realtime2,
+      sync: fakeSync,
+      dedicatedRun: false,
+      now: () => nowMs,
+      preOpenArmBackfillWaitMs: 10,
+    });
+    try {
+      setClock('2026-12-23T08:57:30+09:00');
+      const snap2 = await autopilot2.arm();
+      assert.equal(snap2.armed, true);
+
+      // 워처가 두 번째 waitForIdle()(waitCalls === 3)에 진입할 때까지 대기
+      for (let i = 0; i < 40 && !wait2Gate.release; i++) {
+        await new Promise<void>((r) => setTimeout(r, 10));
+      }
+      assert.ok(wait2Gate.release, '워처가 두 번째 waitForIdle()에 진입해야 한다');
+
+      if (mode === 'cutoff_0858') {
+        setClock('2026-12-23T08:58:00+09:00');
+      } else {
+        autopilot2.disarm({ reason: '테스트 중 해제' });
+      }
+      wait2Gate.release!();
+      await autopilot2.flushQueue();
+      assert.equal(
+        syncStartCalls,
+        0,
+        `${mode} 발생 후 두 번째 waitForIdle() 직후 재검증에서 sync.start()가 차단되어야 한다`,
+      );
+    } finally {
+      wait2Gate.release?.();
+      autopilot2.close();
+      await autopilot2.flushQueue();
+      store2.close();
+      rmSync(leaseDir2, { recursive: true, force: true });
+    }
+  }
+});

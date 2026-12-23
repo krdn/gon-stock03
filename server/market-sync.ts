@@ -17,6 +17,7 @@ import { isPortfolioRule, portfolioCodes } from '../shared/portfolio-rules.ts';
 import type { SyncInventory } from '../shared/data-inventory.ts';
 import {
   afterCloseBuffer,
+  classifyDailyCaptureWindow,
   isAfterRegularPostCloseWindow,
   resolveEffectiveDailyRunCaptureWindow,
   type ExchangeNotice,
@@ -60,6 +61,7 @@ export function deduplicateDailyBars<T extends DailyPrice>(bars: readonly T[]): 
 
 export class MarketDataSync {
   private active: SyncRun | null = null;
+  private activeHasExplicitNarrowLimit = false;
   private activeJob: Promise<void> | null = null;
   private activeDailyBarsJob: Promise<void> | null = null;
   private resolveDailyBarsDone: (() => void) | null = null;
@@ -79,15 +81,33 @@ export class MarketDataSync {
     return !this.closed && this.active ? this.active.targetDate : null;
   }
   /**
-   * 현재 실행 중인 동기화 작업이 지정 직전 거래일(`targetDate`)의 장전 확정 일봉 보정 범위를
-   * 이미 커버하고 있는지 판정한다(다른 날짜·협소 수동 동기화와의 경합 구분용).
+   * 현재 실행 중인 동기화 작업이 지정 직전 거래일(`targetDate`)의 전체 장전 확정 일봉 보정 범위를
+   * 이미 커버하고 있는지 판정한다(협소 `limit`, 다른 날짜, 임시 야간 수집본 제외).
    */
   isCoveringPreOpenBackfill(targetDate: string): boolean {
     if (this.closed || !this.active) return false;
-    return (
-      this.active.targetDate >= targetDate &&
-      (this.active.trigger === 'post_close' || this.active.scopeLimit >= DEFAULT_SYNC_SYMBOL_LIMIT)
-    );
+    if (this.active.targetDate < targetDate) return false;
+    if (this.activeHasExplicitNarrowLimit || this.active.scopeLimit < DEFAULT_SYNC_SYMBOL_LIMIT) {
+      return false;
+    }
+    if (this.active.targetDate === targetDate) {
+      const startedMs = Date.parse(this.active.startedAt);
+      const effectiveMs = Number.isFinite(startedMs) ? startedMs : Date.now();
+      const captureDate = new Date(effectiveMs + 9 * 60 * 60 * 1_000)
+        .toISOString()
+        .slice(0, 10)
+        .replaceAll('-', '');
+      const captureWindow = classifyDailyCaptureWindow({
+        targetDate: this.active.targetDate,
+        captureDate,
+        completedAtMs: effectiveMs,
+        notice: this.market.noticeFor(this.active.targetDate),
+      });
+      if (captureWindow === 'after_market_provisional') {
+        return false;
+      }
+    }
+    return true;
   }
   /**
    * 서버 종료 시 장후 시세 동기화 진입과 후속 `Store` 쓰기를 즉시 중단한다(멱등).
@@ -97,6 +117,7 @@ export class MarketDataSync {
     if (this.closed) return;
     this.closed = true;
     this.active = null;
+    this.activeHasExplicitNarrowLimit = false;
     this.signalDailyBarsDone();
     try {
       this.market.close();
@@ -324,6 +345,7 @@ export class MarketDataSync {
       return { code: 200, body: { ...run, scopeNotice } };
     }
     this.active = run;
+    this.activeHasExplicitNarrowLimit = hasExplicitNarrowLimit;
     this.activeDailyBarsJob = new Promise<void>((resolve) => {
       this.resolveDailyBarsDone = resolve;
     });
@@ -339,6 +361,7 @@ export class MarketDataSync {
         if (this.activeJob === job) this.activeJob = null;
         if (!this.canWriteStore()) {
           this.active = null;
+          this.activeHasExplicitNarrowLimit = false;
           return;
         }
         if (run.status === 'running') {
@@ -347,6 +370,9 @@ export class MarketDataSync {
         }
         run.finishedAt ??= new Date().toISOString();
         this.persistFinished();
+        if (this.active === null) {
+          this.activeHasExplicitNarrowLimit = false;
+        }
       })
       .catch(() => {
         if (this.canWriteStore()) {
