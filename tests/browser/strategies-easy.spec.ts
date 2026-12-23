@@ -564,6 +564,91 @@ test('토글 요청 성공 후 사후 GET /api/state가 실패하면 켜짐/꺼�
   await expect(banner).not.toContainText('껐습니다');
 });
 
+test('프리플라이트 GET /api/state 지연 중 라우트 이탈 시 POST 미전송 및 프리플라이트 500 시 오류 안내·POST 0건을 보장한다', async ({
+  page,
+}) => {
+  const createDeferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(r => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+  const baseState = snapshot();
+  let stateMode: 'normal' | 'hold' | 'error500' = 'normal';
+  const heldPreflightGate = createDeferred();
+  const preflightCaptured = createDeferred();
+
+  await page.route('**/api/state', async route => {
+    if (stateMode === 'error500') {
+      return route.fulfill({ status: 500, json: { error: '프리플라이트 상태 조회 실패' } });
+    }
+    if (stateMode === 'hold') {
+      stateMode = 'normal';
+      preflightCaptured.resolve();
+      await heldPreflightGate.promise;
+    }
+    const now = new Date().toISOString();
+    try {
+      await route.fulfill({
+        json: {
+          ...baseState,
+          status: { ...baseState.status, observedAt: now, lastSuccessAt: now },
+        },
+      });
+    } catch {
+      // 라우트 이탈로 클라이언트가 abort한 경우 정상 무시
+    }
+  });
+  await page.route('**/api/research/overview*', route =>
+    route.fulfill({ json: { counts: { genomes: 0, seeds: 0, runs: 0, activeRuns: 0, completedRuns: 0, trialsCumulative: 0, arenaSessions: 0, candidates: 0 }, nCumulative: 0, riskHalted: false, promotionStageCeiling: 'paper_probation', allowedStages: ['paper_probation'], datasets: [], recentRuns: [], topGenomes: [] } }),
+  );
+  await page.route('**/api/research/candidates*', route => route.fulfill({ json: { candidates: [] } }));
+  await page.route('**/api/research/genomes*', route => route.fulfill({ json: { genomes: [] } }));
+  await page.route('**/api/research/paper-feedback*', route =>
+    route.fulfill({ json: { state: 'empty', reason: null, accountCount: 0, summary: null, recentSessions: [] } }),
+  );
+  await page.route('**/api/research/ai-alpha/head-to-head*', route =>
+    route.fulfill({ json: { schemaVersion: 'ai-alpha-head-to-head-view/1', available: false } }),
+  );
+
+  const togglePosts: string[] = [];
+  page.on('request', req => {
+    if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/strategies/toggle') {
+      togglePosts.push(req.url());
+    }
+  });
+
+  // 1) [R3 Minor-2] 프리플라이트 GET /api/state 500 실패 -> POST 0건 + 모달 오류 안내
+  await page.goto('/strategies');
+  await page.getByTestId('strategies-open-easy-link').click();
+  await expect(page).toHaveURL(/\/strategies-easy/);
+  await page.getByTestId('easy-my-toggle-ma-01').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toBeVisible();
+  stateMode = 'error500';
+  await page.getByTestId('easy-confirm-submit').click();
+  await expect(page.getByTestId('easy-confirm-modal').getByRole('alert')).toContainText(
+    '최신 서버 상태를 확인하지 못해 토글 요청을 보내지 않았습니다',
+  );
+  expect(togglePosts).toEqual([]);
+  await page.getByTestId('easy-confirm-cancel').click();
+  stateMode = 'normal';
+
+  // 2) [R3 Major-1] 프리플라이트 GET /api/state 지연 중 SPA 뒤로가기로 /strategies 이탈(언마운트) -> 해제 후에도 POST 0건
+  await page.getByTestId('easy-my-toggle-ma-01').click();
+  await expect(page.getByTestId('easy-confirm-modal')).toBeVisible();
+  stateMode = 'hold';
+  await page.getByTestId('easy-confirm-submit').click();
+  await preflightCaptured.promise;
+
+  // 프리플라이트가 응답하기 전에 SPA 뒤로가기로 EasyStrategiesView 언마운트
+  await page.goBack();
+  await expect(page).toHaveURL(/\/strategies(?:\?|$)/);
+  heldPreflightGate.resolve();
+  await page.waitForTimeout(250);
+  expect(togglePosts).toEqual([]);
+});
+
 test('1주 단가 원금 한도 초과 경고·모달 포커스 트랩·KIS 종목 마스터 장애 복구 및 비적격 차단이 동작한다', async ({
   page,
 }) => {

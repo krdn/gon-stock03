@@ -778,6 +778,7 @@ export function parseLiveStateSnapshot(raw: unknown): LiveStateToggleCheckSnapsh
 export function resolvePostToggleBanner(input: {
   strategyId: string;
   strategyName: string;
+  expectedActive?: boolean;
   postState: LiveStateToggleCheckSnapshot | null;
 }): { tone: 'good' | 'danger'; text: string } {
   if (!input.postState) {
@@ -791,6 +792,12 @@ export function resolvePostToggleBanner(input: {
     return {
       tone: 'danger',
       text: `'${input.strategyName}' 전략이 최신 목록에서 확인되지 않았습니다. 새로고침해 상태를 확인해 주세요.`,
+    };
+  }
+  if (input.expectedActive !== undefined && latest.active !== input.expectedActive) {
+    return {
+      tone: 'danger',
+      text: '요청 후 확인한 상태가 예상과 다릅니다. 현재 화면의 최신 상태를 확인해 주세요.',
     };
   }
   return {
@@ -826,16 +833,16 @@ export function checkKisMasterStrategyEligibility(
   masterData?: MasterDataSnapshot | null,
   masterStatus?: MasterLoadStatus,
 ): { eligible: boolean; reason: string } {
-  if (masterStatus === 'loading') {
+  if (masterStatus !== undefined && masterStatus !== 'ready') {
+    if (masterStatus === 'error') {
+      return {
+        eligible: false,
+        reason: '종목 목록을 불러오지 못했습니다. 다시 시도해 주세요.',
+      };
+    }
     return {
       eligible: false,
       reason: '종목 목록을 불러오는 중입니다. 잠시 후 다시 확인해 주세요.',
-    };
-  }
-  if (masterStatus === 'error') {
-    return {
-      eligible: false,
-      reason: '종목 목록을 불러오지 못했습니다. 다시 시도해 주세요.',
     };
   }
 

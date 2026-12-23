@@ -371,6 +371,7 @@ test('초보용 추천 프리셋 5종은 DEMO·KIS 모의 모두 strategyInput �
   const postOnBanner = resolvePostToggleBanner({
     strategyId: 'ma-01',
     strategyName: '추세를 따라가는 5·20',
+    expectedActive: true,
     postState: {
       halted: false,
       strategies: state.strategies.map(s => (s.id === 'ma-01' ? { ...s, active: true } : s)),
@@ -382,6 +383,7 @@ test('초보용 추천 프리셋 5종은 DEMO·KIS 모의 모두 strategyInput �
   const postOffBanner = resolvePostToggleBanner({
     strategyId: 'ma-01',
     strategyName: '추세를 따라가는 5·20',
+    expectedActive: false,
     postState: {
       halted: false,
       strategies: state.strategies.map(s => (s.id === 'ma-01' ? { ...s, active: false } : s)),
@@ -389,6 +391,22 @@ test('초보용 추천 프리셋 5종은 DEMO·KIS 모의 모두 strategyInput �
   });
   assert.equal(postOffBanner.tone, 'good');
   assert.match(postOffBanner.text, /껐습니다/);
+
+  // [R3 Minor-3] 토글 사후 관측 상태가 승인 목표 방향(!currentActive)과 불일치하면 경고 안내 반환
+  const postMismatchBanner = resolvePostToggleBanner({
+    strategyId: 'ma-01',
+    strategyName: '추세를 따라가는 5·20',
+    expectedActive: true,
+    postState: {
+      halted: false,
+      strategies: state.strategies.map(s => (s.id === 'ma-01' ? { ...s, active: false } : s)),
+    },
+  });
+  assert.equal(postMismatchBanner.tone, 'danger');
+  assert.equal(
+    postMismatchBanner.text,
+    '요청 후 확인한 상태가 예상과 다릅니다. 현재 화면의 최신 상태를 확인해 주세요.',
+  );
 
   const postDeletedBanner = resolvePostToggleBanner({
     strategyId: 'ma-01',
@@ -574,6 +592,17 @@ test('내 전략 카드·검증 후보 TOP 정렬·호환성 판정·타임라�
   );
   assert.equal(masterLoadingCheck.canRegister, false);
   assert.match(masterLoadingCheck.reason, /불러오는 중/);
+
+  // [R3 Minor-1] masterStatus === 'idle'도 'loading'과 동일하게 KIS 모의 등록 차단
+  const masterIdleCheck = checkCandidateRegistrationEligibility(
+    compatibleDto,
+    'kis-paper',
+    demoCodes,
+    null,
+    'idle',
+  );
+  assert.equal(masterIdleCheck.canRegister, false);
+  assert.match(masterIdleCheck.reason, /불러오는 중/);
 
   const masterWithSecondEligible: MasterDataSnapshot = {
     ...masterSnapshot,

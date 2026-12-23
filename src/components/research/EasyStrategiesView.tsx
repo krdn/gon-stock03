@@ -127,6 +127,8 @@ export function EasyStrategiesView() {
   const safeFocusHeadingRef = useRef<HTMLHeadingElement>(null);
   const fetchGenRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const liveStateAbortRef = useRef<AbortController | null>(null);
 
   /** 환경 전환 (URL `?environment=demo|kis-paper` 동기화). */
   const handleSelectEnvironment = useCallback(
@@ -240,16 +242,36 @@ export function EasyStrategiesView() {
     }
   }, []);
 
-  /** 실시간 `GET /api/state`를 캐시 없이 직접 조회한다 (토글 사전·사후 상태 검증용). */
+  /** 실시간 `GET /api/state`를 캐시 없이 직접 조회한다 (토글 사전·사후 상태 검증용, 언마운트 시 즉시 abort). */
   const fetchLiveStateSnapshot = useCallback(async (): Promise<LiveStateToggleCheckSnapshot | null> => {
+    liveStateAbortRef.current?.abort();
+    const controller = new AbortController();
+    liveStateAbortRef.current = controller;
     try {
-      const response = await fetch('/api/state', { cache: 'no-store' });
-      if (!response.ok) return null;
+      const response = await fetch('/api/state', {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || !mountedRef.current || !response.ok) return null;
       const raw = await response.json().catch(() => null);
+      if (controller.signal.aborted || !mountedRef.current) return null;
       return parseLiveStateSnapshot(raw);
     } catch {
       return null;
+    } finally {
+      if (liveStateAbortRef.current === controller) {
+        liveStateAbortRef.current = null;
+      }
     }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      liveStateAbortRef.current?.abort();
+      liveStateAbortRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -303,7 +325,7 @@ export function EasyStrategiesView() {
         availableDemoCodes,
         riskHalted: isRiskHalted,
         masterData,
-        masterStatus: masterStatus === 'idle' ? undefined : masterStatus,
+        masterStatus,
       }),
     [
       candidates,
@@ -510,6 +532,7 @@ export function EasyStrategiesView() {
       if (confirmRequest.kind === 'toggle') {
         // 1) 제출 직전 실시간 GET /api/state로 서버 최신 상태 직접 재검증 (3초 폴링 캐시 틈새 제거)
         const liveBefore = await fetchLiveStateSnapshot();
+        if (!mountedRef.current) return;
         if (!liveBefore) {
           setConfirmError(
             '최신 서버 상태를 확인하지 못해 토글 요청을 보내지 않았습니다. 잠시 후 다시 시도해 주세요.',
@@ -518,6 +541,7 @@ export function EasyStrategiesView() {
         }
         if (liveBefore.halted) {
           await refresh();
+          if (!mountedRef.current) return;
           setFeedbackBanner({
             tone: 'danger',
             text: '전역 긴급정지가 활성화되어 요청을 취소했습니다. 위험관리 화면에서 상태를 확인해 주세요.',
@@ -533,6 +557,7 @@ export function EasyStrategiesView() {
         );
         if (!freshness.ok) {
           await refresh();
+          if (!mountedRef.current) return;
           setFeedbackBanner({
             tone: 'danger',
             text: freshness.message,
@@ -542,23 +567,29 @@ export function EasyStrategiesView() {
           return;
         }
 
-        // 2) 실시간 사전 검증 통과 시에만 DEMO 토글 요청 전송
+        // 2) 실시간 사전 검증 통과 및 마운트 유지 시에만 DEMO 토글 요청 전송
+        if (!mountedRef.current) return;
         await act('strategies/toggle', { id: confirmRequest.strategyId });
+        if (!mountedRef.current) return;
 
-        // 3) 토글 직후 실시간 GET /api/state로 실제 서버 상태 재확인 후 정합성 있는 안내 표시
+        // 3) 토글 직후 실시간 GET /api/state로 실제 서버 상태와 승인 목표 방향을 대조해 안내 표시
         const liveAfter = await fetchLiveStateSnapshot();
+        if (!mountedRef.current) return;
         void refresh();
         setFeedbackBanner(
           resolvePostToggleBanner({
             strategyId: confirmRequest.strategyId,
             strategyName: confirmRequest.strategyName,
+            expectedActive: !confirmRequest.currentActive,
             postState: liveAfter,
           }),
         );
         setConfirmRequest(null);
       } else {
         await act('strategies', confirmRequest.payload);
+        if (!mountedRef.current) return;
         await refresh();
+        if (!mountedRef.current) return;
         const envLabel = confirmRequest.environment === 'kis-paper' ? 'KIS 모의계좌' : '연습용 DEMO';
         setFeedbackBanner({
           tone: 'good',
@@ -567,13 +598,16 @@ export function EasyStrategiesView() {
         setConfirmRequest(null);
       }
     } catch (error) {
+      if (!mountedRef.current) return;
       const message =
         error instanceof Error && error.message
           ? error.message
           : '요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.';
       setConfirmError(message);
     } finally {
-      setConfirmSubmitting(false);
+      if (mountedRef.current) {
+        setConfirmSubmitting(false);
+      }
     }
   }, [
     confirmRequest,
