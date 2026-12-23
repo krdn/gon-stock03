@@ -19,8 +19,10 @@ import {
   isQualifiedRawDailyRun,
   normalizeCanonicalBarDate,
   resolveBarCaptureWindowFromRun,
+  resolveMorningBarsCaptureWindow,
   sanitizeConfirmedBars,
   shouldReplaceConfirmedSeries,
+  type EffectiveDailyCaptureWindow,
 } from './confirmed-bars.ts';
 import { seoulDay } from './morning.ts';
 import type { Store } from './store.ts';
@@ -122,6 +124,8 @@ export interface ResolvedChartSeries {
   asOfDate: string | null;
   barScope: 'prior_confirmed' | 'confirmed_latest' | 'none';
   includesSessionDate: boolean;
+  captureWindow?: EffectiveDailyCaptureWindow | null;
+  provisional?: boolean;
   reason?: 'not_collected' | 'conflict';
 }
 
@@ -144,7 +148,12 @@ function isSessionCloseReached(nowMs: number, kstTodayIso: string, exchangeNotic
 
 function selectConfirmedSeriesForCode(
   code: string,
-  morningBars: readonly StoredBar[] | undefined,
+  morningEntry:
+    | {
+        bars: readonly StoredBar[];
+        meta?: { toDate: string; checkedAt: string; source: 'morning_scan' | 'post_close_sync' | 'manual_sync' };
+      }
+    | undefined,
   dailyRunsForCode: readonly ReturnType<Store['dailyRuns']>[number][],
   readRunBars: (runId: string) => StoredBar[],
   nowMs: number,
@@ -157,14 +166,21 @@ function selectConfirmedSeriesForCode(
   let bestBars: StoredBar[] = [];
   let bestSource: 'daily_run' | 'morning_daily_bars' | 'none' = 'none';
   let bestPriority = -1;
+  let bestCaptureWindow: EffectiveDailyCaptureWindow | null = null;
   let hadConflict = false;
 
-  if (morningBars && morningBars.length > 0) {
-    const sanitized = sanitizeConfirmedBars(morningBars, { beforeDayCompact: kstTodayCompact });
+  if (morningEntry && morningEntry.bars.length > 0) {
+    const sanitized = sanitizeConfirmedBars(morningEntry.bars, { beforeDayCompact: kstTodayCompact });
     if (!sanitized.ok) {
       hadConflict = true;
-    } else {
-      const morningPriority = captureWindowPriority('morning');
+    } else if (sanitized.bars.length > 0) {
+      const morningWindow = resolveMorningBarsCaptureWindow({
+        bars: sanitized.bars,
+        meta: morningEntry.meta,
+        matchingDailyRuns: dailyRunsForCode,
+        notice: exchangeNotice,
+      });
+      const morningPriority = captureWindowPriority(morningWindow);
       if (
         shouldReplaceConfirmedSeries(bestBars, sanitized.bars, {
           existingPriority: bestPriority,
@@ -174,6 +190,7 @@ function selectConfirmedSeriesForCode(
         bestBars = sanitized.bars;
         bestSource = 'morning_daily_bars';
         bestPriority = morningPriority;
+        bestCaptureWindow = morningWindow;
       }
     }
   }
@@ -192,9 +209,8 @@ function selectConfirmedSeriesForCode(
       continue;
     }
     if (sanitized.bars.length === 0) continue;
-    const runPriority = captureWindowPriority(
-      resolveBarCaptureWindowFromRun(run, sanitized.bars.at(-1)!.date, exchangeNotice),
-    );
+    const runWindow = resolveBarCaptureWindowFromRun(run, sanitized.bars.at(-1)!.date, exchangeNotice);
+    const runPriority = captureWindowPriority(runWindow);
     if (
       shouldReplaceConfirmedSeries(bestBars, sanitized.bars, {
         existingPriority: bestPriority,
@@ -204,6 +220,7 @@ function selectConfirmedSeriesForCode(
       bestBars = sanitized.bars;
       bestSource = 'daily_run';
       bestPriority = runPriority;
+      bestCaptureWindow = runWindow;
     }
   }
 
@@ -214,18 +231,23 @@ function selectConfirmedSeriesForCode(
       asOfDate: null,
       barScope: 'none',
       includesSessionDate: false,
+      captureWindow: null,
+      provisional: false,
       reason: hadConflict ? 'conflict' : 'not_collected',
     };
   }
 
   const lastDate = bestBars.at(-1)!.date;
-  const includesSessionDate = allowSessionDate && lastDate === kstTodayCompact;
+  const isProvisionalOnly = bestCaptureWindow === 'after_market_provisional';
+  const includesSessionDate = !isProvisionalOnly && allowSessionDate && lastDate === kstTodayCompact;
   return {
     source: bestSource,
     bars: bestBars,
     asOfDate: lastDate,
-    barScope: includesSessionDate ? 'confirmed_latest' : 'prior_confirmed',
+    barScope: isProvisionalOnly ? 'none' : includesSessionDate ? 'confirmed_latest' : 'prior_confirmed',
     includesSessionDate,
+    captureWindow: bestCaptureWindow,
+    provisional: isProvisionalOnly,
   };
 }
 
@@ -241,11 +263,24 @@ export function resolveConfirmedChartSeries(
 ): ResolvedChartSeries {
   const nowMs = options?.nowMs ?? Date.now();
   const kstTodayCompact = seoulDay(nowMs).replaceAll('-', '');
-  const morningBarsMap = store.morningRecentBars(
-    addDays(kstTodayCompact, -CHART_LOOKBACK_CALENDAR_DAYS),
-    kstTodayCompact,
-    FAR_FUTURE_CUTOFF_ISO,
-  );
+  const morningBarsMap =
+    typeof store.morningRecentBarsWithMeta === 'function'
+      ? store.morningRecentBarsWithMeta(
+          addDays(kstTodayCompact, -CHART_LOOKBACK_CALENDAR_DAYS),
+          kstTodayCompact,
+          FAR_FUTURE_CUTOFF_ISO,
+        )
+      : new Map(
+          [
+            ...store
+              .morningRecentBars(
+                addDays(kstTodayCompact, -CHART_LOOKBACK_CALENDAR_DAYS),
+                kstTodayCompact,
+                FAR_FUTURE_CUTOFF_ISO,
+              )
+              .entries(),
+          ].map(([c, bars]) => [c, { bars, meta: undefined }] as const),
+        );
   const runs = store
     .dailyRuns()
     .filter(r => r.code === code && isQualifiedRawDailyRun(r))
@@ -337,7 +372,15 @@ function computeSignalBookAligned(
   series: ResolvedChartSeries,
   signalBook: PaperAutopilotSignalBook | null | undefined,
 ): boolean {
-  if (!signalBook || series.bars.length === 0 || series.asOfDate === null) return false;
+  if (
+    !signalBook ||
+    series.bars.length === 0 ||
+    series.asOfDate === null ||
+    series.provisional === true ||
+    series.captureWindow === 'after_market_provisional'
+  ) {
+    return false;
+  }
   const sbCand = signalBook.candidates.find(c => c.code === code);
   if (!sbCand) return false;
   const sbDate = normalizeCanonicalBarDate(sbCand.asOfDate);
@@ -425,6 +468,7 @@ export function getChartSymbolPayload(params: {
     barScope: series.barScope,
     includesSessionDate: series.includesSessionDate,
     signalBookAligned: computeSignalBookAligned(code, series, signalBook),
+    ...(series.provisional ? { provisional: true } : {}),
     barCount: sliced.length,
     truncated,
     unadjustedSplitWarning,
@@ -445,11 +489,24 @@ export function getChartSymbolsPayload(params: {
 }): ChartSymbolsResponse {
   const { store, signalBook, positions, nowMs = Date.now(), exchangeNotice } = params;
   const kstTodayCompact = seoulDay(nowMs).replaceAll('-', '');
-  const morningBarsMap = store.morningRecentBars(
-    addDays(kstTodayCompact, -CHART_LOOKBACK_CALENDAR_DAYS),
-    kstTodayCompact,
-    FAR_FUTURE_CUTOFF_ISO,
-  );
+  const morningBarsMap =
+    typeof store.morningRecentBarsWithMeta === 'function'
+      ? store.morningRecentBarsWithMeta(
+          addDays(kstTodayCompact, -CHART_LOOKBACK_CALENDAR_DAYS),
+          kstTodayCompact,
+          FAR_FUTURE_CUTOFF_ISO,
+        )
+      : new Map(
+          [
+            ...store
+              .morningRecentBars(
+                addDays(kstTodayCompact, -CHART_LOOKBACK_CALENDAR_DAYS),
+                kstTodayCompact,
+                FAR_FUTURE_CUTOFF_ISO,
+              )
+              .entries(),
+          ].map(([c, bars]) => [c, { bars, meta: undefined }] as const),
+        );
 
   const runsByCode = new Map<string, ReturnType<Store['dailyRuns']>[number][]>();
   for (const run of store.dailyRuns()) {

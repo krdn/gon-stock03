@@ -1417,9 +1417,27 @@ export class Store {
     );
   }
   morningRecentBars(fromDate: string, beforeDate: string, cutoffIso: string): Map<string, StoredBar[]> {
+    const withMeta = this.morningRecentBarsWithMeta(fromDate, beforeDate, cutoffIso);
+    const result = new Map<string, StoredBar[]>();
+    for (const [code, entry] of withMeta) {
+      result.set(code, entry.bars);
+    }
+    return result;
+  }
+  morningRecentBarsWithMeta(
+    fromDate: string,
+    beforeDate: string,
+    cutoffIso: string,
+  ): Map<
+    string,
+    {
+      bars: StoredBar[];
+      meta: { toDate: string; checkedAt: string; source: 'morning_scan' | 'post_close_sync' | 'manual_sync' };
+    }
+  > {
     const rows = this.db
       .prepare(
-        `SELECT b.code, b.body
+        `SELECT b.code, b.body, m.to_date, m.checked_at, m.source
          FROM morning_daily_bars b
          JOIN morning_scan_meta m ON m.code = b.code
          WHERE m.status = 'passed'
@@ -1431,13 +1449,31 @@ export class Store {
          ORDER BY b.code, b.date`,
       )
       .all(beforeDate, cutoffIso, fromDate, beforeDate, cutoffIso);
-    const result = new Map<string, StoredBar[]>();
+    const result = new Map<
+      string,
+      {
+        bars: StoredBar[];
+        meta: { toDate: string; checkedAt: string; source: 'morning_scan' | 'post_close_sync' | 'manual_sync' };
+      }
+    >();
     for (const row of rows) {
       const code = String(row.code);
       const bar = JSON.parse(String(row.body)) as StoredBar;
-      const list = result.get(code);
-      if (list) list.push(bar);
-      else result.set(code, [bar]);
+      const rawSource = String(row.source);
+      const source: 'morning_scan' | 'post_close_sync' | 'manual_sync' =
+        rawSource === 'post_close_sync' || rawSource === 'manual_sync' ? rawSource : 'morning_scan';
+      const entry = result.get(code);
+      if (entry) entry.bars.push(bar);
+      else {
+        result.set(code, {
+          bars: [bar],
+          meta: {
+            toDate: String(row.to_date),
+            checkedAt: String(row.checked_at),
+            source,
+          },
+        });
+      }
     }
     return result;
   }

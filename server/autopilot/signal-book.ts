@@ -42,6 +42,7 @@ import {
   isQualifiedRawDailyRun,
   normalizeCanonicalBarDate,
   resolveBarCaptureWindowFromRun,
+  resolveMorningBarsCaptureWindow,
   sanitizeConfirmedBars,
   shouldReplaceConfirmedSeries,
   type EffectiveDailyCaptureWindow,
@@ -235,13 +236,37 @@ export function loadConfirmedPriorBarsWithMeta(
   const canonicalDay = normalizeCanonicalBarDate(dayCompact) ?? dayCompact.replaceAll('-', '');
   const result = new Map<string, ConfirmedPriorBarSeries>();
   const farFutureCutoff = '9999-12-31T23:59:59.999Z';
-  const morningBars = store.morningRecentBars(addDays(canonicalDay, -380), canonicalDay, farFutureCutoff);
-  for (const [code, bars] of morningBars) {
+  const runs = store
+    .dailyRuns()
+    .filter((r) => /^\d{6}$/.test(r.code) && isQualifiedRawDailyRun(r))
+    .sort((a, b) => compareQualifiedDailyRuns(a, b, notice));
+  const runsByCode = new Map<string, typeof runs>();
+  for (const run of runs) {
+    const list = runsByCode.get(run.code);
+    if (list) list.push(run);
+    else runsByCode.set(run.code, [run]);
+  }
+
+  const morningBars =
+    typeof store.morningRecentBarsWithMeta === 'function'
+      ? store.morningRecentBarsWithMeta(addDays(canonicalDay, -380), canonicalDay, farFutureCutoff)
+      : new Map(
+          [...store.morningRecentBars(addDays(canonicalDay, -380), canonicalDay, farFutureCutoff).entries()].map(
+            ([code, bars]) => [code, { bars, meta: undefined }] as const,
+          ),
+        );
+  for (const [code, morningEntry] of morningBars) {
     if (!/^\d{6}$/.test(code)) continue;
-    const sanitized = sanitizeConfirmedBars(bars, { beforeDayCompact: canonicalDay });
+    const sanitized = sanitizeConfirmedBars(morningEntry.bars, { beforeDayCompact: canonicalDay });
     if (!sanitized.ok || sanitized.bars.length === 0) continue;
     const existing = result.get(code);
-    const candidatePriority = captureWindowPriority('morning');
+    const effectiveMorningWindow = resolveMorningBarsCaptureWindow({
+      bars: sanitized.bars,
+      meta: morningEntry.meta,
+      matchingDailyRuns: runsByCode.get(code),
+      notice,
+    });
+    const candidatePriority = captureWindowPriority(effectiveMorningWindow);
     if (
       shouldReplaceConfirmedSeries(existing?.bars, sanitized.bars, {
         existingPriority: existing ? captureWindowPriority(existing.captureWindow) : -1,
@@ -250,16 +275,11 @@ export function loadConfirmedPriorBarsWithMeta(
     ) {
       result.set(code, {
         bars: sanitized.bars,
-        captureWindow: 'morning',
+        captureWindow: effectiveMorningWindow,
         source: 'morning_daily_bars',
       });
     }
   }
-
-  const runs = store
-    .dailyRuns()
-    .filter((r) => /^\d{6}$/.test(r.code) && isQualifiedRawDailyRun(r))
-    .sort((a, b) => compareQualifiedDailyRuns(a, b, notice));
 
   for (const run of runs) {
     const existing = result.get(run.code);

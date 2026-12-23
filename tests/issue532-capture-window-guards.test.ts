@@ -1011,3 +1011,411 @@ test('조건 3: 유휴(armed=false) 08:00~08:30 1회 보정 · arm bounded 대�
     rmSync(leaseDir, { recursive: true, force: true });
   }
 });
+
+test('1R 감사 보완 [Major 1 + Minor 1]: 기존 DB 야간 투영본(morning_daily_bars) veto 우회 차단 및 after_market_provisional 단독 차트 signalBookAligned=false 검증', async () => {
+  const store = new Store(':memory:');
+  try {
+    seedCoreMasters(store);
+    // 패치 전 야간(2026-12-22 21:59 KST = 12:59:11Z) post_close_sync가 daily_runs + morning_daily_bars 양쪽에 투영해 둔 업그레이드 DB 상태 재현
+    const nightCollectedAt = '2026-12-22T12:59:11.000Z';
+    const nightBars = makeTradingBars('005930', '20261001', '20261222', {
+      lastClose: 177_600,
+      collectedAt: nightCollectedAt,
+    });
+    const legacyNightRun = makePassedDailyRun({
+      code: '005930',
+      bars: nightBars,
+      captureDate: '20261222',
+      startedAt: nightCollectedAt,
+      observedAt: nightCollectedAt,
+      triggerSource: 'post_close_sync',
+      // 패치 이전 레거시 행이므로 captureWindow 미표기
+    });
+    store.saveDaily(legacyNightRun, nightBars);
+    // 패치 전 saveDaily가 morning_daily_bars에 투영해 두었던 사본을 직접 시드 (source='post_close_sync', checked_at=21:59 KST)
+    const db = (store as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db;
+    db.prepare('DELETE FROM morning_daily_bars WHERE code=?').run('005930');
+    const insertMorning = db.prepare(
+      'INSERT INTO morning_daily_bars (code,date,body,collected_at) VALUES (?,?,?,?)',
+    );
+    for (const b of nightBars) {
+      insertMorning.run('005930', b.date, JSON.stringify(b), b.collectedAt);
+    }
+    db.prepare(
+      'INSERT OR REPLACE INTO morning_scan_meta (code,to_date,calendar_hash,status,checked_at,source) VALUES (?,?,?,?,?,?)',
+    ).run('005930', '20261222', 'legacy-hash', 'passed', nightCollectedAt, 'post_close_sync');
+
+    // Major 1: loadConfirmedPriorBarsWithMeta가 morning_daily_bars 투영 사본을 'morning'(1)으로 승격하지 않고 after_market_provisional(0) 승계
+    const loaded = loadConfirmedPriorBarsWithMeta(store, '20261223').get('005930');
+    assert.ok(loaded);
+    assert.equal(loaded.captureWindow, 'after_market_provisional');
+
+    // SignalBook이 야간 투영 사본에 대해 신규 진입 veto + warnings를 정상 발동
+    const kis = new KisClient(testCreds, async () => Response.json({ rt_cd: '0', output2: [] }), 0);
+    const book = await buildAutopilotSignalBook({
+      store,
+      kis,
+      account: 'acc-upgrade',
+      day: '2026-12-23',
+      nowMs: Date.parse('2026-12-23T08:40:00+09:00'),
+      openTime: '09:00',
+      policy: DEFAULT_PAPER_AUTOPILOT_POLICY,
+      connection: makeConnection(),
+    });
+    const cand5930 = book.candidates.find((c) => c.code === '005930');
+    assert.ok(cand5930);
+    assert.equal(cand5930.vetoed, true, '기존 DB 야간 투영 사본(morning_daily_bars)이 SignalBook veto를 우회하면 안 된다');
+    assert.ok(cand5930.vetoReasons.some((r) => r.includes('after_market_provisional')));
+    assert.ok(book.warnings.some((w) => w.includes('after_market_provisional')));
+
+    // Minor 1: after_market_provisional 단독 DB에서 차트 API는 confirmed_latest/prior_confirmed·signalBookAligned=true로 오표시하지 않는다
+    const chartPayload = getChartSymbolPayload({
+      store,
+      code: '005930',
+      limit: 30,
+      activeAccount: { configured: false, mode: 'paper', accountFingerprint: null },
+      nowMs: Date.parse('2026-12-23T08:45:00+09:00'),
+      signalBook: book,
+    });
+    assert.equal(chartPayload.provisional, true);
+    assert.equal(chartPayload.barScope, 'none');
+    assert.equal(chartPayload.includesSessionDate, false);
+    assert.equal(chartPayload.signalBookAligned, false);
+  } finally {
+    store.close();
+  }
+});
+
+test('1R 감사 보완 [Major 2 + Minor 2]: 무관한 타 날짜 동기화·일시 409 경합 후 보정 회복 및 ETF PDF 훅 지연 분리 개장 전 원자 재구축 검증', async (t) => {
+  let nowMs = Date.parse('2026-12-23T08:40:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  const setClock = (iso: string) => {
+    nowMs = Date.parse(iso);
+    t.mock.timers.setTime(nowMs);
+  };
+
+  const prov5930 = makeTradingBars('005930', '20261001', '20261222', { lastClose: 177_600 });
+
+  // (A) Major 2: 다른 날짜(20261215) 수동 동기화가 진행 중일 때 arm() 호출 → 무관한 동기화 종료 후 전일(20261222) 보정 기동 및 SignalBook 재구축
+  {
+    const leaseDirA = mkdtempSync(join(tmpdir(), 'gon-stock03-532-m2a-'));
+    const storeA = new Store(':memory:', {
+      now: () => nowMs,
+      leaseOptions: { now: () => nowMs, leaseDir: leaseDirA },
+    });
+    seedCoreMasters(storeA);
+    storeA.saveDaily(
+      makePassedDailyRun({
+        code: '005930',
+        bars: prov5930,
+        captureDate: '20261222',
+        startedAt: '2026-12-22T12:59:00.000Z',
+        captureWindow: 'after_market_provisional',
+      }),
+      prov5930,
+    );
+
+    const observedDailyTargets: string[] = [];
+    const kisA = new KisClient(
+      testCreds,
+      async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/tokenP')) return Response.json({ access_token: 'tok-m2a', expires_in: 86_400 });
+        if (u.pathname.endsWith('/inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000000', prvs_rcdl_excc_amt: '10000000', nxdy_excc_amt: '10000000', tot_evlu_amt: '10000000' }],
+          });
+        }
+        if (u.pathname.endsWith('/inquire-daily-ccld') || u.pathname.endsWith('/inquire-psbl-rvsecncl')) {
+          return Response.json({ rt_cd: '0', output: [], output1: [], output2: {} });
+        }
+        if (u.pathname.endsWith('/inquire-daily-itemchartprice')) {
+          const code = u.searchParams.get('FID_INPUT_ISCD')!;
+          const from = u.searchParams.get('FID_INPUT_DATE_1')!;
+          const to = u.searchParams.get('FID_INPUT_DATE_2')!;
+          observedDailyTargets.push(`${code}:${to}`);
+          // 무관한 20261215 동기화는 80ms 지연시켜 arm() bounded wait(20ms)를 넘기게 한다
+          if (to === '20261215') {
+            await new Promise<void>((r) => setTimeout(r, 80));
+          }
+          const dates = krxTradingDates(from, to);
+          return Response.json({
+            rt_cd: '0',
+            output2: dates.map((d) => ({
+              stck_bsop_date: d,
+              stck_oprc: code === '005930' ? '183900' : '80000',
+              stck_hgpr: code === '005930' ? '185600' : '82475',
+              stck_lwpr: code === '005930' ? '178000' : '79885',
+              stck_clpr: code === '005930' ? '178900' : '80160',
+              acml_vol: '14124846',
+            })),
+          });
+        }
+        if (u.pathname.endsWith('/inquire-component-stock-price')) {
+          return Response.json({
+            rt_cd: '0',
+            output2: [{ stck_shrn_iscd: '005930', etf_cnfg_issu_rlim: '100.0' }],
+          });
+        }
+        return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+      },
+      0,
+    );
+    const marketA = new MarketData(storeA, kisA);
+    const syncA = new MarketDataSync(storeA, kisA, marketA, () => false);
+    const paperA = new PaperBroker(storeA, kisA);
+    const realtimeA = new Realtime(storeA, paperA, Realtime.configuration(), undefined, () => nowMs);
+    const autopilotA = new PaperAutopilot({
+      store: storeA,
+      kis: kisA,
+      paper: paperA,
+      realtime: realtimeA,
+      sync: syncA,
+      dedicatedRun: false,
+      now: () => nowMs,
+      preOpenArmBackfillWaitMs: 20,
+    });
+    try {
+      // 무관한 과거일(20261215) 수동 동기화 선행 시작
+      const unrelated = syncA.start({ trigger: 'manual', targetDate: '20261215', includeMaster: false, limit: 1 });
+      assert.equal(unrelated.code, 202);
+      assert.equal(syncA.isCoveringPreOpenBackfill('20261222'), false);
+
+      // 무관한 동기화 진행 중 arm() 호출 → 초기 Fail-Closed 진입 후, 무관한 동기화 종료 즉시 20261222 보정 기동 + SignalBook 재구축
+      const snapA = await autopilotA.arm();
+      assert.equal(snapA.armed, true);
+      assert.equal(snapA.signalBook?.candidates.find((c) => c.code === '005930')?.vetoed, true);
+
+      await autopilotA.flushQueue();
+      const rebuiltA = autopilotA.snapshot();
+      assert.ok(observedDailyTargets.some((entry) => entry.endsWith(':20261222')), '무관한 동기화 종료 후 20261222 보정이 실제 실행되어야 한다');
+      const candA = rebuiltA.signalBook?.candidates.find((c) => c.code === '005930');
+      assert.equal(candA?.lastClose, 178_900);
+      assert.equal(candA?.vetoed, false);
+    } finally {
+      autopilotA.close();
+      await autopilotA.flushQueue();
+      storeA.close();
+      rmSync(leaseDirA, { recursive: true, force: true });
+    }
+  }
+
+  // (B) Major 2: 일시적 409 COLLECTION_ACTIVE(스캔 실행 중) 경합 시 1회 래치를 소비하지 않고 경합 해소 후 보정 회복
+  {
+    const leaseDirB = mkdtempSync(join(tmpdir(), 'gon-stock03-532-m2b-'));
+    const storeB = new Store(':memory:', {
+      now: () => nowMs,
+      leaseOptions: { now: () => nowMs, leaseDir: leaseDirB },
+    });
+    seedCoreMasters(storeB);
+    storeB.saveDaily(
+      makePassedDailyRun({
+        code: '005930',
+        bars: prov5930,
+        captureDate: '20261222',
+        startedAt: '2026-12-22T12:59:00.000Z',
+        captureWindow: 'after_market_provisional',
+      }),
+      prov5930,
+    );
+
+    let scanningActive = true;
+    const kisB = new KisClient(
+      testCreds,
+      async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/tokenP')) return Response.json({ access_token: 'tok-m2b', expires_in: 86_400 });
+        if (u.pathname.endsWith('/inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000000', prvs_rcdl_excc_amt: '10000000', nxdy_excc_amt: '10000000', tot_evlu_amt: '10000000' }],
+          });
+        }
+        if (u.pathname.endsWith('/inquire-daily-ccld') || u.pathname.endsWith('/inquire-psbl-rvsecncl')) {
+          return Response.json({ rt_cd: '0', output: [], output1: [], output2: {} });
+        }
+        if (u.pathname.endsWith('/inquire-daily-itemchartprice')) {
+          const code = u.searchParams.get('FID_INPUT_ISCD')!;
+          const from = u.searchParams.get('FID_INPUT_DATE_1')!;
+          const to = u.searchParams.get('FID_INPUT_DATE_2')!;
+          const dates = krxTradingDates(from, to);
+          return Response.json({
+            rt_cd: '0',
+            output2: dates.map((d) => ({
+              stck_bsop_date: d,
+              stck_oprc: code === '005930' ? '183900' : '80000',
+              stck_hgpr: code === '005930' ? '185600' : '82475',
+              stck_lwpr: code === '005930' ? '178000' : '79885',
+              stck_clpr: code === '005930' ? '178900' : '80160',
+              acml_vol: '14124846',
+            })),
+          });
+        }
+        if (u.pathname.endsWith('/inquire-component-stock-price')) {
+          return Response.json({
+            rt_cd: '0',
+            output2: [{ stck_shrn_iscd: '005930', etf_cnfg_issu_rlim: '100.0' }],
+          });
+        }
+        return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+      },
+      0,
+    );
+    const marketB = new MarketData(storeB, kisB);
+    const syncB = new MarketDataSync(storeB, kisB, marketB, () => scanningActive);
+    const paperB = new PaperBroker(storeB, kisB);
+    const realtimeB = new Realtime(storeB, paperB, Realtime.configuration(), undefined, () => nowMs);
+    const autopilotB = new PaperAutopilot({
+      store: storeB,
+      kis: kisB,
+      paper: paperB,
+      realtime: realtimeB,
+      sync: syncB,
+      dedicatedRun: false,
+      now: () => nowMs,
+      preOpenArmBackfillWaitMs: 20,
+    });
+    try {
+      setClock('2026-12-23T08:40:00+09:00');
+      // scanningActive=true로 인해 sync.start()가 409 COLLECTION_ACTIVE 반환 → 래치 미소비
+      const snap409 = await autopilotB.arm();
+      assert.equal(snap409.armed, true);
+      assert.equal(snap409.signalBook?.candidates.find((c) => c.code === '005930')?.vetoed, true);
+
+      // 스캔 종료 후 수퍼바이저 틱 1회 → 래치가 소비되지 않았으므로 즉시 보정 기동 + SignalBook 원자 재구축 성공!
+      scanningActive = false;
+      await autopilotB.runSupervisorTick();
+      await autopilotB.flushQueue();
+      const recovered = autopilotB.snapshot().signalBook?.candidates.find((c) => c.code === '005930');
+      assert.equal(recovered?.lastClose, 178_900);
+      assert.equal(recovered?.vetoed, false);
+    } finally {
+      autopilotB.close();
+      await autopilotB.flushQueue();
+      storeB.close();
+      rmSync(leaseDirB, { recursive: true, force: true });
+    }
+  }
+
+  // (C) Minor 2: 일봉 저장은 개장 전(08:57) 완료되었으나 onPostSync(ETF PDF)가 개장 이후(09:05)까지 지연되어도 개장 전에 SignalBook 원자 재구축 완료
+  {
+    const leaseDirC = mkdtempSync(join(tmpdir(), 'gon-stock03-532-m2c-'));
+    const storeC = new Store(':memory:', {
+      now: () => nowMs,
+      leaseOptions: { now: () => nowMs, leaseDir: leaseDirC },
+    });
+    seedCoreMasters(storeC);
+    storeC.saveDaily(
+      makePassedDailyRun({
+        code: '005930',
+        bars: prov5930,
+        captureDate: '20261222',
+        startedAt: '2026-12-22T12:59:00.000Z',
+        captureWindow: 'after_market_provisional',
+      }),
+      prov5930,
+    );
+
+    const pdfGate: { release: (() => void) | null } = { release: null };
+    const kisC = new KisClient(
+      testCreds,
+      async (url) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/tokenP')) return Response.json({ access_token: 'tok-m2c', expires_in: 86_400 });
+        if (u.pathname.endsWith('/inquire-balance')) {
+          return Response.json({
+            rt_cd: '0',
+            output1: [],
+            output2: [{ dnca_tot_amt: '10000000', prvs_rcdl_excc_amt: '10000000', nxdy_excc_amt: '10000000', tot_evlu_amt: '10000000' }],
+          });
+        }
+        if (u.pathname.endsWith('/inquire-daily-ccld') || u.pathname.endsWith('/inquire-psbl-rvsecncl')) {
+          return Response.json({ rt_cd: '0', output: [], output1: [], output2: {} });
+        }
+        if (u.pathname.endsWith('/inquire-daily-itemchartprice')) {
+          const code = u.searchParams.get('FID_INPUT_ISCD')!;
+          if (code === '005930') {
+            await new Promise<void>((r) => setTimeout(r, 80));
+          }
+          const from = u.searchParams.get('FID_INPUT_DATE_1')!;
+          const to = u.searchParams.get('FID_INPUT_DATE_2')!;
+          const dates = krxTradingDates(from, to);
+          return Response.json({
+            rt_cd: '0',
+            output2: dates.map((d) => ({
+              stck_bsop_date: d,
+              stck_oprc: code === '005930' ? '183900' : '80000',
+              stck_hgpr: code === '005930' ? '185600' : '82475',
+              stck_lwpr: code === '005930' ? '178000' : '79885',
+              stck_clpr: code === '005930' ? '178900' : '80160',
+              acml_vol: '14124846',
+            })),
+          });
+        }
+        if (u.pathname.endsWith('/inquire-component-stock-price')) {
+          return Response.json({
+            rt_cd: '0',
+            output2: [{ stck_shrn_iscd: '005930', etf_cnfg_issu_rlim: '100.0' }],
+          });
+        }
+        return Response.json({ rt_cd: '0', output: [], output1: [], output2: [] });
+      },
+      0,
+    );
+    const marketC = new MarketData(storeC, kisC);
+    const syncC = new MarketDataSync(storeC, kisC, marketC, () => false, async () => {
+      // ETF PDF 후속 훅이 장시간(개장 이후까지) 블로킹되는 상황 시뮬레이션
+      await new Promise<void>((resolve) => {
+        pdfGate.release = resolve;
+      });
+    });
+    const paperC = new PaperBroker(storeC, kisC);
+    const realtimeC = new Realtime(storeC, paperC, Realtime.configuration(), undefined, () => nowMs);
+    const autopilotC = new PaperAutopilot({
+      store: storeC,
+      kis: kisC,
+      paper: paperC,
+      realtime: realtimeC,
+      sync: syncC,
+      dedicatedRun: false,
+      now: () => nowMs,
+      preOpenArmBackfillWaitMs: 20,
+    });
+    try {
+      setClock('2026-12-23T08:57:00+09:00');
+      const snapC = await autopilotC.arm();
+      assert.equal(snapC.armed, true);
+      assert.equal(snapC.signalBook?.candidates.find((c) => c.code === '005930')?.vetoed, true);
+
+      // 일봉 저장만 완료(waitForDailyBarsIdle)된 상태에서 ETF PDF 훅은 여전히 미완료(syncC.running === true)!
+      await syncC.waitForDailyBarsIdle();
+      assert.equal(syncC.dailyBarsRunning, false);
+      assert.equal(syncC.running, true, 'ETF PDF 훅이 아직 진행 중이어야 한다');
+
+      // ETF PDF 훅이 끝나기 전에(개장 전 08:57) 이미 SignalBook 원자 재구축이 완료되어야 한다!
+      // 짧은 마이크로태스크/큐 드레인 대기
+      for (let i = 0; i < 40; i++) {
+        const cur = autopilotC.snapshot().signalBook?.candidates.find((c) => c.code === '005930');
+        if (cur && !cur.vetoed && cur.lastClose === 178_900) break;
+        await new Promise<void>((r) => setTimeout(r, 10));
+      }
+      const rebuiltBeforePdf = autopilotC.snapshot().signalBook?.candidates.find((c) => c.code === '005930');
+      assert.equal(rebuiltBeforePdf?.lastClose, 178_900, 'ETF PDF 훅 지연 중에도 일봉 완료 즉시 개장 전 재구축되어야 한다');
+      assert.equal(rebuiltBeforePdf?.vetoed, false);
+
+      // 이후 개장 시각(09:05)에 ETF PDF 훅 종료 해제
+      setClock('2026-12-23T09:05:00+09:00');
+      pdfGate.release?.();
+      await syncC.waitForIdle();
+    } finally {
+      pdfGate.release?.();
+      autopilotC.close();
+      await autopilotC.flushQueue();
+      storeC.close();
+      rmSync(leaseDirC, { recursive: true, force: true });
+    }
+  }
+});

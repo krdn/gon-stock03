@@ -61,12 +61,33 @@ export function deduplicateDailyBars<T extends DailyPrice>(bars: readonly T[]): 
 export class MarketDataSync {
   private active: SyncRun | null = null;
   private activeJob: Promise<void> | null = null;
+  private activeDailyBarsJob: Promise<void> | null = null;
+  private resolveDailyBarsDone: (() => void) | null = null;
   private readonly detachedPostSyncJobs = new Set<Promise<void>>();
   private readonly deferredPostSyncTriggeredDates = new Set<string>();
   private persistedFinalRunId: string | null = null;
   private closed = false;
   get running() {
     return !this.closed && this.active !== null;
+  }
+  /** 일봉 저장 루프가 현재 실행 중인지 반환한다(`onPostSync` ETF PDF 후속 훅과 분리). */
+  get dailyBarsRunning(): boolean {
+    return !this.closed && this.activeDailyBarsJob !== null;
+  }
+  /** 현재 실행 중인 동기화 작업의 대상 거래일(`YYYYMMDD`)을 반환한다. */
+  get activeTargetDate(): string | null {
+    return !this.closed && this.active ? this.active.targetDate : null;
+  }
+  /**
+   * 현재 실행 중인 동기화 작업이 지정 직전 거래일(`targetDate`)의 장전 확정 일봉 보정 범위를
+   * 이미 커버하고 있는지 판정한다(다른 날짜·협소 수동 동기화와의 경합 구분용).
+   */
+  isCoveringPreOpenBackfill(targetDate: string): boolean {
+    if (this.closed || !this.active) return false;
+    return (
+      this.active.targetDate >= targetDate &&
+      (this.active.trigger === 'post_close' || this.active.scopeLimit >= DEFAULT_SYNC_SYMBOL_LIMIT)
+    );
   }
   /**
    * 서버 종료 시 장후 시세 동기화 진입과 후속 `Store` 쓰기를 즉시 중단한다(멱등).
@@ -76,10 +97,25 @@ export class MarketDataSync {
     if (this.closed) return;
     this.closed = true;
     this.active = null;
+    this.signalDailyBarsDone();
     try {
       this.market.close();
     } catch {
       // 종료 경계에서 하위 마스터 수집 중단 예외를 격리한다.
+    }
+  }
+  private signalDailyBarsDone(): void {
+    const resolve = this.resolveDailyBarsDone;
+    this.resolveDailyBarsDone = null;
+    this.activeDailyBarsJob = null;
+    resolve?.();
+  }
+  /**
+   * 일봉 수집·저장 완료 시점까지만 대기한다(`onPostSync` ETF PDF 후속 훅 완료는 기다리지 않음).
+   */
+  async waitForDailyBarsIdle(): Promise<void> {
+    if (this.activeDailyBarsJob) {
+      await this.activeDailyBarsJob.catch(() => {});
     }
   }
   async waitForIdle(): Promise<void> {
@@ -288,6 +324,9 @@ export class MarketDataSync {
       return { code: 200, body: { ...run, scopeNotice } };
     }
     this.active = run;
+    this.activeDailyBarsJob = new Promise<void>((resolve) => {
+      this.resolveDailyBarsDone = resolve;
+    });
     const job = Promise.resolve()
       .then(() => this.collect(run, includeMaster, hasExplicitNarrowLimit))
       .catch((error) => {
@@ -296,6 +335,7 @@ export class MarketDataSync {
         run.reasonCode ??= error instanceof MarketDataClosedError ? error.code : 'COLLECTION_FAILED';
       })
       .finally(() => {
+        this.signalDailyBarsDone();
         if (this.activeJob === job) this.activeJob = null;
         if (!this.canWriteStore()) {
           this.active = null;
@@ -515,6 +555,8 @@ export class MarketDataSync {
     run.finishedAt = new Date().toISOString();
     this.store.saveSync(run);
     this.persistedFinalRunId = run.runId;
+    // 일봉 저장 완료 즉시 신호를 해제해 후속 ETF PDF 훅 지연이 장전 SignalBook 재구축을 막지 않도록 분리한다.
+    this.signalDailyBarsDone();
     if (this.onPostSync && this.canWriteStore()) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {

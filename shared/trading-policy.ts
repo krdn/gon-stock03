@@ -220,6 +220,80 @@ export function resolveBarCaptureWindowFromRun(
   }
   return resolveEffectiveDailyRunCaptureWindow(run, notice);
 }
+
+/**
+ * `morning_daily_bars` 투영 사본의 실질 확정 등급을 보수적으로 판정한다.
+ * - `source === 'morning_scan'`(장전 스캔)은 기존 `'morning'`(1)을 유지한다.
+ * - `source`가 `'post_close_sync'`/`'manual_sync'`(장후·수동 동기화 투영 사본)인 경우:
+ *   1) 동일 날짜의 `daily_runs` 중 확정본이 없고 임시본(`after_market_provisional`)만 존재하면 `'after_market_provisional'`(0)을 승계한다.
+ *   2) 마지막 봉의 수집 시각(`collectedAt`/`checkedAt`)이 당일 `confirmed.close + 30분` 이후이거나 `D+1 00:00~07:59 KST`이면 `'after_market_provisional'`(0)으로 강등한다.
+ */
+export function resolveMorningBarsCaptureWindow(params: {
+  bars: readonly { date: string; collectedAt?: string }[];
+  meta?: { toDate: string; checkedAt: string; source: 'morning_scan' | 'post_close_sync' | 'manual_sync' };
+  matchingDailyRuns?: readonly Pick<DailyRun, 'to' | 'captureDate' | 'captureWindow' | 'startedAt' | 'status'>[];
+  notice?: ExchangeNotice;
+}): EffectiveDailyCaptureWindow {
+  const lastBar = params.bars.at(-1);
+  if (!lastBar) return 'after_market_provisional';
+  const lastDate = lastBar.date.trim().replaceAll('-', '');
+  if (!/^\d{8}$/.test(lastDate)) return 'after_market_provisional';
+
+  const source = params.meta?.source;
+  if (source === 'morning_scan') {
+    return 'morning';
+  }
+
+  // `post_close_sync` / `manual_sync` 투영 사본(또는 메타 미제공 동기화 사본) 검증
+  if (source === 'post_close_sync' || source === 'manual_sync') {
+    const runsForLastDate = (params.matchingDailyRuns ?? []).filter(
+      (r) => r.to.trim().replaceAll('-', '') >= lastDate,
+    );
+    if (runsForLastDate.length > 0) {
+      const hasConfirmedRun = runsForLastDate.some(
+        (r) => resolveBarCaptureWindowFromRun(r, lastDate, params.notice) !== 'after_market_provisional',
+      );
+      if (!hasConfirmedRun) {
+        return 'after_market_provisional';
+      }
+    }
+
+    const observedIso = lastBar.collectedAt ?? params.meta?.checkedAt;
+    const observedMs = observedIso ? Date.parse(observedIso) : Number.NaN;
+    if (!Number.isFinite(observedMs)) {
+      return 'after_market_provisional';
+    }
+    const observedKstDate = new Date(observedMs + 9 * 60 * 60 * 1_000)
+      .toISOString()
+      .slice(0, 10)
+      .replaceAll('-', '');
+    if (observedKstDate === lastDate) {
+      const confirmed = resolveConfirmedKrxHours(lastDate, params.notice);
+      if (!confirmed) return 'after_market_provisional';
+      const legacyCutoffMs =
+        Date.parse(`${isoDay(lastDate)}T${confirmed.close}:00+09:00`) +
+        LEGACY_REGULAR_POST_CLOSE_END_OFFSET_MS;
+      if (!Number.isFinite(legacyCutoffMs) || observedMs >= legacyCutoffMs) {
+        return 'after_market_provisional';
+      }
+      return 'morning';
+    }
+    const nextCalendarDay = addDays(lastDate, 1);
+    if (observedKstDate === nextCalendarDay) {
+      const nextDay0800Ms = Date.parse(`${isoDay(nextCalendarDay)}T08:00:00+09:00`);
+      if (!Number.isFinite(nextDay0800Ms) || observedMs < nextDay0800Ms) {
+        return 'after_market_provisional';
+      }
+      return 'morning';
+    }
+    if (observedKstDate > nextCalendarDay) {
+      return 'morning';
+    }
+    return 'after_market_provisional';
+  }
+
+  return 'morning';
+}
 /**
  * 지정 일자(`YYYY-MM-DD`)가 한국 표준시(KST) 기준 주말(토·일)인지 판정한다.
  * @param date `YYYY-MM-DD` 날짜 문자열

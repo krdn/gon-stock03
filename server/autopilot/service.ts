@@ -1890,13 +1890,17 @@ export class PaperAutopilot {
       return { triggered: false, reason: check.reason, expectedPriorCompact: check.expectedPriorCompact };
     }
     const latchKey = `${day}:${check.expectedPriorCompact}`;
-    if (this.sync.running) {
+    if (this.isSyncCoveringBackfill(check.expectedPriorCompact)) {
+      this.preOpenBackfillAttemptedKeys.add(latchKey);
       return { triggered: false, reason: 'sync_already_running', expectedPriorCompact: check.expectedPriorCompact };
+    }
+    if (this.sync.running) {
+      // 무관한 동기화가 진행 중이면 1회 래치를 소비하지 않고 다음 점검에서 재시도한다.
+      return { triggered: false, reason: 'unrelated_sync_running', expectedPriorCompact: check.expectedPriorCompact };
     }
     if (this.preOpenBackfillAttemptedKeys.has(latchKey)) {
       return { triggered: false, reason: 'already_attempted', expectedPriorCompact: check.expectedPriorCompact };
     }
-    this.preOpenBackfillAttemptedKeys.add(latchKey);
     try {
       const res = this.sync.start({
         trigger: 'post_close',
@@ -1904,6 +1908,7 @@ export class PaperAutopilot {
         includeMaster: false,
       });
       if (res.code === 202) {
+        this.preOpenBackfillAttemptedKeys.add(latchKey);
         this.recordEvent(
           'info',
           'signal_book',
@@ -1912,25 +1917,53 @@ export class PaperAutopilot {
         );
         return { triggered: true, reason: check.reason, expectedPriorCompact: check.expectedPriorCompact };
       }
+      // 409 COLLECTION_ACTIVE 등 일시 경합 시 래치를 소비하지 않는다.
+      if (res.code !== 409) {
+        this.preOpenBackfillAttemptedKeys.add(latchKey);
+      }
       return { triggered: false, reason: `sync_code_${res.code}`, expectedPriorCompact: check.expectedPriorCompact };
     } catch {
       return { triggered: false, reason: 'sync_start_error', expectedPriorCompact: check.expectedPriorCompact };
     }
   }
 
+  private isSyncCoveringBackfill(expectedPriorCompact: string): boolean {
+    if (typeof this.sync.isCoveringPreOpenBackfill === 'function') {
+      return this.sync.isCoveringPreOpenBackfill(expectedPriorCompact);
+    }
+    return this.sync.running;
+  }
+
+  private isDailyBarsSyncBusy(): boolean {
+    if (typeof this.sync.dailyBarsRunning === 'boolean') {
+      return this.sync.dailyBarsRunning;
+    }
+    return this.sync.running;
+  }
+
+  private async waitForDailyBarsSyncIdle(): Promise<void> {
+    if (typeof this.sync.waitForDailyBarsIdle === 'function') {
+      await this.sync.waitForDailyBarsIdle();
+      return;
+    }
+    if (typeof this.sync.waitForIdle === 'function') {
+      await this.sync.waitForIdle();
+    }
+  }
+
   /**
-   * `sync.waitForIdle()` 완료를 최대 `maxWaitMs`까지만 대기한다.
+   * 일봉 저장 완료(`waitForDailyBarsIdle`, ETF PDF 후속 훅 분리)를 최대 `maxWaitMs`까지만 대기한다.
    * 시간 내 완료되면 `true`, 아직 진행 중이면 `false`를 반환한다.
    */
   private async waitForSyncBounded(maxWaitMs: number): Promise<boolean> {
-    if (!this.sync.running) return true;
+    if (!this.isDailyBarsSyncBusy()) return true;
     const boundedMs = Math.max(0, Math.trunc(maxWaitMs));
     if (boundedMs === 0) return false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     try {
       await Promise.race([
-        this.sync.waitForIdle(),
+        this.waitForDailyBarsSyncIdle(),
         new Promise<void>((resolve) => {
           timer = setTimeout(() => {
             timedOut = true;
@@ -1939,7 +1972,7 @@ export class PaperAutopilot {
           timer.unref?.();
         }),
       ]);
-      return !timedOut && !this.sync.running;
+      return !timedOut && !this.isDailyBarsSyncBusy();
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -1948,7 +1981,9 @@ export class PaperAutopilot {
   /**
    * `arm()` 또는 `rolloverToNewTradingDay()` 진입 시 `08:00 <= now < sessionOpenMs - 120_000` 창에서
    * 전일 확정 일봉 보정 동기화를 세션당 1회 멱등 트리거하고 상한(`maxWaitMs`)만큼 bounded 대기한다.
-   * 상한 내 미완료 시 `pendingRebuild: true`를 반환해 Fail-Closed 진입 후 사후 원자 재구축을 연계한다.
+   * - 다른 날짜·협소 수동 동기화 등 무관한 `this.sync.running`이나 일시적 `409 COLLECTION_ACTIVE` 시에는
+   *   1회 래치를 소비하지 않고 종료 후 보정을 재시도/연계한다.
+   * - 상한 내 미완료 시 `pendingRebuild: true`를 반환해 Fail-Closed 진입 후 사후 원자 재구축을 연계한다.
    */
   private async runPreOpenBackfillWithBoundedWait(params: {
     day: string;
@@ -1958,53 +1993,151 @@ export class PaperAutopilot {
     if (this.closed || this.dedicatedRun || !this.kis.configured() || !this.store.isOpen) {
       return { pendingRebuild: false, expectedPriorCompact: null };
     }
-    const nowMs = this.now();
-    const win = this.resolvePreOpenBackfillWindow(params.day, nowMs);
-    if (!win || nowMs < win.windowStartMs || nowMs >= win.windowEndMs) {
+    const startNowMs = this.now();
+    const win = this.resolvePreOpenBackfillWindow(params.day, startNowMs);
+    if (!win || startNowMs < win.windowStartMs || startNowMs >= win.windowEndMs) {
       return { pendingRebuild: false, expectedPriorCompact: null };
     }
-    const check = this.evaluatePreOpenBackfillNeed(params.day);
+    let check = this.evaluatePreOpenBackfillNeed(params.day);
     if (!check.needed || !check.expectedPriorCompact) {
       return { pendingRebuild: false, expectedPriorCompact: check.expectedPriorCompact };
     }
-    const latchKey = `${params.day}:${check.expectedPriorCompact}`;
-    let syncActive = this.sync.running;
-    if (!syncActive && !this.preOpenBackfillAttemptedKeys.has(latchKey)) {
+    const expectedPriorCompact = check.expectedPriorCompact;
+    const latchKey = `${params.day}:${expectedPriorCompact}`;
+    const waitDeadlineMs = Math.min(startNowMs + Math.max(0, Math.trunc(params.maxWaitMs)), win.windowEndMs);
+
+    // 1) 무관한 동기화가 실행 중이면 래치를 소비하지 않고 남은 예산 내에서 완료(active 해제)를 먼저 대기한다.
+    if (this.sync.running && !this.isSyncCoveringBackfill(expectedPriorCompact)) {
+      const remainingUnrelatedMs = Math.max(0, waitDeadlineMs - this.now());
+      let unrelatedTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        if (remainingUnrelatedMs > 0) {
+          await Promise.race([
+            this.sync.waitForIdle(),
+            new Promise<void>((resolve) => {
+              unrelatedTimer = setTimeout(resolve, remainingUnrelatedMs);
+              unrelatedTimer.unref?.();
+            }),
+          ]);
+        }
+      } finally {
+        if (unrelatedTimer !== undefined) clearTimeout(unrelatedTimer);
+      }
+      if (this.sync.running) {
+        return { pendingRebuild: true, expectedPriorCompact };
+      }
+      // 무관한 작업 종료 후 창 내 재평가
+      const afterUnrelatedNow = this.now();
+      if (afterUnrelatedNow >= win.windowEndMs) {
+        return { pendingRebuild: false, expectedPriorCompact };
+      }
+      check = this.evaluatePreOpenBackfillNeed(params.day);
+      if (!check.needed) {
+        return { pendingRebuild: false, expectedPriorCompact };
+      }
+    }
+
+    // 2) 대상일 보정이 이미 실행 중이면 래치를 기록하고, 아니면 1회 보정 시작(409/무관한 deduplicated 시 래치 미소비).
+    let backfillActive = this.isSyncCoveringBackfill(expectedPriorCompact);
+    if (backfillActive) {
       this.preOpenBackfillAttemptedKeys.add(latchKey);
+    } else if (!this.preOpenBackfillAttemptedKeys.has(latchKey)) {
       try {
         const res = this.sync.start({
           trigger: 'post_close',
-          targetDate: check.expectedPriorCompact,
+          targetDate: expectedPriorCompact,
           includeMaster: false,
         });
-        syncActive = res.code === 202;
-        if (syncActive) {
+        const deduplicated = (res.body as { deduplicated?: boolean } | undefined)?.deduplicated === true;
+        if (res.code === 202 && (!deduplicated || this.isSyncCoveringBackfill(expectedPriorCompact))) {
+          backfillActive = true;
+          this.preOpenBackfillAttemptedKeys.add(latchKey);
           this.recordEvent(
             'info',
             'signal_book',
             `장전 직전 거래일 확정 일봉 보정 시작 (${params.mode})`,
-            `대상일 ${check.expectedPriorCompact} · 사유 ${check.reason}`,
+            `대상일 ${expectedPriorCompact} · 사유 ${check.reason}`,
           );
+        } else if (res.code === 409 || (res.code === 202 && deduplicated)) {
+          // 스캔·타 수집 일시 경합(409/무관한 중복 결합): 래치를 소비하지 않고, sync 실행 중일 때만 워처를 연계(스캔 경합 시 수퍼바이저 틱이 자동 재시도).
+          return { pendingRebuild: this.sync.running, expectedPriorCompact };
+        } else {
+          this.preOpenBackfillAttemptedKeys.add(latchKey);
         }
       } catch {
-        syncActive = false;
+        backfillActive = false;
       }
     }
-    if (!syncActive) {
-      return { pendingRebuild: false, expectedPriorCompact: check.expectedPriorCompact };
+    if (!backfillActive) {
+      return { pendingRebuild: false, expectedPriorCompact };
     }
-    const remainingToCutoffMs = Math.max(0, win.windowEndMs - this.now());
-    const effectiveWaitMs = Math.min(params.maxWaitMs, remainingToCutoffMs);
-    const finished = await this.waitForSyncBounded(effectiveWaitMs);
+    const finished = await this.waitForSyncBounded(Math.max(0, waitDeadlineMs - this.now()));
     return {
-      pendingRebuild: !finished && this.sync.running,
-      expectedPriorCompact: check.expectedPriorCompact,
+      pendingRebuild: !finished && this.isDailyBarsSyncBusy(),
+      expectedPriorCompact,
     };
   }
 
   /**
-   * bounded 대기 초과로 Fail-Closed `SignalBook`에 선진입한 상태에서 백그라운드 확정 보정(`sync.waitForIdle()`)이
-   * 완료되면 `armed && expectedGen && 개장 전` 조건 하에 `SignalBook`을 1회 원자 재구축한다.
+   * `pre_open_ready` 수퍼바이저 틱에서 일시적 `409` 경합 등으로 미시작된 장전 보정이 남아 있으면
+   * `08:00 <= now < sessionOpenMs - 120_000` 창 안에서 1회 보정을 기동하고 재구축 워처를 연결한다.
+   */
+  private tryRecoverDeferredPreOpenBackfill(account: string, day: string, expectedGen: number): void {
+    if (
+      this.closed ||
+      this.dedicatedRun ||
+      !this.armed ||
+      this.armGeneration !== expectedGen ||
+      this.protectiveOnlyLatch ||
+      !this.kis.configured() ||
+      !this.store.isOpen
+    ) {
+      return;
+    }
+    const nowMs = this.now();
+    const win = this.resolvePreOpenBackfillWindow(day, nowMs);
+    if (!win || nowMs < win.windowStartMs || nowMs >= win.windowEndMs) return;
+    const check = this.evaluatePreOpenBackfillNeed(day);
+    if (!check.needed || !check.expectedPriorCompact) return;
+    const expectedPriorCompact = check.expectedPriorCompact;
+    const latchKey = `${day}:${expectedPriorCompact}`;
+    if (this.preOpenBackfillAttemptedKeys.has(latchKey)) return;
+    if (this.isSyncCoveringBackfill(expectedPriorCompact)) {
+      this.preOpenBackfillAttemptedKeys.add(latchKey);
+      this.attachPreOpenBackfillRebuildWatcher({ account, day, expectedGen, expectedPriorCompact });
+      return;
+    }
+    if (this.sync.running) {
+      this.attachPreOpenBackfillRebuildWatcher({ account, day, expectedGen, expectedPriorCompact });
+      return;
+    }
+    try {
+      const res = this.sync.start({
+        trigger: 'post_close',
+        targetDate: expectedPriorCompact,
+        includeMaster: false,
+      });
+      if (res.code === 202) {
+        this.preOpenBackfillAttemptedKeys.add(latchKey);
+        this.recordEvent(
+          'info',
+          'signal_book',
+          '장전 직전 거래일 확정 일봉 보정 재개 (경합 해소)',
+          `대상일 ${expectedPriorCompact} · 사유 ${check.reason}`,
+        );
+        this.attachPreOpenBackfillRebuildWatcher({ account, day, expectedGen, expectedPriorCompact });
+      } else if (res.code !== 409) {
+        this.preOpenBackfillAttemptedKeys.add(latchKey);
+      }
+    } catch {
+      // 다음 틱에서 재평가
+    }
+  }
+
+  /**
+   * bounded 대기 초과로 Fail-Closed `SignalBook`에 선진입한 상태에서 백그라운드 일봉 동기화(`waitForDailyBarsIdle()`)가
+   * 완료되면 `armed && expectedGen && 개장 전` 조건 하에 필요 시 실제 전일 보정을 기동한 뒤 `SignalBook`을 1회 원자 재구축한다.
+   * ETF PDF 후속 훅(`onPostSync`) 지연과 분리되어 일봉 저장 완료 즉시 개장 전 재구축을 보장한다.
    */
   private attachPreOpenBackfillRebuildWatcher(params: {
     account: string;
@@ -2012,14 +2145,73 @@ export class PaperAutopilot {
     expectedGen: number;
     expectedPriorCompact: string;
   }): void {
-    if (typeof this.sync.waitForIdle !== 'function') return;
     const watcherKey = `${params.account}:${params.day}:${params.expectedGen}`;
     if (this.activePreOpenRebuildWatchers.has(watcherKey)) return;
     const watcherToken = Symbol(watcherKey);
     this.activePreOpenRebuildWatchers.set(watcherKey, watcherToken);
-    const rebuildPromise = this.sync
-      .waitForIdle()
+    const waitingForUnrelated =
+      this.sync.running && !this.isSyncCoveringBackfill(params.expectedPriorCompact);
+    const initialWaitPromise = waitingForUnrelated
+      ? this.sync.waitForIdle()
+      : this.waitForDailyBarsSyncIdle();
+    const rebuildPromise = initialWaitPromise
       .then(async () => {
+        if (
+          this.closed ||
+          !this.store.isOpen ||
+          this.activePreOpenRebuildWatchers.get(watcherKey) !== watcherToken
+        ) {
+          return;
+        }
+        // 무관한 동기화가 끝난 경우 아직 창 내라면 실제 전일 보정을 시작하고 일봉 저장 완료(ETF PDF 훅 분리)만 대기한다.
+        const latchKey = `${params.day}:${params.expectedPriorCompact}`;
+        const postWaitNow = this.now();
+        const win = this.resolvePreOpenBackfillWindow(params.day, postWaitNow);
+        if (
+          win &&
+          postWaitNow >= win.windowStartMs &&
+          postWaitNow < win.windowEndMs &&
+          this.armed &&
+          this.armGeneration === params.expectedGen &&
+          !this.protectiveOnlyLatch &&
+          !this.preOpenBackfillAttemptedKeys.has(latchKey)
+        ) {
+          const check = this.evaluatePreOpenBackfillNeed(params.day);
+          if (check.needed) {
+            if (this.sync.running && !this.isSyncCoveringBackfill(params.expectedPriorCompact)) {
+              await this.sync.waitForIdle();
+            }
+            if (!this.sync.running && !this.preOpenBackfillAttemptedKeys.has(latchKey)) {
+              try {
+                const res = this.sync.start({
+                  trigger: 'post_close',
+                  targetDate: params.expectedPriorCompact,
+                  includeMaster: false,
+                });
+                const deduplicated =
+                  (res.body as { deduplicated?: boolean } | undefined)?.deduplicated === true;
+                if (
+                  res.code === 202 &&
+                  (!deduplicated || this.isSyncCoveringBackfill(params.expectedPriorCompact))
+                ) {
+                  this.preOpenBackfillAttemptedKeys.add(latchKey);
+                  this.recordEvent(
+                    'info',
+                    'signal_book',
+                    '장전 직전 거래일 확정 일봉 보정 시작 (선행 동기화 종료 후)',
+                    `대상일 ${params.expectedPriorCompact} · 사유 ${check.reason}`,
+                  );
+                  await this.waitForDailyBarsSyncIdle();
+                } else if (res.code !== 409 && !(res.code === 202 && deduplicated)) {
+                  this.preOpenBackfillAttemptedKeys.add(latchKey);
+                }
+              } catch {
+                // 실패 시 현재 저장본 기준 Fail-Closed 유지
+              }
+            }
+          }
+        }
+
         if (
           this.closed ||
           !this.store.isOpen ||
@@ -6432,6 +6624,9 @@ export class PaperAutopilot {
       }
 
       if (!this.isWithinRegularSession(postRollDay, postRollNowMs)) {
+        if (this.phase === 'pre_open_ready' && !this.protectiveOnlyLatch) {
+          this.tryRecoverDeferredPreOpenBackfill(account, postRollDay, expectedGen);
+        }
         clearSupervisorBackoffIfHealthy();
         return;
       }

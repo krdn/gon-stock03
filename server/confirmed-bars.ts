@@ -3,6 +3,7 @@ import {
   captureWindowPriority,
   resolveBarCaptureWindowFromRun,
   resolveEffectiveDailyRunCaptureWindow,
+  resolveMorningBarsCaptureWindow,
   type EffectiveDailyCaptureWindow,
   type ExchangeNotice,
 } from '../shared/trading-policy.ts';
@@ -11,6 +12,7 @@ export {
   captureWindowPriority,
   resolveBarCaptureWindowFromRun,
   resolveEffectiveDailyRunCaptureWindow,
+  resolveMorningBarsCaptureWindow,
   type EffectiveDailyCaptureWindow,
 };
 
