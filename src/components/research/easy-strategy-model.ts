@@ -5,8 +5,13 @@
  * - 지표가 없을 때는 임의 수치를 날조하지 않고 솔직한 표본 수집 안내를 반환한다.
  * - 초보용 추천 프리셋 5종은 기존 `POST /api/strategies` (`strategyInput` + `assertCloseOnly`) 계약과 100% 호환된다.
  */
+import {
+  DEFAULT_SYNC_UNIVERSE_CODES,
+  type MasterDataSnapshot,
+  type MasterInstrument,
+} from '../../../shared/market-data.ts';
 import type { Instrument, Strategy } from '../../../shared/model.ts';
-import { isPortfolioRule } from '../../../shared/portfolio-rules.ts';
+import { isPortfolioRule, portfolioCodes } from '../../../shared/portfolio-rules.ts';
 import { STRATEGY_CATALOG, type StrategyRule } from '../../../shared/strategy-rules.ts';
 import type { StrategyEnvironment } from '../../pages/research-rule-form.ts';
 import type {
@@ -224,8 +229,9 @@ export function computeBalancedScore(input: BalancedScoreInput): BalancedScoreRe
     Number.isFinite(input.maxDrawdownPct) &&
     input.maxDrawdownPct >= 0;
 
-  // 성적 표본이 전혀 없는 경우: 점수 날조 금지, 가동·안전 상태로만 신호등 판정
-  if (!hasReturn && !hasMdd) {
+  // 성적 표본이 없거나 수익률·최대 낙폭 중 한쪽이라도 누락된 경우: 임의 기본값(0/20) 대입 없이 null 처리
+  if (!hasReturn || !hasMdd) {
+    const isPartialSample = hasReturn !== hasMdd;
     if (input.riskHalted) {
       return {
         score: null,
@@ -244,6 +250,16 @@ export function computeBalancedScore(input: BalancedScoreInput): BalancedScoreRe
         lightLabel: TRAFFIC_LIGHT_LABELS.danger,
         breakdown: null,
         conclusion: '최근 주문이 안전장치에 막히거나 거부된 기록이 있어 확인이 필요합니다.',
+      };
+    }
+    if (isPartialSample) {
+      return {
+        score: null,
+        hasMetrics: false,
+        light: 'caution',
+        lightLabel: TRAFFIC_LIGHT_LABELS.caution,
+        breakdown: null,
+        conclusion: '수익률과 최대 손실 폭 중 일부 표본이 부족해 100점 종합 점수를 산정하지 않았습니다.',
       };
     }
     if (input.isActive) {
@@ -266,9 +282,9 @@ export function computeBalancedScore(input: BalancedScoreInput): BalancedScoreRe
     };
   }
 
-  // 1) 수익성 점수 (0 ~ 40점)
+  // 1) 수익성 점수 (0 ~ 40점) — 여기서는 hasReturn && hasMdd 모두 보장됨
   // -20% 이하 -> 0점, 0% -> 16점, +15% -> 30점, +35% 이상 -> 40점
-  const ret = hasReturn ? input.returnPct! : 0;
+  const ret = input.returnPct!;
   let returnPoints: number;
   if (ret <= -20) {
     returnPoints = 0;
@@ -282,7 +298,7 @@ export function computeBalancedScore(input: BalancedScoreInput): BalancedScoreRe
 
   // 2) 최대 손실 방어 점수 (0 ~ 35점)
   // MDD 0~5% -> 35점, 5~15% -> 35->22점, 15~30% -> 22->8점, 45% 이상 -> 0점
-  const mdd = hasMdd ? Math.min(100, input.maxDrawdownPct!) : 20;
+  const mdd = Math.min(100, input.maxDrawdownPct!);
   let drawdownPoints: number;
   if (mdd <= 5) {
     drawdownPoints = 35;
@@ -590,29 +606,92 @@ export const EASY_BEGINNER_PRESETS: readonly EasyPresetItem[] = [
   },
 ];
 
+/** 원금 대비 안전한 1회 매수 수량 및 1주 단가 한도 초과 여부 평가 결과. */
+export interface SafeOrderQtyEvaluation {
+  readonly qty: number;
+  readonly targetSliceWon: number;
+  readonly referencePrice: number | null;
+  readonly estimatedOrderWon: number | null;
+  readonly exceedsTargetSlice: boolean;
+  readonly warningMessage: string | null;
+}
+
 /**
- * 선택한 원금(만 원), 기준 주가, 1회 최대 주문 한도에 맞춰 안전한 1회 매수 수량(`1 ~ 10000`)을 계산한다.
+ * 선택한 원금(만 원), 기준 주가, 1회 최대 주문 한도에 맞춰 안전한 1회 매수 수량(`1 ~ 10000`)과
+ * 1주 가격이 원금 권장 한도(`targetSliceWon`)를 초과하는지 여부를 함께 평가한다.
  * 기본 전략 1회 투입 비중은 원금의 10% 이내로 보수적으로 산출한다.
  */
-export function computeSafeOrderQty(
+export function evaluateSafeOrderQty(
   principalManwon: number,
   referencePrice: number | null | undefined,
   maxOrderWon?: number | null,
-): number {
+): SafeOrderQtyEvaluation {
   const safePrincipalWon = clampPrincipalManwon(principalManwon) * 10_000;
-  const price =
-    typeof referencePrice === 'number' && Number.isFinite(referencePrice) && referencePrice > 0
-      ? referencePrice
-      : null;
-  if (!price) return 1;
   const targetSliceWon = Math.min(
     safePrincipalWon * 0.1,
     typeof maxOrderWon === 'number' && Number.isFinite(maxOrderWon) && maxOrderWon > 0
       ? maxOrderWon
       : safePrincipalWon * 0.1,
   );
+  const price =
+    typeof referencePrice === 'number' && Number.isFinite(referencePrice) && referencePrice > 0
+      ? referencePrice
+      : null;
+  if (!price) {
+    return {
+      qty: 1,
+      targetSliceWon,
+      referencePrice: null,
+      estimatedOrderWon: null,
+      exceedsTargetSlice: false,
+      warningMessage: null,
+    };
+  }
   const rawQty = Math.floor(targetSliceWon / price);
-  return Math.min(10_000, Math.max(1, rawQty));
+  const qty = Math.min(10_000, Math.max(1, rawQty));
+  const exceedsTargetSlice = price > targetSliceWon;
+  const warningMessage = exceedsTargetSlice
+    ? `1주 가격(${Math.round(price).toLocaleString('ko-KR')}원)이 선택한 원금 권장 한도(${formatKoreanMoney(targetSliceWon)})를 초과합니다(최소 1주 기준).`
+    : null;
+  return {
+    qty,
+    targetSliceWon,
+    referencePrice: price,
+    estimatedOrderWon: Math.round(price * qty),
+    exceedsTargetSlice,
+    warningMessage,
+  };
+}
+
+/**
+ * 선택한 원금(만 원), 기준 주가, 1회 최대 주문 한도에 맞춰 안전한 1회 매수 수량(`1 ~ 10000`)을 계산한다.
+ */
+export function computeSafeOrderQty(
+  principalManwon: number,
+  referencePrice: number | null | undefined,
+  maxOrderWon?: number | null,
+): number {
+  return evaluateSafeOrderQty(principalManwon, referencePrice, maxOrderWon).qty;
+}
+
+/**
+ * DEMO 토글 2단계 확인 제출 직전, 서버 최신 상태와 모달 오픈 시점 스냅샷의 일치 여부를 검증한다.
+ * 3초 폴링이나 다른 탭에서 전략 상태가 이미 반전되었거나 삭제된 경우 블라인드 토글 호출을 차단한다.
+ */
+export function validateToggleSnapshotFreshness(
+  strategies: readonly Strategy[],
+  strategyId: string,
+  expectedActive: boolean,
+): { ok: true; strategy: Strategy } | { ok: false; message: string } {
+  const latest = strategies.find(s => s.id === strategyId);
+  if (!latest || latest.active !== expectedActive) {
+    return {
+      ok: false,
+      message:
+        '다른 화면에서 전략 상태가 이미 변경되어 요청을 취소했습니다. 최신 상태를 확인한 뒤 다시 시도해 주세요.',
+    };
+  }
+  return { ok: true, strategy: latest };
 }
 
 /** `POST /api/strategies` 요청 페이로드 구조 (`strategyInput` 계약과 100% 일치). */
@@ -640,6 +719,7 @@ export function buildPresetStrategyPayload(input: {
   payload: EasyStrategyCreatePayload;
   instrumentName: string;
   referencePrice: number | null;
+  qtyEvaluation: SafeOrderQtyEvaluation;
 } {
   const matched =
     input.instruments.find(inst => inst.code === input.preset.preferredCode) ??
@@ -648,7 +728,11 @@ export function buildPresetStrategyPayload(input: {
   const code = matched?.code ?? input.preset.preferredCode;
   const instrumentName = matched?.name ?? input.preset.preferredInstrumentName;
   const referencePrice = matched?.price ?? null;
-  const qty = computeSafeOrderQty(input.principalManwon, referencePrice, input.maxOrderWon);
+  const qtyEvaluation = evaluateSafeOrderQty(
+    input.principalManwon,
+    referencePrice,
+    input.maxOrderWon,
+  );
 
   return {
     payload: {
@@ -656,13 +740,94 @@ export function buildPresetStrategyPayload(input: {
       code,
       fast: input.preset.fast,
       slow: input.preset.slow,
-      qty,
+      qty: qtyEvaluation.qty,
       environment: input.environment,
       rule: input.preset.rule,
     },
     instrumentName,
     referencePrice,
+    qtyEvaluation,
   };
+}
+
+/** `server/http.ts`의 `isEligibleMasterStrategyInstrument`와 동일한 KRX 마스터 적격 기준. */
+function isEligibleKisMasterRow(
+  row: Pick<MasterInstrument, 'group' | 'tradingHalted' | 'liquidation'> | undefined,
+): boolean {
+  return Boolean(
+    row &&
+      row.tradingHalted === false &&
+      row.liquidation === false &&
+      (row.group === 'ST' || row.group === 'EF'),
+  );
+}
+
+/**
+ * `server/http.ts`의 `validateStrategyEnvironmentAndCode`(`kis-paper` 분기)와 동일한 기준으로
+ * 종목 마스터 등재·거래정지·정리매매·제외 여부를 판정한다.
+ */
+export function checkKisMasterStrategyEligibility(
+  payload: CompatibleContractDto['strategyPayload'],
+  availableStateCodes: ReadonlySet<string>,
+  masterData?: MasterDataSnapshot | null,
+): { eligible: boolean; reason: string } {
+  const master = masterData?.instruments ?? [];
+  const removed = masterData?.removed ?? [];
+
+  if (isPortfolioRule(payload.rule)) {
+    const codes = portfolioCodes(payload.rule);
+    if (
+      master.length === 0 ||
+      !codes.every(code => {
+        if (removed.some(r => r.code === code)) return false;
+        return isEligibleKisMasterRow(master.find(row => row.code === code));
+      })
+    ) {
+      return {
+        eligible: false,
+        reason:
+          '다종목 구성 종목 중 KRX 종목 마스터에 없거나 거래 제한 종목이 있어 바로 등록할 수 없습니다. 전문가 스튜디오에서 세부 설정을 확인하세요.',
+      };
+    }
+    return { eligible: true, reason: 'KIS 모의계좌에 바로 등록할 수 있습니다.' };
+  }
+
+  if (removed.some(r => r.code === payload.code)) {
+    return {
+      eligible: false,
+      reason: `대상 종목(${payload.code})은 종목 마스터에서 제외되어 KIS 모의계좌에 등록할 수 없습니다. 전문가 스튜디오에서 종목을 변경해 주세요.`,
+    };
+  }
+
+  const masterRow = master.find(row => row.code === payload.code);
+  if (masterRow) {
+    if (!isEligibleKisMasterRow(masterRow)) {
+      return {
+        eligible: false,
+        reason: `대상 종목(${payload.code})은 거래정지·정리매매 또는 비대상 구분이어서 KIS 모의계좌에 등록할 수 없습니다. 전문가 스튜디오에서 확인하세요.`,
+      };
+    }
+    return { eligible: true, reason: 'KIS 모의계좌에 바로 등록할 수 있습니다.' };
+  }
+
+  if (master.length === 0) {
+    const isCore28 = (DEFAULT_SYNC_UNIVERSE_CODES as readonly string[]).includes(payload.code);
+    if (!availableStateCodes.has(payload.code) && !isCore28) {
+      return {
+        eligible: false,
+        reason: `대상 종목(${payload.code})은 종목 마스터가 아직 준비되지 않았거나 미지원 종목이어서 바로 등록할 수 없습니다. 전문가 스튜디오에서 확인하세요.`,
+      };
+    }
+    return { eligible: true, reason: 'KIS 모의계좌에 바로 등록할 수 있습니다.' };
+  }
+
+  if (!availableStateCodes.has(payload.code)) {
+    return {
+      eligible: false,
+      reason: `대상 종목(${payload.code})은 KRX 종목 마스터에 등재되지 않아 KIS 모의계좌에 바로 등록할 수 없습니다. 전문가 스튜디오에서 확인하세요.`,
+    };
+  }
+  return { eligible: true, reason: 'KIS 모의계좌에 바로 등록할 수 있습니다.' };
 }
 
 /**
@@ -673,6 +838,7 @@ export function checkCandidateRegistrationEligibility(
   dto: CompatibleContractDto | null | undefined,
   environment: StrategyEnvironment,
   availableDemoCodes: ReadonlySet<string>,
+  masterData?: MasterDataSnapshot | null,
 ): {
   canRegister: boolean;
   switchToKisSuggested: boolean;
@@ -686,48 +852,63 @@ export function checkCandidateRegistrationEligibility(
     };
   }
   const payload = dto.strategyPayload;
+  const kisEligibility = checkKisMasterStrategyEligibility(
+    payload,
+    availableDemoCodes,
+    masterData,
+  );
   if (environment === 'kis-paper') {
     return {
-      canRegister: true,
+      canRegister: kisEligibility.eligible,
       switchToKisSuggested: false,
-      reason: 'KIS 모의계좌에 바로 등록할 수 있습니다.',
+      reason: kisEligibility.reason,
     };
   }
   // DEMO 환경: 종가 전용 규칙(`assertCloseOnly`) + DEMO 종목 목록 포함 여부 확인
   if (isPortfolioRule(payload.rule)) {
     return {
       canRegister: false,
-      switchToKisSuggested: true,
-      reason: '여러 종목 분산 전략은 연습용 DEMO 대신 KIS 모의계좌에서 등록할 수 있습니다.',
+      switchToKisSuggested: kisEligibility.eligible,
+      reason: kisEligibility.eligible
+        ? '여러 종목 분산 전략은 연습용 DEMO 대신 KIS 모의계좌에서 등록할 수 있습니다.'
+        : kisEligibility.reason,
     };
   }
   if (payload.overlay?.chandelier || payload.overlay?.volatilityParity) {
     return {
       canRegister: false,
-      switchToKisSuggested: true,
-      reason: '고가·저가 기반 보호 규칙이 포함되어 있어 KIS 모의계좌에서 등록할 수 있습니다.',
+      switchToKisSuggested: kisEligibility.eligible,
+      reason: kisEligibility.eligible
+        ? '고가·저가 기반 보호 규칙이 포함되어 있어 KIS 모의계좌에서 등록할 수 있습니다.'
+        : kisEligibility.reason,
     };
   }
   const catalogEntry = STRATEGY_CATALOG[payload.rule.kind];
   if (!catalogEntry || catalogEntry.environments.demo === false) {
     return {
       canRegister: false,
-      switchToKisSuggested: true,
-      reason: '이 전략은 일봉 고가·저가·거래량이 필요해 KIS 모의계좌에서 등록할 수 있습니다.',
+      switchToKisSuggested: kisEligibility.eligible,
+      reason: kisEligibility.eligible
+        ? '이 전략은 일봉 고가·저가·거래량이 필요해 KIS 모의계좌에서 등록할 수 있습니다.'
+        : kisEligibility.reason,
     };
   }
   if (payload.rule.kind === 'ma_crossover' && payload.rule.minRelativeVolume) {
     return {
       canRegister: false,
-      switchToKisSuggested: true,
-      reason: '거래량 조건이 포함되어 있어 KIS 모의계좌에서 등록할 수 있습니다.',
+      switchToKisSuggested: kisEligibility.eligible,
+      reason: kisEligibility.eligible
+        ? '거래량 조건이 포함되어 있어 KIS 모의계좌에서 등록할 수 있습니다.'
+        : kisEligibility.reason,
     };
   }
   if (availableDemoCodes.size > 0 && !availableDemoCodes.has(payload.code)) {
     return {
       canRegister: false,
-      switchToKisSuggested: true,
-      reason: `대상 종목(${payload.code})은 연습용 DEMO 목록에 없어 KIS 모의계좌에서 등록할 수 있습니다.`,
+      switchToKisSuggested: kisEligibility.eligible,
+      reason: kisEligibility.eligible
+        ? `대상 종목(${payload.code})은 연습용 DEMO 목록에 없어 KIS 모의계좌에서 등록할 수 있습니다.`
+        : kisEligibility.reason,
     };
   }
   return {
@@ -874,6 +1055,7 @@ export function buildEasyCandidateCardModels(input: {
   environment: StrategyEnvironment;
   availableDemoCodes: ReadonlySet<string>;
   riskHalted: boolean;
+  masterData?: MasterDataSnapshot | null;
 }): EasyCandidateCardModel[] {
   const genomeMap = new Map<string, ResearchGenomeRecord>();
   for (const g of input.genomes) {
@@ -930,6 +1112,7 @@ export function buildEasyCandidateCardModels(input: {
       candidate.compatibleContractDto,
       input.environment,
       input.availableDemoCodes,
+      input.masterData,
     );
 
     cards.push({
@@ -1014,6 +1197,7 @@ export function buildEasyCandidateCardModels(input: {
       linkedCandidate?.compatibleContractDto ?? null,
       input.environment,
       input.availableDemoCodes,
+      input.masterData,
     );
 
     cards.push({

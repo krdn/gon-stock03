@@ -74,6 +74,15 @@ function formatMetricNumber(value: number | null | undefined, digits = 2): strin
   return value.toFixed(digits);
 }
 
+const DRAWER_FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+function getVisibleDrawerFocusables(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(DRAWER_FOCUSABLE_SELECTOR)).filter(
+    el => el.getClientRects().length > 0 && !el.hasAttribute('aria-hidden'),
+  );
+}
+
 export function EasyStrategyDrawer({
   target,
   environment,
@@ -84,18 +93,43 @@ export function EasyStrategyDrawer({
   onClose: () => void;
 }) {
   const titleId = useId();
+  const drawerRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const targetId = target?.id ?? null;
 
   useEffect(() => {
-    if (!target) return;
+    if (!targetId) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     closeButtonRef.current?.focus();
 
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key === 'Tab' && drawerRef.current) {
+        const focusables = getVisibleDrawerFocusables(drawerRef.current);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (event.shiftKey) {
+          if (!active || active === first || !drawerRef.current.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !drawerRef.current.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     }
     window.addEventListener('keydown', handleKeyDown);
@@ -103,7 +137,7 @@ export function EasyStrategyDrawer({
       window.removeEventListener('keydown', handleKeyDown);
       previousFocusRef.current?.focus?.();
     };
-  }, [target, onClose]);
+  }, [targetId]);
 
   if (!target) return null;
 
@@ -129,6 +163,7 @@ export function EasyStrategyDrawer({
       }}
     >
       <aside
+        ref={drawerRef}
         className="easy-drawer"
         role="dialog"
         aria-modal="true"
@@ -207,10 +242,10 @@ export function EasyStrategyDrawer({
               <div className="easy-timeline-empty" data-testid="easy-timeline-empty">
                 <Info size={16} aria-hidden="true" />
                 <div>
-                  <strong>아직 매수·매도 기록이 없습니다</strong>
+                  <strong>아직 이 전략의 개별 매매·평가 기록이 없습니다</strong>
                   <p>
-                    모의 환경에서 전략이 신호를 점검하거나 모의 장 마감이 누적되면 이곳에
-                    판단 이유와 시각이 시간순으로 표시됩니다.
+                    이 전략이 모의 환경에서 직접 신호를 점검하면 해당 전략 고유의 판단 이유와
+                    시각만 이곳에 시간순으로 표시됩니다.
                   </p>
                 </div>
               </div>

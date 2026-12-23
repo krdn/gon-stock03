@@ -353,6 +353,12 @@
   padding: 6px 10px;
 }
 
+.easy-sim-input-wrap:focus-within {
+  outline: 3px solid #50bfb2;
+  outline-offset: 2px;
+  border-color: var(--teal, #087d72);
+}
+
 .easy-sim-input-wrap input {
   border: 0;
   width: 96px;
@@ -365,6 +371,83 @@
 
 .easy-sim-input-wrap input:focus {
   outline: none;
+}
+
+/* KIS 모의계좌 전체 최근 체결 요약 (계좌 합산 분리 카드) */
+.easy-account-feedback-card {
+  background: var(--white, #fff);
+  border: 1px solid #d6e2e8;
+  border-radius: 12px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.easy-account-feedback-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.easy-account-feedback-head h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.easy-account-feedback-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.easy-account-feedback-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  background: #f8fafb;
+  border: 1px solid #e6ecef;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #364954;
+}
+
+.easy-account-feedback-list li strong {
+  color: #1c2d38;
+}
+
+/* 1주 단가 원금 한도 초과 경고 */
+.easy-price-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  background: #fff8eb;
+  border: 1px solid #efd8ad;
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #7d5312;
+}
+
+.easy-price-warning.compact {
+  font-size: 11px;
+  padding: 8px 10px;
+}
+
+.easy-price-warning svg {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .easy-sim-note {

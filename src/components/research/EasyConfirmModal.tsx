@@ -28,9 +28,19 @@ export type EasyConfirmRequest =
       qty: number;
       principalManwon: number;
       estimatedSliceWon: number | null;
+      priceExceedsSliceWarning?: string | null;
       threeLines: EasyThreeLineExplanation;
       payload: Record<string, unknown>;
     };
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+function getVisibleFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    el => el.getClientRects().length > 0 && !el.hasAttribute('aria-hidden'),
+  );
+}
 
 export function EasyConfirmModal({
   request,
@@ -49,18 +59,45 @@ export function EasyConfirmModal({
 }) {
   const titleId = useId();
   const descId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCancelRef = useRef(onCancel);
+  const submittingRef = useRef(submitting);
+  onCancelRef.current = onCancel;
+  submittingRef.current = submitting;
+
+  const isOpen = request !== null;
 
   useEffect(() => {
-    if (!request) return;
+    if (!isOpen) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     cancelButtonRef.current?.focus();
 
     function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !submitting) {
+      if (event.key === 'Escape' && !submittingRef.current) {
         event.preventDefault();
-        onCancel();
+        onCancelRef.current();
+        return;
+      }
+      if (event.key === 'Tab' && dialogRef.current) {
+        const focusables = getVisibleFocusableElements(dialogRef.current);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (event.shiftKey) {
+          if (!active || active === first || !dialogRef.current.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !dialogRef.current.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     }
     window.addEventListener('keydown', handleKeyDown);
@@ -68,7 +105,7 @@ export function EasyConfirmModal({
       window.removeEventListener('keydown', handleKeyDown);
       previousFocusRef.current?.focus?.();
     };
-  }, [request, submitting, onCancel]);
+  }, [isOpen]);
 
   if (!request) return null;
 
@@ -87,6 +124,7 @@ export function EasyConfirmModal({
       }}
     >
       <div
+        ref={dialogRef}
         className="easy-modal"
         role="dialog"
         aria-modal="true"
@@ -180,6 +218,13 @@ export function EasyConfirmModal({
                   <span>매도·방어</span> {request.threeLines.sellAndSafety}
                 </li>
               </ul>
+            </div>
+          )}
+
+          {!isToggle && request.priceExceedsSliceWarning && (
+            <div className="easy-price-warning" role="status" data-testid="easy-confirm-price-warning">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span>{request.priceExceedsSliceWarning}</span>
             </div>
           )}
 

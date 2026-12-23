@@ -33,16 +33,20 @@ import {
   buildMyStrategyCardModels,
   buildPresetStrategyPayload,
   checkCandidateRegistrationEligibility,
+  checkKisMasterStrategyEligibility,
   clampPrincipalManwon,
   classifyStrategyStyle,
   computeBalancedScore,
   computeOverallDashboardStatus,
   computeSafeOrderQty,
+  evaluateSafeOrderQty,
   formatKoreanMoney,
   normalizeDrawdownPct,
   simulatePrincipalTranslation,
   summarizeHeadToHeadEasy,
+  validateToggleSnapshotFreshness,
 } from '../src/components/research/easy-strategy-model.ts';
+import type { MasterDataSnapshot } from '../shared/market-data.ts';
 import {
   ALL_SIGNAL_KINDS,
   EASY_EXPERT_GLOSSARY,
@@ -163,6 +167,37 @@ test('균형형 100점 점수와 신호등은 수익·낙폭·건전성·긴급�
   });
   assert.equal(noSampleBlocked.score, null);
   assert.equal(noSampleBlocked.light, 'danger');
+
+  // [Minor-4] 수익률·최대 낙폭 중 한쪽만 누락 시 기본값(0/20) 대체 금지 -> null + 표본 부족 안내
+  const onlyReturn = computeBalancedScore({
+    returnPct: 18,
+    maxDrawdownPct: null,
+    hardGatesPassed: true,
+  });
+  assert.equal(onlyReturn.score, null);
+  assert.equal(onlyReturn.hasMetrics, false);
+  assert.equal(onlyReturn.breakdown, null);
+  assert.equal(onlyReturn.light, 'caution');
+  assert.match(onlyReturn.conclusion, /일부 표본이 부족/);
+
+  const onlyMdd = computeBalancedScore({
+    returnPct: Number.NaN,
+    maxDrawdownPct: 6,
+    hardGatesPassed: true,
+  });
+  assert.equal(onlyMdd.score, null);
+  assert.equal(onlyMdd.hasMetrics, false);
+  assert.equal(onlyMdd.breakdown, null);
+  assert.equal(onlyMdd.light, 'caution');
+  assert.match(onlyMdd.conclusion, /일부 표본이 부족/);
+
+  const onlyReturnHalted = computeBalancedScore({
+    returnPct: 18,
+    maxDrawdownPct: null,
+    riskHalted: true,
+  });
+  assert.equal(onlyReturnHalted.score, null);
+  assert.equal(onlyReturnHalted.light, 'danger');
 
   // 성격 분류
   assert.equal(classifyStrategyStyle('balanced', 6), 'stable');
@@ -290,6 +325,29 @@ test('초보용 추천 프리셋 5종은 DEMO·KIS 모의 모두 strategyInput �
   assert.equal(computeSafeOrderQty(1000, 0), 1);
   assert.equal(computeSafeOrderQty(1000, Number.NaN), 1);
   assert.equal(computeSafeOrderQty(1000, 50_000, 300_000), 6);
+
+  // [Minor-1] 1주 가격이 원금 권장 한도(targetSliceWon)를 초과할 때 최소 1주 + 명시적 경고 반환
+  const exceeds = evaluateSafeOrderQty(100, 192_500, 1_000_000);
+  assert.equal(exceeds.qty, 1);
+  assert.equal(exceeds.targetSliceWon, 100_000);
+  assert.equal(exceeds.exceedsTargetSlice, true);
+  assert.ok(exceeds.warningMessage && exceeds.warningMessage.includes('192,500원'));
+  assert.match(exceeds.warningMessage ?? '', /최소 1주 기준/);
+
+  // 1주 가격이 정확히 한도 이하일 때는 경고 없음
+  const within = evaluateSafeOrderQty(100, 100_000, 1_000_000);
+  assert.equal(within.qty, 1);
+  assert.equal(within.exceedsTargetSlice, false);
+  assert.equal(within.warningMessage, null);
+
+  // [Major-1] DEMO 토글 스냅샷 신선도 검증 (배경 상태 반전·삭제 시 차단)
+  const freshOk = validateToggleSnapshotFreshness(state.strategies, 'ma-01', false);
+  assert.equal(freshOk.ok, true);
+  const flipped = validateToggleSnapshotFreshness(state.strategies, 'ma-01', true);
+  assert.equal(flipped.ok, false);
+  if (!flipped.ok) assert.match(flipped.message, /이미 변경되어 요청을 취소/);
+  const missingStrat = validateToggleSnapshotFreshness(state.strategies, 'deleted-id', false);
+  assert.equal(missingStrat.ok, false);
 });
 
 test('내 전략 카드·검증 후보 TOP 정렬·호환성 판정·타임라인·AI 참고 요약이 정확히 동작한다', () => {
@@ -355,6 +413,97 @@ test('내 전략 카드·검증 후보 TOP 정렬·호환성 판정·타임라�
   assert.equal(checkCandidateRegistrationEligibility(kisOnlyDto, 'demo', demoCodes).switchToKisSuggested, true);
   assert.equal(checkCandidateRegistrationEligibility(kisOnlyDto, 'kis-paper', demoCodes).canRegister, true);
   assert.equal(checkCandidateRegistrationEligibility(null, 'kis-paper', demoCodes).canRegister, false);
+
+  // [Minor-3] KIS 모의 종목 마스터 적격성(제외·거래정지·정리매매·미등재·다종목) 반영 검증
+  const masterSnapshot: MasterDataSnapshot = {
+    instruments: [
+      {
+        code: '069500',
+        isin: 'KR7069500007',
+        name: 'KODEX 200',
+        exchange: 'KOSPI',
+        kind: 'etf',
+        group: 'EF',
+        sector: '지수',
+        tradingHalted: false,
+        liquidation: false,
+      },
+      {
+        code: '999001',
+        isin: 'KR7999001001',
+        name: '거래정지종목',
+        exchange: 'KOSPI',
+        kind: 'stock',
+        group: 'ST',
+        sector: '기타',
+        tradingHalted: true,
+        liquidation: false,
+      },
+      {
+        code: '999002',
+        isin: 'KR7999002002',
+        name: '정리매매종목',
+        exchange: 'KOSDAQ',
+        kind: 'stock',
+        group: 'ST',
+        sector: '기타',
+        tradingHalted: false,
+        liquidation: true,
+      },
+    ],
+    removed: [
+      {
+        code: '999003',
+        isin: 'KR7999003003',
+        name: '상장폐지종목',
+        exchange: 'KOSPI',
+        kind: 'stock',
+        group: 'ST',
+        removedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+    sources: [],
+  };
+  assert.equal(
+    checkKisMasterStrategyEligibility(compatibleDto.strategyPayload, demoCodes, masterSnapshot).eligible,
+    true,
+  );
+  assert.equal(
+    checkCandidateRegistrationEligibility(
+      { ...compatibleDto, code: '999001', strategyPayload: { ...compatibleDto.strategyPayload, code: '999001' } },
+      'kis-paper',
+      demoCodes,
+      masterSnapshot,
+    ).canRegister,
+    false,
+  );
+  assert.equal(
+    checkCandidateRegistrationEligibility(
+      { ...compatibleDto, code: '999002', strategyPayload: { ...compatibleDto.strategyPayload, code: '999002' } },
+      'kis-paper',
+      demoCodes,
+      masterSnapshot,
+    ).canRegister,
+    false,
+  );
+  assert.equal(
+    checkCandidateRegistrationEligibility(
+      { ...compatibleDto, code: '999003', strategyPayload: { ...compatibleDto.strategyPayload, code: '999003' } },
+      'kis-paper',
+      demoCodes,
+      masterSnapshot,
+    ).canRegister,
+    false,
+  );
+  assert.equal(
+    checkCandidateRegistrationEligibility(
+      { ...compatibleDto, code: '888888', strategyPayload: { ...compatibleDto.strategyPayload, code: '888888' } },
+      'kis-paper',
+      demoCodes,
+      masterSnapshot,
+    ).canRegister,
+    false,
+  );
 
   const createPayload = buildCandidateCreatePayload(compatibleDto, 'demo', 1000, state.instruments, 1_000_000);
   assert.equal(strategyInput.safeParse(createPayload).success, true);

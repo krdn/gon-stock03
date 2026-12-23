@@ -8,11 +8,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   ArrowRight,
   ArrowUpRight,
   BookOpen,
   Calculator,
   CheckCircle2,
+  Clock,
   Compass,
   Lock,
   Plus,
@@ -22,6 +24,7 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
+import { masterDataSchema, type MasterDataSnapshot } from '../../../shared/market-data';
 import { useWorkbench } from '../../context';
 import type { StrategyEnvironment } from '../../pages/research-rule-form';
 import {
@@ -48,8 +51,10 @@ import {
   buildPresetStrategyPayload,
   clampPrincipalManwon,
   computeOverallDashboardStatus,
+  evaluateSafeOrderQty,
   formatKoreanMoney,
   summarizeHeadToHeadEasy,
+  validateToggleSnapshotFreshness,
   type EasyCandidateCardModel,
   type EasyMyStrategyCardModel,
   type EasyPresetItem,
@@ -96,11 +101,18 @@ export function EasyStrategiesView() {
   const [headToHead, setHeadToHead] = useState<AiAlphaHeadToHeadView | null>(null);
   const [researchLoading, setResearchLoading] = useState<boolean>(false);
   const [researchNotice, setResearchNotice] = useState<string | null>(null);
+  const [masterData, setMasterData] = useState<MasterDataSnapshot | null>(null);
+  const masterLoadedRef = useRef(false);
+  const masterInFlightRef = useRef(false);
 
   // 2단계 확인 모달 & 상세 슬라이드 패널 상태
   const [confirmRequest, setConfirmRequest] = useState<EasyConfirmRequest | null>(null);
   const [confirmSubmitting, setConfirmSubmitting] = useState<boolean>(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [pendingToggleAck, setPendingToggleAck] = useState<{
+    strategyId: string;
+    strategyName: string;
+  } | null>(null);
   const [drawerTarget, setDrawerTarget] = useState<EasyDrawerTarget | null>(null);
   const [feedbackBanner, setFeedbackBanner] = useState<{
     tone: 'good' | 'danger';
@@ -110,6 +122,8 @@ export function EasyStrategiesView() {
   const presetsSectionRef = useRef<HTMLElement>(null);
   const fetchGenRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const latestStrategiesRef = useRef(state.strategies);
+  latestStrategiesRef.current = state.strategies;
 
   /** 환경 전환 (URL `?environment=demo|kis-paper` 동기화). */
   const handleSelectEnvironment = useCallback(
@@ -195,6 +209,53 @@ export function EasyStrategiesView() {
     };
   }, [loadResearchData]);
 
+  // KIS 모의 등록 가능 여부 판정용 종목 마스터 1회 조회 (`server/http.ts`와 동일 기준 적용)
+  useEffect(() => {
+    if (!available || masterLoadedRef.current || masterInFlightRef.current) return;
+    masterInFlightRef.current = true;
+    const controller = new AbortController();
+    fetch('/api/data/master', { signal: controller.signal })
+      .then(res => (res.ok ? res.json() : null))
+      .then(raw => {
+        if (controller.signal.aborted) return;
+        const parsed = raw ? masterDataSchema.safeParse(raw) : null;
+        if (parsed?.success) {
+          masterLoadedRef.current = true;
+          setMasterData(parsed.data);
+        }
+        masterInFlightRef.current = false;
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          masterInFlightRef.current = false;
+        }
+      });
+    return () => {
+      controller.abort();
+      masterInFlightRef.current = false;
+    };
+  }, [available]);
+
+  // 토글 성공 응답 후 최신 state.strategies 반영 결과를 기준으로 정합성 있는 안내 문구 표시
+  useEffect(() => {
+    if (!pendingToggleAck) return;
+    const refreshed = state.strategies.find(s => s.id === pendingToggleAck.strategyId);
+    if (refreshed) {
+      setFeedbackBanner({
+        tone: 'good',
+        text: refreshed.active
+          ? `'${refreshed.name}' 전략을 연습용 DEMO에서 켰습니다. (현재 실행 중)`
+          : `'${refreshed.name}' 전략을 안전하게 껐습니다. (현재 꺼짐)`,
+      });
+    } else {
+      setFeedbackBanner({
+        tone: 'good',
+        text: `'${pendingToggleAck.strategyName}' 전략 상태를 최신 서버 기준으로 갱신했습니다.`,
+      });
+    }
+    setPendingToggleAck(null);
+  }, [pendingToggleAck, state.strategies]);
+
   const instruments = server ? state.instruments : [];
   const availableDemoCodes = useMemo(
     () => new Set(instruments.map(inst => inst.code)),
@@ -224,8 +285,18 @@ export function EasyStrategiesView() {
         environment,
         availableDemoCodes,
         riskHalted: isRiskHalted,
+        masterData,
       }),
-    [candidates, genomes, overview, principalManwon, environment, availableDemoCodes, isRiskHalted],
+    [
+      candidates,
+      genomes,
+      overview,
+      principalManwon,
+      environment,
+      availableDemoCodes,
+      isRiskHalted,
+      masterData,
+    ],
   );
 
   const filteredCandidateCards = useMemo(
@@ -264,14 +335,10 @@ export function EasyStrategiesView() {
     [paperFeedback],
   );
 
-  /** 내 전략 상세 패널 열기. */
+  /** 내 전략 상세 패널 열기 (전략 고유 평가 기록만 표시, 계좌 전체 피드백 미혼입). */
   const openMyStrategyDrawer = useCallback(
     (card: EasyMyStrategyCardModel) => {
       const evalTimeline = buildStrategyEvaluationTimeline(card.strategy.evaluations);
-      const mergedTimeline =
-        card.strategy.environment === 'kis-paper'
-          ? [...evalTimeline, ...paperFeedbackTimeline]
-          : evalTimeline;
       setDrawerTarget({
         id: card.strategy.id,
         kind: 'my',
@@ -282,10 +349,10 @@ export function EasyStrategiesView() {
         scoreResult: card.scoreResult,
         simulation: card.simulation,
         threeLines: card.threeLines,
-        timeline: mergedTimeline,
+        timeline: evalTimeline,
       });
     },
-    [isKis, paperFeedbackTimeline],
+    [isKis],
   );
 
   /** 초보용 프리셋 상세 패널 열기. */
@@ -314,25 +381,22 @@ export function EasyStrategiesView() {
     [environment, principalManwon, instruments, state.risk.maxOrder],
   );
 
-  /** 연구실 추천 후보 상세 패널 열기. */
-  const openCandidateDrawer = useCallback(
-    (card: EasyCandidateCardModel) => {
-      setDrawerTarget({
-        id: card.id,
-        kind: 'candidate',
-        title: card.displayName,
-        subtitle: `${card.verifiedLabel} · ${card.registration.reason}`,
-        styleLabel: card.styleLabel,
-        badgeLabel: card.verifiedLabel,
-        scoreResult: card.scoreResult,
-        simulation: card.simulation,
-        threeLines: card.threeLines,
-        timeline: paperFeedbackTimeline,
-        expertMetrics: card.expertMetrics,
-      });
-    },
-    [paperFeedbackTimeline],
-  );
+  /** 연구실 추천 후보 상세 패널 열기 (미실행 후보이므로 개별 매매 기록은 빈 상태로 정직 표시). */
+  const openCandidateDrawer = useCallback((card: EasyCandidateCardModel) => {
+    setDrawerTarget({
+      id: card.id,
+      kind: 'candidate',
+      title: card.displayName,
+      subtitle: `${card.verifiedLabel} · ${card.registration.reason}`,
+      styleLabel: card.styleLabel,
+      badgeLabel: card.verifiedLabel,
+      scoreResult: card.scoreResult,
+      simulation: card.simulation,
+      threeLines: card.threeLines,
+      timeline: [],
+      expertMetrics: card.expertMetrics,
+    });
+  }, []);
 
   /** DEMO 내 전략 2단계 토글 확인창 열기. */
   const openToggleConfirm = useCallback(
@@ -371,8 +435,8 @@ export function EasyStrategiesView() {
         code: built.payload.code,
         qty: built.payload.qty,
         principalManwon,
-        estimatedSliceWon:
-          built.referencePrice !== null ? built.referencePrice * built.payload.qty : null,
+        estimatedSliceWon: built.qtyEvaluation.estimatedOrderWon,
+        priceExceedsSliceWarning: built.qtyEvaluation.warningMessage,
         threeLines: preset.threeLines,
         payload: built.payload as unknown as Record<string, unknown>,
       });
@@ -396,6 +460,9 @@ export function EasyStrategiesView() {
       const code = String(payload.code ?? dto.code);
       const qty = Number(payload.qty ?? 1);
       const matched = instruments.find(inst => inst.code === code);
+      const qtyEval = matched
+        ? evaluateSafeOrderQty(principalManwon, matched.price, state.risk.maxOrder)
+        : null;
       setConfirmError(null);
       setConfirmRequest({
         kind: 'register',
@@ -406,6 +473,7 @@ export function EasyStrategiesView() {
         qty,
         principalManwon,
         estimatedSliceWon: matched ? matched.price * qty : null,
+        priceExceedsSliceWarning: qtyEval?.warningMessage ?? null,
         threeLines: card.threeLines,
         payload,
       });
@@ -416,6 +484,25 @@ export function EasyStrategiesView() {
   /** 2단계 확인 모달 최종 승인 실행. */
   const handleConfirmSubmit = useCallback(async () => {
     if (!confirmRequest || isRiskHalted || confirmSubmitting) return;
+
+    // DEMO 토글 직전 최신 상태와 확인창 스냅샷 일치 재검증 (폴링·타 탭 변경 역전 차단)
+    if (confirmRequest.kind === 'toggle') {
+      const freshness = validateToggleSnapshotFreshness(
+        latestStrategiesRef.current,
+        confirmRequest.strategyId,
+        confirmRequest.currentActive,
+      );
+      if (!freshness.ok) {
+        setConfirmRequest(null);
+        setConfirmError(null);
+        setFeedbackBanner({
+          tone: 'danger',
+          text: freshness.message,
+        });
+        return;
+      }
+    }
+
     setConfirmSubmitting(true);
     setConfirmError(null);
 
@@ -423,11 +510,9 @@ export function EasyStrategiesView() {
       if (confirmRequest.kind === 'toggle') {
         await act('strategies/toggle', { id: confirmRequest.strategyId });
         await refresh();
-        setFeedbackBanner({
-          tone: 'good',
-          text: confirmRequest.currentActive
-            ? `'${confirmRequest.strategyName}' 전략을 안전하게 껐습니다.`
-            : `'${confirmRequest.strategyName}' 전략을 연습용 DEMO에서 켰습니다.`,
+        setPendingToggleAck({
+          strategyId: confirmRequest.strategyId,
+          strategyName: confirmRequest.strategyName,
         });
         setConfirmRequest(null);
       } else {
@@ -454,6 +539,17 @@ export function EasyStrategiesView() {
   const scrollToPresets = useCallback(() => {
     presetsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, []);
+
+  const handleCloseDrawer = useCallback(() => {
+    setDrawerTarget(null);
+  }, []);
+
+  const handleCancelConfirm = useCallback(() => {
+    if (!confirmSubmitting) {
+      setConfirmRequest(null);
+      setConfirmError(null);
+    }
+  }, [confirmSubmitting]);
 
   const studioUrl = `/strategies?tab=overview&environment=${encodeURIComponent(environment)}`;
   const arenaUrl = `/strategies?tab=arena&environment=${encodeURIComponent(environment)}`;
@@ -661,6 +757,34 @@ export function EasyStrategiesView() {
         </div>
       </section>
 
+      {/* KIS 모의계좌 전체 최근 체결 요약 (계좌 전체 합산 · 개별 전략 타임라인과 명확히 분리) */}
+      {isKis && paperFeedbackTimeline.length > 0 && (
+        <section
+          className="easy-account-feedback-card"
+          aria-label="KIS 모의계좌 전체 최근 체결 요약"
+          data-testid="easy-kis-account-feedback"
+        >
+          <div className="easy-account-feedback-head">
+            <div>
+              <span className="eyebrow">KIS PAPER ACCOUNT SUMMARY</span>
+              <h3>
+                <Clock size={15} aria-hidden="true" /> KIS 모의계좌 전체 최근 체결 요약
+              </h3>
+            </div>
+            <span className="easy-pill caution">계좌 전체 합산 · 개별 전략 기록 아님</span>
+          </div>
+          <ul className="easy-account-feedback-list">
+            {paperFeedbackTimeline.slice(0, 5).map(entry => (
+              <li key={entry.id}>
+                <span className={`easy-pill ${entry.badgeTone}`}>{entry.badgeLabel}</span>
+                <strong>{entry.headline}</strong>
+                <span>{entry.detail}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {/* B. 섹션 1 — 지금 돌고 있는 내 전략 */}
       <section className="easy-section" aria-label="지금 돌고 있는 내 전략">
         <header className="easy-section-head">
@@ -843,6 +967,16 @@ export function EasyStrategiesView() {
                   </p>
                 </div>
 
+                {built.qtyEvaluation.warningMessage && (
+                  <p
+                    className="easy-price-warning compact"
+                    data-testid={`easy-preset-price-warning-${preset.id}`}
+                  >
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    <span>{built.qtyEvaluation.warningMessage}</span>
+                  </p>
+                )}
+
                 <div className="easy-card-actions">
                   <button
                     type="button"
@@ -1022,7 +1156,7 @@ export function EasyStrategiesView() {
       <EasyStrategyDrawer
         target={drawerTarget}
         environment={environment}
-        onClose={() => setDrawerTarget(null)}
+        onClose={handleCloseDrawer}
       />
 
       {/* 2단계 안전 확인 모달 */}
@@ -1031,12 +1165,7 @@ export function EasyStrategiesView() {
         riskHalted={isRiskHalted}
         submitting={confirmSubmitting}
         errorText={confirmError}
-        onCancel={() => {
-          if (!confirmSubmitting) {
-            setConfirmRequest(null);
-            setConfirmError(null);
-          }
-        }}
+        onCancel={handleCancelConfirm}
         onConfirm={() => void handleConfirmSubmit()}
       />
     </div>
