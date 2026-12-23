@@ -12,10 +12,16 @@ test-results/
 /data/
 /volumes/
 .local/
+**/.local/
 .backups/
 .secrets/
+**/.secrets/
+**/infisical-auth.json
+**/infisical-*.json
 .env
 .env.*
+**/.env
+**/.env.*
 *.key
 *.pem
 *.p12
@@ -28,6 +34,9 @@ test-results/
 *.sqlite-shm
 *.sqlite-wal
 *.sqlite-journal
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite-*
 ml/
 docs/
 deploy/

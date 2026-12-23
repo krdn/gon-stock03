@@ -1,5 +1,7 @@
 # GON Stock03 홈서버(192.168.0.5) 1단계 DEMO Fail-Closed 선배포용 Docker Compose 명세
 # - 호스트 포트는 127.0.0.1 루프백 대칭 포트(4304/4303)에만 정적 바인딩 (0.0.0.0 공개 및 변수 치환 금지)
+# - 바인드 마운트는 롱폼(create_host_path: false)을 사용해 누락 디렉터리의 Docker daemon root 자동 생성을 차단
+#   (배포 직전 'node --import tsx scripts/container-preflight.ts --prepare'로 0700 · 1000:1000 검증·생성 필수)
 # - env_file 및 Infisical 인증 파일 마운트 금지 (1단계 DEMO 모드 시크릿 0건 보장)
 # - 호스트 /tmp 마운트 금지 (컨테이너 전용 noexec,nosuid,nodev tmpfs 사용)
 
@@ -45,11 +47,33 @@ services:
       STOCK_SHUTDOWN_TIMEOUT_MS: "10000"
       STOCK_FORCE_EXIT_TIMEOUT_MS: "20000"
     volumes:
-      - ./data/ledger:/app/data/ledger
-      - ./data/ai-alpha:/app/data/ai-alpha:ro
-      - ./data/warehouse:/app/data/warehouse:ro
-      - ./volumes/backups:/app/volumes/backups
-      - ./volumes/state:/app/volumes/state
+      - type: bind
+        source: ./data/ledger
+        target: /app/data/ledger
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/ai-alpha
+        target: /app/data/ai-alpha
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/warehouse
+        target: /app/data/warehouse
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./volumes/backups
+        target: /app/volumes/backups
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./volumes/state
+        target: /app/volumes/state
+        bind:
+          create_host_path: false
     healthcheck:
       test:
         [

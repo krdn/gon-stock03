@@ -572,6 +572,40 @@ export function readPromotedStudioCandidatesFromResearchDb(
   }
 }
 
+export interface HttpServerSecurityOptions {
+  /** `true`이면 외부 네트워크 수집·전송을 유발할 수 있는 HTTP 엔드포인트와 스케줄러를 오프라인 차단(503)한다. */
+  demoOfflineOnly?: boolean;
+}
+
+const DEMO_OFFLINE_BLOCKED_POST_PATHS: ReadonlySet<string> = new Set([
+  '/api/morning/generate',
+  '/api/morning/scan',
+  '/api/morning/carry/start',
+  '/api/morning/close',
+  '/api/morning/approve',
+  '/api/data/sync',
+  '/api/data/etf-pdf/sync',
+  '/api/data/master/refresh',
+  '/api/data/daily',
+  '/api/data/daily/step',
+  '/api/market/quote',
+  '/api/autopilot/arm',
+  '/api/kis/check',
+  '/api/kis/market',
+  '/api/kis/orderbook',
+  '/api/kis/intraday',
+  '/api/kis/orders',
+  '/api/kis/order',
+  '/api/kis/cancel',
+  '/api/kis/revise',
+  '/api/kis/cancel-probe',
+  '/api/kis/recovery/inspect',
+  '/api/kis/recovery/confirm',
+  '/api/kis/realtime/start',
+  '/api/kis/realtime/reconcile',
+  '/api/kis/strategies/run',
+]);
+
 export function makeServer(
   store: Store,
   kis = KisClient.fromEnvironment(),
@@ -584,7 +618,9 @@ export function makeServer(
   alertNotifier?: P0AlertNotifier,
   macroHistoryService?: MacroHistoryService,
   etfPdfSyncService?: EtfPdfSyncService,
+  securityOptions?: HttpServerSecurityOptions,
 ) {
+  const demoOfflineOnly = securityOptions?.demoOfflineOnly === true;
   const paper = new PaperBroker(store, kis, approval, contract, checkInstrument);
   let research: ResearchMountHandle;
   try {
@@ -1288,6 +1324,14 @@ export function makeServer(
           json(res, 405, { error: '허용하지 않는 요청 방식입니다.' });
           return;
         }
+        if (demoOfflineOnly) {
+          json(res, 503, {
+            code: 'DEMO_OFFLINE_ONLY',
+            reasonCode: 'DEMO_OFFLINE_ONLY',
+            error: '1단계 DEMO 오프라인 컨테이너에서는 외부 네트워크 수집·전송 기능을 사용할 수 없습니다.',
+          });
+          return;
+        }
         try {
           const parsedUrl = new URL(req.url!, 'http://127.0.0.1');
           const rawSearch = parsedUrl.search.startsWith('?') ? parsedUrl.search.slice(1) : '';
@@ -1513,6 +1557,14 @@ export function makeServer(
       if (path.startsWith('/api/')) {
         if (req.method !== 'POST') { json(res, 405, { error: '허용하지 않는 요청 방식입니다.' }); return; }
         if (req.headers['x-workbench'] !== 'local' || !req.headers['content-type']?.startsWith('application/json')) { json(res, 403, { error: '워크스페이스 요청 검증에 실패했습니다.' }); return; }
+        if (demoOfflineOnly && DEMO_OFFLINE_BLOCKED_POST_PATHS.has(path)) {
+          json(res, 503, {
+            code: 'DEMO_OFFLINE_ONLY',
+            reasonCode: 'DEMO_OFFLINE_ONLY',
+            error: '1단계 DEMO 오프라인 컨테이너에서는 외부 네트워크 수집·전송 기능을 사용할 수 없습니다.',
+          });
+          return;
+        }
         const input = await body(req, path === '/api/events/read' ? 128000 : path === '/api/data/daily' ? 65536 : 16384);
         if (path === '/api/data/sync') {
           if (approval || contract) { json(res,409,{reasonCode:'DEDICATED_RUN_ACTIVE',error:'전용 실행 중에는 동기화할 수 없습니다.',scopeNotice}); return; }
@@ -2245,7 +2297,7 @@ export function makeServer(
   let scanDay = '',
     reportDay = '';
   const scheduler =
-    process.env.STOCK_MORNING_REPORT === '1' && !approval && !contract
+    !demoOfflineOnly && process.env.STOCK_MORNING_REPORT === '1' && !approval && !contract
       ? setInterval(() => {
           const now = morningNow(),
             day = seoulDay(now);

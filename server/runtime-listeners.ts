@@ -171,11 +171,12 @@ export function resolveRuntimeListenerConfig(
   const strictProd =
     options.strictProductionLoopback === true || env.NODE_ENV?.trim() === 'production';
 
+  // 컨테이너 와일드카드 예외는 앞뒤 공백 정규화(.trim()) 없이 원문 리터럴('1' 및 '0.0.0.0') 정확 일치만 허용한다.
   let containerZeroBindAllowed = false;
   if (
     options.allowContainerBind === true &&
-    env.STOCK_CONTAINER_BIND?.trim() === '1' &&
-    host === '0.0.0.0'
+    env.STOCK_CONTAINER_BIND === '1' &&
+    env.HOST === '0.0.0.0'
   ) {
     const probe = options.isContainerRuntime ?? (() => isContainerRuntime());
     try {

@@ -25,6 +25,8 @@ export interface StartConfiguredServerOptions {
   allowContainerBind?: boolean;
   /** 단위 테스트용 컨테이너 런타임 마커 탐침 콜백. */
   isContainerRuntime?: () => boolean;
+  /** `true`이면 외부 네트워크 수집·전송 HTTP 라우트와 장전 스케줄러를 오프라인 차단(503)한다(`DEMO` 컨테이너 전용). */
+  demoOfflineOnly?: boolean;
   /** `true`이면 `workspace.sqlite` 미존재 시 암묵적 빈 DB·디렉터리 생성을 거부한다(`start-prod.ts` 전용). */
   requireExistingPersistentDb?: boolean;
   registerProcessSignals?: boolean;
@@ -181,6 +183,10 @@ export async function startConfiguredServer(
     contract,
     prepared?.checkInstrument,
     isolatedResearchOptions,
+    undefined,
+    undefined,
+    undefined,
+    options.demoOfflineOnly ? { demoOfflineOnly: true } : undefined,
   );
 
   const playback = setInterval(() => {
