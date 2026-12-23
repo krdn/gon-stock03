@@ -3131,3 +3131,352 @@ details[open] > .sv2-pb-summary::after {
     order: 3;
   }
 }
+
+/* ============================================================================
+ * 초보자 온보딩 가이드 배너 (`StudioOnboardingBanner`) & 8개 탭 역할 안내 바 (`StudioTabGuideStrip`)
+ * ============================================================================ */
+
+.sv2-onboarding-banner {
+  background: linear-gradient(180deg, #f6fbfa 0%, #ffffff 100%);
+  border: 1px solid #cce3df;
+  border-radius: 12px;
+  padding: 18px 20px;
+  display: grid;
+  gap: 14px;
+  box-shadow: 0 2px 10px rgba(16, 29, 41, 0.04);
+}
+
+.sv2-onboarding-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sv2-onboarding-title-wrap {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.sv2-onboarding-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #087d72;
+  letter-spacing: 0.04em;
+}
+
+.sv2-onboarding-title-wrap h3 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.35;
+  color: #101d29;
+}
+
+.sv2-onboarding-lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #4f6370;
+}
+
+.sv2-onboarding-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sv2-onboarding-step-pill {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  font-size: 11px;
+  font-weight: 700;
+  color: #087d72;
+  background: #e6f5f3;
+  border: 1px solid #c3e4df;
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
+.sv2-onboarding-easy-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  background: #eef8f6;
+  border: 1px solid #b5dcd6;
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+
+.sv2-onboarding-easy-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.sv2-onboarding-easy-copy strong {
+  font-size: 14px;
+  color: #101d29;
+  line-height: 1.4;
+}
+
+.sv2-onboarding-easy-copy p {
+  margin: 0;
+  font-size: 12px;
+  color: #4a5f6c;
+  line-height: 1.5;
+}
+
+.sv2-onboarding-easy-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-weight: 700;
+  flex-shrink: 0;
+  text-decoration: none;
+}
+
+.sv2-onboarding-map-section {
+  display: grid;
+  gap: 10px;
+}
+
+.sv2-onboarding-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv2-onboarding-section-hint {
+  font-size: 12px;
+  color: #576975;
+}
+
+.sv2-onboarding-groups {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sv2-onboarding-group {
+  background: #ffffff;
+  border: 1px solid #dfe7ec;
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sv2-onboarding-group.group-daily {
+  border-color: #b7ddd7;
+  background: #fbfefd;
+}
+
+.sv2-onboarding-group.group-factory {
+  background: #fafcfd;
+}
+
+.sv2-onboarding-group.group-observation {
+  border-color: #d2dfee;
+  background: #fafcff;
+}
+
+.sv2-onboarding-group-head {
+  display: grid;
+  gap: 4px;
+}
+
+.sv2-onboarding-group-badge {
+  font-size: 13px;
+  color: #101d29;
+  line-height: 1.35;
+}
+
+.sv2-onboarding-group-sub {
+  margin: 0;
+  font-size: 12px;
+  color: #576975;
+  line-height: 1.45;
+}
+
+.sv2-onboarding-jump-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sv2-onboarding-flow-arrow {
+  font-size: 12px;
+  font-weight: 700;
+  color: #8a9ba6;
+  user-select: none;
+}
+
+.sv2-onboarding-jump-btn {
+  appearance: none;
+  border: 1px solid #cfdbe2;
+  background: #ffffff;
+  color: #182b3a;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.sv2-onboarding-jump-btn:hover {
+  border-color: #087d72;
+  color: #087d72;
+  background: #f1faf8;
+}
+
+.sv2-onboarding-jump-btn:focus-visible {
+  outline: 2px solid #087d72;
+  outline-offset: 2px;
+}
+
+.sv2-onboarding-jump-btn.is-active {
+  background: #087d72;
+  border-color: #087d72;
+  color: #ffffff;
+}
+
+.sv2-onboarding-safety {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  background: #f5f8fa;
+  border: 1px solid #dce4ea;
+  border-radius: 9px;
+  padding: 10px 14px;
+}
+
+.sv2-onboarding-safety-icon {
+  color: #087d72;
+  display: inline-flex;
+  padding-top: 2px;
+  flex-shrink: 0;
+}
+
+.sv2-onboarding-safety-copy {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #3b4f5c;
+  min-width: 0;
+}
+
+.sv2-onboarding-safety-copy strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #101d29;
+  font-size: 12px;
+}
+
+.sv2-onboarding-safety-copy code {
+  background: #e7eef2;
+  color: #101d29;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+/* 8개 탭 상단 1줄 쉬운 한국어 역할 안내 바 */
+.sv2-tab-guide-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  background: #f7fafb;
+  border: 1px solid #dfe7ec;
+  border-left: 3px solid #087d72;
+  border-radius: 9px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+}
+
+.sv2-tab-guide-text {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.sv2-tab-guide-q {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #087d72;
+  flex-shrink: 0;
+}
+
+.sv2-tab-guide-analogy {
+  font-size: 13px;
+  line-height: 1.45;
+  color: #1e2f3c;
+  min-width: 0;
+}
+
+.sv2-tab-guide-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 960px) {
+  .sv2-onboarding-groups {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  .sv2-onboarding-banner {
+    padding: 14px;
+  }
+  .sv2-onboarding-easy-box {
+    padding: 12px;
+  }
+  .sv2-onboarding-dismiss-btn,
+  .sv2-onboarding-easy-cta,
+  .sv2-onboarding-jump-btn {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .sv2-onboarding-easy-cta,
+  .sv2-onboarding-dismiss-btn {
+    width: 100%;
+  }
+  .sv2-tab-guide-strip {
+    padding: 10px 12px;
+  }
+}
