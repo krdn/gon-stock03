@@ -8,6 +8,8 @@
 *.pfx
 .local/
 .backups/
+/data/
+/volumes/
 __pycache__/
 node_modules/
 dist/
