@@ -8920,7 +8920,7 @@ export class PaperAutopilot {
           syncRes = this.sync.start({
             trigger: 'post_close',
             targetDate: dayCompact,
-            includeMaster: false,
+            includeMaster: true,
           });
         } catch {
           syncTriggered = false;

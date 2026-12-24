@@ -412,7 +412,29 @@ function createIssue400Harness(opts: {
     connect,
     readNow,
   );
-  const market = new MarketData(store, kis);
+  const noExternalMasterFetch: typeof fetch = async () => {
+    throw new Error('offline test fetch');
+  };
+  const market = new MarketData(store, kis, noExternalMasterFetch);
+  market.syncMastersAtomic = async (syncId?: string) => {
+    const current = store.masterData();
+    const collectedAt = new Date(readNow()).toISOString();
+    const kospiRows = current.instruments.filter((row) => row.exchange === 'KOSPI');
+    if (kospiRows.length > 0) {
+      store.saveMasters(
+        [
+          {
+            exchange: 'KOSPI',
+            source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+            sha256: 'b'.repeat(64),
+            collectedAt,
+            rows: kospiRows,
+          },
+        ],
+        syncId,
+      );
+    }
+  };
   const sync = new MarketDataSync(store, kis, market, opts.scanning ?? (() => false));
   const notifier = {
     notifyP0: (event: Parameters<P0AlertNotifier['notifyP0']>[0]) => {
@@ -873,6 +895,7 @@ test('#400-3: 10종목 post_close_sync가 비동기로 완료(10/10 succeeded)�
     const latestRun = h.store.syncRuns(1, true)[0];
     assert.ok(latestRun);
     assert.equal(latestRun.status, 'succeeded');
+    assert.equal(latestRun.masterRefreshed, true);
     assert.equal(latestRun.succeededSymbols, latestRun.totalSymbols);
     assert.ok(latestRun.totalSymbols >= 10);
 
