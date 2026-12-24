@@ -99,7 +99,7 @@ const ALLOWED_STRICT_DNS_HOSTS: ReadonlySet<string> = new Set([
   '::1',
 ]);
 const TEMP_COPY_CHUNK_BYTES = 64 * 1024;
-export const CONTAINER_BOOTSTRAP_LOCK_FILENAME = 'container-bootstrap.lock' as const;
+export const CONTAINER_BOOTSTRAP_LOCK_FILENAME = 'container-bootstrap.lock.sqlite' as const;
 
 export const PROTECTED_HOST_LINEAGE_SUFFIXES = [
   '/srv/gon-stock03/data',
@@ -177,6 +177,7 @@ export type ContainerBootstrapErrorCode =
   | 'CONTAINER_STORAGE_HARDLINK_FORBIDDEN'
   | 'CONTAINER_STORAGE_OVERLAP_OR_ALIAS'
   | 'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN'
+  | 'CONTAINER_BOOTSTRAP_LOCK_HELD'
   | 'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER'
   | 'CONTAINER_SQLITE_INTEGRITY_FAILED'
   | 'CONTAINER_LISTENER_CONFIG_INVALID'
@@ -223,6 +224,8 @@ export interface BootstrapContainerEnvironmentOptions {
   statIdentityForTest?: (targetPath: string) => DirectoryDeviceInode;
   /** 단위 테스트 전용 메인 SQLite 복사 직후 동시 작성자 경합 시뮬레이션 훅. */
   onAfterMainDbCopyForTest?: (dbFilePath: string) => void;
+  /** 단위 테스트 전용 Phase 2 커널 배타 락 보유 구간 내부 시뮬레이션 훅. */
+  onDuringPhase2UnderLockForTest?: (fixedPaths: FixedContainerPaths) => void;
 }
 
 function sanitizeEnvKeyForLog(rawKey: string): string {
@@ -1347,11 +1350,27 @@ function initializeFreshDemoLedgerWithOrigin(
   workspaceDbPath: string,
   markerPath: string,
 ): DemoLedgerMarkerV1 {
+  for (const suffix of SQLITE_SIDECARS) {
+    if (lstatSync(`${workspaceDbPath}${suffix}`, { throwIfNoEntry: false })) {
+      throw new ContainerBootstrapError(
+        'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+        '초기 DEMO 원장 생성 직전 예기치 않은 기존 SQLite 파일이 감지되어 초기화를 중단했습니다.',
+      );
+    }
+  }
+  if (lstatSync(markerPath, { throwIfNoEntry: false })) {
+    throw new ContainerBootstrapError(
+      'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+      '초기 DEMO 마커 생성 직전 예기치 않은 기존 마커 파일이 감지되어 초기화를 중단했습니다.',
+    );
+  }
+
   const ledgerId = randomUUID().toLowerCase();
   const createdAt = new Date().toISOString();
   const prevUmask = process.platform !== 'win32' ? process.umask(0o077) : null;
 
   let db: DatabaseSync | null = null;
+  let committed = false;
   try {
     db = new DatabaseSync(workspaceDbPath);
     db.exec('PRAGMA journal_mode = WAL;');
@@ -1392,6 +1411,7 @@ function initializeFreshDemoLedgerWithOrigin(
         ledgerId,
       };
       writeFileSync(fd, `${JSON.stringify(payload)}\n`, 'utf8');
+      committed = true;
       return payload;
     } finally {
       closeSync(fd);
@@ -1401,6 +1421,20 @@ function initializeFreshDemoLedgerWithOrigin(
       db?.close();
     } catch {
       // ignore
+    }
+    if (!committed) {
+      try {
+        rmSync(markerPath, { force: true });
+      } catch {
+        // ignore rollback cleanup
+      }
+      for (const suffix of SQLITE_SIDECARS) {
+        try {
+          rmSync(`${workspaceDbPath}${suffix}`, { force: true });
+        } catch {
+          // ignore rollback cleanup
+        }
+      }
     }
     if (prevUmask !== null) {
       process.umask(prevUmask);
@@ -2552,102 +2586,136 @@ export function installDemoOutboundNetworkGuard(): DemoOutboundNetworkGuardHandl
 
 export const installDemoLoopbackOnlyNetworkGuard = installDemoOutboundNetworkGuard;
 
-function acquireExclusiveContainerBootstrapLock(stateDir: string): {
+export interface ExclusiveContainerBootstrapLockHandle {
   readonly lockPath: string;
   readonly release: () => void;
-} {
-  const lockPath = join(stateDir, CONTAINER_BOOTSTRAP_LOCK_FILENAME);
-  const tryCreate = (): number =>
-    openSync(
-      lockPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG,
-      0o600,
-    );
+}
 
-  let lockFd: number;
-  try {
-    lockFd = tryCreate();
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'EEXIST') {
-      const existingStat = lstatSync(lockPath, { throwIfNoEntry: false });
-      if (!existingStat || existingStat.isSymbolicLink() || !existingStat.isFile()) {
-        throw new ContainerBootstrapError(
-          'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
-          '부트스트랩 배타 락 파일(container-bootstrap.lock)이 비정상 상태여서 기동을 차단했습니다.',
-        );
-      }
-      let existingPid = Number.NaN;
-      try {
-        const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown };
-        if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-          existingPid = parsed.pid;
-        }
-      } catch {
-        existingPid = Number.NaN;
-      }
-      let pidAlive = false;
-      if (Number.isInteger(existingPid) && existingPid > 0 && existingPid !== process.pid) {
-        try {
-          process.kill(existingPid, 0);
-          pidAlive = true;
-        } catch (killErr) {
-          pidAlive = (killErr as NodeJS.ErrnoException | undefined)?.code === 'EPERM';
-        }
-      } else {
-        pidAlive = true;
-      }
-      if (pidAlive) {
-        throw new ContainerBootstrapError(
-          'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
-          '동일 stateDir에서 다른 컨테이너 부트스트랩(container-bootstrap.lock)이 진행 중이어서 기동을 차단했습니다.',
-        );
-      }
-      rmSync(lockPath, { force: true });
-      try {
-        lockFd = tryCreate();
-      } catch {
-        throw new ContainerBootstrapError(
-          'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
-          '부트스트랩 배타 락 파일(container-bootstrap.lock) 획득 경합으로 기동을 차단했습니다.',
-        );
-      }
-    } else {
+const ACTIVE_BOOTSTRAP_LOCK_DBS = new Set<DatabaseSync>();
+
+/**
+ * Node 24 내장 `node:sqlite`(`DatabaseSync`)의 OS 커널 파일 잠금(`PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;` + 실제 쓰기 잠금 고정)을 사용해
+ * `stateDir/container-bootstrap.lock.sqlite`에 PID 네임스페이스와 무관하고 `SIGKILL` 시 커널이 자동 회수하는 배타 락을 획득한다.
+ * 다른 프로세스·커넥션이 이미 락을 보유 중이면 즉시(`busy_timeout = 0`) `CONTAINER_BOOTSTRAP_LOCK_HELD`로 Fail-Closed 중단한다.
+ */
+export function acquireExclusiveContainerBootstrapLock(
+  stateDir: string,
+  expectedUid: number | null = null,
+  expectedGid: number | null = null,
+): ExclusiveContainerBootstrapLockHandle {
+  const lockPath = join(stateDir, CONTAINER_BOOTSTRAP_LOCK_FILENAME);
+  for (const suffix of SQLITE_SIDECARS) {
+    const candidate = `${lockPath}${suffix}`;
+    const st = lstatSync(candidate, { throwIfNoEntry: false });
+    if (!st) continue;
+    if (st.isSymbolicLink() || !st.isFile()) {
       throw new ContainerBootstrapError(
-        'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
-        '부트스트랩 배타 락 파일(container-bootstrap.lock)을 생성할 수 없습니다.',
+        'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
+        '부트스트랩 커널 배타 락 파일(container-bootstrap.lock.sqlite) 또는 저널이 일반 파일이 아니거나 심볼릭 링크입니다.',
+      );
+    }
+    if (st.nlink !== 1) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_HARDLINK_FORBIDDEN',
+        '부트스트랩 커널 배타 락 파일(container-bootstrap.lock.sqlite)에 다중 하드링크는 허용되지 않습니다.',
+      );
+    }
+    if (
+      (expectedUid !== null && st.uid !== expectedUid) ||
+      (expectedGid !== null && st.gid !== expectedGid)
+    ) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_UID_GID_INVALID',
+        '부트스트랩 커널 배타 락 파일(container-bootstrap.lock.sqlite)의 UID/GID가 실행 사용자와 일치하지 않습니다.',
+      );
+    }
+    if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_PERMISSION_INVALID',
+        '부트스트랩 커널 배타 락 파일(container-bootstrap.lock.sqlite)에 그룹/타인 접근 권한이 허용되어 있습니다(0600 필수).',
       );
     }
   }
 
-  let lockStat: ReturnType<typeof fstatSync>;
+  const prevUmask = process.platform !== 'win32' ? process.umask(0o077) : null;
+  let lockDb: DatabaseSync | null = null;
   try {
-    if (process.platform !== 'win32') {
-      fchmodSync(lockFd, 0o600);
-    }
-    writeFileSync(
-      lockFd,
-      `${JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() })}\n`,
-      'utf8',
+    lockDb = new DatabaseSync(lockPath);
+    lockDb.exec('PRAGMA busy_timeout = 0;');
+    lockDb.exec('PRAGMA journal_mode = DELETE;');
+    lockDb.exec('PRAGMA locking_mode = EXCLUSIVE;');
+    lockDb.exec(
+      "BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS _gon_bootstrap_lock (id INTEGER PRIMARY KEY, acquired_at TEXT NOT NULL); REPLACE INTO _gon_bootstrap_lock (id, acquired_at) VALUES (1, datetime('now'));",
     );
-    lockStat = fstatSync(lockFd);
+
+    for (const suffix of ['', '-journal'] as const) {
+      const target = `${lockPath}${suffix}`;
+      const postStat = lstatSync(target, { throwIfNoEntry: false });
+      if (!postStat) {
+        if (suffix === '') {
+          throw new ContainerBootstrapError(
+            'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
+            '부트스트랩 커널 배타 락 파일 획득 직후 메타데이터 검증에 실패했습니다.',
+          );
+        }
+        continue;
+      }
+      if (postStat.isSymbolicLink() || !postStat.isFile() || postStat.nlink !== 1) {
+        throw new ContainerBootstrapError(
+          'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
+          '부트스트랩 커널 배타 락 파일 또는 저널 메타데이터 검증에 실패했습니다.',
+        );
+      }
+      if (process.platform !== 'win32' && (postStat.mode & 0o777) !== 0o600) {
+        chmodSync(target, 0o600);
+      }
+    }
+  } catch (err) {
+    if (lockDb !== null) {
+      try {
+        lockDb.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback error
+      }
+      try {
+        lockDb.close();
+      } catch {
+        // ignore close error
+      }
+      lockDb = null;
+    }
+    if (err instanceof ContainerBootstrapError) {
+      throw err;
+    }
+    throw new ContainerBootstrapError(
+      'CONTAINER_BOOTSTRAP_LOCK_HELD',
+      '동일 stateDir에서 다른 컨테이너 부트스트랩 커널 배타 락(container-bootstrap.lock.sqlite)이 보유 중이어서 기동을 차단했습니다.',
+    );
   } finally {
-    closeSync(lockFd);
+    if (prevUmask !== null) {
+      process.umask(prevUmask);
+    }
   }
 
+  const activeLockDb = lockDb;
+  // 비동기 await 구간 중 V8 GC가 DatabaseSync 핸들을 조기 회수해 커널 fcntl 잠금이 풀리는 것을 원천 차단
+  ACTIVE_BOOTSTRAP_LOCK_DBS.add(activeLockDb);
   let released = false;
   return {
     lockPath,
     release: () => {
       if (released) return;
       released = true;
+      ACTIVE_BOOTSTRAP_LOCK_DBS.delete(activeLockDb);
       try {
-        const cur = lstatSync(lockPath, { throwIfNoEntry: false });
-        if (cur && !cur.isSymbolicLink() && cur.dev === lockStat.dev && cur.ino === lockStat.ino) {
-          rmSync(lockPath, { force: true });
-        }
+        activeLockDb.exec('ROLLBACK;');
       } catch {
-        // ignore cleanup failure
+        // ignore rollback error
+      }
+      try {
+        activeLockDb.close();
+      } catch {
+        // ignore close error
       }
     },
   };
@@ -2656,10 +2724,12 @@ function acquireExclusiveContainerBootstrapLock(stateDir: string): {
 interface InternalBootstrapResult {
   readonly fixedPaths: FixedContainerPaths;
   readonly verifiedFingerprints: readonly SqliteFamilyGenerationFingerprint[];
+  readonly bootstrapLock: ExclusiveContainerBootstrapLockHandle | null;
 }
 
 function bootstrapContainerEnvironmentInternal(
   options: BootstrapContainerEnvironmentOptions = {},
+  keepBootstrapLockHeld = false,
 ): InternalBootstrapResult {
   const env = options.env ?? process.env;
 
@@ -3126,64 +3196,125 @@ function bootstrapContainerEnvironmentInternal(
   }
 
   // =========================================================================
-  // PHASE 2: 모든 읽기 전용 검증 통과 후 초기화(하위 디렉터리 생성 · 최초 DEMO 원장/마커 봉인 · 세대 재확인 · 환경 고정)
+  // PHASE 2: 모든 읽기 전용 검증 통과 직후 최선두에서 커널 배타 락 획득 → 전 구간(초기화 · 세대 재확인 · Store 오픈) 보호
   // =========================================================================
 
-  if (!accountLeaseAlreadyExists) {
-    mkdirSync(fixedPaths.accountLeaseDir, { mode: 0o700 });
-    const createdLeaseStat = lstatSync(fixedPaths.accountLeaseDir, { throwIfNoEntry: false });
-    if (!createdLeaseStat || createdLeaseStat.isSymbolicLink() || !createdLeaseStat.isDirectory()) {
-      throw new ContainerBootstrapError(
-        'CONTAINER_STORAGE_DIR_MISSING',
-        '컨테이너 계좌 Lease 디렉터리를 안전하게 생성하지 못했습니다.',
+  const bootstrapLock = acquireExclusiveContainerBootstrapLock(
+    fixedPaths.stateDir,
+    expectedUid,
+    expectedGid,
+  );
+  let transferLockToCaller = false;
+  try {
+    // 락 획득 직후 Phase 1 스냅샷 대비 경합 변이(기존 DB 세대 변화 또는 빈 디렉터리 내 신규 파일 출현) 즉시 재확인
+    if (existingMarkerStat) {
+      for (const fp of verifiedFingerprints) {
+        assertSqliteFamilyMatchesGenerationFingerprint(fp);
+      }
+      if (!resFamily.mainStat) {
+        for (const suffix of SQLITE_SIDECARS) {
+          if (lstatSync(`${researchDbPath}${suffix}`, { throwIfNoEntry: false })) {
+            throw new ContainerBootstrapError(
+              'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+              '부트스트랩 락 획득 전 research.sqlite 파일군이 동시 생성되어 기동을 차단했습니다.',
+            );
+          }
+        }
+      }
+    } else {
+      if (lstatSync(fixedPaths.demoMarkerPath, { throwIfNoEntry: false })) {
+        throw new ContainerBootstrapError(
+          'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+          '부트스트랩 락 획득 전 DEMO 마커가 동시 생성되어 기동을 차단했습니다.',
+        );
+      }
+      for (const basePath of [workspaceDbPath, researchDbPath]) {
+        for (const suffix of SQLITE_SIDECARS) {
+          if (lstatSync(`${basePath}${suffix}`, { throwIfNoEntry: false })) {
+            throw new ContainerBootstrapError(
+              'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+              '부트스트랩 락 획득 전 원장 디렉터리에 SQLite 파일이 동시 생성되어 기동을 차단했습니다.',
+            );
+          }
+        }
+      }
+    }
+
+    if (!accountLeaseAlreadyExists) {
+      mkdirSync(fixedPaths.accountLeaseDir, { mode: 0o700 });
+      const createdLeaseStat = lstatSync(fixedPaths.accountLeaseDir, { throwIfNoEntry: false });
+      if (
+        !createdLeaseStat ||
+        createdLeaseStat.isSymbolicLink() ||
+        !createdLeaseStat.isDirectory()
+      ) {
+        throw new ContainerBootstrapError(
+          'CONTAINER_STORAGE_DIR_MISSING',
+          '컨테이너 계좌 Lease 디렉터리를 안전하게 생성하지 못했습니다.',
+        );
+      }
+      const leaseId = readIdentity(fixedPaths.accountLeaseDir);
+      const leaseKey = `${leaseId.dev.toString()}:${leaseId.ino.toString()}`;
+      if (seenInodes.has(leaseKey)) {
+        throw new ContainerBootstrapError(
+          'CONTAINER_STORAGE_OVERLAP_OR_ALIAS',
+          '생성된 계좌 Lease 디렉터리 inode가 기존 마운트와 중복됩니다.',
+        );
+      }
+    }
+
+    if (!existingMarkerStat && !wsFamily.mainStat) {
+      const sealedMarker = initializeFreshDemoLedgerWithOrigin(
+        workspaceDbPath,
+        fixedPaths.demoMarkerPath,
+      );
+      verifiedFingerprints.push(
+        verifySqliteIntegrityAndOriginViaTempCopy({
+          dbFilePath: workspaceDbPath,
+          label: WORKSPACE_DB_FILENAME,
+          expectedLedgerId: sealedMarker.ledgerId,
+          expectedCreatedAt: sealedMarker.createdAt,
+          expectedUid,
+          expectedGid,
+          env,
+          forbiddenDirs: tmpForbiddenDirs,
+          boundaryRoot: fixedPaths.containerRoot,
+        }),
       );
     }
-    const leaseId = readIdentity(fixedPaths.accountLeaseDir);
-    const leaseKey = `${leaseId.dev.toString()}:${leaseId.ino.toString()}`;
-    if (seenInodes.has(leaseKey)) {
-      throw new ContainerBootstrapError(
-        'CONTAINER_STORAGE_OVERLAP_OR_ALIAS',
-        '생성된 계좌 Lease 디렉터리 inode가 기존 마운트와 중복됩니다.',
-      );
+
+    options.onDuringPhase2UnderLockForTest?.(fixedPaths);
+
+    for (const fp of verifiedFingerprints) {
+      assertSqliteFamilyMatchesGenerationFingerprint(fp);
+    }
+
+    env.NODE_ENV = 'production';
+    env.GON_STOCK_CONTAINER_MODE = 'demo';
+    for (const [envKey, fixedVal] of pinnedEnvPairs) {
+      env[envKey] = fixedVal;
+    }
+
+    if (keepBootstrapLockHeld) {
+      transferLockToCaller = true;
+      return { fixedPaths, verifiedFingerprints, bootstrapLock };
+    }
+    return { fixedPaths, verifiedFingerprints, bootstrapLock: null };
+  } finally {
+    if (!transferLockToCaller) {
+      bootstrapLock.release();
     }
   }
-
-  if (!existingMarkerStat && !wsFamily.mainStat) {
-    initializeFreshDemoLedgerWithOrigin(workspaceDbPath, fixedPaths.demoMarkerPath);
-    verifiedFingerprints.push(
-      verifySqliteIntegrityAndOriginViaTempCopy({
-        dbFilePath: workspaceDbPath,
-        label: WORKSPACE_DB_FILENAME,
-        expectedUid,
-        expectedGid,
-        env,
-        forbiddenDirs: tmpForbiddenDirs,
-        boundaryRoot: fixedPaths.containerRoot,
-      }),
-    );
-  }
-
-  for (const fp of verifiedFingerprints) {
-    assertSqliteFamilyMatchesGenerationFingerprint(fp);
-  }
-
-  env.NODE_ENV = 'production';
-  env.GON_STOCK_CONTAINER_MODE = 'demo';
-  for (const [envKey, fixedVal] of pinnedEnvPairs) {
-    env[envKey] = fixedVal;
-  }
-
-  return { fixedPaths, verifiedFingerprints };
 }
 
 /**
  * 컨테이너 실행 환경·모드·시크릿 부재·고정 저장소 경로·UID/GID·`mountinfo`(5대 마운트 포함)·`DEMO` 마커/출처·SQLite 사본 무결성을
- * 엄격한 2단계(Phase 1: 100% 읽기 전용 검증 → Phase 2: 전수 통과 후 초기화)로 부트스트랩한다.
+ * 엄격한 2단계(Phase 1: 100% 읽기 전용 검증 → Phase 2: 커널 배타 락 하 초기화)로 부트스트랩한다.
  */
 export function bootstrapContainerEnvironment(
   options: BootstrapContainerEnvironmentOptions = {},
 ): FixedContainerPaths {
-  return bootstrapContainerEnvironmentInternal(options).fixedPaths;
+  return bootstrapContainerEnvironmentInternal(options, false).fixedPaths;
 }
 
 export interface StartContainerServerOptions extends BootstrapContainerEnvironmentOptions {
@@ -3201,20 +3332,17 @@ export interface ContainerServerHandle extends ConfiguredServerHandle {
 }
 
 /**
- * 컨테이너 단일 Node 24 PID 내에서 `DEMO` 부트스트랩 검증·배타 부트스트랩 락·SQLite 세대 고정 확인 및
+ * 컨테이너 단일 Node 24 PID 내에서 `DEMO` 부트스트랩 검증·Phase 2 전 구간 커널 배타 락·SQLite 세대 고정 확인 및
  * 프로세스 저수준 소켓/DNS 무송신 봉쇄를 적용한 뒤 서버를 기동한다.
  */
 export async function startContainerServerInProcess(
   options: StartContainerServerOptions = {},
 ): Promise<ContainerServerHandle> {
   const env = options.env ?? process.env;
-  const { fixedPaths, verifiedFingerprints } = bootstrapContainerEnvironmentInternal({
-    ...options,
-    env,
-  });
+  const { fixedPaths, verifiedFingerprints, bootstrapLock } =
+    bootstrapContainerEnvironmentInternal({ ...options, env }, true);
   const containerProbe = options.isContainerRuntime ?? (() => isContainerRuntime());
 
-  const bootstrapLock = acquireExclusiveContainerBootstrapLock(fixedPaths.stateDir);
   let outboundGuard: DemoOutboundNetworkGuardHandle | null = null;
   let prevUmask: number | null = null;
   let handle: ConfiguredServerHandle;
@@ -3254,10 +3382,10 @@ export async function startContainerServerInProcess(
       process.umask(prevUmask);
     }
     outboundGuard?.uninstall();
-    bootstrapLock.release();
     throw err;
+  } finally {
+    bootstrapLock?.release();
   }
-  bootstrapLock.release();
 
   if (process.platform !== 'win32') {
     for (const dbName of [WORKSPACE_DB_FILENAME, RESEARCH_DB_FILENAME]) {

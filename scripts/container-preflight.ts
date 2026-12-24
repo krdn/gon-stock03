@@ -207,11 +207,11 @@ function maskQuotedYamlLiterals(noCommentLine: string): string {
 }
 
 /**
- * [Major 5] 간이 YAML 파서 우회 가능성이 있는 Compose 문법·간접 볼륨 선언을 Phase 1에서 전수 탐지해 Fail-Closed 거부한다:
- * 1) YAML 앵커(`&anchor`), 별칭(`*alias`), 머지 키(`<<:`), `include:`, `x-*:` 확장, 서비스 `extends:`
- * 2) 서비스 `volumes:` 인라인 배열/객체/스칼라(`volumes: [...]` / `volumes: {...}`) 및 인라인 플로우 항목(`- {...}`)
- * 3) 임의 서비스의 `volumes_from:` 간접 볼륨 상속
- * 4) 최상위 `volumes:` named volume 선언(특히 `driver_opts` `device` / `o: bind` / `type` 등 호스트 경로 바인드 포함)
+ * [Major 5 & R2 Major 2] 간이 YAML 파서 우회 가능성이 있는 Compose 문법·인용 매핑 키·간접 볼륨 선언을 Phase 1에서 전수 탐지해 Fail-Closed 거부한다:
+ * 1) 모든 인용된 YAML 매핑 키(`'volumes':`, `"volumes_from":`, `'other-svc':`, `- 'type': ...` 등) 및 미인식 키/태그/명시 키(`? `) 문법
+ * 2) YAML 앵커(`&anchor`), 별칭(`*alias`), 머지 키(`<<:`), `include:`, `x-*:` 확장, 서비스 `extends:`, `configs:`, `secrets:`, `devices:`
+ * 3) 서비스 `volumes:` 인라인 배열/객체/스칼라(`volumes: [...]` / `volumes: {...}`) 및 인라인 플로우 항목(`- {...}`)
+ * 4) 임의 서비스의 `volumes_from:` 간접 볼륨 상속 및 최상위 `volumes:`(named volume · `driver_opts.device` 바인드 포함)
  */
 export function assertStrictSupportedComposeStructure(yamlContent: string): void {
   const lines = yamlContent.split(/\r?\n/);
@@ -221,6 +221,7 @@ export function assertStrictSupportedComposeStructure(yamlContent: string): void
   let currentService: string | null = null;
   let sectionIndent = -1;
   let currentSection: string | null = null;
+  let volItemIndent = -1;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     const lineNo = idx + 1;
@@ -232,6 +233,25 @@ export function assertStrictSupportedComposeStructure(yamlContent: string): void
     const trimmed = noComment.trim();
     const unquotedTrimmed = unquoted.trim();
 
+    // 인용된 YAML 매핑 키(단일/이중 따옴표 키: 'volumes':, "volumes_from":, - 'type': 등) 전수 거부
+    if (/^(?:-\s*)?(?:"[^"]*"|'[^']*')+\s*:/.test(unquotedTrimmed)) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        `docker-compose.yml(${lineNo}행)에 인용된 YAML 매핑 키 문법은 Fail-Closed 정책에 의해 허용되지 않습니다.`,
+      );
+    }
+    // YAML 명시적 복합 키(? key), 태그(!tag / !!str), 문서 구분자(--- / ...), 블록 스칼라(| / >) 거부
+    if (
+      /^\?(?:\s|$)/.test(unquotedTrimmed) ||
+      /^(?:-\s*)?!(?:!|[a-zA-Z0-9_<])/.test(unquotedTrimmed) ||
+      /^(?:---|\.\.\.)(?:\s|$)/.test(unquotedTrimmed) ||
+      /(?:^|:\s*)[|>][+-0-9]*\s*$/.test(unquotedTrimmed)
+    ) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        `docker-compose.yml(${lineNo}행)에 허용되지 않는 고급 YAML 문법(태그/복합 키/블록 스칼라)이 포함되어 있습니다.`,
+      );
+    }
     if (/^(?:-\s+)?<<\s*:/.test(unquotedTrimmed)) {
       throw new ContainerPreflightError(
         'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
@@ -249,88 +269,136 @@ export function assertStrictSupportedComposeStructure(yamlContent: string): void
       const topMatch = /^([a-zA-Z0-9._-]+)\s*:(.*)$/.exec(trimmed);
       if (!topMatch) {
         throw new ContainerPreflightError(
-          'PREFLIGHT_COMPOSE_INVALID',
-          `docker-compose.yml(${lineNo}행) 최상위 문법을 파싱할 수 없습니다.`,
+          'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+          `docker-compose.yml(${lineNo}행) 최상위 매핑 키 문법을 인식할 수 없습니다.`,
         );
       }
       topKey = topMatch[1]!;
+      const topInlineRest = topMatch[2]!.trim();
       serviceIndent = -1;
       currentService = null;
       sectionIndent = -1;
       currentSection = null;
+      volItemIndent = -1;
 
-      if (topKey === 'include' || topKey === 'extends' || topKey.startsWith('x-')) {
+      if (topKey !== 'services' && topKey !== 'networks') {
         throw new ContainerPreflightError(
           'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
-          `docker-compose.yml(${lineNo}행)의 최상위 '${topKey}:' 확장/포함 선언은 허용되지 않습니다.`,
+          `docker-compose.yml(${lineNo}행)의 최상위 '${topKey}:' 섹션은 허용되지 않습니다(services, networks만 허용).`,
         );
       }
-      if (topKey === 'volumes') {
+      if (topInlineRest.length > 0) {
         throw new ContainerPreflightError(
           'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
-          `docker-compose.yml(${lineNo}행)의 최상위 'volumes:'(named volume 및 driver_opts.device 바인드 포함)는 허용되지 않습니다.`,
+          `docker-compose.yml(${lineNo}행)의 최상위 '${topKey}:' 인라인 선언은 허용되지 않습니다.`,
         );
       }
       continue;
     }
 
     if (topKey === 'services') {
-      if (
-        (serviceIndent === -1 && indent > 0 && /^[a-zA-Z0-9._-]+\s*:\s*$/.test(trimmed)) ||
-        (serviceIndent !== -1 &&
-          indent === serviceIndent &&
-          /^[a-zA-Z0-9._-]+\s*:\s*$/.test(trimmed))
-      ) {
+      if (serviceIndent === -1 || indent <= serviceIndent) {
+        if (
+          (serviceIndent !== -1 && indent !== serviceIndent) ||
+          !/^[a-zA-Z0-9._-]+\s*:\s*$/.test(trimmed)
+        ) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `docker-compose.yml(${lineNo}행) 서비스 선언 키 문법을 인식할 수 없습니다.`,
+          );
+        }
         serviceIndent = indent;
         currentService = trimmed.replace(/:\s*$/, '').trim();
         sectionIndent = -1;
         currentSection = null;
+        volItemIndent = -1;
         continue;
       }
       if (!currentService) continue;
 
-      if (indent > serviceIndent && (sectionIndent === -1 || indent <= sectionIndent)) {
-        const secMatch = /^([a-zA-Z0-9._-]+)\s*:(.*)$/.exec(trimmed);
-        if (secMatch) {
-          sectionIndent = indent;
-          currentSection = secMatch[1]!;
-          const inlineRest = secMatch[2]!.trim();
-
-          if (currentSection === 'extends') {
-            throw new ContainerPreflightError(
-              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
-              `서비스(${currentService}, ${lineNo}행)의 'extends:' 상속 선언은 허용되지 않습니다.`,
-            );
-          }
-          if (currentSection === 'volumes_from') {
-            throw new ContainerPreflightError(
-              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
-              `서비스(${currentService}, ${lineNo}행)의 간접 볼륨 상속('volumes_from:')은 허용되지 않습니다.`,
-            );
-          }
-          if (currentSection === 'volumes' && inlineRest.length > 0) {
-            throw new ContainerPreflightError(
-              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
-              `서비스(${currentService}, ${lineNo}행)의 인라인 'volumes: ${inlineRest}' 문법은 허용되지 않습니다.`,
-            );
-          }
-          if (currentSection === 'tmpfs' && inlineRest.length > 0) {
-            throw new ContainerPreflightError(
-              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
-              `서비스(${currentService}, ${lineNo}행)의 인라인 'tmpfs:' 문법은 허용되지 않습니다.`,
-            );
-          }
-          continue;
+      if (sectionIndent === -1 || indent <= sectionIndent) {
+        if (sectionIndent !== -1 && indent !== sectionIndent) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행) 속성 들여쓰기가 일관되지 않습니다.`,
+          );
         }
+        const secMatch = /^([a-zA-Z0-9._-]+)\s*:(.*)$/.exec(trimmed);
+        if (!secMatch) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행) 속성 매핑 키 문법을 인식할 수 없습니다.`,
+          );
+        }
+        sectionIndent = indent;
+        currentSection = secMatch[1]!;
+        volItemIndent = -1;
+        const inlineRest = secMatch[2]!.trim();
+
+        if (
+          currentSection === 'extends' ||
+          currentSection === 'volumes_from' ||
+          currentSection === 'configs' ||
+          currentSection === 'secrets' ||
+          currentSection === 'devices'
+        ) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행)의 '${currentSection}:' 선언은 Fail-Closed 정책에 의해 허용되지 않습니다.`,
+          );
+        }
+        if (currentSection === 'volumes' && inlineRest.length > 0) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행)의 인라인 'volumes: ${inlineRest}' 문법은 허용되지 않습니다.`,
+          );
+        }
+        if (currentSection === 'tmpfs' && inlineRest.length > 0) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행)의 인라인 'tmpfs:' 문법은 허용되지 않습니다.`,
+          );
+        }
+        continue;
       }
 
       if (currentSection === 'volumes' && indent > sectionIndent) {
         if (trimmed.startsWith('-')) {
-          const afterDash = trimmed.slice(1).trim();
-          if (afterDash.startsWith('{') || afterDash.startsWith('[')) {
+          if (volItemIndent !== -1 && indent !== volItemIndent) {
             throw new ContainerPreflightError(
               'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
-              `서비스(${currentService}, ${lineNo}행) volumes 항목의 인라인 플로우 객체/배열 문법은 허용되지 않습니다.`,
+              `서비스(${currentService}, ${lineNo}행) volumes 목록 들여쓰기가 유효하지 않습니다.`,
+            );
+          }
+          volItemIndent = indent;
+          const afterDash = trimmed.slice(1).trim();
+          if (!afterDash || afterDash.startsWith('{') || afterDash.startsWith('[')) {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+              `서비스(${currentService}, ${lineNo}행) volumes 항목의 인라인 플로우 객체/배열 또는 빈 항목 문법은 허용되지 않습니다.`,
+            );
+          }
+          const unquotedAfterDash = unquotedTrimmed.replace(/^-\s*/, '');
+          if (/^[^:]+:(?:\s+.*)?$/.test(unquotedAfterDash)) {
+            const keyPart = unquotedAfterDash.split(':')[0]!.trim();
+            if (!/^[a-zA-Z0-9_]+$/.test(keyPart)) {
+              throw new ContainerPreflightError(
+                'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+                `서비스(${currentService}, ${lineNo}행) volumes 매핑 키(${keyPart}) 문법은 허용되지 않습니다.`,
+              );
+            }
+          }
+        } else {
+          if (volItemIndent === -1 || indent <= volItemIndent) {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+              `서비스(${currentService}, ${lineNo}행) volumes 하위 매핑 들여쓰기를 인식할 수 없습니다.`,
+            );
+          }
+          if (!/^([a-zA-Z0-9_]+)\s*:(.*)$/.test(trimmed)) {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+              `서비스(${currentService}, ${lineNo}행) volumes 하위 속성 키 문법을 인식할 수 없습니다.`,
             );
           }
         }
@@ -409,6 +477,13 @@ export function parseComposeVolumes(yamlContent: string): ComposeBindMountSpec[]
   for (const rawLine of lines) {
     const noComment = stripYamlComment(rawLine);
     if (!noComment.trim()) continue;
+    const unquotedTrimmed = maskQuotedYamlLiterals(noComment).trim();
+    if (/^(?:-\s*)?(?:"[^"]*"|'[^']*')+\s*:/.test(unquotedTrimmed)) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        'docker-compose.yml에 인용된 YAML 매핑 키 문법은 허용되지 않습니다.',
+      );
+    }
     const indent = noComment.match(/^ */)?.[0].length ?? 0;
     const trimmed = noComment.trim();
 
@@ -579,6 +654,13 @@ export function parseComposeNetworks(yamlContent: string): Map<string, ComposeNe
   for (const rawLine of lines) {
     const noComment = stripYamlComment(rawLine);
     if (!noComment.trim()) continue;
+    const unquotedTrimmed = maskQuotedYamlLiterals(noComment).trim();
+    if (/^(?:-\s*)?(?:"[^"]*"|'[^']*')+\s*:/.test(unquotedTrimmed)) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        'docker-compose.yml에 인용된 YAML 매핑 키 문법은 허용되지 않습니다.',
+      );
+    }
     const indent = noComment.match(/^ */)?.[0].length ?? 0;
     const trimmed = noComment.trim();
 

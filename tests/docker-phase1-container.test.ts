@@ -47,7 +47,9 @@ import {
   runContainerPreflight,
 } from '../scripts/container-preflight.ts';
 import {
+  acquireExclusiveContainerBootstrapLock,
   bootstrapContainerEnvironment,
+  CONTAINER_BOOTSTRAP_LOCK_FILENAME,
   ContainerBootstrapError,
   DEMO_LEDGER_MARKER_FILENAME,
   DEMO_LEDGER_MARKER_SCHEMA,
@@ -2874,11 +2876,17 @@ test('7. [PR #539 1R Major 1~5 전수 검증] 동일 dev 하위 bind mount 차�
             err instanceof ContainerBootstrapError &&
             err.code === 'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
         );
-        assert.equal(
-          existsSync(join(m4Case.paths.stateDir, 'container-bootstrap.lock')),
-          false,
-          '실패 후에도 container-bootstrap.lock이 정리되어야 한다',
+        // 실패 직후에도 커널 배타 락이 100% 해제되어 누수 없이 즉시 재획득 가능해야 한다
+        const probeLockAfterFail = acquireExclusiveContainerBootstrapLock(
+          m4Case.paths.stateDir,
+          m4Case.curUid,
+          m4Case.curGid,
         );
+        assert.equal(
+          probeLockAfterFail.lockPath,
+          join(m4Case.paths.stateDir, CONTAINER_BOOTSTRAP_LOCK_FILENAME),
+        );
+        probeLockAfterFail.release();
       });
     }
 
@@ -2941,6 +2949,306 @@ test('7. [PR #539 1R Major 1~5 전수 검증] 동일 dev 하위 bind mount 차�
         `[Major 5] '${c.name}' 차단 시 디렉터리가 생성되면 안 된다`,
       );
       assert.equal(existsSync(join(badComposeRepo, 'volumes')), false);
+    }
+
+    // =========================================================================
+    // [R2 Major 1] Phase 2 최선두 커널 배타 락(container-bootstrap.lock.sqlite):
+    //   - 최초 빈 원장 초기화 경로 & 기존 원장 재기동 경로 양쪽 모두 락 경합 시 CONTAINER_BOOTSTRAP_LOCK_HELD 거부
+    //   - 타 프로세스 SIGKILL 시에도 커널이 자동 회수(stale 0%)하여 이후 정상 기동
+    //   - Phase 2 내부 실패 시에도 락·트랜잭션·FD 누수 0건
+    // =========================================================================
+    {
+      const r2LockCase = scaffoldContainerTree(join(root, 'r2-major1-kernel-lock'));
+      const startContainerModuleUrl = new URL('../scripts/start-container.ts', import.meta.url)
+        .href;
+
+      // (1) 최초 빈 원장 초기화 경로: 별도 자식 프로세스가 커널 배타 락을 보유한 상태에서 부트스트랩 시도 -> CONTAINER_BOOTSTRAP_LOCK_HELD & 초기화 미실행(파일 0개)!
+      const holderScript = `
+        import { acquireExclusiveContainerBootstrapLock } from ${JSON.stringify(startContainerModuleUrl)};
+        const lock = acquireExclusiveContainerBootstrapLock(
+          ${JSON.stringify(r2LockCase.paths.stateDir)},
+          ${r2LockCase.curUid},
+          ${r2LockCase.curGid},
+        );
+        process.stdout.write('KERNEL_LOCK_HELD\\n');
+        setInterval(() => {}, 10_000);
+        void lock;
+      `;
+      const holderChild = spawn(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', holderScript],
+        {
+          cwd: REPO_ROOT,
+          env: {
+            PATH: process.env.PATH ?? '',
+            ...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}),
+            HOME: r2LockCase.homeDir,
+            TMPDIR: sandbox.verifyTmpDir,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+
+      try {
+        await new Promise<void>((resReady, rejReady) => {
+          let buf = '';
+          holderChild.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+            buf += chunk;
+            if (buf.includes('KERNEL_LOCK_HELD')) resReady();
+          });
+          holderChild.once('exit', (code) =>
+            rejReady(new Error(`락 보유 자식 조기 종료: code=${code}`)),
+          );
+        });
+
+        assert.throws(
+          () =>
+            bootstrapContainerEnvironment({
+              env: { HOME: r2LockCase.homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+              containerRootForTest: r2LockCase.appRoot,
+              expectedUid: r2LockCase.curUid,
+              expectedGid: r2LockCase.curGid,
+              getUid: () => r2LockCase.curUid,
+              getGid: () => r2LockCase.curGid,
+              readMountInfo: () => buildSafeMountInfo(r2LockCase.paths),
+              isContainerRuntime: () => true,
+            }),
+          (err: unknown) =>
+            err instanceof ContainerBootstrapError &&
+            err.code === 'CONTAINER_BOOTSTRAP_LOCK_HELD',
+          '최초 원장 초기화 경로도 커널 락 보유 중에는 Phase 2 진입 직전 CONTAINER_BOOTSTRAP_LOCK_HELD로 거부되어야 한다',
+        );
+        // Phase 2 최선두에서 차단되었으므로 account-leases, workspace.sqlite, DEMO 마커가 단 1개도 생성되면 안 됨!
+        assert.equal(existsSync(r2LockCase.paths.accountLeaseDir), false);
+        assert.equal(existsSync(join(r2LockCase.paths.dataDir, 'workspace.sqlite')), false);
+        assert.equal(existsSync(r2LockCase.paths.demoMarkerPath), false);
+
+        await withCleanProcessDemoEnv(async () => {
+          const [p1, p2] = await reserveDistinctPortPair();
+          await assert.rejects(
+            () =>
+              startContainerServerInProcess({
+                env: {
+                  HOME: r2LockCase.homeDir,
+                  HOST: '0.0.0.0',
+                  STOCK_CONTAINER_BIND: '1',
+                  STOCK_PORT: String(p1),
+                  STOCK_COMPAT_PORT: String(p2),
+                },
+                containerRootForTest: r2LockCase.appRoot,
+                expectedUid: r2LockCase.curUid,
+                expectedGid: r2LockCase.curGid,
+                getUid: () => r2LockCase.curUid,
+                getGid: () => r2LockCase.curGid,
+                readMountInfo: () => buildSafeMountInfo(r2LockCase.paths),
+                isContainerRuntime: () => true,
+                registerProcessSignals: false,
+                exitOnSignal: false,
+                silent: true,
+              }),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'CONTAINER_BOOTSTRAP_LOCK_HELD',
+          );
+        });
+
+        // (2) 락 보유 프로세스가 SIGKILL로 비정상 강제 종료되어도 OS 커널이 파일 잠금을 즉시 회수(stale 0%)!
+        const killExit = new Promise<void>((resKill) => {
+          holderChild.once('exit', () => resKill());
+        });
+        holderChild.kill('SIGKILL');
+        await killExit;
+      } finally {
+        if (holderChild.exitCode === null) {
+          holderChild.kill('SIGKILL');
+        }
+      }
+
+      // (3) SIGKILL 직후 별도 stale 파일 삭제 없이도 최초 원장 초기화 + 서버 기동 정상 성공!
+      await withCleanProcessDemoEnv(async () => {
+        const [p1, p2] = await reserveDistinctPortPair();
+        const firstHandle = await startContainerServerInProcess({
+          env: {
+            HOME: r2LockCase.homeDir,
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+            STOCK_PORT: String(p1),
+            STOCK_COMPAT_PORT: String(p2),
+          },
+          containerRootForTest: r2LockCase.appRoot,
+          expectedUid: r2LockCase.curUid,
+          expectedGid: r2LockCase.curGid,
+          getUid: () => r2LockCase.curUid,
+          getGid: () => r2LockCase.curGid,
+          readMountInfo: () => buildSafeMountInfo(r2LockCase.paths),
+          isContainerRuntime: () => true,
+          registerProcessSignals: false,
+          exitOnSignal: false,
+          silent: true,
+        });
+        try {
+          const r = await fetch(`http://127.0.0.1:${p1}/api/readyz`);
+          assert.equal(r.status, 200);
+        } finally {
+          await firstHandle.stop();
+        }
+      });
+
+      // (4) 기존 원장 재기동 경로: Phase 2 내부 예외 발생 시 락 누수 0건 확인 후, 락 보유 중 재기동 거부 -> 락 해제 후 정상 재기동 확인!
+      assert.throws(
+        () =>
+          bootstrapContainerEnvironment({
+            env: { HOME: r2LockCase.homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+            containerRootForTest: r2LockCase.appRoot,
+            expectedUid: r2LockCase.curUid,
+            expectedGid: r2LockCase.curGid,
+            getUid: () => r2LockCase.curUid,
+            getGid: () => r2LockCase.curGid,
+            readMountInfo: () => buildSafeMountInfo(r2LockCase.paths),
+            isContainerRuntime: () => true,
+            onDuringPhase2UnderLockForTest: () => {
+              throw new Error('SIMULATED_PHASE2_MID_FAILURE');
+            },
+          }),
+        /SIMULATED_PHASE2_MID_FAILURE/,
+      );
+
+      // 위 실패에서 lock.release()가 finally로 실행되었으므로 즉시 배타 락 획득 가능(누수 0건)
+      const heldOnExisting = acquireExclusiveContainerBootstrapLock(
+        r2LockCase.paths.stateDir,
+        r2LockCase.curUid,
+        r2LockCase.curGid,
+      );
+      try {
+        assert.throws(
+          () =>
+            bootstrapContainerEnvironment({
+              env: { HOME: r2LockCase.homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+              containerRootForTest: r2LockCase.appRoot,
+              expectedUid: r2LockCase.curUid,
+              expectedGid: r2LockCase.curGid,
+              getUid: () => r2LockCase.curUid,
+              getGid: () => r2LockCase.curGid,
+              readMountInfo: () => buildSafeMountInfo(r2LockCase.paths),
+              isContainerRuntime: () => true,
+            }),
+          (err: unknown) =>
+            err instanceof ContainerBootstrapError &&
+            err.code === 'CONTAINER_BOOTSTRAP_LOCK_HELD',
+          '기존 원장 재기동 경로에서도 커널 배타 락 보유 중 CONTAINER_BOOTSTRAP_LOCK_HELD로 거부되어야 한다',
+        );
+      } finally {
+        heldOnExisting.release();
+      }
+
+      // 락 해제 직후 기존 원장 재기동 정상 성공!
+      await withCleanProcessDemoEnv(async () => {
+        const [p1, p2] = await reserveDistinctPortPair();
+        const secondHandle = await startContainerServerInProcess({
+          env: {
+            HOME: r2LockCase.homeDir,
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+            STOCK_PORT: String(p1),
+            STOCK_COMPAT_PORT: String(p2),
+          },
+          containerRootForTest: r2LockCase.appRoot,
+          expectedUid: r2LockCase.curUid,
+          expectedGid: r2LockCase.curGid,
+          getUid: () => r2LockCase.curUid,
+          getGid: () => r2LockCase.curGid,
+          readMountInfo: () => buildSafeMountInfo(r2LockCase.paths),
+          isContainerRuntime: () => true,
+          registerProcessSignals: false,
+          exitOnSignal: false,
+          silent: true,
+        });
+        try {
+          const r = await fetch(`http://127.0.0.1:${p1}/api/readyz`);
+          assert.equal(r.status, 200);
+        } finally {
+          await secondHandle.stop();
+        }
+      });
+    }
+
+    // =========================================================================
+    // [R2 Major 2] 인용된 YAML 매핑 키('volumes':, "volumes":, 'volumes_from':, "volumes_from":, 최상위 'volumes':, 'other-svc': 등) 전수 차단!
+    // =========================================================================
+    const quotedKeyComposeCases: ReadonlyArray<{ name: string; yaml: string }> = [
+      {
+        name: "타 서비스 단일 따옴표 'volumes':",
+        yaml: compose.replace(
+          '\nnetworks:\n',
+          "\n  quoted-helper:\n    image: busybox:1.36\n    'volumes':\n      - /:/host_root\n\nnetworks:\n",
+        ),
+      },
+      {
+        name: '타 서비스 이중 따옴표 "volumes":',
+        yaml: compose.replace(
+          '\nnetworks:\n',
+          '\n  quoted-helper:\n    image: busybox:1.36\n    "volumes":\n      - /:/host_root\n\nnetworks:\n',
+        ),
+      },
+      {
+        name: "타 서비스 단일 따옴표 'volumes_from':",
+        yaml: compose.replace(
+          '\nnetworks:\n',
+          "\n  quoted-helper:\n    image: busybox:1.36\n    'volumes_from':\n      - gon-stock03\n\nnetworks:\n",
+        ),
+      },
+      {
+        name: '타 서비스 이중 따옴표 "volumes_from":',
+        yaml: compose.replace(
+          '\nnetworks:\n',
+          '\n  quoted-helper:\n    image: busybox:1.36\n    "volumes_from":\n      - gon-stock03\n\nnetworks:\n',
+        ),
+      },
+      {
+        name: "인용된 서비스 키 'other-svc':",
+        yaml: compose.replace(
+          '\nnetworks:\n',
+          "\n  'other-svc':\n    image: busybox:1.36\n    volumes:\n      - /:/host_root\n\nnetworks:\n",
+        ),
+      },
+      {
+        name: "최상위 단일 따옴표 'volumes':",
+        yaml: `${compose}\n'volumes':\n  sneaky_bind:\n    driver: local\n`,
+      },
+      {
+        name: '최상위 이중 따옴표 "volumes":',
+        yaml: `${compose}\n"volumes":\n  sneaky_bind:\n    driver: local\n`,
+      },
+      {
+        name: "볼륨 항목 내부 인용 키 - 'type': bind",
+        yaml: compose.replace('      - type: bind', "      - 'type': bind"),
+      },
+    ];
+
+    for (let idx = 0; idx < quotedKeyComposeCases.length; idx += 1) {
+      const qc = quotedKeyComposeCases[idx]!;
+      const qRepo = join(root, `r2-major2-quoted-key-${idx}`);
+      mkdirSync(qRepo, { mode: 0o700 });
+      writeFileSync(join(qRepo, 'docker-compose.yml'), qc.yaml, 'utf8');
+
+      assert.throws(
+        () =>
+          runContainerPreflight({
+            repoDir: qRepo,
+            prepare: true,
+            env: { HOME: isolatedHome },
+            expectedUid: curUid,
+            expectedGid: curGid,
+            getUid: () => curUid,
+            getGid: () => curGid,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerPreflightError &&
+          err.code === 'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        `[R2 Major 2] '${qc.name}' 인용 YAML 키가 PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX로 차단되어야 한다`,
+      );
+      assert.equal(existsSync(join(qRepo, 'data')), false);
+      assert.equal(existsSync(join(qRepo, 'volumes')), false);
     }
   } finally {
     sandbox.cleanup();
