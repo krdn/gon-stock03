@@ -1080,6 +1080,12 @@ test('5. [B1 · M3 · m1 · m2] container-preflight.ts 물리 inode 차단·Vali
   assert.match(compose, /"127\.0\.0\.1:4304:4304"/);
   assert.match(compose, /"127\.0\.0\.1:4303:4303"/);
   assert.match(compose, /demo_isolated:/);
+  const demoBridgeNameMatch =
+    /^networks:\r?\n {2}demo_isolated:\r?\n {4}driver:\s*bridge\r?\n {4}driver_opts:(?:\r?\n {6}[^\r\n#]+)*?\r?\n {6}com\.docker\.network\.bridge\.name:\s*"([^"\r\n]+)"/m.exec(
+      compose,
+    );
+  assert.equal(demoBridgeNameMatch?.[1], 'br-gonstock03');
+  assert.ok(Buffer.byteLength(demoBridgeNameMatch![1]!, 'utf8') <= 15);
   assert.match(compose, /com\.docker\.network\.bridge\.enable_ip_masquerade:\s*"false"/);
   assert.match(compose, /com\.docker\.network\.bridge\.enable_icc:\s*"false"/);
 
