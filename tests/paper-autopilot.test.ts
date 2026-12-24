@@ -1468,8 +1468,10 @@ test('보호매도 금액 > maxOrder 시 분할 청산(Tranche Sell) 및 원장 
   }
   assert.equal(h.store.paperOrders().length, 950);
 
-  // 보유 포지션: 000660 25주, 평균가 80,000원, 상한가 100,000원 → 총 상한가 평가액 2,500,000원 (> maxOrder 1,000,000원)
-  // 1회 분할 청산 수량 = floor(1,000,000 / 100,000) = 10주씩 (10주 → 10주 → 5주)
+  // 보유 포지션: 000660 25주, 평균가 80,000원, 현재가 75,000원, 상한가 100,000원
+  // - 정책 보호청산 한도(effectiveProtectiveMaxOrder = 1,000,000원): floor(1,000,000 / 75,000) = 13주
+  // - 전역 상한가 하드 한도(risk.maxOrder = 1,000,000원): floor(1,000,000 / 100,000) = 10주
+  // -> 이중 상한 min(13, 10) = 10주씩 분할 청산 (10주 → 10주 → 5주)
   h.mockState.cash = 8_000_000;
   h.mockState.totalEquity = 10_000_000;
   h.mockState.positions = [
@@ -1517,6 +1519,13 @@ test('보호매도 금액 > maxOrder 시 분할 청산(Tranche Sell) 및 원장 
     assert.equal(h.submittedOrders[0].tr, 'VTTC0011U');
     assert.equal(h.submittedOrders[0].body.ORD_QTY, '10');
     assert.equal(h.store.paperOrders().length, 951);
+    const firstTrancheEv = h.store
+      .autopilotEvents(h.kis.accountFingerprint())
+      .find((e) => e.kind === 'order_submitted' && e.code === '000660');
+    assert.ok(firstTrancheEv);
+    assert.match(firstTrancheEv.detail, /평가 75000원\[quote_price\]/);
+    assert.match(firstTrancheEv.detail, /보호청산 한도 1000000원/);
+    assert.match(firstTrancheEv.detail, /전역 상한가 한도 1000000원/);
 
     // 1차 분할 주문이 아직 미체결(accepted)인 동안 중복 폴링해도 추가 매도 발주 없음(슬롯 잠금)
     await autopilot.runDefensePollOnce();
@@ -2098,7 +2107,8 @@ test('정책 CAS 충돌(409) · 장전 pre_open_ready→개장 자동 연결→c
 test('planAutopilotSellOrder 극단 단가 1주 시장가 청산 예외 및 autopilot_events 최대 200건 상한 절삭 보장', (t) => {
   const nowMs = Date.parse('2026-12-03T12:00:00+09:00');
   syncTestDateClock(t, nowMs);
-  // 1주 상한가(1,300,000원)가 1회 한도(1,000,000원)를 초과하는 고가주는 무호가 지정가 폴백 거부 위험 없이 정확히 1주씩 시장가 청산 허용
+  // 현재가 평가액(1,000,000원)은 보호청산 한도(1,000,000원) 이내이나 1주 상한가(1,300,000원)가 전역 risk.maxOrder(1,000,000원)를 초과하므로
+  // 이중 상한 가드에 따라 1주 청산 예외(singleShareLiquidationOverride)로 정확히 1주씩 시장가 청산을 허용한다.
   const extremeSell = planAutopilotSellOrder({
     code: '005930',
     kind: 'stock',
@@ -2124,6 +2134,8 @@ test('planAutopilotSellOrder 극단 단가 1주 시장가 청산 예외 및 auto
     assert.equal(extremeSell.order.qty, 1);
     assert.equal('orderType' in extremeSell.order ? extremeSell.order.orderType : undefined, 'market');
     assert.equal(extremeSell.order.price, 0);
+    assert.equal(extremeSell.valuationPrice, 1_000_000);
+    assert.equal(extremeSell.valuationSource, 'quote_price');
     assert.equal(extremeSell.tranche, true);
     assert.equal(extremeSell.singleShareLiquidationOverride, true);
     assert.ok(extremeSell.reason.includes('1주 보유 청산 예외 적용 (단가 > 1회 주문 한도)'));

@@ -131,6 +131,160 @@ export function isValidKrxExecutedQuotePrice(price: number, expectedTick: number
 export const SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE =
   '1주 보유 청산 예외 적용 (단가 > 1회 주문 한도)';
 
+/** 자율 시장가 보호매도(`protective_exit`) 단가 평가 출처 식별자. */
+export type ProtectiveMarketSellValuationSource =
+  | 'quote_price'
+  | 'bid1'
+  | 'upper_fallback';
+
+/** 자율 시장가 보호매도 단가 평가 결과. */
+export interface ProtectiveMarketSellValuationResult {
+  readonly valuationPrice: number;
+  readonly source: ProtectiveMarketSellValuationSource;
+}
+
+/** 자율 시장가 보호매도 유효 청산 한도 및 전역 상한가 한도 계산 결과. */
+export interface ProtectiveMarketSellCaps {
+  readonly effectiveMaxOrder: number;
+  readonly effectiveMaxPosition: number;
+  readonly effectiveProtectiveMaxOrder: number;
+  readonly globalUpperOrderCap: number;
+}
+
+/** 브로커 재검증 후 확정된 보호매도 평가·한도·1주 예외 감사 메타데이터. */
+export interface ResolvedProtectiveMarketSellAudit {
+  readonly valuationPrice: number;
+  readonly valuationSource: ProtectiveMarketSellValuationSource;
+  readonly effectiveProtectiveMaxOrder: number;
+  readonly globalUpperOrderCap: number;
+  readonly quoteUpperPrice: number;
+  readonly singleShareCapExemptionApplied: boolean;
+}
+
+/** 값이 1 이상의 안전한 양의 정수인지 판정한다(`NaN`·`0`·음수·소수·무한대 차단). */
+export function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+/**
+ * 시세의 하한가·현재가·상한가가 모두 양의 안전정수이며 `lower <= price <= upper` 정규 밴드를 만족하는지 검증한다.
+ * `NaN` 비교식 우회(`NaN < lower === false`) 및 상하한 역전(`lower > upper`)을 원천 차단한다.
+ */
+export function isValidQuotePriceBand(
+  quote: Pick<KisQuote, 'price' | 'lower' | 'upper'> | null | undefined,
+): quote is Pick<KisQuote, 'price' | 'lower' | 'upper'> {
+  if (!quote) return false;
+  return (
+    isPositiveSafeInteger(quote.lower) &&
+    isPositiveSafeInteger(quote.price) &&
+    isPositiveSafeInteger(quote.upper) &&
+    quote.lower <= quote.price &&
+    quote.price <= quote.upper
+  );
+}
+
+/**
+ * 자율 시장가 보호매도(`autopilot && side === 'sell' && market && intent === 'protective_exit'`)의
+ * 1주 예상 평가 단가와 출처를 결정한다(`#540` `opt1`).
+ * - 정상 가격 밴드(`lower <= price <= upper`)에서 `validBid1 === undefined`이면 `quote.price`(`'quote_price'`),
+ *   유효한 `validBid1`이 전달되면 `Math.max(quote.price, validBid1)`(`validBid1 > quote.price ? 'bid1' : 'quote_price'`)을 반환한다.
+ * - `quote` 밴드 또는 명시 전달된 `validBid1`이 비정상(`0`/`NaN`/비정수/밴드 이탈)이면 검증된 `quote.upper`로 Fail-Closed 폴백(`'upper_fallback'`)하며,
+ *   `quote.upper`까지 비정상이면 `0`이 아닌 `Number.NaN`을 반환해 하위 분기 유입을 즉시 차단한다.
+ */
+export function resolveProtectiveMarketSellValuationPrice(
+  quote: Pick<KisQuote, 'price' | 'lower' | 'upper'> | null | undefined,
+  validBid1?: number,
+): ProtectiveMarketSellValuationResult {
+  const upperFallback = (): ProtectiveMarketSellValuationResult => ({
+    valuationPrice: quote && isPositiveSafeInteger(quote.upper) ? quote.upper : Number.NaN,
+    source: 'upper_fallback',
+  });
+
+  if (!isValidQuotePriceBand(quote)) {
+    return upperFallback();
+  }
+  if (validBid1 === undefined) {
+    return {
+      valuationPrice: quote.price,
+      source: 'quote_price',
+    };
+  }
+  if (
+    !isPositiveSafeInteger(validBid1) ||
+    validBid1 < quote.lower ||
+    validBid1 > quote.upper
+  ) {
+    return upperFallback();
+  }
+  if (validBid1 > quote.price) {
+    return {
+      valuationPrice: validBid1,
+      source: 'bid1',
+    };
+  }
+  return {
+    valuationPrice: quote.price,
+    source: 'quote_price',
+  };
+}
+
+/**
+ * 자율 시장가 보호매도의 정책 평가 상한(`effectiveProtectiveMaxOrder`)과
+ * 전역 상한가 하드 상한(`globalUpperOrderCap = risk.maxOrder`)을 산출한다.
+ * - `effectiveMaxPosition = Math.min(policy.maxPositionAmount, risk.maxPosition)`을 반영해 `risk.maxPosition` 우회를 차단한다.
+ */
+export function resolveProtectiveMarketSellCaps(
+  policy: Pick<PaperAutopilotPolicy, 'maxOrderAmount' | 'maxPositionAmount'>,
+  risk: Pick<Risk, 'maxOrder' | 'maxPosition'>,
+): ProtectiveMarketSellCaps {
+  const effectiveMaxOrder = Math.min(policy.maxOrderAmount, risk.maxOrder);
+  const effectiveMaxPosition = Math.min(policy.maxPositionAmount, risk.maxPosition);
+  const effectiveProtectiveMaxOrder = Math.min(
+    Math.max(effectiveMaxOrder, effectiveMaxPosition),
+    risk.maxOrder,
+  );
+  return {
+    effectiveMaxOrder,
+    effectiveMaxPosition,
+    effectiveProtectiveMaxOrder,
+    globalUpperOrderCap: risk.maxOrder,
+  };
+}
+
+/**
+ * 자율 시장가 보호매도의 계획·접수 감사 사유 문자열을 단일 형식으로 생성한다.
+ * 평가 단가 출처(`quote_price` | `bid1` | `upper_fallback`), 적용 보호청산 한도, 전역 상한가 한도 및 1주 예외 적용 여부를 명시한다.
+ */
+export function formatProtectiveMarketSellReason(params: {
+  qty: number;
+  sellableQty: number;
+  valuationPrice: number;
+  valuationSource: ProtectiveMarketSellValuationSource;
+  effectiveProtectiveMaxOrder: number;
+  globalUpperOrderCap: number;
+  quoteUpperPrice: number;
+  singleShareExemptionApplied: boolean;
+}): string {
+  const {
+    qty,
+    sellableQty,
+    valuationPrice,
+    valuationSource,
+    effectiveProtectiveMaxOrder,
+    globalUpperOrderCap,
+    quoteUpperPrice,
+    singleShareExemptionApplied,
+  } = params;
+  const tranche = qty < sellableQty;
+  const head = tranche
+    ? `보호매도 시장가 분할 청산(${qty}/${sellableQty}주`
+    : `보호매도 시장가 전량 청산(${qty}주`;
+  const detail = `평가 ${valuationPrice}원[${valuationSource}] · 보호청산 한도 ${effectiveProtectiveMaxOrder}원 · 전역 상한가 한도 ${globalUpperOrderCap}원(상한가 ${quoteUpperPrice}원)`;
+  return singleShareExemptionApplied
+    ? `${head} · ${detail} · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`
+    : `${head} · ${detail})`;
+}
+
 /**
  * 고정 구분자(`\x1f`)로 결합한 결정론적 `signal_key` 해시를 생성한다.
  */
@@ -198,14 +352,7 @@ export function validateOrderbookForExecution(params: {
   if (quote.liquidation !== false) {
     return { ok: false, reasonCode: 'LIQUIDATION', reason: '정리매매 또는 상태 미확인 종목은 자율 주문을 보류합니다.' };
   }
-  if (
-    !Number.isSafeInteger(quote.price) ||
-    !Number.isSafeInteger(quote.lower) ||
-    !Number.isSafeInteger(quote.upper) ||
-    quote.lower <= 0 ||
-    quote.price < quote.lower ||
-    quote.price > quote.upper
-  ) {
+  if (!isValidQuotePriceBand(quote)) {
     return { ok: false, reasonCode: 'QUOTE_STALE_OR_INVALID', reason: '현재가 상하한 범위를 확인할 수 없습니다.' };
   }
 
@@ -373,12 +520,14 @@ export type PlannedExecutionResult =
       ok: true;
       order: PaperOrderInput;
       valuationPrice: number;
+      valuationSource?: ProtectiveMarketSellValuationSource;
+      effectiveProtectiveMaxOrder?: number;
       bestAsk1?: number;
       bestBid1?: number;
       bestMidPrice?: number;
       tranche: boolean;
       remainingAfterOrder: number;
-      /** 1주 단가가 `effectiveMaxOrder`를 초과하여 1주 보유 청산 전용 상한 예외가 적용되었는지 여부(매수는 항상 미적용). */
+      /** 1주 단가가 적용 한도를 초과하여 1주 보유 청산 전용 상한 예외가 적용되었는지 여부(매수는 항상 미적용). */
       singleShareLiquidationOverride?: boolean;
       reason: string;
     }
@@ -671,14 +820,7 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
   if (quote.liquidation !== false) {
     return { ok: false, reasonCode: 'LIQUIDATION', reason: '정리매매 또는 상태 미확인 종목은 자율 매도를 보류합니다.' };
   }
-  if (
-    !Number.isSafeInteger(quote.price) ||
-    !Number.isSafeInteger(quote.lower) ||
-    !Number.isSafeInteger(quote.upper) ||
-    quote.lower <= 0 ||
-    quote.price < quote.lower ||
-    quote.price > quote.upper
-  ) {
+  if (!isValidQuotePriceBand(quote)) {
     return { ok: false, reasonCode: 'QUOTE_STALE_OR_INVALID', reason: '현재가 상하한 범위를 확인할 수 없습니다.' };
   }
 
@@ -691,8 +833,26 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
     };
   }
 
-  // 1) 보호 매도(손절 · ATR 추적손절): 시장가(orderType: 'market', price: 0) 기본 + 한도 초과 시 분할 청산(Tranche Sell)
+  // 1) 보호 매도(손절 · ATR 추적손절): 시장가(orderType: 'market', price: 0) 기본 + 이중 상한(정책 보호청산 한도 + 전역 상한가 한도) 기반 청산 계획
   if (intent === 'protective_exit') {
+    const protectiveCaps = resolveProtectiveMarketSellCaps(policy, risk);
+    if (
+      !Number.isFinite(protectiveCaps.effectiveMaxOrder) ||
+      protectiveCaps.effectiveMaxOrder <= 0 ||
+      !Number.isFinite(protectiveCaps.effectiveMaxPosition) ||
+      protectiveCaps.effectiveMaxPosition <= 0 ||
+      !Number.isFinite(protectiveCaps.effectiveProtectiveMaxOrder) ||
+      protectiveCaps.effectiveProtectiveMaxOrder <= 0 ||
+      !Number.isFinite(protectiveCaps.globalUpperOrderCap) ||
+      protectiveCaps.globalUpperOrderCap <= 0
+    ) {
+      return {
+        ok: false,
+        reasonCode: 'INVALID_MAX_ORDER',
+        reason: '보호청산 한도가 유효하지 않아 자율 매도를 보류합니다.',
+      };
+    }
+
     const rawBid1 = orderbook?.bids[0];
     const rawAsk1 = orderbook?.asks[0];
     const bookAgeMs = orderbook ? nowMs - Date.parse(orderbook.observedAt) : Infinity;
@@ -704,26 +864,43 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       bookAgeMs <= MAX_ORDERBOOK_AGE_MS &&
       rawBid1 !== undefined &&
       rawBid1.level === 1 &&
-      Number.isSafeInteger(rawBid1.price) &&
+      isPositiveSafeInteger(rawBid1.price) &&
       rawBid1.price >= quote.lower &&
       rawBid1.price <= quote.upper &&
-      Number.isSafeInteger(rawBid1.qty) &&
-      rawBid1.qty > 0 &&
+      isPositiveSafeInteger(rawBid1.qty) &&
       rawAsk1 !== undefined &&
       rawAsk1.level === 1 &&
-      Number.isSafeInteger(rawAsk1.price) &&
+      isPositiveSafeInteger(rawAsk1.price) &&
       rawAsk1.price > rawBid1.price &&
       rawAsk1.price <= quote.upper &&
-      Number.isSafeInteger(rawAsk1.qty) &&
-      rawAsk1.qty > 0;
+      isPositiveSafeInteger(rawAsk1.qty);
     const validProtectiveBid1 = hasUncrossedTopOfBook ? rawBid1.price : undefined;
     const validProtectiveMidPrice = hasUncrossedTopOfBook
       ? (rawAsk1.price + rawBid1.price) / 2
       : undefined;
 
-    const valuationPrice = quote.upper;
-    if (valuationPrice <= effectiveMaxOrder) {
-      const trancheQty = Math.min(sellableQty, Math.max(1, Math.floor(effectiveMaxOrder / valuationPrice)));
+    const { valuationPrice, source: valuationSource } =
+      resolveProtectiveMarketSellValuationPrice(quote, validProtectiveBid1);
+    if (
+      !isPositiveSafeInteger(valuationPrice) ||
+      valuationPrice < quote.price ||
+      !isPositiveSafeInteger(quote.upper)
+    ) {
+      return {
+        ok: false,
+        reasonCode: 'QUOTE_STALE_OR_INVALID',
+        reason: '보호매도 시장가 평가 단가를 확정할 수 없습니다.',
+      };
+    }
+
+    const maxByPolicyValuation = Math.floor(
+      protectiveCaps.effectiveProtectiveMaxOrder / valuationPrice,
+    );
+    const maxByGlobalUpper = Math.floor(protectiveCaps.globalUpperOrderCap / quote.upper);
+    const maxAllowedNormalQty = Math.min(maxByPolicyValuation, maxByGlobalUpper);
+
+    if (Number.isSafeInteger(maxAllowedNormalQty) && maxAllowedNormalQty >= 1) {
+      const trancheQty = Math.min(sellableQty, maxAllowedNormalQty);
       const tranche = trancheQty < sellableQty;
       return {
         ok: true,
@@ -736,17 +913,26 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
           requestId: randomUUID(),
         },
         valuationPrice,
+        valuationSource,
+        effectiveProtectiveMaxOrder: protectiveCaps.effectiveProtectiveMaxOrder,
         ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
         ...(validProtectiveMidPrice !== undefined ? { bestMidPrice: validProtectiveMidPrice } : {}),
         tranche,
         remainingAfterOrder: sellableQty - trancheQty,
-        reason: tranche
-          ? `보호매도 시장가 분할 청산(${trancheQty}/${sellableQty}주 · 상한가 평가 ${valuationPrice}원 · 1회 한도 ${effectiveMaxOrder}원 준수)`
-          : `보호매도 시장가 전량 청산(${trancheQty}주 · 상한가 평가 ${valuationPrice}원)`,
+        reason: formatProtectiveMarketSellReason({
+          qty: trancheQty,
+          sellableQty,
+          valuationPrice,
+          valuationSource,
+          effectiveProtectiveMaxOrder: protectiveCaps.effectiveProtectiveMaxOrder,
+          globalUpperOrderCap: protectiveCaps.globalUpperOrderCap,
+          quoteUpperPrice: quote.upper,
+          singleShareExemptionApplied: false,
+        }),
       };
     }
 
-    // 1주 상한가 평가액이 effectiveMaxOrder를 초과하여 분할 매도가 불가능한 고가주는
+    // 1주 정책 평가액 > effectiveProtectiveMaxOrder 또는 1주 상한가 > risk.maxOrder여서 일반 분할이 불가능한 초고가주는
     // 지정가 호가 게이트(bid1 < quote.price / 스프레드 확대)로 손절이 불발되지 않도록 정확히 1주씩 시장가 청산을 허용한다.
     const tranche = sellableQty > 1;
     return {
@@ -760,14 +946,23 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
         requestId: randomUUID(),
       },
       valuationPrice,
+      valuationSource,
+      effectiveProtectiveMaxOrder: protectiveCaps.effectiveProtectiveMaxOrder,
       ...(validProtectiveBid1 !== undefined ? { bestBid1: validProtectiveBid1 } : {}),
       ...(validProtectiveMidPrice !== undefined ? { bestMidPrice: validProtectiveMidPrice } : {}),
       tranche,
       remainingAfterOrder: sellableQty - 1,
       singleShareLiquidationOverride: true,
-      reason: tranche
-        ? `보호매도 시장가 분할 청산(1/${sellableQty}주 · 상한가 평가 ${valuationPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`
-        : `보호매도 시장가 전량 청산(1주 · 상한가 평가 ${valuationPrice}원 > 1회 한도 ${effectiveMaxOrder}원 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE})`,
+      reason: formatProtectiveMarketSellReason({
+        qty: 1,
+        sellableQty,
+        valuationPrice,
+        valuationSource,
+        effectiveProtectiveMaxOrder: protectiveCaps.effectiveProtectiveMaxOrder,
+        globalUpperOrderCap: protectiveCaps.globalUpperOrderCap,
+        quoteUpperPrice: quote.upper,
+        singleShareExemptionApplied: true,
+      }),
     };
   }
 

@@ -80,8 +80,10 @@ import type { P0AlertNotifier } from '../notifier.ts';
 import {
   computeAutopilotSignalKey,
   computeMinOneShareRequiredBudget,
+  formatProtectiveMarketSellReason,
   planAutopilotBuyOrder,
   planAutopilotSellOrder,
+  type ResolvedProtectiveMarketSellAudit,
 } from './execution-planner.ts';
 import {
   buildAutopilotSignalBook,
@@ -8455,6 +8457,7 @@ export class PaperAutopilot {
         this.store.computeSymbolOrderFillSnapshot(account, code).sellFills;
       const expectedGenAtSubmit = effectivePosForSubmit.positionGeneration ?? expectedPosGen;
       const signalSeqAtSubmit = effectivePosForSubmit.priceObsSeq;
+      let resolvedProtectiveAudit: ResolvedProtectiveMarketSellAudit | undefined;
       const context: AutopilotSubmitContext = {
         capability: AUTOPILOT_SUBMIT_CAPABILITY,
         account,
@@ -8472,6 +8475,13 @@ export class PaperAutopilot {
         bestMidPrice: plan.bestMidPrice,
         expectedPositionGeneration: expectedGenAtSubmit,
         signalPriceObsSeq: signalSeqAtSubmit,
+        ...(intent === 'protective_exit'
+          ? {
+              onProtectiveValuationResolved: (audit) => {
+                resolvedProtectiveAudit = audit;
+              },
+            }
+          : {}),
         onRiskHalted: () => this.onRiskHalt(),
         onUnknownOrder: () => this.haltInternal('unknown_order', '매도 처리 중 응답 불명 주문이 발생했습니다.'),
         onLossLatched: () =>
@@ -8578,7 +8588,21 @@ export class PaperAutopilot {
       );
 
       if (submitted.status === 'accepted') {
-        this.recordEvent('info', 'order_submitted', `자율 매도 접수 (${code})`, plan.reason, code);
+        const submittedReason =
+          intent === 'protective_exit' && resolvedProtectiveAudit
+            ? formatProtectiveMarketSellReason({
+                qty: submitted.qty,
+                sellableQty: sellableQtyForPlan,
+                valuationPrice: resolvedProtectiveAudit.valuationPrice,
+                valuationSource: resolvedProtectiveAudit.valuationSource,
+                effectiveProtectiveMaxOrder: resolvedProtectiveAudit.effectiveProtectiveMaxOrder,
+                globalUpperOrderCap: resolvedProtectiveAudit.globalUpperOrderCap,
+                quoteUpperPrice: resolvedProtectiveAudit.quoteUpperPrice,
+                singleShareExemptionApplied:
+                  resolvedProtectiveAudit.singleShareCapExemptionApplied,
+              })
+            : plan.reason;
+        this.recordEvent('info', 'order_submitted', `자율 매도 접수 (${code})`, submittedReason, code);
       } else {
         const postGuard =
           intent === 'protective_exit'
