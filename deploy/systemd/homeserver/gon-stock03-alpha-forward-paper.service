@@ -1,0 +1,36 @@
+# ~/.config/systemd/user/gon-stock03-alpha-forward-paper.service (홈서버 192.168.0.5 전용 · 기본 비활성 Opt-In)
+# GON Stock03 홈서버 Alpha AB v1 모의 전진 검증 장후 읽기 전용 이중 시세 수집·정산·봉인 단발 배치 유닛 (비루트 systemd --user · Opt-In)
+#
+# 핵심 불변식:
+# 1. 기본 비활성(Opt-In) 유지: 소유자 별도 승인 전에는 활성화하지 않습니다.
+# 2. 단일 인증 SSOT(/data/gon-stock03/volumes/secrets/infisical-auth.json) 및 독립 XDG_STATE_HOME=%h/.local/state를 사용합니다.
+# 3. 컨테이너 라이브 원장·백업·state 디렉터리는 InaccessiblePaths=-로 커널 차단합니다.
+
+[Unit]
+Description=GON Stock03 Homeserver Alpha AB v1 Post-Close Read-Only Forward Paper Seal Batch (User Service, Opt-In)
+
+[Service]
+Type=oneshot
+Restart=no
+WorkingDirectory=/data/gon-stock03
+
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=no
+
+InaccessiblePaths=-/data/gon-stock03/data/ledger
+InaccessiblePaths=-/data/gon-stock03/volumes/backups
+InaccessiblePaths=-/data/gon-stock03/volumes/state
+InaccessiblePaths=-%h/.local/share/gon-stock03/data
+InaccessiblePaths=-%h/.local/state/gon-stock03/backups
+InaccessiblePaths=-%h/.local/state/gon-stock03/account-leases
+
+Environment=FORWARD_AI_ALPHA_TRACKS=krx_stock_s
+EnvironmentFile=-%h/.config/gon-stock03/alpha-forward-paper.env
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Seoul
+Environment=XDG_STATE_HOME=%h/.local/state
+Environment=INFISICAL_AUTH_FILE=/data/gon-stock03/volumes/secrets/infisical-auth.json
+Environment=FORWARD_PAPER_LEDGER_DIR=%h/.local/share/gon-stock03/paper-forward
+
+ExecStart=/usr/bin/node --import tsx /data/gon-stock03/scripts/run-alpha-forward-paper-daily.ts --run --ledger-dir %h/.local/share/gon-stock03/paper-forward --kis-lock-file /tmp/gon-stock03-kis.lock --lock-timeout-sec 60 --json

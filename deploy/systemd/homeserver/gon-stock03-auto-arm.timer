@@ -1,0 +1,14 @@
+# ~/.config/systemd/user/gon-stock03-auto-arm.timer (홈서버 192.168.0.5 전용 · 기본 비활성 Opt-In)
+# 평일 장전(08:40 KST) KIS 모의 전용 결정론적 자동 무장 타이머 (비루트 systemd --user · TIER_2 승인 전 자동 활성화 금지)
+
+[Unit]
+Description=Weekday Pre-Open Paper Autopilot Auto-Arm Timer for GON Stock03 Homeserver (08:40 KST, Opt-In)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:40:00 Asia/Seoul
+Persistent=false
+AccuracySec=5s
+Unit=gon-stock03-auto-arm.service
+
+[Install]
+WantedBy=timers.target

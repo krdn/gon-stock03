@@ -1,0 +1,33 @@
+# ~/.config/systemd/user/gon-stock03-tunnel.service (로컬 PC 전용)
+# 홈서버(192.168.0.5) 루프백 컨테이너(127.0.0.1:4303/4304)를 로컬 PC 루프백(127.0.0.1:4303/4304)으로 투명 연결하는 OpenSSH 터널 유닛
+#
+# 핵심 불변식:
+# 1. Conflicts=gon-stock03.service: 로컬 운영 서버와 SSH 터널이 동시에 기동되어 동일 계좌·동일 포트를 경합하는 것을 원천 차단합니다.
+# 2. ExitOnForwardFailure=yes: 로컬 127.0.0.1:4303 또는 4304 포트 바인딩에 실패하면 즉시 비정상 종료하여 유령 세션을 방지합니다.
+# 3. StartLimitIntervalSec=0 + Restart=always + RestartSec=5: 홈서버 재부팅·일시 네트워크 단절 후에도 자동 복구됩니다.
+
+[Unit]
+Description=GON Stock03 Local Loopback OpenSSH Tunnel to Homeserver (127.0.0.1:4303/4304)
+After=network-online.target
+Wants=network-online.target
+Conflicts=gon-stock03.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+Environment=GON_STOCK_TUNNEL_TARGET=gon@192.168.0.5
+EnvironmentFile=-%h/.config/gon-stock03/tunnel.env
+
+ExecStart=/usr/bin/ssh -L 127.0.0.1:4303:127.0.0.1:4303 -L 127.0.0.1:4304:127.0.0.1:4304 -N -T -o ExitOnForwardFailure=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 ${GON_STOCK_TUNNEL_TARGET}
+
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

@@ -444,9 +444,19 @@ test('2. start-container.ts DEMO 모드 잠금·시크릿 Fail-Closed 차단 및
   const sandbox = createIsolatedSiblingSandbox('gon-docker-demo-lock-');
   const root = sandbox.fixtureRoot;
   try {
-    const { appRoot, homeDir, paths } = scaffoldContainerTree(root);
+    const { appRoot, homeDir, paths, curUid, curGid } = scaffoldContainerTree(root);
 
-    for (const badMode of ['', '   ', ' demo ', 'DEMO', 'live_paper', 'prod', 'paper']) {
+    for (const badMode of [
+      '',
+      '   ',
+      ' demo ',
+      'DEMO',
+      ' live_paper ',
+      'LIVE_PAPER',
+      'live-paper',
+      'prod',
+      'paper',
+    ]) {
       assert.throws(
         () =>
           bootstrapContainerEnvironment({
@@ -465,6 +475,26 @@ test('2. start-container.ts DEMO 모드 잠금·시크릿 Fail-Closed 차단 및
       assert.equal(existsSync(join(paths.dataDir, 'workspace.sqlite')), false);
       assert.equal(existsSync(paths.demoMarkerPath), false);
     }
+
+    // 2단계 live_paper 모드는 필수 6대 마운트(/app/secrets:ro 포함) 미충족 시 즉시 CONTAINER_REQUIRED_MOUNT_MISSING 차단
+    assert.throws(
+      () =>
+        bootstrapContainerEnvironment({
+          env: {
+            HOME: homeDir,
+            GON_STOCK_CONTAINER_MODE: 'live_paper',
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+          },
+          containerRootForTest: appRoot,
+          expectedUid: curUid,
+          expectedGid: curGid,
+          isContainerRuntime: () => true,
+          readMountInfo: () => buildSafeMountInfo(paths),
+        }),
+      (err: unknown) =>
+        err instanceof ContainerBootstrapError && err.code === 'CONTAINER_REQUIRED_MOUNT_MISSING',
+    );
 
     const secretSentinel = 'CANARY_SECRET_VALUE_NEVER_PRINT_8842';
     const forbiddenCases: Array<[string, string]> = [
@@ -523,6 +553,66 @@ test('2. start-container.ts DEMO 모드 잠금·시크릿 Fail-Closed 차단 및
         err instanceof ContainerBootstrapError &&
         err.code === 'DEMO_MODE_SECRET_FORBIDDEN' &&
         !err.message.includes(secretSentinel),
+    );
+
+    // 비-1000 러너(UID/GID 1001, 기본 expectedUid=1000 불변)에서도 모드 검증 및 DEMO 시크릿/마운트 차단이 UID 검사보다 먼저 실행되는지 검증
+    assert.throws(
+      () =>
+        bootstrapContainerEnvironment({
+          env: {
+            HOME: homeDir,
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+          },
+          containerRootForTest: appRoot,
+          getUid: () => 1001,
+          getGid: () => 1001,
+          isContainerRuntime: () => true,
+        }),
+      (err: unknown) =>
+        err instanceof ContainerBootstrapError &&
+        err.code === 'DEMO_MODE_SECRET_FORBIDDEN' &&
+        !err.message.includes(secretSentinel),
+    );
+
+    rmSync(join(homeAuthDir, 'infisical-auth.json'));
+
+    const demoForbiddenSecretsMountLine = `799 24 8:1 /isolated-host/secrets ${paths.secretsDir} ro,nosuid,nodev,relatime - ext4 /dev/sda1 rw`;
+    assert.throws(
+      () =>
+        bootstrapContainerEnvironment({
+          env: {
+            HOME: homeDir,
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+          },
+          containerRootForTest: appRoot,
+          getUid: () => 1001,
+          getGid: () => 1001,
+          readMountInfo: () => `${buildSafeMountInfo(paths)}\n${demoForbiddenSecretsMountLine}`,
+          isContainerRuntime: () => true,
+        }),
+      (err: unknown) =>
+        err instanceof ContainerBootstrapError && err.code === 'DEMO_MODE_SECRET_FORBIDDEN',
+    );
+
+    // 금지 시크릿/마운트가 없는 상태에서 UID/GID 1001이면 기본 expectedUid=1000 불변식에 의해 즉시 CONTAINER_UID_GID_INVALID 차단
+    assert.throws(
+      () =>
+        bootstrapContainerEnvironment({
+          env: {
+            HOME: homeDir,
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+          },
+          containerRootForTest: appRoot,
+          getUid: () => 1001,
+          getGid: () => 1001,
+          readMountInfo: () => buildSafeMountInfo(paths),
+          isContainerRuntime: () => true,
+        }),
+      (err: unknown) =>
+        err instanceof ContainerBootstrapError && err.code === 'CONTAINER_UID_GID_INVALID',
     );
   } finally {
     sandbox.cleanup();

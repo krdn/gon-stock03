@@ -1,0 +1,4 @@
+# Infisical secret-scan fingerprint ignore file (.infisicalignore)
+# - Infisical CLI 0.45+ treats un-commented lines in .infisicalignore as Gitleaks finding fingerprints (<file>:<rule>:<line>).
+# - Path-level exclusions for host runtime secret bind-mounts (volumes/secrets/**, **/infisical-auth.json, **/alert-webhook.env, .secrets/**)
+#   are enforced via .infisical-scan.toml, .gitignore, and .dockerignore without weakening tracked source/test scans.

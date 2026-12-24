@@ -196,6 +196,14 @@ export async function analyzeCollectedDocuments(
   coverage?: MorningAnalysisCoverage,
   candidates?: readonly CandidateRef[],
 ): Promise<MorningAnalysis> {
+  if (
+    process.env.GON_STOCK_CONTAINER_MODE === 'live_paper' ||
+    process.env.GON_STOCK_CONTAINER_MODE === 'demo'
+  ) {
+    throw new Error(
+      '컨테이너 런타임에서는 외부 CLI 자식 프로세스(morning-analysis) 실행이 비활성화되어 있습니다.',
+    );
+  }
   if (!/^[a-zA-Z0-9.-]{1,80}$/.test(model)) throw new Error('분석 모델 이름 확인 필요');
   if (!docs.length) throw new Error('분석할 원문이 없습니다.');
   const task =

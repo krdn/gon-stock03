@@ -11,6 +11,9 @@ playwright-report/
 test-results/
 /data/
 /volumes/
+volumes/secrets/
+volumes/secrets/**
+**/volumes/secrets/**
 .local/
 **/.local/
 .backups/
@@ -18,6 +21,7 @@ test-results/
 **/.secrets/
 **/infisical-auth.json
 **/infisical-*.json
+**/alert-webhook.env
 .env
 .env.*
 **/.env

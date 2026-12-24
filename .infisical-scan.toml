@@ -1,0 +1,12 @@
+# Infisical CLI scan configuration (extends default rules while excluding untracked host runtime secret bind-mounts)
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclude untracked host runtime secret bind-mount files (volumes/secrets/**, infisical-auth.json, alert-webhook.env)"
+paths = [
+  '''(^|/)volumes/secrets/''',
+  '''(^|/)\.secrets/''',
+  '''(^|/)infisical-auth\.json$''',
+  '''(^|/)alert-webhook\.env$'''
+]

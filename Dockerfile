@@ -19,7 +19,8 @@ COPY scripts ./scripts
 COPY rsi ./rsi
 COPY tests ./tests
 
-RUN npm run build
+RUN npm run build \
+  && node --import tsx -e "Promise.all([import('./scripts/start-container.ts'),import('./scripts/live-paper-outbound-guard.ts'),import('./scripts/start-prod.ts'),import('./scripts/infisical-dev.ts'),import('./scripts/backup-sqlite.ts')]).then(()=>process.exit(0)).catch((e)=>{console.error(e);process.exit(1);})"
 
 FROM node:24-bookworm-slim AS runtime
 
@@ -40,7 +41,7 @@ RUN npm ci --omit=dev --ignore-scripts \
 COPY --from=builder --chown=1000:1000 /build/dist ./dist
 COPY --chown=1000:1000 server ./server
 COPY --chown=1000:1000 shared ./shared
-COPY --chown=1000:1000 scripts/start-container.ts scripts/backup-sqlite.ts ./scripts/
+COPY --chown=1000:1000 scripts/start-container.ts scripts/live-paper-outbound-guard.ts scripts/start-prod.ts scripts/infisical-dev.ts scripts/backup-sqlite.ts ./scripts/
 COPY --chown=1000:1000 rsi/seeds ./rsi/seeds
 
 # 읽기 전용 루트 파일시스템(--read-only)에서 바인드 마운트 타깃으로 사용할 고정 빈 디렉터리를 0700(1000:1000)으로 사전 생성
@@ -52,6 +53,7 @@ RUN install -d -m 0700 -o 1000 -g 1000 \
     /app/volumes \
     /app/volumes/backups \
     /app/volumes/state \
+    /app/secrets \
   && rm -rf /home/node/.config/gon-stock03 /root/.config/gon-stock03
 
 ENV NODE_ENV=production \
@@ -74,6 +76,8 @@ ENV NODE_ENV=production \
 EXPOSE 4303 4304
 
 USER 1000:1000
+
+RUN node --import tsx -e "Promise.all([import('./scripts/start-container.ts'),import('./scripts/live-paper-outbound-guard.ts'),import('./scripts/start-prod.ts'),import('./scripts/infisical-dev.ts'),import('./scripts/backup-sqlite.ts')]).then(()=>process.exit(0)).catch((e)=>{console.error(e);process.exit(1);})"
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
   CMD ["node", "-e", "const p=process.env.STOCK_PORT||'4304';fetch('http://127.0.0.1:'+p+'/api/readyz',{headers:{Host:'127.0.0.1:'+p},signal:AbortSignal.timeout(4000)}).then(async r=>{if(r.status!==200)process.exit(1);const b=await r.json();process.exit(b&&b.ok===true&&b.status==='ready'?0:1);}).catch(()=>process.exit(1));"]
