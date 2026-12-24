@@ -63,6 +63,8 @@ export class MarketDataSync {
   private active: SyncRun | null = null;
   private activeHasExplicitNarrowLimit = false;
   private pendingMasterRefresh = false;
+  private acceptingMasterPromotion = false;
+  private detachedMasterRefreshJob: Promise<void> | null = null;
   private activeJob: Promise<void> | null = null;
   private activeDailyBarsJob: Promise<void> | null = null;
   private resolveDailyBarsDone: (() => void) | null = null;
@@ -120,6 +122,7 @@ export class MarketDataSync {
     this.active = null;
     this.activeHasExplicitNarrowLimit = false;
     this.pendingMasterRefresh = false;
+    this.acceptingMasterPromotion = false;
     this.signalDailyBarsDone();
     try {
       this.market.close();
@@ -280,7 +283,11 @@ export class MarketDataSync {
     this.persistFinished();
     if (this.active) {
       if (includeMaster && !this.active.masterRefreshed) {
-        this.pendingMasterRefresh = true;
+        if (this.acceptingMasterPromotion) {
+          this.pendingMasterRefresh = true;
+        } else {
+          this.triggerDetachedMasterRefresh();
+        }
       }
       return { code: 202, body: { ...this.active, scopeNotice, deduplicated: true } };
     }
@@ -354,26 +361,33 @@ export class MarketDataSync {
     this.active = run;
     this.activeHasExplicitNarrowLimit = hasExplicitNarrowLimit;
     this.pendingMasterRefresh = false;
+    this.acceptingMasterPromotion = true;
     this.activeDailyBarsJob = new Promise<void>((resolve) => {
       this.resolveDailyBarsDone = resolve;
     });
+    let abortedByClose = false;
     const job = Promise.resolve()
       .then(() => this.collect(run, includeMaster, hasExplicitNarrowLimit))
       .catch((error) => {
+        if (error instanceof MarketDataClosedError) {
+          abortedByClose = true;
+        }
         if (!this.canWriteStore()) return;
         run.status = run.succeededSymbols ? 'partial' : 'failed';
         run.reasonCode ??= error instanceof MarketDataClosedError ? error.code : 'COLLECTION_FAILED';
       })
       .finally(() => {
+        this.acceptingMasterPromotion = false;
+        const carryPendingMaster =
+          !abortedByClose && this.pendingMasterRefresh && !run.masterRefreshed && this.canWriteStore();
+        this.pendingMasterRefresh = false;
         this.signalDailyBarsDone();
         if (this.activeJob === job) {
           this.activeJob = null;
-          this.pendingMasterRefresh = false;
         }
         if (!this.canWriteStore()) {
           this.active = null;
           this.activeHasExplicitNarrowLimit = false;
-          this.pendingMasterRefresh = false;
           return;
         }
         if (run.status === 'running') {
@@ -384,7 +398,9 @@ export class MarketDataSync {
         this.persistFinished();
         if (this.active === null) {
           this.activeHasExplicitNarrowLimit = false;
-          this.pendingMasterRefresh = false;
+        }
+        if (carryPendingMaster) {
+          this.triggerDetachedMasterRefresh();
         }
       })
       .catch(() => {
@@ -459,11 +475,26 @@ export class MarketDataSync {
   }
   private async collect(run: SyncRun, includeMaster: boolean, hasExplicitNarrowLimit = false) {
     if (!this.canWriteStore()) return;
-    if (includeMaster) {
-      await this.market.syncMastersAtomic(run.runId);
-      if (!this.canWriteStore()) return;
-      run.masterRefreshed = true;
-      this.store.saveSync(run);
+    let masterRefreshError: unknown = null;
+    // 초기 빈 저장소 부트스트랩(기존 마스터 0건)만 선행 수집하고,
+    // 기존 마스터가 존재하면 공개 ZIP 장애(503/타임아웃)가 일봉 수집을 차단(SPOF)하지 않도록 일봉 루프 뒤에서 갱신한다.
+    const needsBootstrapMaster = includeMaster && this.store.masterData().instruments.length === 0;
+    if (needsBootstrapMaster) {
+      if (this.detachedMasterRefreshJob) {
+        await this.detachedMasterRefreshJob.catch(() => {});
+        if (!this.canWriteStore()) return;
+      }
+      try {
+        await this.market.syncMastersAtomic(run.runId);
+        if (!this.canWriteStore()) return;
+        run.masterRefreshed = true;
+        this.store.saveSync(run);
+      } catch (error) {
+        if (error instanceof MarketDataClosedError || !this.canWriteStore()) {
+          throw error;
+        }
+        masterRefreshError = error;
+      }
     }
     if (!this.canWriteStore()) return;
     const symbols = this.symbols(run, hasExplicitNarrowLimit);
@@ -589,14 +620,56 @@ export class MarketDataSync {
       }
     }
     if (!this.canWriteStore()) return;
-    await this.flushPendingMasterRefresh(run);
+    // Step 2: 심볼 일봉 수집 완료 후 마스터 갱신(최초 includeMaster 또는 중복 합류 승격)을 드레인하고
+    // 승격 접수 경계를 동기적으로 닫아 최종 상태 확정 전후 마이크로태스크 유실 및 사후 상태 변조를 구조적으로 차단한다.
+    let shouldRefreshMaster = includeMaster;
+    while ((shouldRefreshMaster || this.pendingMasterRefresh) && !run.masterRefreshed && this.canWriteStore()) {
+      shouldRefreshMaster = false;
+      this.pendingMasterRefresh = false;
+      if (this.detachedMasterRefreshJob) {
+        await this.detachedMasterRefreshJob.catch(() => {});
+        if (!this.canWriteStore()) return;
+      }
+      try {
+        await this.market.syncMastersAtomic(run.runId);
+        if (!this.canWriteStore()) return;
+        run.masterRefreshed = true;
+        masterRefreshError = null;
+        this.store.saveSync(run);
+      } catch (error) {
+        if (error instanceof MarketDataClosedError || !this.canWriteStore()) {
+          throw error;
+        }
+        masterRefreshError = error;
+        break;
+      }
+    }
     if (!this.canWriteStore()) return;
-    run.status = run.failedSymbols ? (run.succeededSymbols ? 'partial' : 'failed') : 'succeeded';
+    // 여기서부터는 동기 구간(await 없음): 승격 접수 마감 + 최종 상태 1회 확정
+    this.acceptingMasterPromotion = false;
+    const masterFailed = masterRefreshError !== null && !run.masterRefreshed;
+    if (masterFailed) {
+      const detail =
+        masterRefreshError instanceof Error && masterRefreshError.message
+          ? masterRefreshError.message
+          : '마스터 다운로드 오류';
+      const masterNote = `마스터 갱신 실패: ${detail}`;
+      run.summary.message = run.summary.message
+        ? `${run.summary.message} / ${masterNote}`
+        : masterNote;
+    }
+    run.status =
+      run.failedSymbols || masterFailed
+        ? run.succeededSymbols
+          ? 'partial'
+          : 'failed'
+        : 'succeeded';
     if (!run.calendarVerified) run.reasonCode = 'CALENDAR_UNVERIFIED';
+    if (masterFailed) run.reasonCode ??= 'MASTER_REFRESH_FAILED';
     run.finishedAt = new Date().toISOString();
     this.store.saveSync(run);
     this.persistedFinalRunId = run.runId;
-    // 일봉 저장 완료 즉시 신호를 해제해 후속 ETF PDF 훅 지연이 장전 SignalBook 재구축을 막지 않도록 분리한다.
+    // 일봉·마스터 최종 상태 저장 완료 즉시 신호를 해제해 후속 ETF PDF 훅 지연이 장전 SignalBook 재구축을 막지 않도록 분리한다.
     this.signalDailyBarsDone();
     if (this.onPostSync && this.canWriteStore()) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -621,25 +694,28 @@ export class MarketDataSync {
         if (timer !== undefined) clearTimeout(timer);
       }
     }
-    await this.flushPendingMasterRefresh(run);
   }
   /**
-   * `includeMaster: false` 실행 중 후속 `start({ includeMaster: true })`가 중복 합류해 승격 래치가 걸린 경우
-   * 종료 직전 1회 마스터 갱신을 수행해 무음 증발을 방지한다.
+   * 이미 최종 상태가 확정된 구간(`onPostSync` 또는 종료 직전 마이크로태스크)에 도착한 `includeMaster: true` 요청을
+   * 확정된 `SyncRun` 상태 변조 없이 단일-비행(single-flight) 후속 마스터 갱신으로 분리 실행한다.
    */
-  private async flushPendingMasterRefresh(run: SyncRun): Promise<void> {
-    if (!this.pendingMasterRefresh || run.masterRefreshed || !this.canWriteStore()) return;
-    this.pendingMasterRefresh = false;
-    try {
-      await this.market.syncMastersAtomic(run.runId);
-    } catch (error) {
-      if (this.persistedFinalRunId === run.runId) {
-        this.persistedFinalRunId = null;
-      }
-      throw error;
-    }
+  private triggerDetachedMasterRefresh(): void {
     if (!this.canWriteStore()) return;
-    run.masterRefreshed = true;
-    this.store.saveSync(run);
+    if (this.detachedMasterRefreshJob) return;
+    const job = (async () => {
+      try {
+        await this.market.syncMastersAtomic();
+      } catch {
+        // 사후 분리 마스터 갱신 실패가 이미 확정된 market_sync_runs · autopilot_daily_close 원장을 변조하지 않도록 격리한다.
+      }
+    })();
+    this.detachedMasterRefreshJob = job;
+    this.detachedPostSyncJobs.add(job);
+    void job.finally(() => {
+      if (this.detachedMasterRefreshJob === job) {
+        this.detachedMasterRefreshJob = null;
+      }
+      this.detachedPostSyncJobs.delete(job);
+    });
   }
 }

@@ -178,7 +178,7 @@ test('issue #541: 마스터 신선도 SSOT(4일 주의 · 7일 만료) 경계 �
   assert.match(warnHtml, /role="status"/);
   assert.match(warnHtml, /노후 주의 · 4일 초과 \(5일 경과\)/);
 
-  // 3) 14일 경과(7일 초과 만료 · #541 재현 조건): danger 배지 + HUD 톤 tone-danger + 장전 후보 제외 문구
+  // 3) 14일 경과(7일 초과 만료 · #541 재현 조건): danger 배지 + HUD 톤 tone-danger + 차기 장전 후보 제외 문구
   const expiredSources = [
     makeSource('KOSPI', '2026-12-10T09:30:18.000Z'),
     makeSource('KOSDAQ', '2026-12-10T09:30:18.000Z'),
@@ -188,9 +188,9 @@ test('issue #541: 마스터 신선도 SSOT(4일 주의 · 7일 만료) 경계 �
   assert.equal(expiredSummary.hasWarn, false);
   assert.match(
     expiredSummary.hudWarnings[0] ?? '',
-    /7일 신선도 초과 · 장전 후보 제외 \(KOSPI 14일 경과, KOSDAQ 14일 경과\)/,
+    /7일 신선도 초과 · 차기 장전 후보 제외 \(KOSPI 14일 경과, KOSDAQ 14일 경과\)/,
   );
-  assert.equal(expiredSummary.healthAxisSuffix, ' · 7일 신선도 초과 · 장전 후보 제외');
+  assert.equal(expiredSummary.healthAxisSuffix, ' · 7일 신선도 초과 · 차기 장전 후보 제외');
   assert.equal(
     resolveMasterHudTone({
       masterKnown: true,
@@ -213,7 +213,8 @@ test('issue #541: 마스터 신선도 SSOT(4일 주의 · 7일 만료) 경계 �
   );
   assert.match(expiredHtml, /data-pill--danger/);
   assert.match(expiredHtml, /role="alert"/);
-  assert.match(expiredHtml, /7일 신선도 초과 · 장전 후보 제외 \(14일 경과\)/);
+  assert.match(expiredHtml, /7일 신선도 초과 · 차기 장전 후보 제외 \(14일 경과\)/);
+  assert.match(expiredHtml, /개장 시각\(09:00 KST\) 기준 7일 초과/);
 
   // 4) 기준 시각 무효(validServerNow=null) 시 오탐 경고 차단
   const unknownSummary = summarizeMasterFreshness(expiredSources, null);

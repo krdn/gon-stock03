@@ -1686,8 +1686,9 @@ test('issue #541: includeMaster=false 실행 중 includeMaster=true 중복 합�
       assert.ok(latest);
       assert.equal(latest.succeededSymbols, 1, '일봉 수집 성공 건수는 보존되어야 한다');
       assert.equal(latest.status, 'partial');
-      assert.equal(latest.reasonCode, 'COLLECTION_FAILED');
+      assert.equal(latest.reasonCode, 'MASTER_REFRESH_FAILED');
       assert.equal(latest.masterRefreshed, false);
+      assert.match(latest.summary.message ?? '', /마스터 갱신 실패/);
 
       // 후속 includeMaster: false 실행은 실패한 래치를 물려받지 않고 정상 succeeded
       const followUp = sync.start({ trigger: 'manual', targetDate, limit: 1, includeMaster: false });
@@ -1702,16 +1703,36 @@ test('issue #541: includeMaster=false 실행 중 includeMaster=true 중복 합�
     }
   }
 
-  // 4) onPostSync 훅 실행 중 includeMaster=true 중복 합류 시에도 무음 증발 없이 마스터 1회 갱신 수렴
+  // 4) [Major 3] onPostSync 훅 실행 중 includeMaster=true 합류: 성공 시 분리 마스터 갱신 실행 + 확정 SyncRun 불변 보존
   {
     const store = new Store(':memory:');
     seedMaster(store);
     const kis = makeMockKis(() => null);
     const market = new MarketData(store, kis, fixtureMasterTransport);
     let masterCalls = 0;
+    const refreshedAt = '2026-12-08T06:46:00.000Z';
     market.syncMastersAtomic = async () => {
       masterCalls += 1;
-      seedMaster(store);
+      store.saveMasters([
+        {
+          exchange: 'KOSPI',
+          source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+          sha256: 'c'.repeat(64),
+          collectedAt: refreshedAt,
+          rows: [
+            {
+              code: '069500',
+              isin: 'KR7069500007',
+              name: 'KODEX 200',
+              exchange: 'KOSPI',
+              kind: 'etf',
+              group: 'EF',
+              tradingHalted: false,
+              liquidation: false,
+            },
+          ],
+        },
+      ]);
     };
     let enteredPostSync!: () => void;
     const onEnteredPostSync = new Promise<void>((resolve) => {
@@ -1737,11 +1758,168 @@ test('issue #541: includeMaster=false 실행 중 includeMaster=true 중복 합�
       releasePostSync();
       await sync.waitForIdle();
 
-      assert.equal(masterCalls, 1, 'onPostSync 중 합류한 includeMaster=true도 종료 전 1회 실행되어야 한다');
+      assert.equal(masterCalls, 1, 'onPostSync 중 합류한 includeMaster=true도 분리 마스터 갱신으로 1회 실행되어야 한다');
+      assert.equal(
+        store.masterData().sources[0]?.lastSuccessAt,
+        refreshedAt,
+        '분리 마스터 갱신 성공 결과가 저장소에 반영되어야 한다',
+      );
       const latest = store.syncRuns(1, true)[0];
       assert.ok(latest);
       assert.equal(latest.status, 'succeeded');
-      assert.equal(latest.masterRefreshed, true);
+      assert.equal(latest.reasonCode, null);
+    } finally {
+      sync.close();
+      kis.close();
+      store.close();
+    }
+  }
+
+  // 5) [Major 1] includeMaster=true 직접 실행 중 DWS 마스터 ZIP 503 실패 시에도 전체 일봉 수집 정상 완료(0종목 실패 SPOF 회귀 차단)
+  {
+    const store = new Store(':memory:');
+    seedMaster(store);
+    const kis = makeMockKis(() => null);
+    const market = new MarketData(store, kis, async () => new Response('DWS 503', { status: 503 }));
+    let masterAttempts = 0;
+    const origSyncMasters = market.syncMastersAtomic.bind(market);
+    market.syncMastersAtomic = async (syncId?: string) => {
+      masterAttempts += 1;
+      return origSyncMasters(syncId);
+    };
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    try {
+      const started = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      assert.equal(started.code, 202);
+      await sync.waitForIdle();
+
+      assert.equal(masterAttempts, 1);
+      const latest = store.syncRuns(1, true)[0];
+      assert.ok(latest);
+      assert.equal(latest.totalSymbols, 1);
+      assert.equal(latest.succeededSymbols, 1, 'DWS 503 실패가 일봉 수집을 0종목으로 중단시키면 안 된다');
+      assert.equal(latest.failedSymbols, 0);
+      assert.equal(latest.masterRefreshed, false);
+      assert.equal(latest.status, 'partial');
+      assert.equal(latest.reasonCode, 'MASTER_REFRESH_FAILED');
+      assert.match(latest.summary.message ?? '', /마스터 갱신 실패/);
+      assert.equal(
+        store.masterData().sources[0]?.lastSuccessAt,
+        '2026-12-07T08:00:00.000Z',
+        '실패 시 기존 커밋 마스터 스냅샷이 보존되어야 한다',
+      );
+    } finally {
+      sync.close();
+      kis.close();
+      store.close();
+    }
+  }
+
+  // 6) [Major 2] collect() 종료 직후·finally 실행 전 마이크로태스크 경계에 도착한 includeMaster=true가 무음 유실되지 않음
+  {
+    const store = new Store(':memory:');
+    seedMaster(store);
+    const kis = makeMockKis(() => null);
+    const market = new MarketData(store, kis, fixtureMasterTransport);
+    let masterCalls = 0;
+    const microRefreshedAt = '2026-12-08T06:47:00.000Z';
+    market.syncMastersAtomic = async () => {
+      masterCalls += 1;
+      store.saveMasters([
+        {
+          exchange: 'KOSPI',
+          source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+          sha256: 'd'.repeat(64),
+          collectedAt: microRefreshedAt,
+          rows: [
+            {
+              code: '069500',
+              isin: 'KR7069500007',
+              name: 'KODEX 200',
+              exchange: 'KOSPI',
+              kind: 'etf',
+              group: 'EF',
+              tradingHalted: false,
+              liquidation: false,
+            },
+          ],
+        },
+      ]);
+    };
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    try {
+      const started = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      assert.equal(started.code, 202);
+
+      // signalDailyBarsDone() 직후 ~ job.finally() 실행 전 마이크로태스크에서 includeMaster=true 도착 시뮬레이션
+      let boundaryRes: ReturnType<MarketDataSync['start']> | null = null;
+      await sync.waitForDailyBarsIdle().then(() => {
+        boundaryRes = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      });
+      await sync.waitForIdle();
+
+      assert.ok(boundaryRes);
+      assert.equal((boundaryRes as ReturnType<MarketDataSync['start']>).code, 202);
+      assert.equal(
+        ((boundaryRes as ReturnType<MarketDataSync['start']>).body as { deduplicated?: boolean }).deduplicated,
+        true,
+        '종료 직전 마이크로태스크에서는 active가 남아 deduplicated=true로 합류한다',
+      );
+      assert.equal(masterCalls, 1, 'finally 직전 마이크로태스크 합류 요청도 0회 증발 없이 1회 실행되어야 한다');
+      assert.equal(store.masterData().sources[0]?.lastSuccessAt, microRefreshedAt);
+    } finally {
+      sync.close();
+      kis.close();
+      store.close();
+    }
+  }
+
+  // 7) [Major 3] onPostSync 중 합류한 includeMaster=true가 503 실패해도 이미 확정된 market_sync_runs(succeeded)를 사후 변조하지 않음
+  {
+    const store = new Store(':memory:');
+    seedMaster(store);
+    const kis = makeMockKis(() => null);
+    const market = new MarketData(store, kis, async () => new Response('DWS 503', { status: 503 }));
+    let masterCalls = 0;
+    const origSyncMasters = market.syncMastersAtomic.bind(market);
+    market.syncMastersAtomic = async (syncId?: string) => {
+      masterCalls += 1;
+      return origSyncMasters(syncId);
+    };
+    let enteredPostSync!: () => void;
+    const onEnteredPostSync = new Promise<void>((resolve) => {
+      enteredPostSync = resolve;
+    });
+    let releasePostSync!: () => void;
+    const postSyncGate = new Promise<void>((resolve) => {
+      releasePostSync = resolve;
+    });
+    const sync = new MarketDataSync(store, kis, market, () => false, async () => {
+      enteredPostSync();
+      await postSyncGate;
+    });
+    try {
+      const started = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      assert.equal(started.code, 202);
+      await onEnteredPostSync;
+
+      const beforeRun = store.syncRuns(1, true)[0];
+      assert.ok(beforeRun);
+      assert.equal(beforeRun.status, 'succeeded');
+
+      const dupDuringPostSync = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      assert.equal(dupDuringPostSync.code, 202);
+      assert.equal((dupDuringPostSync.body as { deduplicated?: boolean }).deduplicated, true);
+
+      releasePostSync();
+      await sync.waitForIdle();
+
+      assert.equal(masterCalls, 1);
+      const afterRun = store.syncRuns(1, true)[0];
+      assert.ok(afterRun);
+      assert.equal(afterRun.runId, beforeRun.runId);
+      assert.equal(afterRun.status, 'succeeded', '이미 확정된 market_sync_runs 상태가 사후 partial로 변조되면 안 된다');
+      assert.equal(afterRun.reasonCode, null);
     } finally {
       sync.close();
       kis.close();

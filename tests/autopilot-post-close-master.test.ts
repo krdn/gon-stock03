@@ -266,3 +266,89 @@ test('issue #541: 장전 유휴 직전 거래일 확정 일봉 백필 경로는 
     await h.cleanup();
   }
 });
+
+test('issue #541 Major 1: 장후 마감(includeMaster=true) 중 DWS 마스터 503 실패 시에도 전체 일봉 수집을 완료하고 양 원장을 partial/MASTER_REFRESH_FAILED로 일치시킨다', async (t) => {
+  const nowMs = Date.parse('2026-12-08T15:45:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  const h = createHarness(nowMs, '2026-12-08');
+  try {
+    let attempts = 0;
+    h.market.syncMastersAtomic = async () => {
+      attempts += 1;
+      throw new Error('DWS 503 Service Unavailable');
+    };
+
+    const close = await h.autopilot.runPostCloseIfDue('2026-12-08');
+    assert.ok(close);
+    assert.equal(close.syncTriggered, true);
+
+    await h.sync.waitForIdle();
+    await Promise.resolve();
+
+    assert.equal(attempts, 1);
+    const latestRun = h.store.syncRuns(1, true)[0];
+    assert.ok(latestRun);
+    assert.ok(latestRun.totalSymbols >= 3, '기존 마스터 기준 전체 심볼 일봉 수집이 실행되어야 한다');
+    assert.equal(latestRun.succeededSymbols, latestRun.totalSymbols, '마스터 503 실패가 일봉 수집을 차단하면 안 된다');
+    assert.equal(latestRun.masterRefreshed, false);
+    assert.equal(latestRun.status, 'partial');
+    assert.equal(latestRun.reasonCode, 'MASTER_REFRESH_FAILED');
+
+    const dailyClose = h.autopilot.snapshot().dailyClose;
+    assert.ok(dailyClose);
+    assert.equal(dailyClose.syncStatus, latestRun.status);
+    assert.equal(dailyClose.syncReasonCode, latestRun.reasonCode);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('issue #541 Major 3: onPostSync 진행 중 includeMaster=true 합류 후 마스터 다운로드가 실패해도 market_sync_runs와 autopilot_daily_close 상태가 불일치하지 않는다', async (t) => {
+  const nowMs = Date.parse('2026-12-08T15:45:00+09:00');
+  t.mock.timers.enable({ apis: ['Date'], now: nowMs });
+  const h = createHarness(nowMs, '2026-12-08');
+  try {
+    let enteredPostSync!: () => void;
+    const onEnteredPostSync = new Promise<void>((resolve) => {
+      enteredPostSync = resolve;
+    });
+    let releasePostSync!: () => void;
+    const postSyncGate = new Promise<void>((resolve) => {
+      releasePostSync = resolve;
+    });
+    h.sync.setPostSyncHook(async () => {
+      enteredPostSync();
+      await postSyncGate;
+    });
+
+    // 선행 includeMaster=false 실행이 일봉 완료 후 onPostSync로 진입한 상태에서 마감 재결합 + 사후 마스터 실패 유도
+    let masterAttempts = 0;
+    h.market.syncMastersAtomic = async () => {
+      masterAttempts += 1;
+      throw new Error('DWS 503 during onPostSync');
+    };
+
+    const preStarted = h.sync.start({ trigger: 'manual', targetDate: '20261208', includeMaster: false });
+    assert.equal(preStarted.code, 202);
+    await onEnteredPostSync;
+
+    // onPostSync 진행 중 executeDailyClose()가 includeMaster=true로 중복 합류 -> 분리 마스터 갱신 실패
+    const closeDuringPostSync = await h.autopilot.runPostCloseIfDue('2026-12-08');
+    assert.ok(closeDuringPostSync);
+
+    releasePostSync();
+    await h.sync.waitForIdle();
+    await Promise.resolve();
+
+    assert.equal(masterAttempts, 1);
+    const latestRun = h.store.syncRuns(1, true)[0];
+    const dailyClose = h.autopilot.snapshot().dailyClose;
+    assert.ok(latestRun);
+    assert.ok(dailyClose);
+    assert.equal(latestRun.status, 'succeeded');
+    assert.equal(dailyClose.syncStatus, latestRun.status, 'market_sync_runs와 autopilot_daily_close 상태가 일치해야 한다');
+    assert.equal(dailyClose.syncReasonCode, latestRun.reasonCode);
+  } finally {
+    await h.cleanup();
+  }
+});

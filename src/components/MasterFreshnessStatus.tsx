@@ -45,7 +45,7 @@ export function summarizeMasterFreshness(
   const hudWarnings: string[] = [];
   if (expiredSources.length > 0) {
     hudWarnings.push(
-      `7일 신선도 초과 · 장전 후보 제외 (${expiredSources.map((s) => `${s.exchange} ${s.ageDays}일 경과`).join(', ')})`,
+      `7일 신선도 초과 · 차기 장전 후보 제외 (${expiredSources.map((s) => `${s.exchange} ${s.ageDays}일 경과`).join(', ')})`,
     );
   }
   if (warnSources.length > 0) {
@@ -55,7 +55,7 @@ export function summarizeMasterFreshness(
   }
 
   const healthAxisSuffix = expiredSources.length > 0
-    ? ' · 7일 신선도 초과 · 장전 후보 제외'
+    ? ' · 7일 신선도 초과 · 차기 장전 후보 제외'
     : warnSources.length > 0
       ? ' · 노후 주의(4일 초과)'
       : '';
@@ -119,8 +119,9 @@ export function MasterFreshnessBadge({
         className="data-pill data-pill--danger"
         data-testid={`master-freshness-${exchange}`}
         role="alert"
+        title="개장 시각(09:00 KST) 기준 7일 초과 마스터는 장전 보고서 후보에서 제외됩니다."
       >
-        7일 신선도 초과 · 장전 후보 제외 ({freshness.ageDays}일 경과)
+        7일 신선도 초과 · 차기 장전 후보 제외 ({freshness.ageDays}일 경과)
       </span>
     );
   }
