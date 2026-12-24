@@ -1926,4 +1926,147 @@ test('issue #541: includeMaster=false 실행 중 includeMaster=true 중복 합�
       store.close();
     }
   }
+
+  // 8) [R2 Major 1] instruments.length > 0이나 069500이 누락된 스냅샷에서 직접 includeMaster=true 호출 시 마스터 1회 복구 후 일봉 수집 완료
+  {
+    const store = new Store(':memory:');
+    store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        sha256: 'e'.repeat(64),
+        collectedAt: '2026-12-07T08:00:00.000Z',
+        rows: [
+          {
+            code: '005930',
+            isin: 'KR7005930003',
+            name: '삼성전자',
+            exchange: 'KOSPI',
+            kind: 'stock',
+            group: 'ST',
+            tradingHalted: false,
+            liquidation: false,
+          },
+        ],
+      },
+    ]);
+    const kis = makeMockKis(() => null);
+    const market = new MarketData(store, kis, fixtureMasterTransport);
+    let masterCalls = 0;
+    market.syncMastersAtomic = async () => {
+      masterCalls += 1;
+      seedMaster(store);
+    };
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    try {
+      const started = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      assert.equal(started.code, 202);
+      await sync.waitForIdle();
+
+      assert.equal(masterCalls, 1, '069500 누락 시 REFERENCE_UNAVAILABLE 조기 종료 전에 마스터 복구가 1회 실행되어야 한다');
+      const latest = store.syncRuns(1, true)[0];
+      assert.ok(latest);
+      assert.equal(latest.status, 'succeeded');
+      assert.equal(latest.succeededSymbols, 1);
+      assert.equal(latest.masterRefreshed, true);
+    } finally {
+      sync.close();
+      kis.close();
+      store.close();
+    }
+  }
+
+  // 9) [R2 Major 2 + Minor 1] detachedMasterRefreshJob 실행 중(sync.running===false) market.busy===true 및 refreshMaster() 상호 배제 + 실패 경고 로그 검증
+  {
+    const store = new Store(':memory:');
+    seedMaster(store);
+    const kis = makeMockKis(() => null);
+    let enteredDetachedDownload!: () => void;
+    const onEnteredDetachedDownload = new Promise<void>((resolve) => {
+      enteredDetachedDownload = resolve;
+    });
+    let releaseDetachedDownload!: () => void;
+    const detachedDownloadGate = new Promise<void>((resolve) => {
+      releaseDetachedDownload = resolve;
+    });
+    let downloadCalls = 0;
+    const gatedMasterTransport: typeof fetch = async (url) => {
+      downloadCalls += 1;
+      if (downloadCalls === 1) {
+        enteredDetachedDownload();
+        await detachedDownloadGate;
+      }
+      const m = String(url).includes('kospi') ? 'kospi' : 'kosdaq';
+      return new Response(readFileSync(new URL(`./fixtures/${m}-master.zip`, import.meta.url)));
+    };
+    const market = new MarketData(store, kis, gatedMasterTransport, () => sync.running);
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    try {
+      const started = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      assert.equal(started.code, 202);
+
+      // 종료 직전 마이크로태스크에서 includeMaster=true 합류 -> detachedMasterRefreshJob 시작
+      await sync.waitForDailyBarsIdle().then(() => {
+        sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      });
+      await onEnteredDetachedDownload;
+      // job.finally()가 active를 정리해 sync.running === false가 된 시점까지 한 틱 양보
+      await delay(10);
+
+      assert.equal(sync.running, false, '직전 SyncRun 종료 후 sync.running은 false다');
+      assert.equal(market.busy, true, 'detachedMasterRefreshJob 실행 중 market.busy는 true여야 한다');
+      assert.equal(market.masterSyncRunning, true, 'detachedMasterRefreshJob 실행 중 market.masterSyncRunning은 true여야 한다');
+      assert.throws(
+        () => market.refreshMaster(),
+        /진행 중/,
+        'detachedMasterRefreshJob 진행 중 동시 refreshMaster() 진입은 차단되어야 한다',
+      );
+      const concurrentSync = sync.start({ trigger: 'manual', targetDate, limit: 1, includeMaster: false });
+      assert.equal(concurrentSync.code, 409, 'detachedMasterRefreshJob 진행 중 신규 sync.start()도 409로 차단되어야 한다');
+
+      releaseDetachedDownload();
+      await sync.waitForIdle();
+
+      assert.equal(market.busy, false);
+      assert.equal(market.masterSyncRunning, false);
+      assert.equal(
+        store.masterData().sources.every((src) => src.phase === 'ready'),
+        true,
+        '상호 배제 보호 하에 ready 마스터 상태가 오염 없이 저장되어야 한다',
+      );
+    } finally {
+      sync.close();
+      kis.close();
+      store.close();
+    }
+
+    // [R2 Minor 1] detachedMasterRefreshJob 실패 시 구조화된 경고 로그 출력 확인
+    const storeWarn = new Store(':memory:');
+    seedMaster(storeWarn);
+    const kisWarn = makeMockKis(() => null);
+    const marketWarn = new MarketData(storeWarn, kisWarn, async () => new Response('DWS 503', { status: 503 }));
+    const syncWarn = new MarketDataSync(storeWarn, kisWarn, marketWarn, () => false);
+    const warnLogs: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnLogs.push(args.map(String).join(' '));
+    };
+    try {
+      const started = syncWarn.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      assert.equal(started.code, 202);
+      await syncWarn.waitForDailyBarsIdle().then(() => {
+        syncWarn.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      });
+      await syncWarn.waitForIdle();
+      assert.ok(
+        warnLogs.some((line) => line.includes('detached_master_refresh_failed')),
+        'detachedMasterRefreshJob 실패 시 구조화된 경고 로그가 기록되어야 한다',
+      );
+    } finally {
+      console.warn = origWarn;
+      syncWarn.close();
+      kisWarn.close();
+      storeWarn.close();
+    }
+  }
 });

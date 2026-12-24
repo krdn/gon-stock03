@@ -1593,6 +1593,9 @@ export function makeServer(
         if (sync.running && ['/api/morning/scan','/api/data/master/refresh','/api/data/daily/step'].includes(path)) {
           json(res,409,{reasonCode:'COLLECTION_ACTIVE',error:'장후 시세 동기화가 진행 중입니다.',scopeNotice}); return;
         }
+        if (path === '/api/data/master/refresh' && market.masterSyncRunning) {
+          json(res,409,{reasonCode:'COLLECTION_ACTIVE',error:'마스터 동기화가 진행 중입니다.',scopeNotice}); return;
+        }
         const eventId = z.uuid().safeParse((input as { requestId?: unknown; id?: unknown } | null)?.requestId ?? (input as { id?: unknown } | null)?.id);
         if (eventId.success) eventRequestId = eventId.data;
         if ((approval || contract) && (path === '/api/risk' || path === '/api/kis/quantity-setting')) {

@@ -231,8 +231,29 @@ export class MarketData {
       envNotice: this.envNotice,
     });
   }
-  get busy() { return this.stepping || !!this.refreshing; }
-  async syncMastersAtomic(syncId?:string) {
+  private atomicSyncInFlight: Promise<void> | null = null;
+  get busy() { return this.stepping || !!this.refreshing || this.atomicSyncInFlight !== null; }
+  /** `syncMastersAtomic()`이 백그라운드(예: 사후 분리 마스터 갱신)에서 실행 중인지 반환한다. */
+  get masterSyncRunning(): boolean {
+    return !this.closed && this.atomicSyncInFlight !== null;
+  }
+  async syncMastersAtomic(syncId?: string): Promise<void> {
+    this.assertWritable('서버가 종료 중이라 마스터 수집을 시작할 수 없습니다.');
+    while (this.refreshing || this.atomicSyncInFlight) {
+      await (this.atomicSyncInFlight ?? this.refreshing)?.catch(() => {});
+      this.assertWritable('서버가 종료 중이라 마스터 수집을 시작할 수 없습니다.');
+    }
+    const job = this.executeSyncMastersAtomic(syncId);
+    this.atomicSyncInFlight = job;
+    try {
+      await job;
+    } finally {
+      if (this.atomicSyncInFlight === job) {
+        this.atomicSyncInFlight = null;
+      }
+    }
+  }
+  private async executeSyncMastersAtomic(syncId?: string): Promise<void> {
     this.assertWritable('서버가 종료 중이라 마스터 수집을 시작할 수 없습니다.');
     const controller = new AbortController();
     this.activeAborts.add(controller);
@@ -257,7 +278,9 @@ export class MarketData {
   }
   refreshMaster() {
     this.assertWritable('서버가 종료 중이라 마스터 수집을 시작할 수 없습니다.');
-    if (this.syncRunning()) throw Error('장후 시세를 동기화하고 있습니다.');
+    if (this.syncRunning() || this.atomicSyncInFlight !== null) {
+      throw Error('장후 시세 또는 마스터 동기화가 진행 중입니다.');
+    }
     if (this.refreshing) return this.refreshing;
     this.refreshing = this.loadMasters().finally(() => { this.refreshing = undefined; });
     return this.refreshing;
@@ -271,7 +294,7 @@ export class MarketData {
     });
     this.store.saveMasterStates(states);
     try {
-      await this.syncMastersAtomic();
+      await this.executeSyncMastersAtomic();
     } catch (error) {
       if (error instanceof MarketDataClosedError || !this.canWriteStore()) {
         throw error instanceof MarketDataClosedError

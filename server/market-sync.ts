@@ -366,8 +366,13 @@ export class MarketDataSync {
       this.resolveDailyBarsDone = resolve;
     });
     let abortedByClose = false;
+    let masterRefreshAttempted = false;
     const job = Promise.resolve()
-      .then(() => this.collect(run, includeMaster, hasExplicitNarrowLimit))
+      .then(() =>
+        this.collect(run, includeMaster, hasExplicitNarrowLimit, () => {
+          masterRefreshAttempted = true;
+        }),
+      )
       .catch((error) => {
         if (error instanceof MarketDataClosedError) {
           abortedByClose = true;
@@ -379,7 +384,10 @@ export class MarketDataSync {
       .finally(() => {
         this.acceptingMasterPromotion = false;
         const carryPendingMaster =
-          !abortedByClose && this.pendingMasterRefresh && !run.masterRefreshed && this.canWriteStore();
+          !abortedByClose &&
+          ((includeMaster && !masterRefreshAttempted) || this.pendingMasterRefresh) &&
+          !run.masterRefreshed &&
+          this.canWriteStore();
         this.pendingMasterRefresh = false;
         this.signalDailyBarsDone();
         if (this.activeJob === job) {
@@ -473,13 +481,16 @@ export class MarketDataSync {
     run.summary.tier1Truncated = run.summary.omitted.length > 0;
     return symbols;
   }
-  private async collect(run: SyncRun, includeMaster: boolean, hasExplicitNarrowLimit = false) {
+  private async collect(
+    run: SyncRun,
+    includeMaster: boolean,
+    hasExplicitNarrowLimit = false,
+    onMasterRefreshAttempted?: () => void,
+  ) {
     if (!this.canWriteStore()) return;
     let masterRefreshError: unknown = null;
-    // 초기 빈 저장소 부트스트랩(기존 마스터 0건)만 선행 수집하고,
-    // 기존 마스터가 존재하면 공개 ZIP 장애(503/타임아웃)가 일봉 수집을 차단(SPOF)하지 않도록 일봉 루프 뒤에서 갱신한다.
-    const needsBootstrapMaster = includeMaster && this.store.masterData().instruments.length === 0;
-    if (needsBootstrapMaster) {
+    const tryRefreshMastersOnce = async (): Promise<void> => {
+      onMasterRefreshAttempted?.();
       if (this.detachedMasterRefreshJob) {
         await this.detachedMasterRefreshJob.catch(() => {});
         if (!this.canWriteStore()) return;
@@ -488,6 +499,7 @@ export class MarketDataSync {
         await this.market.syncMastersAtomic(run.runId);
         if (!this.canWriteStore()) return;
         run.masterRefreshed = true;
+        masterRefreshError = null;
         this.store.saveSync(run);
       } catch (error) {
         if (error instanceof MarketDataClosedError || !this.canWriteStore()) {
@@ -495,9 +507,27 @@ export class MarketDataSync {
         }
         masterRefreshError = error;
       }
+    };
+    // 초기 빈 저장소 부트스트랩(기존 마스터 0건)만 선행 수집하고,
+    // 기존 마스터가 존재하면 공개 ZIP 장애(503/타임아웃)가 일봉 수집을 차단(SPOF)하지 않도록 일봉 루프 뒤에서 갱신한다.
+    const needsBootstrapMaster = includeMaster && this.store.masterData().instruments.length === 0;
+    if (needsBootstrapMaster) {
+      await tryRefreshMastersOnce();
     }
     if (!this.canWriteStore()) return;
-    const symbols = this.symbols(run, hasExplicitNarrowLimit);
+    let symbols = this.symbols(run, hasExplicitNarrowLimit);
+    // 기존 마스터 스냅샷이 있더라도 기준 종목(069500)이 누락·비적격인 상태에서 includeMaster: true가 요청된 경우,
+    // REFERENCE_UNAVAILABLE로 바로 실패시키기 전에 마스터를 1회 복구 갱신한 뒤 심볼 목록을 재산출한다.
+    if (
+      symbols[0] !== '069500' &&
+      includeMaster &&
+      !run.masterRefreshed &&
+      masterRefreshError === null
+    ) {
+      await tryRefreshMastersOnce();
+      if (!this.canWriteStore()) return;
+      symbols = this.symbols(run, hasExplicitNarrowLimit);
+    }
     run.totalSymbols = symbols.length;
     this.store.saveSync(run);
     if (symbols[0] !== '069500') {
@@ -626,21 +656,8 @@ export class MarketDataSync {
     while ((shouldRefreshMaster || this.pendingMasterRefresh) && !run.masterRefreshed && this.canWriteStore()) {
       shouldRefreshMaster = false;
       this.pendingMasterRefresh = false;
-      if (this.detachedMasterRefreshJob) {
-        await this.detachedMasterRefreshJob.catch(() => {});
-        if (!this.canWriteStore()) return;
-      }
-      try {
-        await this.market.syncMastersAtomic(run.runId);
-        if (!this.canWriteStore()) return;
-        run.masterRefreshed = true;
-        masterRefreshError = null;
-        this.store.saveSync(run);
-      } catch (error) {
-        if (error instanceof MarketDataClosedError || !this.canWriteStore()) {
-          throw error;
-        }
-        masterRefreshError = error;
+      await tryRefreshMastersOnce();
+      if (masterRefreshError !== null) {
         break;
       }
     }
@@ -705,8 +722,19 @@ export class MarketDataSync {
     const job = (async () => {
       try {
         await this.market.syncMastersAtomic();
-      } catch {
-        // 사후 분리 마스터 갱신 실패가 이미 확정된 market_sync_runs · autopilot_daily_close 원장을 변조하지 않도록 격리한다.
+      } catch (error) {
+        // 사후 분리 마스터 갱신 실패가 이미 확정된 market_sync_runs · autopilot_daily_close 원장을 변조하지 않도록 격리하되,
+        // 장애 추적을 위해 구조화된 경고 로그를 남긴다.
+        if (this.canWriteStore() && !(error instanceof MarketDataClosedError)) {
+          const reason = error instanceof Error ? error.message : String(error);
+          console.warn(
+            JSON.stringify({
+              event: 'detached_master_refresh_failed',
+              timestamp: new Date().toISOString(),
+              reason,
+            }),
+          );
+        }
       }
     })();
     this.detachedMasterRefreshJob = job;

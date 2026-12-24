@@ -214,7 +214,7 @@ test('issue #541: 마스터 신선도 SSOT(4일 주의 · 7일 만료) 경계 �
   assert.match(expiredHtml, /data-pill--danger/);
   assert.match(expiredHtml, /role="alert"/);
   assert.match(expiredHtml, /7일 신선도 초과 · 차기 장전 후보 제외 \(14일 경과\)/);
-  assert.match(expiredHtml, /개장 시각\(09:00 KST\) 기준 7일 초과/);
+  assert.match(expiredHtml, /정규 개장 시각\(통상 09:00 KST\) 기준 7일 초과/);
 
   // 4) 기준 시각 무효(validServerNow=null) 시 오탐 경고 차단
   const unknownSummary = summarizeMasterFreshness(expiredSources, null);

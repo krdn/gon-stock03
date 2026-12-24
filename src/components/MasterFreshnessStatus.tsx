@@ -119,7 +119,7 @@ export function MasterFreshnessBadge({
         className="data-pill data-pill--danger"
         data-testid={`master-freshness-${exchange}`}
         role="alert"
-        title="개장 시각(09:00 KST) 기준 7일 초과 마스터는 장전 보고서 후보에서 제외됩니다."
+        title="정규 개장 시각(통상 09:00 KST) 기준 7일 초과 마스터는 장전 보고서 후보에서 제외됩니다."
       >
         7일 신선도 초과 · 차기 장전 후보 제외 ({freshness.ageDays}일 경과)
       </span>
