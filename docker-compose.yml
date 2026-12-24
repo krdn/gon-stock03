@@ -104,5 +104,6 @@ networks:
   demo_isolated:
     driver: bridge
     driver_opts:
+      com.docker.network.bridge.name: "br-gonstock03"
       com.docker.network.bridge.enable_ip_masquerade: "false"
       com.docker.network.bridge.enable_icc: "false"
