@@ -5,6 +5,11 @@ import { z } from 'zod';
 import './DataInventory.css';
 import { RealtimeStatus } from '../components/RealtimeStatus';
 import { DataInventoryHelpPanel } from '../components/DataInventoryHelpPanel';
+import {
+  MasterFreshnessBadge,
+  resolveMasterHudTone,
+  summarizeMasterFreshness,
+} from '../components/MasterFreshnessStatus';
 import { Badge, Empty, Panel } from '../components/ui';
 import { useServerNow, useWorkbench } from '../context';
 import { copyToClipboardWithResult } from '../lib/clipboard';
@@ -1425,10 +1430,16 @@ export function DataStatus() {
   const masterVerifiedLabels = masterKnown
     ? [...new Set(master.sources.map(src => masterSourceLabel(src)))]
     : [];
+  const masterFreshness = summarizeMasterFreshness(
+    masterKnown ? master.sources : [],
+    available ? validServerNow : null,
+  );
   const masterAllVerifiedHealthy = masterComplete
     && masterHaltedItems.length === 0
     && masterLiquidationItems.length === 0
-    && !masterHasUnknownFlags;
+    && !masterHasUnknownFlags
+    && !masterFreshness.hasExpired
+    && !masterFreshness.hasWarn;
 
   const masterDisplayHalted = master ? master.instruments.filter(item => item.tradingHalted === true).length : 0;
   const masterDisplayHaltedUnknown = master ? master.instruments.filter(item => item.tradingHalted === undefined).length : 0;
@@ -1529,16 +1540,17 @@ export function DataStatus() {
     : displayWarning || (morningScan?.incompleteCount ?? 0) > 0
       ? 'tone-warn'
       : '';
-  const masterHudTone = !masterKnown
-    ? ''
-    : master.sources.some(src => src.phase === 'error')
-      || masterMissingExchanges.length > 0
-      || masterHaltedItems.length > 0
-      || masterLiquidationItems.length > 0
-      || master.removed.length > 0
-      || masterHasUnknownFlags
-      ? 'tone-warn'
-      : '';
+  const masterHudTone = resolveMasterHudTone({
+    masterKnown,
+    hasErrorSource: masterKnown && master.sources.some(src => src.phase === 'error'),
+    hasMissingExchanges: masterMissingExchanges.length > 0,
+    hasHalted: masterHaltedItems.length > 0,
+    hasLiquidation: masterLiquidationItems.length > 0,
+    hasRemoved: masterKnown && master.removed.length > 0,
+    hasUnknownFlags: masterHasUnknownFlags,
+    hasExpiredFreshness: masterFreshness.hasExpired,
+    hasWarnFreshness: masterFreshness.hasWarn,
+  });
   const dailyHudTone = !runsKnown ? '' : runs.length > 0 && !dailyAllPassedHealthy ? 'tone-warn' : '';
   const realtimeHudTone = !available
     ? ''
@@ -1663,7 +1675,7 @@ export function DataStatus() {
                 : masterRowsMissingForFlags
                   ? ' · 종목 상태 미확인'
                   : ''
-            }`,
+            }${masterFreshness.healthAxisSuffix}`,
     },
     {
       axis: 'KIS 저장 일봉',
@@ -1753,6 +1765,7 @@ export function DataStatus() {
             sources: master.sources.map(src => {
               const sourceHasSnapshot =
                 src.lastSuccessAt !== null || master.instruments.some(row => row.exchange === src.exchange);
+              const srcFreshness = masterFreshness.byExchange[src.exchange];
               return {
                 exchange: src.exchange,
                 phase: src.phase,
@@ -1760,6 +1773,8 @@ export function DataStatus() {
                 verifiedLabel: masterSourceLabel(src),
                 sha256Prefix: src.sha256 ? src.sha256.slice(0, 12) : null,
                 lastSuccessAt: src.lastSuccessAt,
+                freshnessPhase: srcFreshness?.phase ?? 'unknown',
+                ageDays: srcFreshness?.ageDays ?? null,
               };
             }),
           }
@@ -1778,6 +1793,7 @@ export function DataStatus() {
             sources: master.sources.map(src => {
               const sourceHasSnapshot =
                 src.lastSuccessAt !== null || master.instruments.some(row => row.exchange === src.exchange);
+              const srcFreshness = masterFreshness.byExchange[src.exchange];
               return {
                 exchange: src.exchange,
                 phase: src.phase,
@@ -1785,6 +1801,8 @@ export function DataStatus() {
                 verifiedLabel: masterSourceLabel(src),
                 sha256Prefix: src.sha256 ? src.sha256.slice(0, 12) : null,
                 lastSuccessAt: src.lastSuccessAt,
+                freshnessPhase: srcFreshness?.phase ?? 'unknown',
+                ageDays: srcFreshness?.ageDays ?? null,
               };
             }),
           },
@@ -2048,6 +2066,7 @@ export function DataStatus() {
                   }
                   if (master.removed.length > 0) warnings.push(`제외 ${master.removed.length}`);
                   if (masterMissingExchanges.length > 0) warnings.push(`${masterMissingExchanges.join('/')} 누락`);
+                  warnings.push(...masterFreshness.hudWarnings);
                   return `출처: ${masterVerifiedLabels.join(', ') || '미확인'}${warnings.length ? ` · 주의(${warnings.join(' · ')})` : ''}`;
                 })()}
           </p>
@@ -2379,6 +2398,10 @@ export function DataStatus() {
                     >
                       {verifiedLabel}
                     </span>
+                    <MasterFreshnessBadge
+                      exchange={source.exchange}
+                      freshness={masterFreshness.byExchange[source.exchange]}
+                    />
                     {source.sha256 && (
                       <span className="master-hash-group">
                         <code title={source.sha256}>SHA-256 {source.sha256.slice(0, 12)}</code>

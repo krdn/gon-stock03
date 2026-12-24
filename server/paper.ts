@@ -70,7 +70,14 @@ import {
   MAX_ORDERBOOK_AGE_MS,
   MAX_SELL_QUOTE_AGE_MS,
   SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE,
+  inspectProtectiveOrderbook,
+  isPositiveSafeInteger,
+  isValidQuotePriceBand,
+  resolveProtectiveMarketSellCaps,
+  resolveProtectiveMarketSellValuationPrice,
   validateOrderbookForExecution,
+  type ProtectiveMarketSellValuationSource,
+  type ResolvedProtectiveMarketSellAudit,
 } from './autopilot/execution-planner.ts';
 import { resolveAutopilotTradableCash } from './autopilot/tradable-cash.ts';
 import {
@@ -1218,6 +1225,8 @@ export interface AutopilotSubmitContext {
   readonly stopPrice?: number;
   readonly expectedPositionGeneration?: number;
   readonly signalPriceObsSeq?: number;
+  /** 브로커 재검증 시 확정된 보호매도 평가 단가·출처·적용 한도·1주 예외 적용 여부를 호출자에 동기 전달한다. */
+  readonly onProtectiveValuationResolved?: (audit: ResolvedProtectiveMarketSellAudit) => void;
   readonly onRiskHalted?: () => void;
   readonly onUnknownOrder?: () => void;
   readonly onLossLatched?: () => void;
@@ -3963,7 +3972,10 @@ export class PaperBroker {
           ? Math.min(protectiveFormulaCap, deltaManagedCap)
           : protectiveFormulaCap;
       };
-      const canExemptSingleShareExitCap = (unitValuationPrice: number, cap: number): boolean => {
+      const isProtectiveMarketSell = Boolean(
+        autopilot && input.side === 'sell' && market && autopilot.intent === 'protective_exit',
+      );
+      const hasSingleShareExitPreconditions = (evalRisk = risk): boolean => {
         if (
           !autopilot ||
           this.approval ||
@@ -3974,12 +3986,7 @@ export class PaperBroker {
           input.side !== 'sell' ||
           input.qty !== 1 ||
           !isAutopilotExitIntent(autopilot.intent) ||
-          risk.halted ||
-          !Number.isSafeInteger(unitValuationPrice) ||
-          unitValuationPrice <= 0 ||
-          !Number.isFinite(cap) ||
-          cap <= 0 ||
-          unitValuationPrice <= cap
+          evalRisk.halted
         ) {
           return false;
         }
@@ -3995,16 +4002,136 @@ export class PaperBroker {
         if (availableSellable < 1) return false;
         return computeAutopilotRemainingManagedSellCap() >= 1;
       };
+      const canExemptSingleShareExitCap = (
+        unitValuationPrice: number,
+        cap: number,
+        evalRisk = risk,
+      ): boolean => {
+        if (
+          !isPositiveSafeInteger(unitValuationPrice) ||
+          !Number.isFinite(cap) ||
+          cap <= 0 ||
+          unitValuationPrice <= cap
+        ) {
+          return false;
+        }
+        return hasSingleShareExitPreconditions(evalRisk);
+      };
       let singleShareCapExemptionApplied = false;
       let valuationPrice = market ? quote.upper : input.price;
+      let lastProtectiveValuationSource: ProtectiveMarketSellValuationSource | undefined;
+      const computeProtectiveMarketSellEvaluation = (
+        evalRisk = risk,
+      ): ResolvedProtectiveMarketSellAudit & { readonly policyOrderAmount: number } => {
+        if (!autopilot) {
+          throw new KisNotSent('자율 모의매매 내부 컨텍스트를 확인할 수 없습니다.');
+        }
+        if (quote.stopped) {
+          throw new KisNotSent('거래정지 종목은 주문할 수 없습니다.');
+        }
+        if (quote.liquidation !== false || !isValidQuotePriceBand(quote)) {
+          throw new KisNotSent('자율 운용 종목의 실시간 거래·호가 상태를 확인할 수 없습니다.');
+        }
+        const bookInspection = inspectProtectiveOrderbook({
+          code: input.code,
+          quote,
+          orderbook: this.kis.peekFreshOrderbook(input.code, MAX_ORDERBOOK_AGE_MS),
+          nowMs: this.kis.currentTimeMs(),
+          fallbackBestBid1: autopilot.bestBid1,
+        });
+        const protVal = resolveProtectiveMarketSellValuationPrice(
+          quote,
+          bookInspection.valuationBid1Input,
+        );
+        const protCaps = resolveProtectiveMarketSellCaps(autopilot.policy, evalRisk);
+        if (
+          !isPositiveSafeInteger(protVal.valuationPrice) ||
+          protVal.valuationPrice < quote.price ||
+          !isPositiveSafeInteger(quote.upper) ||
+          !Number.isFinite(protCaps.effectiveMaxOrder) ||
+          protCaps.effectiveMaxOrder <= 0 ||
+          !Number.isFinite(protCaps.effectiveMaxPosition) ||
+          protCaps.effectiveMaxPosition <= 0 ||
+          !Number.isFinite(protCaps.effectiveProtectiveMaxOrder) ||
+          protCaps.effectiveProtectiveMaxOrder <= 0 ||
+          !Number.isFinite(protCaps.globalUpperOrderCap) ||
+          protCaps.globalUpperOrderCap <= 0
+        ) {
+          throw new KisNotSent('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+        }
+        const policyOrderAmount = protVal.valuationPrice * input.qty;
+        const globalUpperAmount = quote.upper * input.qty;
+        const exceedsPolicyCap =
+          !Number.isSafeInteger(policyOrderAmount) ||
+          policyOrderAmount <= 0 ||
+          policyOrderAmount > protCaps.effectiveProtectiveMaxOrder;
+        const exceedsGlobalUpperCap =
+          !Number.isSafeInteger(globalUpperAmount) ||
+          globalUpperAmount <= 0 ||
+          globalUpperAmount > protCaps.globalUpperOrderCap;
+
+        let nextExemptionApplied = false;
+        if (!exceedsPolicyCap && !exceedsGlobalUpperCap) {
+          nextExemptionApplied = false;
+        } else {
+          const unitExceedsAtLeastOneCap =
+            protVal.valuationPrice > protCaps.effectiveProtectiveMaxOrder ||
+            quote.upper > protCaps.globalUpperOrderCap;
+          const canExempt =
+            Number.isSafeInteger(policyOrderAmount) &&
+            policyOrderAmount > 0 &&
+            Number.isSafeInteger(globalUpperAmount) &&
+            globalUpperAmount > 0 &&
+            unitExceedsAtLeastOneCap &&
+            hasSingleShareExitPreconditions(evalRisk);
+          if (canExempt) {
+            nextExemptionApplied = true;
+          } else if (exceedsGlobalUpperCap) {
+            throw new KisNotSent('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+          } else {
+            throw new KisNotSent('1회 주문 한도를 초과했습니다.');
+          }
+        }
+        return {
+          policyOrderAmount,
+          valuationPrice: protVal.valuationPrice,
+          valuationSource: protVal.source,
+          effectiveProtectiveMaxOrder: protCaps.effectiveProtectiveMaxOrder,
+          globalUpperOrderCap: protCaps.globalUpperOrderCap,
+          quoteUpperPrice: quote.upper,
+          singleShareCapExemptionApplied: nextExemptionApplied,
+        };
+      };
+      const applyProtectiveMarketSellEvaluation = (
+        evalRes: ResolvedProtectiveMarketSellAudit & { readonly policyOrderAmount: number },
+      ): void => {
+        singleShareCapExemptionApplied = evalRes.singleShareCapExemptionApplied;
+        valuationPrice = evalRes.valuationPrice;
+        lastProtectiveValuationSource = evalRes.valuationSource;
+        autopilot?.onProtectiveValuationResolved?.({
+          valuationPrice: evalRes.valuationPrice,
+          valuationSource: evalRes.valuationSource,
+          effectiveProtectiveMaxOrder: evalRes.effectiveProtectiveMaxOrder,
+          globalUpperOrderCap: evalRes.globalUpperOrderCap,
+          quoteUpperPrice: evalRes.quoteUpperPrice,
+          singleShareCapExemptionApplied: evalRes.singleShareCapExemptionApplied,
+        });
+      };
+      const evaluateProtectiveMarketSellAndEnforceCaps = (evalRisk = risk): number => {
+        const evalRes = computeProtectiveMarketSellEvaluation(evalRisk);
+        applyProtectiveMarketSellEvaluation(evalRes);
+        return evalRes.policyOrderAmount;
+      };
       const effectiveMarketCap = autopilot
         ? Math.min(autopilot.policy.maxOrderAmount, risk.maxOrder)
         : (this.contract?.maxOrderAmount ?? this.approval?.maxAmount ?? 100000);
-      if (market) {
+      if (isProtectiveMarketSell) {
+        evaluateProtectiveMarketSellAndEnforceCaps(risk);
+      } else if (market) {
         const marketValuationInvalid =
-          !Number.isSafeInteger(valuationPrice) ||
-          valuationPrice < quote.price ||
-          valuationPrice <= 0;
+          !isPositiveSafeInteger(quote.price) ||
+          !isPositiveSafeInteger(valuationPrice) ||
+          valuationPrice < quote.price;
         const marketOrderAmount = valuationPrice * input.qty;
         const marketExceedsCap =
           !Number.isSafeInteger(marketOrderAmount) || marketOrderAmount > effectiveMarketCap;
@@ -4076,9 +4203,7 @@ export class PaperBroker {
           quote.liquidation !== false ||
           !Number.isSafeInteger(quote.tickSize) ||
           quote.tickSize <= 0 ||
-          quote.lower <= 0 ||
-          quote.price < quote.lower ||
-          quote.price > quote.upper ||
+          !isValidQuotePriceBand(quote) ||
           !Number.isFinite(initialQuoteAgeMs) ||
           initialQuoteAgeMs < -500 ||
           initialQuoteAgeMs > maxInitialQuoteAgeMs
@@ -4145,12 +4270,15 @@ export class PaperBroker {
         if (autopilot) throw new KisNotSent('지정가가 KIS 가격 제한 범위를 벗어났습니다.');
         throw new PaperLocalRejectedError('지정가가 KIS 가격 제한 범위를 벗어났습니다.');
       }
-      let amount = valuationPrice * input.qty;
+      let amount = isProtectiveMarketSell
+        ? evaluateProtectiveMarketSellAndEnforceCaps(risk)
+        : valuationPrice * input.qty;
       const effectiveMaxOrder = autopilot ? Math.min(autopilot.policy.maxOrderAmount, risk.maxOrder) : risk.maxOrder;
       if (this.approval && input.side === 'buy' && balance.cash - amount < (policy?.cashReserve ?? 1)) throw new PaperLocalRejectedError('승인 조건의 현금 여유가 부족합니다.');
-      if (!Number.isSafeInteger(amount) || amount > effectiveMaxOrder) {
+      if (!isProtectiveMarketSell && (!Number.isSafeInteger(amount) || amount <= 0 || amount > effectiveMaxOrder)) {
         if (
           Number.isSafeInteger(amount) &&
+          amount > 0 &&
           canExemptSingleShareExitCap(valuationPrice, effectiveMaxOrder)
         ) {
           singleShareCapExemptionApplied = true;
@@ -4306,16 +4434,23 @@ export class PaperBroker {
         if (!freshBookCheck.ok) {
           throw new KisNotSent(freshBookCheck.reason);
         }
-        valuationPrice = market ? quote.upper : input.price;
-        amount = valuationPrice * input.qty;
-        if (!Number.isSafeInteger(amount) || amount > effectiveMaxOrder) {
-          if (
-            Number.isSafeInteger(amount) &&
-            canExemptSingleShareExitCap(valuationPrice, effectiveMaxOrder)
-          ) {
-            singleShareCapExemptionApplied = true;
+        if (isProtectiveMarketSell) {
+          amount = evaluateProtectiveMarketSellAndEnforceCaps(risk);
+        } else {
+          valuationPrice = market ? quote.upper : input.price;
+          amount = valuationPrice * input.qty;
+          if (!Number.isSafeInteger(amount) || amount <= 0 || amount > effectiveMaxOrder) {
+            if (
+              Number.isSafeInteger(amount) &&
+              amount > 0 &&
+              canExemptSingleShareExitCap(valuationPrice, effectiveMaxOrder)
+            ) {
+              singleShareCapExemptionApplied = true;
+            } else {
+              throw new KisNotSent('재검증된 1회 주문 한도를 초과하여 자율 주문을 보류합니다.');
+            }
           } else {
-            throw new KisNotSent('재검증된 1회 주문 한도를 초과하여 자율 주문을 보류합니다.');
+            singleShareCapExemptionApplied = false;
           }
         }
         if (input.side === 'buy') {
@@ -4501,6 +4636,10 @@ export class PaperBroker {
         decisionQuoteUnavailableReason = 'ORDERBOOK_EMPTY';
       }
 
+      if (isProtectiveMarketSell) {
+        amount = evaluateProtectiveMarketSellAndEnforceCaps(latestRisk);
+      }
+
       const local: PaperOrder = {
         ...input,
         ...(ceiling !== undefined && { priceCeiling: ceiling }),
@@ -4535,6 +4674,22 @@ export class PaperBroker {
           assertLeaseOwnershipStillValid();
           checkAutopilotPre('reserve');
           runSignalCheck(this.kis.minimumRequestWaitMs(), 'reserve', quote);
+          if (isProtectiveMarketSell) {
+            const reserveQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
+            if (
+              !Number.isFinite(reserveQuoteAgeMs) ||
+              reserveQuoteAgeMs < -500 ||
+              reserveQuoteAgeMs > MAX_SELL_QUOTE_AGE_MS
+            ) {
+              throw new KisNotSent(
+                `예약 직전 현재가 유효기간(${MAX_SELL_QUOTE_AGE_MS / 1_000}초)이 만료되어 자율 주문을 미전송 종결합니다.`,
+              );
+            }
+            amount = evaluateProtectiveMarketSellAndEnforceCaps(this.store.read().risk);
+            local.message = singleShareCapExemptionApplied
+              ? `KIS 모의 전송 중 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE}`
+              : 'KIS 모의 전송 중';
+          }
           this.store.rotateSettledPaperOrders(local.tradeDate);
           const latestOrders = this.store.paperOrders();
           if (this.store.hasPaperOrder(local.requestId) || latestOrders.some(o => ['unknown', 'sending'].includes(o.status))) {
@@ -4661,6 +4816,66 @@ export class PaperBroker {
             const bookAgeAtDispatch = this.kis.currentTimeMs() - Date.parse(freshAutopilotBook.observedAt);
             if (!Number.isFinite(bookAgeAtDispatch) || bookAgeAtDispatch < -500 || bookAgeAtDispatch > MAX_ORDERBOOK_AGE_MS) {
               throw new KisNotSent('전송 직전 호가창 유효기간(2초)이 만료되어 자율 주문을 미전송 종결합니다.');
+            }
+          }
+          if (isProtectiveMarketSell && autopilot) {
+            const quoteAgeAtDispatch = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
+            if (
+              !Number.isFinite(quoteAgeAtDispatch) ||
+              quoteAgeAtDispatch < -500 ||
+              quoteAgeAtDispatch > MAX_SELL_QUOTE_AGE_MS
+            ) {
+              throw new KisNotSent(
+                `전송 직전 현재가 유효기간(${MAX_SELL_QUOTE_AGE_MS / 1_000}초)이 만료되어 자율 주문을 미전송 종결합니다.`,
+              );
+            }
+            const dispatchEval = computeProtectiveMarketSellEvaluation(currentRisk);
+            const reservationNeedsSync =
+              dispatchEval.policyOrderAmount !== amount ||
+              dispatchEval.valuationPrice !== valuationPrice ||
+              dispatchEval.valuationSource !== lastProtectiveValuationSource ||
+              dispatchEval.singleShareCapExemptionApplied !== singleShareCapExemptionApplied;
+            if (reservationNeedsSync) {
+              const nextSendingMessage = dispatchEval.singleShareCapExemptionApplied
+                ? `KIS 모의 전송 중 · ${SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE}`
+                : 'KIS 모의 전송 중';
+              try {
+                this.store.syncSendingProtectiveAutopilotReservation({
+                  signalKey: autopilot.signalKey,
+                  requestId: local.requestId,
+                  account: autopilot.account,
+                  code: local.code,
+                  qty: local.qty,
+                  reservedAmount: dispatchEval.policyOrderAmount,
+                  sendingMessage: nextSendingMessage,
+                  managedSellCap: autopilot.managedSellCap,
+                  assertBeforeCommit: () => {
+                    assertLeaseOwnershipStillValid();
+                    const txRisk = this.store.read().risk;
+                    if (txRisk.halted || JSON.stringify(txRisk) !== JSON.stringify(risk)) {
+                      if (txRisk.halted) autopilot.onRiskHalted?.();
+                      throw new KisNotSent('전송 직전 위험 설정 변경으로 주문을 보내지 않았습니다.');
+                    }
+                  },
+                });
+              } catch (syncErr) {
+                if (
+                  syncErr instanceof AccountLeaseLostError ||
+                  syncErr instanceof AccountLeaseBusyError ||
+                  syncErr instanceof AccountLeaseConflictError ||
+                  syncErr instanceof KisNotSent
+                ) {
+                  throw syncErr;
+                }
+                throw new KisNotSent(
+                  syncErr instanceof Error
+                    ? syncErr.message
+                    : '전송 직전 보호매도 예약 동기화에 실패하여 주문을 미전송 종결합니다.',
+                );
+              }
+              local.message = nextSendingMessage;
+              amount = dispatchEval.policyOrderAmount;
+              applyProtectiveMarketSellEvaluation(dispatchEval);
             }
           }
           if ((this.approval || this.contract?.policy) && (performance.now() - quoteReceived > quoteMs || Date.now() - Date.parse(quote.receivedAt) > quoteMs || Date.now() < Date.parse(quote.receivedAt))) throw new KisNotSent(`승인된 시세의 ${quoteMs / 1000}초 유효기간이 지났습니다.`);
