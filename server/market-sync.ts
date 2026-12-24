@@ -385,7 +385,8 @@ export class MarketDataSync {
         this.acceptingMasterPromotion = false;
         const carryPendingMaster =
           !abortedByClose &&
-          ((includeMaster && !masterRefreshAttempted) || this.pendingMasterRefresh) &&
+          !masterRefreshAttempted &&
+          (includeMaster || this.pendingMasterRefresh) &&
           !run.masterRefreshed &&
           this.canWriteStore();
         this.pendingMasterRefresh = false;
@@ -491,6 +492,7 @@ export class MarketDataSync {
     let masterRefreshError: unknown = null;
     const tryRefreshMastersOnce = async (): Promise<void> => {
       onMasterRefreshAttempted?.();
+      this.pendingMasterRefresh = false;
       if (this.detachedMasterRefreshJob) {
         await this.detachedMasterRefreshJob.catch(() => {});
         if (!this.canWriteStore()) return;
@@ -506,21 +508,25 @@ export class MarketDataSync {
           throw error;
         }
         masterRefreshError = error;
+      } finally {
+        // 진행 중 합류한 중복 승격 요청은 이번 1회 마스터 갱신 시도로 함께 소비해 중복 분리 재시도를 방지한다.
+        this.pendingMasterRefresh = false;
       }
     };
     // 초기 빈 저장소 부트스트랩(기존 마스터 0건)만 선행 수집하고,
     // 기존 마스터가 존재하면 공개 ZIP 장애(503/타임아웃)가 일봉 수집을 차단(SPOF)하지 않도록 일봉 루프 뒤에서 갱신한다.
-    const needsBootstrapMaster = includeMaster && this.store.masterData().instruments.length === 0;
+    const needsBootstrapMaster =
+      (includeMaster || this.pendingMasterRefresh) && this.store.masterData().instruments.length === 0;
     if (needsBootstrapMaster) {
       await tryRefreshMastersOnce();
     }
     if (!this.canWriteStore()) return;
     let symbols = this.symbols(run, hasExplicitNarrowLimit);
-    // 기존 마스터 스냅샷이 있더라도 기준 종목(069500)이 누락·비적격인 상태에서 includeMaster: true가 요청된 경우,
+    // 기존 마스터 스냅샷이 있더라도 기준 종목(069500)이 누락·비적격인 상태에서 includeMaster 또는 승격(pendingMasterRefresh)이 요청된 경우,
     // REFERENCE_UNAVAILABLE로 바로 실패시키기 전에 마스터를 1회 복구 갱신한 뒤 심볼 목록을 재산출한다.
     if (
       symbols[0] !== '069500' &&
-      includeMaster &&
+      (includeMaster || this.pendingMasterRefresh) &&
       !run.masterRefreshed &&
       masterRefreshError === null
     ) {

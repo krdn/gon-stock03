@@ -1976,6 +1976,115 @@ test('issue #541: includeMaster=false 실행 중 includeMaster=true 중복 합�
     }
   }
 
+  // 8-b) [R3 Major 1] 069500 누락 스냅샷에서 includeMaster=false 실행 중 includeMaster=true 합류 시 선행 복구 1회로 일봉 수집 진행 + 복구 실패 시 중복 미실행 검증
+  {
+    const seedOnlySamsung = (store: Store) => {
+      store.saveMasters([
+        {
+          exchange: 'KOSPI',
+          source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+          sha256: 'e'.repeat(64),
+          collectedAt: '2026-12-07T08:00:00.000Z',
+          rows: [
+            {
+              code: '005930',
+              isin: 'KR7005930003',
+              name: '삼성전자',
+              exchange: 'KOSPI',
+              kind: 'stock',
+              group: 'ST',
+              tradingHalted: false,
+              liquidation: false,
+            },
+          ],
+        },
+      ]);
+    };
+
+    // (a) 승격 합류 후 선행 복구 성공 -> 069500 복구 및 당해 실행 일봉 수집 정상 완료
+    const storeOk = new Store(':memory:');
+    seedOnlySamsung(storeOk);
+    const kisOk = makeMockKis(() => null);
+    const marketOk = new MarketData(storeOk, kisOk, fixtureMasterTransport);
+    let okMasterCalls = 0;
+    marketOk.syncMastersAtomic = async () => {
+      okMasterCalls += 1;
+      seedMaster(storeOk);
+    };
+    const syncOk = new MarketDataSync(storeOk, kisOk, marketOk, () => false);
+    try {
+      const first = syncOk.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      const promoted = syncOk.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      assert.equal(first.code, 202);
+      assert.equal(promoted.code, 202);
+      assert.equal((promoted.body as { deduplicated?: boolean }).deduplicated, true);
+
+      await syncOk.waitForIdle();
+
+      assert.equal(okMasterCalls, 1, '승격 합류 요청도 069500 누락 시 선행 복구를 1회 실행해야 한다');
+      const latest = storeOk.syncRuns(1, true)[0];
+      assert.ok(latest);
+      assert.equal(latest.status, 'succeeded');
+      assert.equal(latest.succeededSymbols, 1);
+      assert.equal(latest.masterRefreshed, true);
+    } finally {
+      syncOk.close();
+      kisOk.close();
+      storeOk.close();
+    }
+
+    // (b) 선행 복구 실행 도중 추가 includeMaster=true가 합류하고 복구가 503 실패해도 중복 분리 재시도 없이 정확히 1회만 시도
+    const storeFail = new Store(':memory:');
+    seedOnlySamsung(storeFail);
+    const kisFail = makeMockKis(() => null);
+    let enteredRecovery!: () => void;
+    const onEnteredRecovery = new Promise<void>((resolve) => {
+      enteredRecovery = resolve;
+    });
+    let releaseRecoveryFail!: () => void;
+    const recoveryFailGate = new Promise<void>((resolve) => {
+      releaseRecoveryFail = resolve;
+    });
+    const marketFail = new MarketData(storeFail, kisFail, async () => {
+      enteredRecovery();
+      await recoveryFailGate;
+      return new Response('DWS 503', { status: 503 });
+    });
+    let failMasterCalls = 0;
+    const origSyncFail = marketFail.syncMastersAtomic.bind(marketFail);
+    marketFail.syncMastersAtomic = async (syncId?: string) => {
+      failMasterCalls += 1;
+      return origSyncFail(syncId);
+    };
+    const syncFail = new MarketDataSync(storeFail, kisFail, marketFail, () => false);
+    try {
+      const first = syncFail.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      const promoted = syncFail.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      assert.equal(first.code, 202);
+      assert.equal((promoted.body as { deduplicated?: boolean }).deduplicated, true);
+
+      await onEnteredRecovery;
+      // 복구 실패 직전 동시 합류가 한 번 더 도착해도 이번 1회 시도로 소비되어 중복 재시도가 발생하면 안 된다
+      const concurrentDuringFail = syncFail.start({ trigger: 'manual', targetDate, limit: 1, includeMaster: true });
+      assert.equal(concurrentDuringFail.code, 202);
+      assert.equal((concurrentDuringFail.body as { deduplicated?: boolean }).deduplicated, true);
+
+      releaseRecoveryFail();
+      await syncFail.waitForIdle();
+
+      assert.equal(failMasterCalls, 1, '선행 복구 실패 중 동시 합류가 있더라도 syncMastersAtomic은 정확히 1회만 호출되어야 한다');
+      const latest = storeFail.syncRuns(1, true)[0];
+      assert.ok(latest);
+      assert.equal(latest.status, 'failed');
+      assert.equal(latest.reasonCode, 'REFERENCE_UNAVAILABLE');
+      assert.equal(latest.masterRefreshed, false);
+    } finally {
+      syncFail.close();
+      kisFail.close();
+      storeFail.close();
+    }
+  }
+
   // 9) [R2 Major 2 + Minor 1] detachedMasterRefreshJob 실행 중(sync.running===false) market.busy===true 및 refreshMaster() 상호 배제 + 실패 경고 로그 검증
   {
     const store = new Store(':memory:');
@@ -2067,6 +2176,88 @@ test('issue #541: includeMaster=false 실행 중 includeMaster=true 중복 합�
       syncWarn.close();
       kisWarn.close();
       storeWarn.close();
+    }
+  }
+
+  // 10) [R3 Minor 1] detachedMasterRefreshJob 실행 중(sync.running===false, market.masterSyncRunning===true) HTTP POST /api/morning/scan 및 /api/data/master/refresh 모두 409 COLLECTION_ACTIVE 반환 검증
+  {
+    const storeHttp = new Store(':memory:');
+    seedMaster(storeHttp);
+    const failingDailyKis = new KisClient(
+      { key: 'K541', secret: 'S541', account: '12345678', product: '01' },
+      async (input) => {
+        const u = new URL(String(input));
+        if (u.pathname.endsWith('/tokenP')) {
+          return Response.json({ access_token: 'TOK_541_HTTP', expires_in: 86_400 });
+        }
+        return new Response('kis daily fail', { status: 500 });
+      },
+      0,
+      undefined,
+      () => Date.now(),
+      { ipc: false },
+    );
+    let enteredDetachedHttp!: () => void;
+    const onEnteredDetachedHttp = new Promise<void>((resolve) => {
+      enteredDetachedHttp = resolve;
+    });
+    let releaseDetachedHttp!: () => void;
+    const detachedHttpGate = new Promise<void>((resolve) => {
+      releaseDetachedHttp = resolve;
+    });
+    const realFetch = globalThis.fetch;
+    let dwsHits = 0;
+    const restoreFetch = t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.startsWith('https://new.real.download.dws.co.kr/common/master/')) {
+        dwsHits += 1;
+        if (dwsHits === 1) {
+          enteredDetachedHttp();
+          await detachedHttpGate;
+        }
+        const m = urlStr.includes('kospi') ? 'kospi' : 'kosdaq';
+        return new Response(readFileSync(new URL(`./fixtures/${m}-master.zip`, import.meta.url)));
+      }
+      return realFetch(input, init);
+    });
+    const srv = await startTestServer(storeHttp, failingDailyKis);
+    try {
+      // 069500 일봉 500 실패 -> SyncRun 종료(active=null, sync.running=false) 직후 미시도 includeMaster가 detachedMasterRefreshJob으로 인계
+      const syncRes = await realFetch(`${srv.url}/api/data/sync`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-workbench': 'local' },
+        body: JSON.stringify({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true }),
+      });
+      assert.equal(syncRes.status, 202);
+      await onEnteredDetachedHttp;
+
+      const inv = await (await realFetch(`${srv.url}/api/data/sync`)).json();
+      assert.equal(inv.active, null, 'detachedMasterRefreshJob 시점에는 sync.running(active)이 종료 상태여야 한다');
+
+      const scanRes = await realFetch(`${srv.url}/api/morning/scan`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-workbench': 'local' },
+        body: '{}',
+      });
+      assert.equal(scanRes.status, 409, 'masterSyncRunning 중 POST /api/morning/scan은 409 COLLECTION_ACTIVE를 반환해야 한다');
+      assert.equal((await scanRes.json()).reasonCode, 'COLLECTION_ACTIVE');
+
+      const masterRes = await realFetch(`${srv.url}/api/data/master/refresh`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-workbench': 'local' },
+        body: '{}',
+      });
+      assert.equal(masterRes.status, 409, 'masterSyncRunning 중 POST /api/data/master/refresh도 409 COLLECTION_ACTIVE를 반환해야 한다');
+      assert.equal((await masterRes.json()).reasonCode, 'COLLECTION_ACTIVE');
+
+      releaseDetachedHttp();
+      await delay(20);
+    } finally {
+      releaseDetachedHttp();
+      restoreFetch.mock.restore();
+      await srv.close();
+      failingDailyKis.close();
+      storeHttp.close();
     }
   }
 });
