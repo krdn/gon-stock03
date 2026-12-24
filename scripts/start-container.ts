@@ -22,11 +22,13 @@
  *      `globalThis.fetch`(`redirect: 'error'` 강제), `node:http`, `node:https`, `net.Socket.prototype.connect` 루프백 전용 가드.
  */
 import { randomUUID } from 'node:crypto';
+import dgram from 'node:dgram';
+import dns from 'node:dns';
+import dnsPromises from 'node:dns/promises';
 import {
   chmodSync,
   closeSync,
   constants as fsConstants,
-  copyFileSync,
   fchmodSync,
   fstatSync,
   lstatSync,
@@ -34,18 +36,22 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   realpathSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
-import net from 'node:net';
+import net, { type AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { basename, isAbsolute, join, posix, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   assertNoSymlinkInChain,
   isSameOrInsidePath,
@@ -87,6 +93,19 @@ const ALLOWED_LOOPBACK_OUTBOUND_HOSTS: ReadonlySet<string> = new Set([
   '::1',
   '[::1]',
 ]);
+const ALLOWED_STRICT_DNS_HOSTS: ReadonlySet<string> = new Set([
+  'localhost',
+  '127.0.0.1',
+  '::1',
+]);
+const TEMP_COPY_CHUNK_BYTES = 64 * 1024;
+const MODULE_DEFAULT_OS_TMPDIR: string = (() => {
+  try {
+    return posix.normalize(realpathSync(tmpdir()));
+  } catch {
+    return '/tmp';
+  }
+})();
 
 export const PROTECTED_HOST_LINEAGE_SUFFIXES = [
   '/srv/gon-stock03/data',
@@ -163,6 +182,7 @@ export type ContainerBootstrapErrorCode =
   | 'CONTAINER_STORAGE_PERMISSION_INVALID'
   | 'CONTAINER_STORAGE_HARDLINK_FORBIDDEN'
   | 'CONTAINER_STORAGE_OVERLAP_OR_ALIAS'
+  | 'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN'
   | 'CONTAINER_SQLITE_INTEGRITY_FAILED'
   | 'CONTAINER_LISTENER_CONFIG_INVALID'
   | 'DEMO_OUTBOUND_NETWORK_FORBIDDEN';
@@ -281,6 +301,7 @@ export interface ParsedMountInfoEntry {
   readonly mountOptions: readonly string[];
   readonly fsType: string;
   readonly mountSource: string;
+  readonly superOptions: readonly string[];
 }
 
 /**
@@ -308,7 +329,14 @@ export function parseLinuxMountInfo(rawText: string): ParsedMountInfoEntry[] {
       .filter((s) => s.length > 0);
     const fsType = unescapeMountInfoToken(fields[sepIdx + 1]!);
     const mountSource = unescapeMountInfoToken(fields[sepIdx + 2]!);
-    entries.push({ mountRoot, mountPoint, mountOptions, fsType, mountSource });
+    const superOptions =
+      sepIdx + 3 < fields.length
+        ? unescapeMountInfoToken(fields[sepIdx + 3]!)
+            .split(',')
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0)
+        : [];
+    entries.push({ mountRoot, mountPoint, mountOptions, fsType, mountSource, superOptions });
   }
   return entries;
 }
@@ -343,6 +371,13 @@ function isPosixSameOrInside(candidate: string, base: string): boolean {
   const normBase = posix.normalize(base).replace(/\/+$/, '') || '/';
   if (normBase === '/') return true;
   return normCand === normBase || normCand.startsWith(`${normBase}/`);
+}
+
+function isPosixStrictDescendant(candidate: string, base: string): boolean {
+  const normCand = posix.normalize(candidate).replace(/\/+$/, '') || '/';
+  const normBase = posix.normalize(base).replace(/\/+$/, '') || '/';
+  if (normBase === '/') return normCand !== '/';
+  return normCand !== normBase && normCand.startsWith(`${normBase}/`);
 }
 
 /**
@@ -383,6 +418,22 @@ export function validateContainerMountInfo(params: {
       'LIVE_LEDGER_MOUNT_FORBIDDEN',
       '컨테이너 /proc/self/mountinfo가 비어 있어 바인드 마운트 안전성을 검증할 수 없습니다.',
     );
+  }
+
+  const roTargets = [
+    posix.normalize(fixedPaths.aiAlphaDir),
+    posix.normalize(fixedPaths.warehouseDir),
+  ];
+  if (requireAllFiveMounts) {
+    for (const roTarget of roTargets) {
+      const subMount = entries.find((e) => isPosixStrictDescendant(e.mountPoint, roTarget));
+      if (subMount !== undefined) {
+        throw new ContainerBootstrapError(
+          'CONTAINER_REQUIRED_MOUNT_MISSING',
+          `컨테이너 읽기 전용 필수 마운트(${roTarget}) 하위에 추가 서브마운트(${subMount.mountPoint})가 존재하여 기동을 차단했습니다.`,
+        );
+      }
+    }
   }
 
   const protectedTargets = buildProtectedHostMountTargets(env);
@@ -454,25 +505,45 @@ export function validateContainerMountInfo(params: {
     ];
 
     for (const req of requiredTargets) {
-      const matched = entries.findLast((e) => e.mountPoint === req.target);
-      if (!matched) {
+      const matchingEntries = entries.filter((e) => e.mountPoint === req.target);
+      if (matchingEntries.length === 0) {
         throw new ContainerBootstrapError(
           'CONTAINER_REQUIRED_MOUNT_MISSING',
           `컨테이너 필수 바인드 마운트 엔트리(${req.label}: ${req.target})가 /proc/self/mountinfo에서 확인되지 않았습니다.`,
         );
       }
-      const isRo = matched.mountOptions.includes('ro');
-      if (req.readOnly && !isRo) {
+      if (matchingEntries.length !== 1) {
         throw new ContainerBootstrapError(
           'CONTAINER_REQUIRED_MOUNT_MISSING',
-          `컨테이너 읽기 전용 필수 마운트(${req.label}: ${req.target})가 ro로 마운트되지 않았습니다.`,
+          `컨테이너 필수 바인드 마운트(${req.label}: ${req.target})에 중복·중첩 마운트 엔트리(${matchingEntries.length}개)가 감지되어 기동을 차단했습니다.`,
         );
       }
-      if (!req.readOnly && isRo) {
-        throw new ContainerBootstrapError(
-          'CONTAINER_REQUIRED_MOUNT_MISSING',
-          `컨테이너 쓰기 필수 마운트(${req.label}: ${req.target})가 읽기 전용(ro)으로 마운트되어 있습니다.`,
-        );
+      const matched = matchingEntries[0]!;
+      const hasRo = matched.mountOptions.includes('ro');
+      const hasRw = matched.mountOptions.includes('rw');
+      const hasSuperRo = matched.superOptions.includes('ro');
+
+      if (req.readOnly) {
+        if (!hasRo || hasRw) {
+          throw new ContainerBootstrapError(
+            'CONTAINER_REQUIRED_MOUNT_MISSING',
+            `컨테이너 읽기 전용 필수 마운트(${req.label}: ${req.target})가 명시적 ro(비-rw)로 마운트되지 않았습니다.`,
+          );
+        }
+        const subMount = entries.find((e) => isPosixStrictDescendant(e.mountPoint, req.target));
+        if (subMount !== undefined) {
+          throw new ContainerBootstrapError(
+            'CONTAINER_REQUIRED_MOUNT_MISSING',
+            `컨테이너 읽기 전용 필수 마운트(${req.label}: ${req.target}) 하위에 추가 서브마운트(${subMount.mountPoint})가 존재하여 기동을 차단했습니다.`,
+          );
+        }
+      } else {
+        if (!hasRw || hasRo || hasSuperRo) {
+          throw new ContainerBootstrapError(
+            'CONTAINER_REQUIRED_MOUNT_MISSING',
+            `컨테이너 쓰기 필수 마운트(${req.label}: ${req.target})에 명시적 rw 옵션이 없거나 읽기 전용(ro) 속성이 포함되어 있습니다.`,
+          );
+        }
       }
     }
   }
@@ -602,36 +673,374 @@ export function readVerifiedDemoLedgerMarkerReadOnly(params: {
   }
 }
 
+function resolveEffectiveRawTmpDir(env: NodeJS.ProcessEnv): string {
+  for (const key of ['TMPDIR', 'TMP', 'TEMP'] as const) {
+    const val = env[key];
+    if (typeof val === 'string' && val.length > 0) {
+      return val;
+    }
+  }
+  return tmpdir();
+}
+
 /**
- * 원본 디렉터리를 전혀 건드리지 않고(`-shm`/`-wal` 미생성) `os.tmpdir()` 아래 `0700` 격리 임시 디렉터리에
- * SQLite 메인 파일과 기존 사이드카만 복사해 `PRAGMA integrity_check` 및(지정 시) `_gon_demo_ledger_origin.ledger_id` 일치를 검증한다.
+ * `mkdtempSync` 호출 전에 임시 디렉터리 기반(`os.tmpdir()` / `TMPDIR`)의 정규 물리 경로(`realpathSync`)가
+ * 컨테이너 저장소 5대 마운트(`ledgerDir`, `backupDir`, `stateDir`, `aiAlphaDir`, `warehouseDir`) 및
+ * 호스트 보호 경로와 동일·상위·하위로 중첩되지 않는지 검증한다.
+ */
+export function assertSafeContainerTmpDir(params: {
+  env?: NodeJS.ProcessEnv;
+  forbiddenDirs: readonly string[];
+  boundaryRoot?: string;
+}): string {
+  const env = params.env ?? process.env;
+  const rawTmp = resolveEffectiveRawTmpDir(env).trim();
+  if (!rawTmp || !isAbsolute(rawTmp)) {
+    throw new ContainerBootstrapError(
+      'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN',
+      '임시 디렉터리(TMPDIR)는 비어 있지 않은 절대 경로여야 합니다.',
+    );
+  }
+
+  let normalizedBoundaryRoot: string | null = null;
+  if (params.boundaryRoot) {
+    try {
+      normalizedBoundaryRoot = posix.normalize(resolveCanonicalPhysicalPath(params.boundaryRoot));
+    } catch {
+      normalizedBoundaryRoot = posix.normalize(resolve(params.boundaryRoot));
+    }
+  }
+
+  const normalizedForbidden: string[] = [];
+  for (const dir of params.forbiddenDirs) {
+    if (!dir) continue;
+    try {
+      normalizedForbidden.push(posix.normalize(resolveCanonicalPhysicalPath(dir)));
+    } catch {
+      normalizedForbidden.push(posix.normalize(resolve(dir)));
+    }
+  }
+
+  const checkNoOverlap = (candidateNorm: string) => {
+    if (!candidateNorm || candidateNorm === '/') {
+      throw new ContainerBootstrapError(
+        'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN',
+        '루트 디렉터리(/)는 컨테이너 임시 검증 디렉터리(TMPDIR)로 사용할 수 없습니다.',
+      );
+    }
+    if (
+      normalizedBoundaryRoot !== null &&
+      isSameOrInsidePath(candidateNorm, normalizedBoundaryRoot)
+    ) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN',
+        `임시 검증 디렉터리(TMPDIR: ${candidateNorm})가 컨테이너/저장소 루트(${normalizedBoundaryRoot}) 내부에 위치할 수 없습니다.`,
+      );
+    }
+    for (const forbidden of normalizedForbidden) {
+      if (isSameOrInsidePath(candidateNorm, forbidden)) {
+        throw new ContainerBootstrapError(
+          'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN',
+          `임시 검증 디렉터리(TMPDIR: ${candidateNorm})가 컨테이너 저장소 또는 보호 경로(${forbidden})와 동일하거나 그 하위에 위치할 수 없습니다.`,
+        );
+      }
+      if (
+        isSameOrInsidePath(forbidden, candidateNorm) &&
+        candidateNorm !== MODULE_DEFAULT_OS_TMPDIR
+      ) {
+        throw new ContainerBootstrapError(
+          'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN',
+          `임시 검증 디렉터리(TMPDIR: ${candidateNorm})가 컨테이너 저장소 또는 보호 경로(${forbidden})의 상위 경로와 중첩될 수 없습니다.`,
+        );
+      }
+    }
+  };
+
+  let preCanonicalTmp: string;
+  try {
+    preCanonicalTmp = posix.normalize(resolveCanonicalPhysicalPath(rawTmp));
+  } catch {
+    throw new ContainerBootstrapError(
+      'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN',
+      '임시 검증 디렉터리(TMPDIR)의 정규 물리 경로를 안전하게 확인할 수 없습니다.',
+    );
+  }
+  checkNoOverlap(preCanonicalTmp);
+
+  let realTmp: string;
+  try {
+    realTmp = realpathSync(rawTmp);
+    const st = lstatSync(realTmp, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('TMPDIR is not a real directory');
+    }
+  } catch (err) {
+    if (err instanceof ContainerBootstrapError) {
+      throw err;
+    }
+    throw new ContainerBootstrapError(
+      'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN',
+      '임시 검증 디렉터리(TMPDIR)가 실존하는 유효한 디렉터리가 아닙니다.',
+    );
+  }
+  checkNoOverlap(posix.normalize(realTmp));
+  return realTmp;
+}
+
+function copySqliteFileViaVerifiedFd(params: {
+  srcPath: string;
+  dstPath: string;
+  label: string;
+  preStat: NonNullable<ReturnType<typeof lstatSync>>;
+  expectedUid: number | null;
+  expectedGid: number | null;
+}): void {
+  const { srcPath, dstPath, label, preStat, expectedUid, expectedGid } = params;
+  let srcFd: number;
+  try {
+    srcFd = openSync(srcPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ELOOP') {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
+        `검증 대상 SQLite 파일(${label}) 열기 시 심볼릭 링크(ELOOP)가 감지되었습니다.`,
+      );
+    }
+    throw new ContainerBootstrapError(
+      'CONTAINER_SQLITE_INTEGRITY_FAILED',
+      `검증 대상 SQLite 파일(${label})을 읽기 전용 FD로 열지 못했습니다.`,
+    );
+  }
+
+  try {
+    const fdStat = fstatSync(srcFd, { bigint: true });
+    if (!fdStat.isFile()) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
+        `검증 대상 SQLite 파일(${label}) FD가 일반 파일이 아닙니다.`,
+      );
+    }
+    if (fdStat.nlink !== 1n) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_HARDLINK_FORBIDDEN',
+        `검증 대상 SQLite 파일(${label})에 다중 하드링크(nlink=${fdStat.nlink.toString()})가 감지되었습니다.`,
+      );
+    }
+    if (
+      fdStat.uid !== BigInt(preStat.uid) ||
+      fdStat.gid !== BigInt(preStat.gid) ||
+      (expectedUid !== null && Number(fdStat.uid) !== expectedUid) ||
+      (expectedGid !== null && Number(fdStat.gid) !== expectedGid)
+    ) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_UID_GID_INVALID',
+        `검증 대상 SQLite 파일(${label})의 FD 소유자(UID/GID) 검증에 실패했습니다.`,
+      );
+    }
+    if (fdStat.dev !== BigInt(preStat.dev) || fdStat.ino !== BigInt(preStat.ino)) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
+        `검증 대상 SQLite 파일(${label}) 복사 중 파일 교체(dev/ino 불일치)가 감지되어 중단했습니다.`,
+      );
+    }
+
+    const dstFd = openSync(
+      dstPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG,
+      0o600,
+    );
+    try {
+      if (process.platform !== 'win32') {
+        fchmodSync(dstFd, 0o600);
+      }
+      const chunk = Buffer.allocUnsafe(TEMP_COPY_CHUNK_BYTES);
+      let readPos = 0;
+      while (true) {
+        const bytesRead = readSync(srcFd, chunk, 0, chunk.length, readPos);
+        if (bytesRead <= 0) break;
+        readPos += bytesRead;
+        let written = 0;
+        while (written < bytesRead) {
+          written += writeSync(dstFd, chunk, written, bytesRead - written);
+        }
+      }
+    } finally {
+      closeSync(dstFd);
+    }
+  } finally {
+    closeSync(srcFd);
+  }
+}
+
+interface SqlitePragmaTableInfoRow {
+  cid?: unknown;
+  name?: unknown;
+  type?: unknown;
+  notnull?: unknown;
+  dflt_value?: unknown;
+  pk?: unknown;
+  hidden?: unknown;
+}
+
+function assertValidDemoLedgerOriginTableAndRow(
+  db: DatabaseSync,
+  expectedLedgerId: string,
+  expectedCreatedAt: string,
+): void {
+  const hasOriginTable = db
+    .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(DEMO_LEDGER_ORIGIN_TABLE) as { ok?: unknown } | undefined;
+  if (!hasOriginTable) {
+    throw new ContainerBootstrapError(
+      'DEMO_LEDGER_ORIGIN_MISMATCH',
+      '기존 workspace.sqlite 내부에 DEMO 출처 봉인 테이블(_gon_demo_ledger_origin)이 없어 외부 원장 교체로 차단했습니다.',
+    );
+  }
+
+  let tableInfo: SqlitePragmaTableInfoRow[];
+  let tableXInfo: SqlitePragmaTableInfoRow[];
+  try {
+    tableInfo = db
+      .prepare(`PRAGMA table_info(${DEMO_LEDGER_ORIGIN_TABLE})`)
+      .all() as SqlitePragmaTableInfoRow[];
+    tableXInfo = db
+      .prepare(`PRAGMA table_xinfo(${DEMO_LEDGER_ORIGIN_TABLE})`)
+      .all() as SqlitePragmaTableInfoRow[];
+  } catch {
+    throw new ContainerBootstrapError(
+      'DEMO_LEDGER_ORIGIN_MISMATCH',
+      '기존 workspace.sqlite의 DEMO 출처 테이블 스키마를 조회할 수 없어 기동을 차단했습니다.',
+    );
+  }
+
+  if (
+    tableInfo.length !== 2 ||
+    tableXInfo.length !== 2 ||
+    tableXInfo.some((col) => Number(col.hidden ?? 0) !== 0)
+  ) {
+    throw new ContainerBootstrapError(
+      'DEMO_LEDGER_ORIGIN_MISMATCH',
+      'DEMO 출처 봉인 테이블(_gon_demo_ledger_origin)의 컬럼 집합이 정준 2개(ledger_id, created_at)와 일치하지 않습니다.',
+    );
+  }
+
+  const ledgerIdCol = tableInfo.find((col) => col.name === 'ledger_id');
+  const createdAtCol = tableInfo.find((col) => col.name === 'created_at');
+  if (
+    !ledgerIdCol ||
+    !createdAtCol ||
+    ledgerIdCol.type !== 'TEXT' ||
+    Number(ledgerIdCol.pk) !== 1 ||
+    Number(ledgerIdCol.notnull) !== 0 ||
+    ledgerIdCol.dflt_value !== null ||
+    createdAtCol.type !== 'TEXT' ||
+    Number(createdAtCol.notnull) !== 1 ||
+    Number(createdAtCol.pk) !== 0 ||
+    createdAtCol.dflt_value !== null
+  ) {
+    throw new ContainerBootstrapError(
+      'DEMO_LEDGER_ORIGIN_MISMATCH',
+      'DEMO 출처 봉인 테이블(_gon_demo_ledger_origin)의 컬럼 타입 또는 PK/NOT NULL 제약이 변조되었습니다.',
+    );
+  }
+
+  let rows: Array<{ ledger_id?: unknown; created_at?: unknown }>;
+  try {
+    rows = db
+      .prepare(`SELECT ledger_id, created_at FROM ${DEMO_LEDGER_ORIGIN_TABLE}`)
+      .all() as Array<{ ledger_id?: unknown; created_at?: unknown }>;
+  } catch {
+    throw new ContainerBootstrapError(
+      'DEMO_LEDGER_ORIGIN_MISMATCH',
+      '기존 workspace.sqlite의 DEMO 출처 테이블을 읽을 수 없어 기동을 차단했습니다.',
+    );
+  }
+
+  if (
+    rows.length !== 1 ||
+    typeof rows[0]?.ledger_id !== 'string' ||
+    typeof rows[0]?.created_at !== 'string' ||
+    rows[0].ledger_id !== expectedLedgerId ||
+    rows[0].created_at !== expectedCreatedAt
+  ) {
+    throw new ContainerBootstrapError(
+      'DEMO_LEDGER_ORIGIN_MISMATCH',
+      'DEMO 마커(ledgerId/createdAt)와 workspace.sqlite 내부 단일 출처 행이 일치하지 않아 기동을 차단했습니다.',
+    );
+  }
+}
+
+/**
+ * 원본 디렉터리를 전혀 건드리지 않고(`-shm`/`-wal` 미생성) 검증된 `os.tmpdir()` 아래 `0700` 격리 임시 디렉터리에
+ * `O_RDONLY | O_NOFOLLOW` FD 기반으로 SQLite 메인 파일과 기존 사이드카를 복사해
+ * `PRAGMA integrity_check` 및(지정 시) `_gon_demo_ledger_origin` 전체 스키마·`ledger_id`·`created_at` 단일 행 일치를 검증한다.
  */
 export function verifySqliteIntegrityAndOriginViaTempCopy(params: {
   dbFilePath: string;
   label: string;
   expectedLedgerId?: string;
+  expectedCreatedAt?: string;
+  expectedUid?: number | null;
+  expectedGid?: number | null;
+  env?: NodeJS.ProcessEnv;
+  forbiddenDirs?: readonly string[];
+  boundaryRoot?: string;
 }): void {
-  const { dbFilePath, label, expectedLedgerId } = params;
-  const tempDir = mkdtempSync(join(tmpdir(), 'gon-demo-db-verify-'));
-  chmodSync(tempDir, 0o700);
+  const { dbFilePath, label, expectedLedgerId, expectedCreatedAt } = params;
+  const env = params.env ?? process.env;
+  const expectedUid = params.expectedUid !== undefined ? params.expectedUid : null;
+  const expectedGid = params.expectedGid !== undefined ? params.expectedGid : null;
+  const forbiddenDirs =
+    params.forbiddenDirs ?? [dirname(resolve(dbFilePath)), ...buildProtectedHostMountTargets(env)];
+
+  const verifiedTmpRoot = assertSafeContainerTmpDir({
+    env,
+    forbiddenDirs,
+    boundaryRoot: params.boundaryRoot,
+  });
+  const tempDir = mkdtempSync(join(verifiedTmpRoot, 'gon-demo-db-verify-'));
 
   let db: DatabaseSync | null = null;
   try {
+    if (process.platform !== 'win32') {
+      chmodSync(tempDir, 0o700);
+    }
     const fileName = basename(dbFilePath);
     const tempDbPath = join(tempDir, fileName);
 
     for (const suffix of SQLITE_SIDECARS) {
       const src = `${dbFilePath}${suffix}`;
       const st = lstatSync(src, { throwIfNoEntry: false });
-      if (!st) continue;
-      if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
+      if (!st) {
+        if (suffix === '') {
+          throw new ContainerBootstrapError(
+            'CONTAINER_SQLITE_INTEGRITY_FAILED',
+            `검증 대상 SQLite 메인 파일(${label})이 존재하지 않습니다.`,
+          );
+        }
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isFile()) {
         throw new ContainerBootstrapError(
           'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
           `검증 대상 SQLite 파일(${label}${suffix})이 단일 일반 파일이 아닙니다.`,
         );
       }
-      copyFileSync(src, `${tempDbPath}${suffix}`);
-      chmodSync(`${tempDbPath}${suffix}`, 0o600);
+      if (st.nlink !== 1) {
+        throw new ContainerBootstrapError(
+          'CONTAINER_STORAGE_HARDLINK_FORBIDDEN',
+          `검증 대상 SQLite 파일(${label}${suffix})에 다중 하드링크(nlink=${st.nlink})는 허용되지 않습니다.`,
+        );
+      }
+      copySqliteFileViaVerifiedFd({
+        srcPath: src,
+        dstPath: `${tempDbPath}${suffix}`,
+        label: `${label}${suffix}`,
+        preStat: st,
+        expectedUid,
+        expectedGid,
+      });
     }
 
     try {
@@ -655,33 +1064,14 @@ export function verifySqliteIntegrityAndOriginViaTempCopy(params: {
       );
     }
 
-    if (expectedLedgerId !== undefined) {
-      const hasOriginTable = db
-        .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .get(DEMO_LEDGER_ORIGIN_TABLE) as { ok?: unknown } | undefined;
-      if (!hasOriginTable) {
+    if (expectedLedgerId !== undefined || expectedCreatedAt !== undefined) {
+      if (typeof expectedLedgerId !== 'string' || typeof expectedCreatedAt !== 'string') {
         throw new ContainerBootstrapError(
           'DEMO_LEDGER_ORIGIN_MISMATCH',
-          '기존 workspace.sqlite 내부에 DEMO 출처 봉인 테이블(_gon_demo_ledger_origin)이 없어 외부 원장 교체로 차단했습니다.',
+          'DEMO 출처 대조를 위한 expectedLedgerId 및 expectedCreatedAt 값이 모두 필요합니다.',
         );
       }
-      let rows: Array<{ ledger_id?: unknown }>;
-      try {
-        rows = db
-          .prepare(`SELECT ledger_id FROM ${DEMO_LEDGER_ORIGIN_TABLE}`)
-          .all() as Array<{ ledger_id?: unknown }>;
-      } catch {
-        throw new ContainerBootstrapError(
-          'DEMO_LEDGER_ORIGIN_MISMATCH',
-          '기존 workspace.sqlite의 DEMO 출처 테이블을 읽을 수 없어 기동을 차단했습니다.',
-        );
-      }
-      if (rows.length !== 1 || rows[0]?.ledger_id !== expectedLedgerId) {
-        throw new ContainerBootstrapError(
-          'DEMO_LEDGER_ORIGIN_MISMATCH',
-          'DEMO 마커(ledgerId)와 workspace.sqlite 내부 출처 식별자(ledger_id)가 일치하지 않아 기동을 차단했습니다.',
-        );
-      }
+      assertValidDemoLedgerOriginTableAndRow(db, expectedLedgerId, expectedCreatedAt);
     }
   } finally {
     try {
@@ -852,14 +1242,160 @@ function validateNodeHttpRequestArgs(defaultProtocol: 'http:' | 'https:', args: 
   assertLoopbackHttpTarget(protocol, hosts, hasSocketOrCustomConn);
 }
 
+function stripOptionalIpv6Brackets(rawHost: string): string {
+  const trimmed = rawHost.trim();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function isStrictLoopbackResolvedIp(rawAddress: unknown): boolean {
+  if (typeof rawAddress !== 'string') return false;
+  const cleaned = stripOptionalIpv6Brackets(rawAddress).toLowerCase();
+  if (net.isIP(cleaned) === 0) return false;
+  return cleaned === '127.0.0.1' || cleaned === '::1' || cleaned === '::ffff:127.0.0.1';
+}
+
+function assertStrictAllowedDnsHostname(hostname: unknown): string {
+  if (typeof hostname !== 'string' || hostname !== hostname.trim()) {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '1단계 DEMO 컨테이너에서는 비-루프백 DNS 호스트 조회가 봉쇄되어 있습니다.',
+    );
+  }
+  const normalized = hostname.toLowerCase();
+  if (!ALLOWED_STRICT_DNS_HOSTS.has(normalized)) {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      `1단계 DEMO 컨테이너에서는 루프백(localhost/127.0.0.1/::1) 외 도메인 조회(${normalized})가 봉쇄되어 있습니다.`,
+    );
+  }
+  return normalized;
+}
+
+type NodeLookupFn = (
+  hostname: string,
+  optionsOrCb: unknown,
+  maybeCb?: unknown,
+) => void;
+
+function wrapSafeLoopbackLookup(delegateLookup: NodeLookupFn): NodeLookupFn {
+  return function guardedLookupImpl(
+    this: unknown,
+    hostname: string,
+    optionsOrCb: unknown,
+    maybeCb?: unknown,
+  ): void {
+    assertStrictAllowedDnsHostname(hostname);
+    const hasOptions = typeof optionsOrCb !== 'function';
+    const rawCb = (hasOptions ? maybeCb : optionsOrCb) as
+      | ((err: Error | null, address?: unknown, family?: number) => void)
+      | undefined;
+    if (typeof rawCb !== 'function') {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        'DNS lookup 콜백 형식이 유효하지 않습니다.',
+      );
+    }
+
+    const safeCb = (err: Error | null, addressOrList?: unknown, family?: number) => {
+      if (err) {
+        rawCb(err);
+        return;
+      }
+      if (Array.isArray(addressOrList)) {
+        if (
+          addressOrList.length === 0 ||
+          addressOrList.some(
+            (item) =>
+              !item ||
+              typeof item !== 'object' ||
+              !isStrictLoopbackResolvedIp((item as { address?: unknown }).address),
+          )
+        ) {
+          rawCb(
+            new ContainerBootstrapError(
+              'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+              'DNS lookup 최종 반환 주소에 비-루프백 IP가 포함되어 연결을 차단했습니다.',
+            ),
+          );
+          return;
+        }
+        rawCb(null, addressOrList);
+        return;
+      }
+      if (!isStrictLoopbackResolvedIp(addressOrList)) {
+        rawCb(
+          new ContainerBootstrapError(
+            'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            'DNS lookup 최종 반환 주소가 루프백 IP(127.0.0.1/::1)가 아니어서 연결을 차단했습니다.',
+          ),
+        );
+        return;
+      }
+      rawCb(null, addressOrList, family);
+    };
+
+    if (hasOptions) {
+      Reflect.apply(delegateLookup, this, [hostname, optionsOrCb, safeCb]);
+    } else {
+      Reflect.apply(delegateLookup, this, [hostname, safeCb]);
+    }
+  };
+}
+
+function verifyResolvedDnsRecordsAreLoopback(records: unknown): void {
+  if (Array.isArray(records)) {
+    if (records.length === 0) {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        '비어 있는 DNS 응답 레코드가 차단되었습니다.',
+      );
+    }
+    for (const item of records) {
+      if (typeof item === 'string') {
+        if (!isStrictLoopbackResolvedIp(item)) {
+          throw new ContainerBootstrapError(
+            'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            'DNS resolve 응답에 비-루프백 주소가 포함되어 차단했습니다.',
+          );
+        }
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        'address' in item &&
+        isStrictLoopbackResolvedIp((item as { address?: unknown }).address)
+      ) {
+        continue;
+      } else {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          'DNS resolve 응답에 허용되지 않은 레코드 형식이 포함되어 차단했습니다.',
+        );
+      }
+    }
+    return;
+  }
+  throw new ContainerBootstrapError(
+    'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+    'DNS resolve 응답에 허용되지 않은 레코드 형식이 포함되어 차단했습니다.',
+  );
+}
+
 /**
- * 저수준 `net.Socket.prototype.connect` 인자(정규화 `[options, cb]` 튜플, `options`, `(port, host)`, IPC 경로)를 검증해
- * 로컬 루프백(`127.0.0.1`/`localhost`/`::1`) TCP 이외의 모든 소켓 연결(외부 TCP/TLS/WS 및 Unix 도메인 소켓)을 차단한다.
+ * 저수준 `net.Socket.prototype.connect` 인자(정규화 `[options, cb]` 튜플, `options`, `(port, host)`, IPC 경로)를 검증·정규화해
+ * 로컬 루프백(`127.0.0.1`/`localhost`/`::1`) TCP 이외의 모든 소켓 연결 및 사용자 정의 `lookup` 우회를 원천 차단한다.
  */
-function validateNetSocketConnectArgs(rawArgs: unknown[]): void {
-  const args = Array.isArray(rawArgs[0]) ? (rawArgs[0] as unknown[]) : rawArgs;
+function normalizeAndValidateNetSocketConnectArgs(
+  rawArgs: unknown[],
+  fallbackLookup: NodeLookupFn,
+): { options: net.TcpSocketConnectOpts; connectListener?: () => void } {
+  const isTuple = Array.isArray(rawArgs[0]);
+  const args = isTuple ? (rawArgs[0] as unknown[]) : rawArgs;
   const first = args[0];
   const second = args[1];
+  const third = args[2];
 
   if (typeof first === 'number' || (typeof first === 'string' && /^\d+$/.test(first))) {
     const port = Number(first);
@@ -876,11 +1412,23 @@ function validateNetSocketConnectArgs(rawArgs: unknown[]): void {
         '1단계 DEMO 컨테이너에서는 비-루프백 TCP 소켓 연결이 봉쇄되어 있습니다.',
       );
     }
-    return;
+    const cb =
+      typeof second === 'function'
+        ? (second as () => void)
+        : typeof third === 'function'
+          ? (third as () => void)
+          : undefined;
+    return {
+      options: {
+        port,
+        host: stripOptionalIpv6Brackets(rawHost),
+        lookup: wrapSafeLoopbackLookup(fallbackLookup) as net.LookupFunction,
+      },
+      connectListener: cb,
+    };
   }
 
   if (typeof first === 'string') {
-    // Unix domain socket / IPC pipe 경로 차단 (예: /var/run/docker.sock)
     throw new ContainerBootstrapError(
       'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
       '1단계 DEMO 컨테이너에서는 로컬 IPC/Unix 도메인 소켓 아웃바운드 연결이 봉쇄되어 있습니다.',
@@ -895,7 +1443,7 @@ function validateNetSocketConnectArgs(rawArgs: unknown[]): void {
         '1단계 DEMO 컨테이너에서는 원시 소켓 FD 연결이 봉쇄되어 있습니다.',
       );
     }
-    if ((opt.port === undefined || opt.port === null) && typeof opt.path === 'string') {
+    if (typeof opt.path === 'string') {
       throw new ContainerBootstrapError(
         'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
         '1단계 DEMO 컨테이너에서는 Unix 도메인 소켓 연결이 봉쇄되어 있습니다.',
@@ -931,7 +1479,31 @@ function validateNetSocketConnectArgs(rawArgs: unknown[]): void {
         );
       }
     }
-    return;
+
+    if (opt.lookup !== undefined && typeof opt.lookup !== 'function') {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        '유효하지 않은 소켓 lookup 옵션입니다.',
+      );
+    }
+
+    const resolvedHost = stripOptionalIpv6Brackets(
+      typeof opt.host === 'string' && opt.host.length > 0
+        ? opt.host
+        : typeof opt.hostname === 'string' && opt.hostname.length > 0
+          ? opt.hostname
+          : 'localhost',
+    );
+    const delegateLookup =
+      typeof opt.lookup === 'function' ? (opt.lookup as NodeLookupFn) : fallbackLookup;
+    const safeOptions: net.TcpSocketConnectOpts = {
+      ...(opt as unknown as net.TcpSocketConnectOpts),
+      port,
+      host: resolvedHost,
+      lookup: wrapSafeLoopbackLookup(delegateLookup) as net.LookupFunction,
+    };
+    const cb = typeof second === 'function' ? (second as () => void) : undefined;
+    return { options: safeOptions, connectListener: cb };
   }
 
   throw new ContainerBootstrapError(
@@ -940,21 +1512,255 @@ function validateNetSocketConnectArgs(rawArgs: unknown[]): void {
   );
 }
 
+function normalizeAndValidateTlsConnectArgs(
+  rawArgs: unknown[],
+  fallbackLookup: NodeLookupFn,
+): { options: tls.ConnectionOptions; callback?: () => void } {
+  const first = rawArgs[0];
+  const second = rawArgs[1];
+  const third = rawArgs[2];
+  const fourth = rawArgs[3];
+
+  let port: number | undefined;
+  let explicitHost: string | undefined;
+  let optObj: Record<string, unknown> = {};
+  let cb: (() => void) | undefined;
+
+  if (typeof first === 'number' || (typeof first === 'string' && /^\d+$/.test(first))) {
+    port = Number(first);
+    if (typeof second === 'string') {
+      explicitHost = second;
+      if (third && typeof third === 'object') {
+        optObj = third as Record<string, unknown>;
+        if (typeof fourth === 'function') cb = fourth as () => void;
+      } else if (typeof third === 'function') {
+        cb = third as () => void;
+      }
+    } else if (second && typeof second === 'object') {
+      optObj = second as Record<string, unknown>;
+      if (typeof third === 'function') cb = third as () => void;
+    } else if (typeof second === 'function') {
+      cb = second as () => void;
+    }
+  } else if (typeof first === 'string') {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '1단계 DEMO 컨테이너에서는 Unix 도메인 TLS 소켓 연결이 봉쇄되어 있습니다.',
+    );
+  } else if (first && typeof first === 'object') {
+    optObj = first as Record<string, unknown>;
+    if (typeof second === 'function') cb = second as () => void;
+  } else {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '알 수 없는 tls.connect 인자 형식이 봉쇄되었습니다.',
+    );
+  }
+
+  if (optObj.path !== undefined || optObj.fd !== undefined) {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '1단계 DEMO 컨테이너에서는 IPC/FD 기반 TLS 연결이 봉쇄되어 있습니다.',
+    );
+  }
+
+  const hostCandidates: string[] = [];
+  if (explicitHost !== undefined && explicitHost.length > 0) hostCandidates.push(explicitHost);
+  if (typeof optObj.host === 'string' && optObj.host.length > 0) hostCandidates.push(optObj.host);
+  if (typeof optObj.hostname === 'string' && optObj.hostname.length > 0) {
+    hostCandidates.push(optObj.hostname);
+  }
+  if (typeof optObj.servername === 'string' && optObj.servername.length > 0) {
+    hostCandidates.push(optObj.servername);
+  }
+
+  for (const raw of hostCandidates) {
+    if (!ALLOWED_LOOPBACK_OUTBOUND_HOSTS.has(normalizeHostCandidate(raw))) {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        '1단계 DEMO 컨테이너에서는 비-루프백 TLS 연결이 봉쇄되어 있습니다.',
+      );
+    }
+  }
+
+  if (optObj.socket !== undefined) {
+    const sock = optObj.socket as { remoteAddress?: unknown } | null;
+    if (
+      !sock ||
+      !(sock instanceof net.Socket) ||
+      !isStrictLoopbackResolvedIp(sock.remoteAddress)
+    ) {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        '1단계 DEMO 컨테이너에서는 루프백이 검증되지 않은 사용자 정의 스트림 TLS 업그레이드가 봉쇄되어 있습니다.',
+      );
+    }
+    return {
+      options: { ...(optObj as tls.ConnectionOptions) },
+      callback: cb,
+    };
+  }
+
+  const finalPort = port !== undefined ? port : Number(optObj.port);
+  if (!Number.isInteger(finalPort) || finalPort < 1 || finalPort > 65535) {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '유효하지 않은 TLS 소켓 포트입니다.',
+    );
+  }
+
+  if (optObj.lookup !== undefined && typeof optObj.lookup !== 'function') {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '유효하지 않은 TLS lookup 옵션입니다.',
+    );
+  }
+
+  const resolvedHost = stripOptionalIpv6Brackets(
+    explicitHost ??
+      (typeof optObj.host === 'string' && optObj.host.length > 0
+        ? optObj.host
+        : typeof optObj.hostname === 'string' && optObj.hostname.length > 0
+          ? optObj.hostname
+          : 'localhost'),
+  );
+  const delegateLookup =
+    typeof optObj.lookup === 'function' ? (optObj.lookup as NodeLookupFn) : fallbackLookup;
+
+  return {
+    options: {
+      ...(optObj as tls.ConnectionOptions),
+      port: finalPort,
+      host: resolvedHost,
+      lookup: wrapSafeLoopbackLookup(delegateLookup) as net.LookupFunction,
+    },
+    callback: cb,
+  };
+}
+
+function validateDgramPort(rawPort: unknown): void {
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '유효하지 않은 UDP 대상 포트입니다.',
+    );
+  }
+}
+
+function validateDgramAddress(rawAddress: unknown): void {
+  if (rawAddress === undefined) return;
+  if (typeof rawAddress !== 'string' || rawAddress.trim() !== rawAddress || rawAddress.length === 0) {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '1단계 DEMO 컨테이너에서는 비-루프백 UDP 송신이 봉쇄되어 있습니다.',
+    );
+  }
+  const cleaned = stripOptionalIpv6Brackets(rawAddress).toLowerCase();
+  if (!ALLOWED_STRICT_DNS_HOSTS.has(cleaned)) {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '1단계 DEMO 컨테이너에서는 루프백(localhost/127.0.0.1/::1) 이외의 UDP 송신이 봉쇄되어 있습니다.',
+    );
+  }
+}
+
+function assertConnectedDgramSocketIsLoopback(sock: dgram.Socket): void {
+  let remote: AddressInfo;
+  try {
+    remote = sock.remoteAddress();
+  } catch {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '대상 주소가 지정되지 않은 비연결 UDP 송신이 봉쇄되어 있습니다.',
+    );
+  }
+  if (!isStrictLoopbackResolvedIp(remote.address)) {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '비-루프백 원격 주소로 연결된 UDP 소켓 송신이 봉쇄되어 있습니다.',
+    );
+  }
+}
+
+const DNS_RESOLVE_METHODS = [
+  'resolve',
+  'resolve4',
+  'resolve6',
+  'resolveAny',
+  'resolveCaa',
+  'resolveCname',
+  'resolveMx',
+  'resolveNaptr',
+  'resolveNs',
+  'resolvePtr',
+  'resolveSoa',
+  'resolveSrv',
+  'resolveTlsa',
+  'resolveTxt',
+] as const;
+
 export interface DemoOutboundNetworkGuardHandle {
   readonly uninstall: () => void;
+  readonly restore: () => void;
 }
 
 /**
  * 프로세스 전역 `globalThis.fetch`(`redirect: 'error'` 강제), `node:http`, `node:https`,
- * 그리고 저수준 `net.Socket.prototype.connect`에 루프백 전용 아웃바운드 가드를 설치하고 해제 핸들을 반환한다.
+ * `net.Socket.prototype.connect`(`lookup` 우회 방지 포함), `tls.connect`, `dns`(`lookup`/`promises.lookup`/`resolve*`),
+ * `dgram`(`createSocket`/`Socket.prototype.send`/`connect`)에 루프백 전용 아웃바운드 가드를 설치하고 원복 핸들을 반환한다.
  */
-export function installDemoLoopbackOnlyNetworkGuard(): DemoOutboundNetworkGuardHandle {
+export function installDemoOutboundNetworkGuard(): DemoOutboundNetworkGuardHandle {
   const origFetch = globalThis.fetch;
   const origHttpRequest = http.request;
   const origHttpGet = http.get;
   const origHttpsRequest = https.request;
   const origHttpsGet = https.get;
   const origSocketConnect = net.Socket.prototype.connect;
+  const origServerListen = net.Server.prototype.listen;
+  const origTlsConnect = tls.connect;
+  let inServerListenInaddrAnyDepth = 0;
+
+  const origDnsLookup = dns.lookup;
+  const origDnsLookupService = dns.lookupService;
+  const origDnsReverse = dns.reverse;
+  const origDnsPromisesLookup = dnsPromises.lookup;
+  const origDnsPromisesLookupService = dnsPromises.lookupService;
+  const origDnsPromisesReverse = dnsPromises.reverse;
+
+  const origDnsResolves = new Map<string, (...args: unknown[]) => unknown>();
+  const origDnsPromiseResolves = new Map<string, (...args: unknown[]) => unknown>();
+  const origResolverProtoMethods = new Map<string, (...args: unknown[]) => unknown>();
+  const origPromiseResolverProtoMethods = new Map<string, (...args: unknown[]) => unknown>();
+
+  const dnsCallbackTarget = dns as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const dnsPromisesTarget = dnsPromises as unknown as Record<
+    string,
+    (...args: unknown[]) => unknown
+  >;
+  const resolverProtoTarget = dns.Resolver.prototype as unknown as Record<
+    string,
+    (...args: unknown[]) => unknown
+  >;
+  const promiseResolverProtoTarget = dnsPromises.Resolver.prototype as unknown as Record<
+    string,
+    (...args: unknown[]) => unknown
+  >;
+
+  for (const method of DNS_RESOLVE_METHODS) {
+    origDnsResolves.set(method, dnsCallbackTarget[method]!);
+    origDnsPromiseResolves.set(method, dnsPromisesTarget[method]!);
+    origResolverProtoMethods.set(method, resolverProtoTarget[method]!);
+    origPromiseResolverProtoMethods.set(method, promiseResolverProtoTarget[method]!);
+  }
+  origResolverProtoMethods.set('reverse', resolverProtoTarget.reverse!);
+  origPromiseResolverProtoMethods.set('reverse', promiseResolverProtoTarget.reverse!);
+
+  const origDgramCreateSocket = dgram.createSocket;
+  const origDgramSend = dgram.Socket.prototype.send;
+  const origDgramConnect = dgram.Socket.prototype.connect;
+  const origDgramAddMembership = dgram.Socket.prototype.addMembership;
+  const origDgramAddSourceSpecificMembership = dgram.Socket.prototype.addSourceSpecificMembership;
 
   const guardedFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const rawUrl =
@@ -1002,10 +1808,401 @@ export function installDemoLoopbackOnlyNetworkGuard(): DemoOutboundNetworkGuardH
     return Reflect.apply(origHttpsGet, https, args);
   }) as typeof https.get;
 
+  const guardedDnsPromisesLookup = (async (hostname: string, options?: unknown) => {
+    assertStrictAllowedDnsHostname(hostname);
+    const result = await Reflect.apply(
+      origDnsPromisesLookup,
+      dnsPromises,
+      options !== undefined ? [hostname, options] : [hostname],
+    );
+    if (Array.isArray(result)) {
+      if (
+        result.length === 0 ||
+        result.some((item) => !item || !isStrictLoopbackResolvedIp(item.address))
+      ) {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          'dns.promises.lookup 최종 반환 주소에 비-루프백 IP가 포함되어 차단했습니다.',
+        );
+      }
+      return result;
+    }
+    if (!result || typeof result !== 'object' || !isStrictLoopbackResolvedIp(result.address)) {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        'dns.promises.lookup 최종 반환 주소가 루프백 IP가 아니어서 차단했습니다.',
+      );
+    }
+    return result;
+  }) as typeof dnsPromises.lookup;
+
+  const rawGuardedDnsLookup = wrapSafeLoopbackLookup(
+    origDnsLookup as unknown as NodeLookupFn,
+  );
+  const guardedDnsLookup = (function (
+    this: unknown,
+    hostname: string,
+    optionsOrCb: unknown,
+    maybeCb?: unknown,
+  ) {
+    // 컨테이너 인바운드 리스너(net.Server.prototype.listen)가 '0.0.0.0' 바인딩 시 내부 동기 호출하는 lookupAndListen만 제한 허용
+    if (inServerListenInaddrAnyDepth > 0 && hostname === '0.0.0.0') {
+      const hasOptions = typeof optionsOrCb !== 'function';
+      const rawCb = (hasOptions ? maybeCb : optionsOrCb) as
+        | ((err: Error | null, address?: unknown, family?: number) => void)
+        | undefined;
+      if (typeof rawCb !== 'function') {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          'DNS lookup 콜백 형식이 유효하지 않습니다.',
+        );
+      }
+      const verifyInaddrAnyCb = (err: Error | null, addressOrList?: unknown, family?: number) => {
+        if (err) {
+          rawCb(err);
+          return;
+        }
+        const ok = Array.isArray(addressOrList)
+          ? addressOrList.length > 0 &&
+            addressOrList.every(
+              (item) =>
+                item &&
+                typeof item === 'object' &&
+                (item as { address?: unknown }).address === '0.0.0.0',
+            )
+          : addressOrList === '0.0.0.0';
+        if (!ok) {
+          rawCb(
+            new ContainerBootstrapError(
+              'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+              '인바운드 바인딩 lookup 응답이 0.0.0.0과 일치하지 않아 차단했습니다.',
+            ),
+          );
+          return;
+        }
+        if (Array.isArray(addressOrList)) rawCb(null, addressOrList);
+        else rawCb(null, addressOrList, family);
+      };
+      if (hasOptions) {
+        return Reflect.apply(origDnsLookup, this, [hostname, optionsOrCb, verifyInaddrAnyCb]);
+      }
+      return Reflect.apply(origDnsLookup, this, [hostname, verifyInaddrAnyCb]);
+    }
+    return Reflect.apply(
+      rawGuardedDnsLookup,
+      this,
+      maybeCb !== undefined ? [hostname, optionsOrCb, maybeCb] : [hostname, optionsOrCb],
+    );
+  }) as unknown as typeof dns.lookup;
+  Object.defineProperty(guardedDnsLookup, promisify.custom, {
+    value: guardedDnsPromisesLookup,
+    configurable: true,
+  });
+
+  const guardedDnsLookupService = ((...args: unknown[]) => {
+    if (!isStrictLoopbackResolvedIp(args[0])) {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        '1단계 DEMO 컨테이너에서는 비-루프백 dns.lookupService 조회가 봉쇄되어 있습니다.',
+      );
+    }
+    return Reflect.apply(origDnsLookupService, dns, args);
+  }) as typeof dns.lookupService;
+
+  const guardedDnsPromisesLookupService = (async (...args: unknown[]) => {
+    if (!isStrictLoopbackResolvedIp(args[0])) {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        '1단계 DEMO 컨테이너에서는 비-루프백 dns.promises.lookupService 조회가 봉쇄되어 있습니다.',
+      );
+    }
+    return await Reflect.apply(origDnsPromisesLookupService, dnsPromises, args);
+  }) as typeof dnsPromises.lookupService;
+
+  const makeGuardedCallbackReverse = (origFn: (...args: unknown[]) => unknown) =>
+    function (this: unknown, ...args: unknown[]) {
+      if (!isStrictLoopbackResolvedIp(args[0])) {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          '1단계 DEMO 컨테이너에서는 비-루프백 역방향 DNS 조회가 봉쇄되어 있습니다.',
+        );
+      }
+      return Reflect.apply(origFn, this, args);
+    };
+
+  const makeGuardedPromiseReverse = (origFn: (...args: unknown[]) => unknown) =>
+    async function (this: unknown, ...args: unknown[]) {
+      if (!isStrictLoopbackResolvedIp(args[0])) {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          '1단계 DEMO 컨테이너에서는 비-루프백 역방향 DNS 조회가 봉쇄되어 있습니다.',
+        );
+      }
+      return await Reflect.apply(origFn, this, args);
+    };
+
+  const makeGuardedCallbackResolve = (
+    method: (typeof DNS_RESOLVE_METHODS)[number],
+    origFn: (...args: unknown[]) => unknown,
+  ) =>
+    function (this: unknown, ...args: unknown[]) {
+      assertStrictAllowedDnsHostname(args[0]);
+      if (method !== 'resolve' && method !== 'resolve4' && method !== 'resolve6') {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          `1단계 DEMO 컨테이너에서는 비-A/AAAA DNS 레코드 조회(${method})가 봉쇄되어 있습니다.`,
+        );
+      }
+      if (
+        method === 'resolve' &&
+        typeof args[1] === 'string' &&
+        args[1].toUpperCase() !== 'A' &&
+        args[1].toUpperCase() !== 'AAAA'
+      ) {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          `1단계 DEMO 컨테이너에서는 비-A/AAAA DNS 레코드 조회(${args[1]})가 봉쇄되어 있습니다.`,
+        );
+      }
+      const lastIdx = args.length - 1;
+      const rawCb = args[lastIdx];
+      if (typeof rawCb !== 'function') {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          'DNS resolve 콜백이 필요합니다.',
+        );
+      }
+      const wrappedArgs = args.slice(0, lastIdx);
+      wrappedArgs.push((err: Error | null, records?: unknown) => {
+        if (err) {
+          (rawCb as (e: Error | null) => void)(err);
+          return;
+        }
+        try {
+          verifyResolvedDnsRecordsAreLoopback(records);
+        } catch (verifyErr) {
+          (rawCb as (e: Error) => void)(verifyErr as Error);
+          return;
+        }
+        (rawCb as (e: Error | null, r?: unknown) => void)(null, records);
+      });
+      return Reflect.apply(origFn, this, wrappedArgs);
+    };
+
+  const makeGuardedPromiseResolve = (
+    method: (typeof DNS_RESOLVE_METHODS)[number],
+    origFn: (...args: unknown[]) => unknown,
+  ) =>
+    async function (this: unknown, ...args: unknown[]) {
+      assertStrictAllowedDnsHostname(args[0]);
+      if (method !== 'resolve' && method !== 'resolve4' && method !== 'resolve6') {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          `1단계 DEMO 컨테이너에서는 비-A/AAAA DNS 레코드 조회(${method})가 봉쇄되어 있습니다.`,
+        );
+      }
+      if (
+        method === 'resolve' &&
+        typeof args[1] === 'string' &&
+        args[1].toUpperCase() !== 'A' &&
+        args[1].toUpperCase() !== 'AAAA'
+      ) {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          `1단계 DEMO 컨테이너에서는 비-A/AAAA DNS 레코드 조회(${args[1]})가 봉쇄되어 있습니다.`,
+        );
+      }
+      const records = await Reflect.apply(origFn, this, args);
+      verifyResolvedDnsRecordsAreLoopback(records);
+      return records;
+    };
+
+  const guardedDnsReverse = makeGuardedCallbackReverse(
+    origDnsReverse as unknown as (...args: unknown[]) => unknown,
+  ) as typeof dns.reverse;
+  const guardedDnsPromisesReverse = makeGuardedPromiseReverse(
+    origDnsPromisesReverse as unknown as (...args: unknown[]) => unknown,
+  ) as typeof dnsPromises.reverse;
+
+  const guardedDnsResolves = new Map<string, (...args: unknown[]) => unknown>();
+  const guardedDnsPromiseResolves = new Map<string, (...args: unknown[]) => unknown>();
+  const guardedResolverProtoMethods = new Map<string, (...args: unknown[]) => unknown>();
+  const guardedPromiseResolverProtoMethods = new Map<string, (...args: unknown[]) => unknown>();
+
+  for (const method of DNS_RESOLVE_METHODS) {
+    guardedDnsResolves.set(
+      method,
+      makeGuardedCallbackResolve(method, origDnsResolves.get(method)!),
+    );
+    guardedDnsPromiseResolves.set(
+      method,
+      makeGuardedPromiseResolve(method, origDnsPromiseResolves.get(method)!),
+    );
+    guardedResolverProtoMethods.set(
+      method,
+      makeGuardedCallbackResolve(method, origResolverProtoMethods.get(method)!),
+    );
+    guardedPromiseResolverProtoMethods.set(
+      method,
+      makeGuardedPromiseResolve(method, origPromiseResolverProtoMethods.get(method)!),
+    );
+  }
+  const guardedResolverProtoReverse = makeGuardedCallbackReverse(
+    origResolverProtoMethods.get('reverse')!,
+  );
+  const guardedPromiseResolverProtoReverse = makeGuardedPromiseReverse(
+    origPromiseResolverProtoMethods.get('reverse')!,
+  );
+  guardedResolverProtoMethods.set('reverse', guardedResolverProtoReverse);
+  guardedPromiseResolverProtoMethods.set('reverse', guardedPromiseResolverProtoReverse);
+
   const guardedSocketConnect = function (this: net.Socket, ...args: unknown[]) {
-    validateNetSocketConnectArgs(args);
-    return Reflect.apply(origSocketConnect, this, args) as net.Socket;
+    const normalized = normalizeAndValidateNetSocketConnectArgs(
+      args,
+      origDnsLookup as unknown as NodeLookupFn,
+    );
+    const callArgs = normalized.connectListener
+      ? [normalized.options, normalized.connectListener]
+      : [normalized.options];
+    return Reflect.apply(origSocketConnect, this, callArgs) as net.Socket;
   } as typeof net.Socket.prototype.connect;
+
+  const guardedServerListen = function (this: net.Server, ...args: unknown[]) {
+    const requestsInaddrAny =
+      args.some((a) => a === '0.0.0.0') ||
+      (args[0] !== null &&
+        typeof args[0] === 'object' &&
+        (args[0] as { host?: unknown }).host === '0.0.0.0');
+    if (!requestsInaddrAny) {
+      return Reflect.apply(origServerListen, this, args) as net.Server;
+    }
+    inServerListenInaddrAnyDepth += 1;
+    try {
+      return Reflect.apply(origServerListen, this, args) as net.Server;
+    } finally {
+      inServerListenInaddrAnyDepth -= 1;
+    }
+  } as typeof net.Server.prototype.listen;
+
+  const guardedTlsConnect = function (...args: unknown[]) {
+    const normalized = normalizeAndValidateTlsConnectArgs(
+      args,
+      origDnsLookup as unknown as NodeLookupFn,
+    );
+    const callArgs = normalized.callback
+      ? [normalized.options, normalized.callback]
+      : [normalized.options];
+    return Reflect.apply(origTlsConnect, tls, callArgs) as tls.TLSSocket;
+  } as typeof tls.connect;
+
+  const guardedDgramCreateSocket = ((typeOrOptions: unknown, callback?: unknown) => {
+    let safeOptions: dgram.SocketOptions;
+    if (typeof typeOrOptions === 'string') {
+      if (typeOrOptions !== 'udp4' && typeOrOptions !== 'udp6') {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          '지원되지 않는 UDP 소켓 타입입니다.',
+        );
+      }
+      safeOptions = {
+        type: typeOrOptions,
+        lookup: wrapSafeLoopbackLookup(origDnsLookup as unknown as NodeLookupFn) as (
+          hostname: string,
+          options: dns.LookupOneOptions,
+          callback: (err: NodeJS.ErrnoException | null, address: string, family: number) => void,
+        ) => void,
+      };
+    } else if (typeOrOptions && typeof typeOrOptions === 'object') {
+      const rawOpt = typeOrOptions as Record<string, unknown>;
+      if (rawOpt.lookup !== undefined && typeof rawOpt.lookup !== 'function') {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          '유효하지 않은 dgram lookup 옵션입니다.',
+        );
+      }
+      const delegateLookup =
+        typeof rawOpt.lookup === 'function'
+          ? (rawOpt.lookup as NodeLookupFn)
+          : (origDnsLookup as unknown as NodeLookupFn);
+      safeOptions = {
+        ...(rawOpt as unknown as dgram.SocketOptions),
+        lookup: wrapSafeLoopbackLookup(delegateLookup) as dgram.SocketOptions['lookup'],
+      };
+    } else {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        '유효하지 않은 dgram.createSocket 인자입니다.',
+      );
+    }
+
+    const callArgs =
+      typeof callback === 'function' ? [safeOptions, callback] : [safeOptions];
+    return Reflect.apply(origDgramCreateSocket, dgram, callArgs) as dgram.Socket;
+  }) as typeof dgram.createSocket;
+
+  const guardedDgramConnect = function (
+    this: dgram.Socket,
+    port: number,
+    addressOrCb?: unknown,
+    maybeCb?: unknown,
+  ) {
+    validateDgramPort(port);
+    if (typeof addressOrCb !== 'function') {
+      validateDgramAddress(addressOrCb);
+    }
+    const callArgs: unknown[] = [port];
+    if (addressOrCb !== undefined) callArgs.push(addressOrCb);
+    if (maybeCb !== undefined) callArgs.push(maybeCb);
+    return Reflect.apply(origDgramConnect, this, callArgs);
+  } as typeof dgram.Socket.prototype.connect;
+
+  const guardedDgramSend = function (this: dgram.Socket, ...args: unknown[]) {
+    const hasCb = args.length > 0 && typeof args[args.length - 1] === 'function';
+    const nonCb = hasCb ? args.slice(0, -1) : args;
+
+    if (nonCb.length === 1) {
+      assertConnectedDgramSocketIsLoopback(this);
+    } else if (nonCb.length === 2) {
+      validateDgramPort(nonCb[1]);
+    } else if (nonCb.length === 3) {
+      if (typeof nonCb[2] === 'string' || nonCb[2] === undefined) {
+        validateDgramPort(nonCb[1]);
+        validateDgramAddress(nonCb[2]);
+      } else if (typeof nonCb[1] === 'number' && typeof nonCb[2] === 'number') {
+        assertConnectedDgramSocketIsLoopback(this);
+      } else {
+        throw new ContainerBootstrapError(
+          'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          '알 수 없는 UDP send 인자 조합이 봉쇄되었습니다.',
+        );
+      }
+    } else if (nonCb.length === 4) {
+      validateDgramPort(nonCb[3]);
+    } else if (nonCb.length === 5) {
+      validateDgramPort(nonCb[3]);
+      validateDgramAddress(nonCb[4]);
+    } else {
+      throw new ContainerBootstrapError(
+        'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+        '유효하지 않은 UDP send 인자 개수입니다.',
+      );
+    }
+    return Reflect.apply(origDgramSend, this, args);
+  } as typeof dgram.Socket.prototype.send;
+
+  const guardedDgramAddMembership = function () {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '1단계 DEMO 컨테이너에서는 UDP 멀티캐스트 그룹 가입이 봉쇄되어 있습니다.',
+    );
+  } as typeof dgram.Socket.prototype.addMembership;
+
+  const guardedDgramAddSourceSpecificMembership = function () {
+    throw new ContainerBootstrapError(
+      'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+      '1단계 DEMO 컨테이너에서는 UDP 소스 멀티캐스트 그룹 가입이 봉쇄되어 있습니다.',
+    );
+  } as typeof dgram.Socket.prototype.addSourceSpecificMembership;
 
   globalThis.fetch = guardedFetch;
   http.request = guardedHttpRequest;
@@ -1013,25 +2210,111 @@ export function installDemoLoopbackOnlyNetworkGuard(): DemoOutboundNetworkGuardH
   https.request = guardedHttpsRequest;
   https.get = guardedHttpsGet;
   net.Socket.prototype.connect = guardedSocketConnect;
+  net.Server.prototype.listen = guardedServerListen;
+  tls.connect = guardedTlsConnect;
+
+  dns.lookup = guardedDnsLookup;
+  dns.lookupService = guardedDnsLookupService;
+  dns.reverse = guardedDnsReverse;
+  dnsPromises.lookup = guardedDnsPromisesLookup;
+  dnsPromises.lookupService = guardedDnsPromisesLookupService;
+  dnsPromises.reverse = guardedDnsPromisesReverse;
+
+  for (const method of DNS_RESOLVE_METHODS) {
+    dnsCallbackTarget[method] = guardedDnsResolves.get(method)!;
+    dnsPromisesTarget[method] = guardedDnsPromiseResolves.get(method)!;
+    resolverProtoTarget[method] = guardedResolverProtoMethods.get(method)!;
+    promiseResolverProtoTarget[method] = guardedPromiseResolverProtoMethods.get(method)!;
+  }
+  resolverProtoTarget.reverse = guardedResolverProtoReverse;
+  promiseResolverProtoTarget.reverse = guardedPromiseResolverProtoReverse;
+
+  dgram.createSocket = guardedDgramCreateSocket;
+  dgram.Socket.prototype.send = guardedDgramSend;
+  dgram.Socket.prototype.connect = guardedDgramConnect;
+  dgram.Socket.prototype.addMembership = guardedDgramAddMembership;
+  dgram.Socket.prototype.addSourceSpecificMembership = guardedDgramAddSourceSpecificMembership;
   syncBuiltinESMExports();
 
-  let uninstalled = false;
-  return {
-    uninstall: () => {
-      if (uninstalled) return;
-      uninstalled = true;
-      if (globalThis.fetch === guardedFetch) globalThis.fetch = origFetch;
-      if (http.request === guardedHttpRequest) http.request = origHttpRequest;
-      if (http.get === guardedHttpGet) http.get = origHttpGet;
-      if (https.request === guardedHttpsRequest) https.request = origHttpsRequest;
-      if (https.get === guardedHttpsGet) https.get = origHttpsGet;
-      if (net.Socket.prototype.connect === guardedSocketConnect) {
-        net.Socket.prototype.connect = origSocketConnect;
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    if (globalThis.fetch === guardedFetch) globalThis.fetch = origFetch;
+    if (http.request === guardedHttpRequest) http.request = origHttpRequest;
+    if (http.get === guardedHttpGet) http.get = origHttpGet;
+    if (https.request === guardedHttpsRequest) https.request = origHttpsRequest;
+    if (https.get === guardedHttpsGet) https.get = origHttpsGet;
+    if (net.Socket.prototype.connect === guardedSocketConnect) {
+      net.Socket.prototype.connect = origSocketConnect;
+    }
+    if (net.Server.prototype.listen === guardedServerListen) {
+      net.Server.prototype.listen = origServerListen;
+    }
+    if (tls.connect === guardedTlsConnect) tls.connect = origTlsConnect;
+
+    if (dns.lookup === guardedDnsLookup) dns.lookup = origDnsLookup;
+    if (dns.lookupService === guardedDnsLookupService) dns.lookupService = origDnsLookupService;
+    if (dns.reverse === guardedDnsReverse) dns.reverse = origDnsReverse;
+    if (dnsPromises.lookup === guardedDnsPromisesLookup) {
+      dnsPromises.lookup = origDnsPromisesLookup;
+    }
+    if (dnsPromises.lookupService === guardedDnsPromisesLookupService) {
+      dnsPromises.lookupService = origDnsPromisesLookupService;
+    }
+    if (dnsPromises.reverse === guardedDnsPromisesReverse) {
+      dnsPromises.reverse = origDnsPromisesReverse;
+    }
+
+    for (const method of DNS_RESOLVE_METHODS) {
+      if (dnsCallbackTarget[method] === guardedDnsResolves.get(method)) {
+        dnsCallbackTarget[method] = origDnsResolves.get(method)!;
       }
-      syncBuiltinESMExports();
-    },
+      if (dnsPromisesTarget[method] === guardedDnsPromiseResolves.get(method)) {
+        dnsPromisesTarget[method] = origDnsPromiseResolves.get(method)!;
+      }
+      if (resolverProtoTarget[method] === guardedResolverProtoMethods.get(method)) {
+        resolverProtoTarget[method] = origResolverProtoMethods.get(method)!;
+      }
+      if (promiseResolverProtoTarget[method] === guardedPromiseResolverProtoMethods.get(method)) {
+        promiseResolverProtoTarget[method] = origPromiseResolverProtoMethods.get(method)!;
+      }
+    }
+    if (resolverProtoTarget.reverse === guardedResolverProtoReverse) {
+      resolverProtoTarget.reverse = origResolverProtoMethods.get('reverse')!;
+    }
+    if (promiseResolverProtoTarget.reverse === guardedPromiseResolverProtoReverse) {
+      promiseResolverProtoTarget.reverse = origPromiseResolverProtoMethods.get('reverse')!;
+    }
+
+    if (dgram.createSocket === guardedDgramCreateSocket) {
+      dgram.createSocket = origDgramCreateSocket;
+    }
+    if (dgram.Socket.prototype.send === guardedDgramSend) {
+      dgram.Socket.prototype.send = origDgramSend;
+    }
+    if (dgram.Socket.prototype.connect === guardedDgramConnect) {
+      dgram.Socket.prototype.connect = origDgramConnect;
+    }
+    if (dgram.Socket.prototype.addMembership === guardedDgramAddMembership) {
+      dgram.Socket.prototype.addMembership = origDgramAddMembership;
+    }
+    if (
+      dgram.Socket.prototype.addSourceSpecificMembership ===
+      guardedDgramAddSourceSpecificMembership
+    ) {
+      dgram.Socket.prototype.addSourceSpecificMembership = origDgramAddSourceSpecificMembership;
+    }
+    syncBuiltinESMExports();
+  };
+
+  return {
+    uninstall: restore,
+    restore,
   };
 }
+
+export const installDemoLoopbackOnlyNetworkGuard = installDemoOutboundNetworkGuard;
 
 /**
  * 컨테이너 실행 환경·모드·시크릿 부재·고정 저장소 경로·UID/GID·`mountinfo`(5대 마운트 포함)·`DEMO` 마커/출처·SQLite 사본 무결성을
@@ -1348,7 +2631,22 @@ export function bootstrapContainerEnvironment(
     seenInodes.set(key, dirPath);
   }
 
-  // 12) 기존 SQLite 파일·사이드카 비-심볼릭·nlink===1·0600·0바이트·고아 사이드카·DEMO 마커·임시 사본 무결성/ledgerId 대조
+  // 12) TMPDIR 비중첩 선검증 및 기존 SQLite 파일·사이드카 비-심볼릭·nlink===1·0600·0바이트·고아 사이드카·DEMO 마커·임시 사본 무결성/출처 대조
+  const tmpForbiddenDirs = [
+    fixedPaths.dataDir,
+    fixedPaths.backupDir,
+    fixedPaths.stateDir,
+    fixedPaths.accountLeaseDir,
+    fixedPaths.aiAlphaDir,
+    fixedPaths.warehouseDir,
+    ...buildProtectedHostMountTargets(env),
+  ];
+  assertSafeContainerTmpDir({
+    env,
+    forbiddenDirs: tmpForbiddenDirs,
+    boundaryRoot: fixedPaths.containerRoot,
+  });
+
   const workspaceDbPath = join(fixedPaths.dataDir, WORKSPACE_DB_FILENAME);
   const researchDbPath = join(fixedPaths.dataDir, RESEARCH_DB_FILENAME);
 
@@ -1455,17 +2753,28 @@ export function bootstrapContainerEnvironment(
       );
     }
 
-    // 원본 디렉터리를 열지 않고 os.tmpdir() 임시 사본에서만 무결성 + ledgerId 출처 일치 검증!
+    // 원본 디렉터리를 열지 않고 os.tmpdir() 임시 사본에서만 무결성 + 전체 스키마/ledgerId/createdAt 단일 행 일치 검증!
     verifySqliteIntegrityAndOriginViaTempCopy({
       dbFilePath: workspaceDbPath,
       label: WORKSPACE_DB_FILENAME,
       expectedLedgerId: verifiedMarker.ledgerId,
+      expectedCreatedAt: verifiedMarker.createdAt,
+      expectedUid,
+      expectedGid,
+      env,
+      forbiddenDirs: tmpForbiddenDirs,
+      boundaryRoot: fixedPaths.containerRoot,
     });
 
     if (resFamily.mainStat) {
       verifySqliteIntegrityAndOriginViaTempCopy({
         dbFilePath: researchDbPath,
         label: RESEARCH_DB_FILENAME,
+        expectedUid,
+        expectedGid,
+        env,
+        forbiddenDirs: tmpForbiddenDirs,
+        boundaryRoot: fixedPaths.containerRoot,
       });
     }
   }
@@ -1538,7 +2847,7 @@ export async function startContainerServerInProcess(
     }
   }
 
-  const outboundGuard = installDemoLoopbackOnlyNetworkGuard();
+  const outboundGuard = installDemoOutboundNetworkGuard();
   const prevUmask = process.platform !== 'win32' ? process.umask(0o077) : null;
   let handle: ConfiguredServerHandle;
   try {

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import dgram from 'node:dgram';
+import dns from 'node:dns';
+import dnsPromises from 'node:dns/promises';
 import {
   chmodSync,
   copyFileSync,
@@ -11,6 +14,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -20,12 +24,12 @@ import http from 'node:http';
 import https from 'node:https';
 import net, { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { PaperAutopilot } from '../server/autopilot/service.ts';
-import { startConfiguredServer } from '../server/index.ts';
 import { KisClient } from '../server/kis.ts';
 import { makeServer } from '../server/http.ts';
 import {
@@ -38,6 +42,8 @@ import { Store } from '../server/store.ts';
 import {
   ContainerPreflightError,
   parseComposeBindMounts,
+  parseComposeNetworks,
+  parseComposeVolumes,
   runContainerPreflight,
 } from '../scripts/container-preflight.ts';
 import {
@@ -48,8 +54,10 @@ import {
   DEMO_LEDGER_ORIGIN_TABLE,
   FIXED_CONTAINER_PATHS,
   formatSafeContainerStartupError,
+  installDemoOutboundNetworkGuard,
   resolveFixedContainerPaths,
   startContainerServerInProcess,
+  verifySqliteIntegrityAndOriginViaTempCopy,
 } from '../scripts/start-container.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -67,13 +75,19 @@ function sha256File(filePath: string): string {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
-function writeValidDemoMarkerFile(markerPath: string, ledgerId: string): void {
+const DEFAULT_TEST_ORIGIN_CREATED_AT = '2026-12-24T00:00:00.000Z';
+
+function writeValidDemoMarkerFile(
+  markerPath: string,
+  ledgerId: string,
+  createdAt: string = DEFAULT_TEST_ORIGIN_CREATED_AT,
+): void {
   writeFileSync(
     markerPath,
     `${JSON.stringify({
       schema: DEMO_LEDGER_MARKER_SCHEMA,
       mode: 'demo',
-      createdAt: new Date().toISOString(),
+      createdAt,
       ledgerId,
     })}\n`,
     { mode: 0o600 },
@@ -81,9 +95,17 @@ function writeValidDemoMarkerFile(markerPath: string, ledgerId: string): void {
   chmodSync(markerPath, 0o600);
 }
 
-function createSealedDemoSqliteDb(dbPath: string, ledgerId: string, keepWalOpen = false): DatabaseSync | null {
+function createSealedDemoSqliteDb(
+  dbPath: string,
+  ledgerId: string,
+  keepWalOpen = false,
+  createdAt: string = DEFAULT_TEST_ORIGIN_CREATED_AT,
+): DatabaseSync | null {
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL;');
+  if (keepWalOpen) {
+    db.exec('PRAGMA wal_autocheckpoint = 0;');
+  }
   db.exec(
     `CREATE TABLE ${DEMO_LEDGER_ORIGIN_TABLE} (
       ledger_id TEXT PRIMARY KEY,
@@ -92,7 +114,7 @@ function createSealedDemoSqliteDb(dbPath: string, ledgerId: string, keepWalOpen 
   );
   db.prepare(
     `INSERT INTO ${DEMO_LEDGER_ORIGIN_TABLE} (ledger_id, created_at) VALUES (?, ?)`,
-  ).run(ledgerId, new Date().toISOString());
+  ).run(ledgerId, createdAt);
   if (keepWalOpen) {
     chmodSync(dbPath, 0o600);
     for (const s of ['-wal', '-shm']) {
@@ -334,26 +356,29 @@ test('1. 컨테이너 4중 증명 바인딩 가드: 리터럴 정확 일치(공�
 
     const blocker = createNetServer();
     await new Promise<void>((r) => blocker.listen(0, '0.0.0.0', r));
-    const occupiedCompatPort = (blocker.address() as AddressInfo).port;
-    let freePrimaryPort = await reserveEphemeralPort();
-    while (freePrimaryPort === occupiedCompatPort) {
-      freePrimaryPort = await reserveEphemeralPort();
-    }
-
-    const rollbackStore = new Store(join(root, 'rollback.sqlite'), {
-      leaseOptions: { leaseDir: join(root, 'rollback-leases') },
-    });
-    const unconfKis = new KisClient(
-      { key: '', secret: '', account: '', product: '' },
-      fetch,
-      0,
-      undefined,
-      Date.now,
-      { ipc: false },
-    );
-    const primarySrv = makeServer(rollbackStore, unconfKis, [occupiedCompatPort, freePrimaryPort]);
-
     try {
+      const occupiedCompatPort = (blocker.address() as AddressInfo).port;
+      let freePrimaryPort = await reserveEphemeralPort();
+      while (freePrimaryPort === occupiedCompatPort) {
+        freePrimaryPort = await reserveEphemeralPort();
+      }
+
+      const rollbackStore = new Store(join(root, 'rollback.sqlite'), {
+        leaseOptions: { leaseDir: join(root, 'rollback-leases') },
+      });
+      const unconfKis = new KisClient(
+        { key: '', secret: '', account: '', product: '' },
+        fetch,
+        0,
+        undefined,
+        Date.now,
+        { ipc: false },
+      );
+      const primarySrv = makeServer(rollbackStore, unconfKis, [
+        occupiedCompatPort,
+        freePrimaryPort,
+      ]);
+
       await assert.rejects(
         () =>
           bindDualLoopbackRuntime({
@@ -371,7 +396,8 @@ test('1. 컨테이너 4중 증명 바인딩 가드: 리터럴 정확 일치(공�
             exitOnSignal: false,
             silent: true,
           }),
-        (err: unknown) => err instanceof RuntimeListenerBindError && err.port === occupiedCompatPort,
+        (err: unknown) =>
+          err instanceof RuntimeListenerBindError && err.port === occupiedCompatPort,
       );
       assert.equal(primarySrv.listening, false);
       assert.equal(rollbackStore.isOpen, false);
@@ -557,6 +583,80 @@ test('3. [B1 · M2] 5대 마운트 개별 확인 · ledgerId 출처 대조 · 0�
         err instanceof ContainerBootstrapError && err.code === 'CONTAINER_REQUIRED_MOUNT_MISSING',
     );
 
+    // [B1-b] 5대 타겟 중 중복·덮어쓰기 마운트(2개 이상) 거부
+    for (const dupMountLine of [
+      `90 40 259:2 /home/gon/docker-apps/gon-stock03/data/ledger-shadow ${paths.dataDir} rw,relatime - ext4 /dev/nvme0n1p2 rw`,
+      `91 41 259:2 /home/gon/docker-apps/gon-stock03/data/ai-alpha-shadow ${paths.aiAlphaDir} ro,relatime - ext4 /dev/nvme0n1p2 rw`,
+    ]) {
+      assert.throws(
+        () =>
+          bootstrapContainerEnvironment({
+            env: { HOME: homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+            containerRootForTest: appRoot,
+            expectedUid: curUid,
+            expectedGid: curGid,
+            getUid: () => curUid,
+            getGid: () => curGid,
+            readMountInfo: () => `${safeMountInfo}\n${dupMountLine}`,
+            isContainerRuntime: () => true,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'CONTAINER_REQUIRED_MOUNT_MISSING',
+      );
+    }
+
+    // [B1-b] RW 타겟에 명시적 rw가 없거나 ro(또는 superblock ro)가 섞이면 거부
+    for (const badRwMountInfo of [
+      safeMountInfo.replace(`${paths.dataDir} rw,relatime`, `${paths.dataDir} relatime`),
+      safeMountInfo.replace(`${paths.backupDir} rw,relatime`, `${paths.backupDir} rw,ro,relatime`),
+      safeMountInfo.replace(
+        `${paths.stateDir} rw,relatime - ext4 /dev/nvme0n1p2 rw`,
+        `${paths.stateDir} rw,relatime - ext4 /dev/nvme0n1p2 ro`,
+      ),
+    ]) {
+      assert.throws(
+        () =>
+          bootstrapContainerEnvironment({
+            env: { HOME: homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+            containerRootForTest: appRoot,
+            expectedUid: curUid,
+            expectedGid: curGid,
+            getUid: () => curUid,
+            getGid: () => curGid,
+            readMountInfo: () => badRwMountInfo,
+            isContainerRuntime: () => true,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'CONTAINER_REQUIRED_MOUNT_MISSING',
+      );
+    }
+
+    // [B1-b] RO 타겟(ai-alpha, warehouse) 하위에 RW(tmpfs/bind) 또는 RO 추가 서브마운트가 1건이라도 존재하면 거부
+    for (const roSubMountLine of [
+      `95 41 0:55 / ${paths.aiAlphaDir}/writable rw,nosuid,nodev - tmpfs tmpfs rw`,
+      `96 41 259:2 /home/gon/docker-apps/gon-stock03/data/sub-rw ${paths.aiAlphaDir}/scores rw,relatime - ext4 /dev/nvme0n1p2 rw`,
+      `97 42 259:2 /home/gon/docker-apps/gon-stock03/data/extra ${paths.warehouseDir}/sub ro,relatime - ext4 /dev/nvme0n1p2 rw`,
+    ]) {
+      assert.throws(
+        () =>
+          bootstrapContainerEnvironment({
+            env: { HOME: homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+            containerRootForTest: appRoot,
+            expectedUid: curUid,
+            expectedGid: curGid,
+            getUid: () => curUid,
+            getGid: () => curGid,
+            readMountInfo: () => `${safeMountInfo}\n${roSubMountLine}`,
+            isContainerRuntime: () => true,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'CONTAINER_REQUIRED_MOUNT_MISSING',
+      );
+    }
+
     // (3-c) 호스트 실원장·백업 보호 경로 마운트 차단
     for (const forbiddenHostRoot of [
       '/home/gon/.local/share/gon-stock03/data',
@@ -684,34 +784,191 @@ test('3. [B1 · M2] 5대 마운트 개별 확인 · ledgerId 출처 대조 · 0�
         err instanceof ContainerBootstrapError && err.code === 'DEMO_LEDGER_ORIGIN_MISMATCH',
     );
 
-    // (3-g) [M2] 첫 번째 DB(workspace.sqlite, WAL 파일만 있고 -shm은 없는 상태)는 정상이고
-    //       두 번째 DB(research.sqlite)가 손상되어 Phase 1이 실패할 때 원본 디렉터리에 -shm/-wal 생성 및 mtime/mode/sha256 변이가 0건임을 실증!
+    // (3-f2) [B1-c] _gon_demo_ledger_origin의 created_at 불일치, 여분/생성 컬럼 추가, PK/NOT NULL/타입/DEFAULT 변형, 2행 이상 존재 시 모두 DEMO_LEDGER_ORIGIN_MISMATCH 거부
+    const originTamperChecks: ReadonlyArray<{
+      name: string;
+      buildDb: (targetDbPath: string, id: string, markerCreatedAt: string) => void;
+    }> = [
+      {
+        name: 'created_at 불일치(ledger_id는 동일)',
+        buildDb: (targetDbPath, id) => {
+          createSealedDemoSqliteDb(targetDbPath, id, false, '2025-01-01T00:00:00.000Z');
+        },
+      },
+      {
+        name: '여분 일반 컬럼 추가',
+        buildDb: (targetDbPath, id, markerCreatedAt) => {
+          const db = new DatabaseSync(targetDbPath);
+          db.exec(
+            `CREATE TABLE ${DEMO_LEDGER_ORIGIN_TABLE} (
+              ledger_id TEXT PRIMARY KEY,
+              created_at TEXT NOT NULL,
+              tampered_note TEXT
+            );`,
+          );
+          db.prepare(
+            `INSERT INTO ${DEMO_LEDGER_ORIGIN_TABLE} (ledger_id, created_at, tampered_note) VALUES (?, ?, 'x')`,
+          ).run(id, markerCreatedAt);
+          db.close();
+          chmodSync(targetDbPath, 0o600);
+        },
+      },
+      {
+        name: '가상 생성 컬럼(GENERATED VIRTUAL) 추가',
+        buildDb: (targetDbPath, id, markerCreatedAt) => {
+          const db = new DatabaseSync(targetDbPath);
+          db.exec(
+            `CREATE TABLE ${DEMO_LEDGER_ORIGIN_TABLE} (
+              ledger_id TEXT PRIMARY KEY,
+              created_at TEXT NOT NULL,
+              hidden_col TEXT GENERATED ALWAYS AS ('shadow') VIRTUAL
+            );`,
+          );
+          db.prepare(
+            `INSERT INTO ${DEMO_LEDGER_ORIGIN_TABLE} (ledger_id, created_at) VALUES (?, ?)`,
+          ).run(id, markerCreatedAt);
+          db.close();
+          chmodSync(targetDbPath, 0o600);
+        },
+      },
+      {
+        name: 'ledger_id PRIMARY KEY 제약 누락',
+        buildDb: (targetDbPath, id, markerCreatedAt) => {
+          const db = new DatabaseSync(targetDbPath);
+          db.exec(
+            `CREATE TABLE ${DEMO_LEDGER_ORIGIN_TABLE} (
+              ledger_id TEXT,
+              created_at TEXT NOT NULL
+            );`,
+          );
+          db.prepare(
+            `INSERT INTO ${DEMO_LEDGER_ORIGIN_TABLE} (ledger_id, created_at) VALUES (?, ?)`,
+          ).run(id, markerCreatedAt);
+          db.close();
+          chmodSync(targetDbPath, 0o600);
+        },
+      },
+      {
+        name: 'created_at NOT NULL 제약 누락',
+        buildDb: (targetDbPath, id, markerCreatedAt) => {
+          const db = new DatabaseSync(targetDbPath);
+          db.exec(
+            `CREATE TABLE ${DEMO_LEDGER_ORIGIN_TABLE} (
+              ledger_id TEXT PRIMARY KEY,
+              created_at TEXT
+            );`,
+          );
+          db.prepare(
+            `INSERT INTO ${DEMO_LEDGER_ORIGIN_TABLE} (ledger_id, created_at) VALUES (?, ?)`,
+          ).run(id, markerCreatedAt);
+          db.close();
+          chmodSync(targetDbPath, 0o600);
+        },
+      },
+      {
+        name: 'created_at 타입 변형(VARCHAR)',
+        buildDb: (targetDbPath, id, markerCreatedAt) => {
+          const db = new DatabaseSync(targetDbPath);
+          db.exec(
+            `CREATE TABLE ${DEMO_LEDGER_ORIGIN_TABLE} (
+              ledger_id TEXT PRIMARY KEY,
+              created_at VARCHAR NOT NULL
+            );`,
+          );
+          db.prepare(
+            `INSERT INTO ${DEMO_LEDGER_ORIGIN_TABLE} (ledger_id, created_at) VALUES (?, ?)`,
+          ).run(id, markerCreatedAt);
+          db.close();
+          chmodSync(targetDbPath, 0o600);
+        },
+      },
+      {
+        name: '2행 이상 존재',
+        buildDb: (targetDbPath, id, markerCreatedAt) => {
+          const db = new DatabaseSync(targetDbPath);
+          db.exec(
+            `CREATE TABLE ${DEMO_LEDGER_ORIGIN_TABLE} (
+              ledger_id TEXT PRIMARY KEY,
+              created_at TEXT NOT NULL
+            );`,
+          );
+          const ins = db.prepare(
+            `INSERT INTO ${DEMO_LEDGER_ORIGIN_TABLE} (ledger_id, created_at) VALUES (?, ?)`,
+          );
+          ins.run(id, markerCreatedAt);
+          ins.run(randomUUID().toLowerCase(), markerCreatedAt);
+          db.close();
+          chmodSync(targetDbPath, 0o600);
+        },
+      },
+    ];
+
+    const expectedMarkerCreatedAt = '2026-12-24T04:05:06.000Z';
+    writeValidDemoMarkerFile(
+      swapCase.paths.demoMarkerPath,
+      markerLedgerId,
+      expectedMarkerCreatedAt,
+    );
+    for (const check of originTamperChecks) {
+      rmSync(swappedDbPath, { force: true });
+      check.buildDb(swappedDbPath, markerLedgerId, expectedMarkerCreatedAt);
+      assert.throws(
+        () =>
+          bootstrapContainerEnvironment({
+            env: { HOME: swapCase.homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+            containerRootForTest: swapCase.appRoot,
+            expectedUid: swapCase.curUid,
+            expectedGid: swapCase.curGid,
+            getUid: () => swapCase.curUid,
+            getGid: () => swapCase.curGid,
+            readMountInfo: () => buildSafeMountInfo(swapCase.paths),
+            isContainerRuntime: () => true,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError && err.code === 'DEMO_LEDGER_ORIGIN_MISMATCH',
+        `[B1-c] ${check.name} 케이스가 DEMO_LEDGER_ORIGIN_MISMATCH로 거부되어야 한다`,
+      );
+    }
+
+    // (3-g) [M2] 첫 번째 DB(workspace.sqlite + 실존하는 미체크포인트 -wal 파일, -shm 부재)는 정상 통과하고
+    //       두 번째 DB(research.sqlite)가 손상되어 Phase 1이 실패할 때 원본 디렉터리의 mtimeMs·파일 목록·권한·sha256 변이가 0건임을 실증!
     const m2Case = scaffoldContainerTree(join(root, 'm2-zero-dir-mutation'));
     const m2LedgerId = randomUUID().toLowerCase();
-    writeValidDemoMarkerFile(m2Case.paths.demoMarkerPath, m2LedgerId);
+    const m2CreatedAt = '2026-12-24T02:00:00.000Z';
+    writeValidDemoMarkerFile(m2Case.paths.demoMarkerPath, m2LedgerId, m2CreatedAt);
     const m2WsPath = join(m2Case.paths.dataDir, 'workspace.sqlite');
+    const m2WalPath = `${m2WsPath}-wal`;
+    const m2ShmPath = `${m2WsPath}-shm`;
     {
-      // WAL 모드로 데이터를 쓴 뒤 닫고, 혹시 남아있던 -shm은 지우고 -wal 사본을 0600으로 두어
-      // 만약 원본 경로를 직접 DatabaseSync로 열면 원본 디렉터리에 -shm 생성 또는 WAL 체크포인트가 일어나는 함정 구성!
-      const openDb = createSealedDemoSqliteDb(m2WsPath, m2LedgerId, true)!;
+      // PRAGMA wal_autocheckpoint = 0 상태에서 WAL 프레임을 기록하고 close() 직전의 메인 DB + 미체크포인트 -wal 바이트를
+      // 그대로 보존해 실제 유효 -wal 파일이 디스크에 실존하고 -shm만 없는 상태를 구성한다.
+      const openDb = createSealedDemoSqliteDb(m2WsPath, m2LedgerId, true, m2CreatedAt)!;
       openDb.exec('CREATE TABLE wal_test (id INT); INSERT INTO wal_test VALUES (42);');
-      const walBytes = existsSync(`${m2WsPath}-wal`) ? readFileSync(`${m2WsPath}-wal`) : Buffer.alloc(0);
+      assert.equal(existsSync(m2WalPath), true, '커넥션 열림 중 -wal 파일이 생성되어야 한다');
+      const mainSnap = readFileSync(m2WsPath);
+      const walSnap = readFileSync(m2WalPath);
+      assert.ok(walSnap.length > 0, '-wal 프레임 바이트가 비어 있으면 안 된다');
       openDb.close();
-      if (walBytes.length > 0 && !existsSync(`${m2WsPath}-wal`)) {
-        // close() 시 체크포인트로 사라진 WAL 대신 실제 유효 -wal 상태 또는 메인 파일 고정 mtime 설정
-      }
-      rmSync(`${m2WsPath}-shm`, { force: true });
+
+      writeFileSync(m2WsPath, mainSnap, { mode: 0o600 });
+      writeFileSync(m2WalPath, walSnap, { mode: 0o600 });
+      rmSync(m2ShmPath, { force: true });
       chmodSync(m2WsPath, 0o600);
+      chmodSync(m2WalPath, 0o600);
     }
+    assert.equal(existsSync(m2WalPath), true, 'Phase 1 실행 전 실제 -wal 파일이 반드시 존재해야 한다');
+    assert.equal(existsSync(m2ShmPath), false, 'Phase 1 실행 전 -shm 파일은 존재하지 않아야 한다');
+
     const m2ResPath = join(m2Case.paths.dataDir, 'research.sqlite');
     writeFileSync(m2ResPath, Buffer.from('CORRUPT_RESEARCH_SQLITE_BYTES_9988776655'), { mode: 0o600 });
     chmodSync(m2ResPath, 0o600);
 
-    // 과거 고정 시각으로 mtime 설정해 미세한 파일 열기·체크포인트 변이까지 탐지
+    // 과거 고정 시각으로 파일 및 ledger 디렉터리 자체의 mtime을 설정해 미세한 파일 열기·체크포인트·임시파일 생성 변이까지 탐지
     const fixedPastDate = new Date('2026-01-15T03:00:00.000Z');
     for (const f of readdirSync(m2Case.paths.dataDir)) {
       utimesSync(join(m2Case.paths.dataDir, f), fixedPastDate, fixedPastDate);
     }
+    utimesSync(m2Case.paths.dataDir, fixedPastDate, fixedPastDate);
 
     const snapshotLedgerDir = (dir: string) =>
       readdirSync(dir)
@@ -722,18 +979,26 @@ test('3. [B1 · M2] 5대 마운트 개별 확인 · ledgerId 출처 대조 · 0�
           return {
             name,
             mode: st.mode & 0o777,
-            mtimeMs: Math.trunc(st.mtimeMs),
+            mtimeMs: st.mtimeMs,
             size: st.size,
             sha256: sha256File(full),
           };
         });
 
+    const beforeLedgerDirMtimeMs = lstatSync(m2Case.paths.dataDir).mtimeMs;
     const beforeM2Snap = snapshotLedgerDir(m2Case.paths.dataDir);
+    const isolatedVerifyTmp = join(root, 'm2-isolated-tmp');
+    mkdirSync(isolatedVerifyTmp, { mode: 0o700 });
 
     assert.throws(
       () =>
         bootstrapContainerEnvironment({
-          env: { HOME: m2Case.homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+          env: {
+            HOME: m2Case.homeDir,
+            TMPDIR: isolatedVerifyTmp,
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+          },
           containerRootForTest: m2Case.appRoot,
           expectedUid: m2Case.curUid,
           expectedGid: m2Case.curGid,
@@ -746,12 +1011,93 @@ test('3. [B1 · M2] 5대 마운트 개별 확인 · ledgerId 출처 대조 · 0�
         err instanceof ContainerBootstrapError && err.code === 'CONTAINER_SQLITE_INTEGRITY_FAILED',
     );
 
+    const afterLedgerDirMtimeMs = lstatSync(m2Case.paths.dataDir).mtimeMs;
     const afterM2Snap = snapshotLedgerDir(m2Case.paths.dataDir);
+    assert.equal(
+      afterLedgerDirMtimeMs,
+      beforeLedgerDirMtimeMs,
+      'Phase 1 실패 전후 ledger 디렉터리의 mtimeMs가 100% 동일해야 한다',
+    );
     assert.deepEqual(
       afterM2Snap,
       beforeM2Snap,
-      'Phase 1 실패 시 원본 ledger 디렉터리의 파일 목록(-shm/-wal 미생성)·권한·mtime·sha256는 100% 불변이어야 한다',
+      'Phase 1 실패 시 원본 ledger 디렉터리의 파일 목록(-shm 미생성, -wal 유지)·권한·mtime·sha256는 100% 불변이어야 한다',
     );
+    assert.deepEqual(
+      readdirSync(isolatedVerifyTmp),
+      [],
+      '검증 실패 후에도 격리 TMPDIR 내부에 임시 디렉터리가 잔류하면 안 된다',
+    );
+
+    // (3-g2) [M2] TMPDIR이 원장 디렉터리(자체/하위/상위), 타 마운트 디렉터리, 보호 경로와 겹치면 mkdtempSync 전 CONTAINER_TMPDIR_OVERLAP_FORBIDDEN 거부 및 원본 무변조
+    rmSync(m2ResPath, { force: true });
+    for (const f of readdirSync(m2Case.paths.dataDir)) {
+      utimesSync(join(m2Case.paths.dataDir, f), fixedPastDate, fixedPastDate);
+    }
+    utimesSync(m2Case.paths.dataDir, fixedPastDate, fixedPastDate);
+    const cleanSnapBeforeTmpTest = snapshotLedgerDir(m2Case.paths.dataDir);
+    const cleanDirMtimeBeforeTmpTest = lstatSync(m2Case.paths.dataDir).mtimeMs;
+
+    const overlappingTmpCandidates = [
+      m2Case.paths.dataDir,
+      join(m2Case.paths.dataDir, 'nested-tmp'),
+      dirname(m2Case.paths.dataDir),
+      m2Case.paths.backupDir,
+      m2Case.paths.stateDir,
+      m2Case.paths.aiAlphaDir,
+      m2Case.paths.warehouseDir,
+      join(m2Case.homeDir, '.local', 'share', 'gon-stock03', 'data'),
+    ];
+
+    for (const badTmpDir of overlappingTmpCandidates) {
+      assert.throws(
+        () =>
+          bootstrapContainerEnvironment({
+            env: {
+              HOME: m2Case.homeDir,
+              TMPDIR: badTmpDir,
+              HOST: '0.0.0.0',
+              STOCK_CONTAINER_BIND: '1',
+            },
+            containerRootForTest: m2Case.appRoot,
+            expectedUid: m2Case.curUid,
+            expectedGid: m2Case.curGid,
+            getUid: () => m2Case.curUid,
+            getGid: () => m2Case.curGid,
+            readMountInfo: () => buildSafeMountInfo(m2Case.paths),
+            isContainerRuntime: () => true,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN',
+        `TMPDIR=${badTmpDir} 중첩 시 CONTAINER_TMPDIR_OVERLAP_FORBIDDEN으로 거부되어야 한다`,
+      );
+    }
+
+    const prevProcTmpDir = process.env.TMPDIR;
+    try {
+      process.env.TMPDIR = m2Case.paths.dataDir;
+      assert.throws(
+        () =>
+          verifySqliteIntegrityAndOriginViaTempCopy({
+            dbFilePath: m2WsPath,
+            label: 'workspace.sqlite',
+            expectedLedgerId: m2LedgerId,
+            expectedCreatedAt: m2CreatedAt,
+            expectedUid: m2Case.curUid,
+            expectedGid: m2Case.curGid,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN',
+      );
+    } finally {
+      if (prevProcTmpDir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevProcTmpDir;
+    }
+
+    assert.equal(lstatSync(m2Case.paths.dataDir).mtimeMs, cleanDirMtimeBeforeTmpTest);
+    assert.deepEqual(snapshotLedgerDir(m2Case.paths.dataDir), cleanSnapBeforeTmpTest);
 
     // (3-h) 0o770 디렉터리 및 하드링크(nlink===2) 무변조 확인
     const permCase = scaffoldContainerTree(join(root, 'perm-770'));
@@ -804,8 +1150,22 @@ test('3. [B1 · M2] 5대 마운트 개별 확인 · ledgerId 출처 대조 · 0�
 test('4. [M1] DEMO 오프라인 라우트 503 · fetch 리다이렉트 차단 · net.Socket 저수준 차단 · 유휴 타이머/보호재개 미호출 · 실제 자식 SIGTERM 재기동', async () => {
   const root = mkdtempSync(join(tmpdir(), 'gon-docker-m1-sigterm-'));
   try {
-    // (4-a) 로컬 루프백 302 외부 리다이렉트 함정 서버 준비
-    const redirectTrapServer = http.createServer((_req, res) => {
+    // (4-a) 로컬 루프백 302 리다이렉트 함정 서버 + 리다이렉트 목적지 미접속 검증용 타겟 서버 준비
+    let targetHitCount = 0;
+    const redirectTargetServer = http.createServer((_req, res) => {
+      targetHitCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('SHOULD_NEVER_BE_REACHED');
+    });
+    await new Promise<void>((r) => redirectTargetServer.listen(0, '127.0.0.1', r));
+    const redirectTargetPort = (redirectTargetServer.address() as AddressInfo).port;
+
+    const redirectTrapServer = http.createServer((req, res) => {
+      if (req.url === '/trap-local') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${redirectTargetPort}/landed` });
+        res.end();
+        return;
+      }
       res.writeHead(302, { Location: 'https://example.com/should-never-follow' });
       res.end();
     });
@@ -874,12 +1234,36 @@ test('4. [M1] DEMO 오프라인 라우트 503 · fetch 리다이렉트 차단 ·
           assert.equal(morningRes.status, 503);
           assert.equal(((await morningRes.json()) as { code?: string }).code, 'DEMO_OFFLINE_ONLY');
 
-          // 3) [M1] 루프백 URL이 302로 외부 URL을 가리킬 때 redirect: 'follow'를 전달해도 redirect: 'error' 강제로 즉시 거부됨
-          await assert.rejects(() =>
-            globalThis.fetch(`http://127.0.0.1:${redirectTrapPort}/trap`, { redirect: 'follow' }),
+          // 3) [M1] 루프백 URL이 302로 리다이렉트할 때 redirect: 'follow'를 전달해도 redirect: 'error' 강제로 즉시 TypeError(redirect) 거부 + 목적지 접속 0건 보장!
+          const isFetchRedirectRejection = (err: unknown): boolean => {
+            if (!(err instanceof TypeError)) return false;
+            const causeMsg = String(
+              (err as { cause?: { message?: unknown } }).cause?.message ?? '',
+            );
+            return /redirect/i.test(causeMsg) || /redirect/i.test(err.message);
+          };
+
+          await assert.rejects(
+            () =>
+              globalThis.fetch(`http://127.0.0.1:${redirectTrapPort}/trap-local`, {
+                redirect: 'follow',
+              }),
+            isFetchRedirectRejection,
+          );
+          await assert.rejects(
+            () =>
+              globalThis.fetch(`http://127.0.0.1:${redirectTrapPort}/trap-external`, {
+                redirect: 'follow',
+              }),
+            isFetchRedirectRejection,
+          );
+          assert.equal(
+            targetHitCount,
+            0,
+            '302 리다이렉트 대상 서버에는 단 1건의 요청도 도달하면 안 된다',
           );
 
-          // 4) [M1] 저수준 net.Socket.prototype.connect 레벨에서 비-루프백 TCP 및 Unix 소켓 연결이 즉시 차단됨
+          // 4) [M1] 저수준 net.Socket / tls.connect / dns.* / dgram 및 사용자 정의 lookup 우회 차단 검증
           assert.throws(
             () => {
               const s = net.connect(443, '1.1.1.1');
@@ -891,7 +1275,10 @@ test('4. [M1] DEMO 오프라인 라우트 503 · fetch 리다이렉트 차단 ·
           );
           assert.throws(
             () => {
-              const s = net.createConnection({ host: 'openapivts.koreainvestment.com', port: 29443 });
+              const s = net.createConnection({
+                host: 'openapivts.koreainvestment.com',
+                port: 29443,
+              });
               s.destroy();
             },
             (err: unknown) =>
@@ -913,6 +1300,225 @@ test('4. [M1] DEMO 오프라인 라우트 503 · fetch 리다이렉트 차단 ·
               err instanceof ContainerBootstrapError &&
               err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
           );
+
+          // net.Socket 사용자 정의 lookup이 localhost를 외부 IP(1.1.1.1)로 반환하려 해도 최종 IP 재검증에서 차단!
+          await assert.rejects(
+            () =>
+              new Promise<void>((resolveConn, rejectConn) => {
+                const sock = net.connect({
+                  host: 'localhost',
+                  port: primaryPort,
+                  autoSelectFamily: false,
+                  lookup: (_hostname, _opts, cb) => {
+                    cb(null, '1.1.1.1', 4);
+                  },
+                });
+                sock.once('connect', () => {
+                  sock.destroy();
+                  resolveConn();
+                });
+                sock.once('error', (err) => {
+                  sock.destroy();
+                  rejectConn(err);
+                });
+              }),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+
+          await assert.rejects(
+            () =>
+              new Promise<void>((resolveConn, rejectConn) => {
+                const sock = net.connect({
+                  host: 'localhost',
+                  port: primaryPort,
+                  autoSelectFamily: true,
+                  lookup: ((_hostname: string, _opts: unknown, cb: (e: Error | null, res: unknown) => void) => {
+                    cb(null, [{ address: '1.1.1.1', family: 4 }]);
+                  }) as unknown as net.LookupFunction,
+                });
+                sock.once('connect', () => {
+                  sock.destroy();
+                  resolveConn();
+                });
+                sock.once('error', (err) => {
+                  sock.destroy();
+                  rejectConn(err);
+                });
+              }),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+
+          // tls.connect 비루프백 및 사용자 정의 lookup 우회 차단
+          assert.throws(
+            () => {
+              const ts = tls.connect(443, '1.1.1.1');
+              ts.destroy();
+            },
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          assert.throws(
+            () => {
+              const ts = tls.connect({
+                host: 'openapivts.koreainvestment.com',
+                port: 29443,
+              });
+              ts.destroy();
+            },
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          assert.throws(
+            () => {
+              const ts = tls.connect({ path: '/var/run/docker.sock' });
+              ts.destroy();
+            },
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          await assert.rejects(
+            () =>
+              new Promise<void>((resolveTls, rejectTls) => {
+                const ts = tls.connect({
+                  host: 'localhost',
+                  port: primaryPort,
+                  lookup: (_hostname, _opts, cb) => {
+                    cb(null, '8.8.8.8', 4);
+                  },
+                });
+                ts.once('secureConnect', () => {
+                  ts.destroy();
+                  resolveTls();
+                });
+                ts.once('error', (err) => {
+                  ts.destroy();
+                  rejectTls(err);
+                });
+              }),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+
+          // dns.lookup / dns.promises.lookup / dns.resolve* 비루프백 차단(직접 '0.0.0.0' 조회도 차단!) & 루프백 허용 확인
+          assert.throws(
+            () => dns.lookup('0.0.0.0', () => {}),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          assert.throws(
+            () => dns.lookup('openapivts.koreainvestment.com', () => {}),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          await assert.rejects(
+            () => dnsPromises.lookup('app.infisical.com'),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          assert.throws(
+            () => dns.resolve4('example.com', () => {}),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          assert.throws(
+            () => dns.resolveTxt('localhost', () => {}),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          await assert.rejects(
+            () => dnsPromises.resolve4('example.com'),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          assert.throws(
+            () => new dns.Resolver().resolve4('example.com', () => {}),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          await assert.rejects(
+            () => new dnsPromises.Resolver().resolve6('example.com'),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+
+          const loResolved = await dnsPromises.lookup('localhost');
+          assert.ok(
+            loResolved.address === '127.0.0.1' ||
+              loResolved.address === '::1' ||
+              loResolved.address === '::ffff:127.0.0.1',
+          );
+          const v4LiteralResolved = await dnsPromises.lookup('127.0.0.1');
+          assert.equal(v4LiteralResolved.address, '127.0.0.1');
+
+          // dgram (UDP) 비루프백 송신/연결/멀티캐스트 및 사용자 정의 lookup 우회 차단
+          const udpSock = dgram.createSocket('udp4');
+          try {
+            assert.throws(
+              () => udpSock.send(Buffer.from('ping'), 53, '8.8.8.8'),
+              (err: unknown) =>
+                err instanceof ContainerBootstrapError &&
+                err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            );
+            assert.throws(
+              () => udpSock.send(Buffer.from('ping'), 0, 4, 53, 'example.com'),
+              (err: unknown) =>
+                err instanceof ContainerBootstrapError &&
+                err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            );
+            assert.throws(
+              () => udpSock.connect(53, '1.1.1.1'),
+              (err: unknown) =>
+                err instanceof ContainerBootstrapError &&
+                err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            );
+            assert.throws(
+              () => udpSock.addMembership('224.0.0.1'),
+              (err: unknown) =>
+                err instanceof ContainerBootstrapError &&
+                err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            );
+          } finally {
+            udpSock.close();
+          }
+
+          const customLookupUdp = dgram.createSocket({
+            type: 'udp4',
+            lookup: (_hostname, _opts, cb) => {
+              cb(null, '8.8.8.8', 4);
+            },
+          });
+          try {
+            await assert.rejects(
+              () =>
+                new Promise<void>((resolveSend, rejectSend) => {
+                  customLookupUdp.send(Buffer.from('ping'), 53, 'localhost', (err) => {
+                    if (err) rejectSend(err);
+                    else resolveSend();
+                  });
+                }),
+              (err: unknown) =>
+                err instanceof ContainerBootstrapError &&
+                err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            );
+          } finally {
+            customLookupUdp.close();
+          }
         } finally {
           await handle.stop();
         }
@@ -921,6 +1527,91 @@ test('4. [M1] DEMO 오프라인 라우트 503 · fetch 리다이렉트 차단 ·
       PaperAutopilot.prototype.startIdlePreOpenBackfillTimer = origStartIdleTimer;
       PaperAutopilot.prototype.evaluateStartupProtectiveResumeInternal = origEvalProtective;
       await new Promise<void>((r) => redirectTrapServer.close(() => r()));
+      await new Promise<void>((r) => redirectTargetServer.close(() => r()));
+    }
+
+    // (4-a2) [M1] installDemoOutboundNetworkGuard 해제 훅(restore)이 모든 패치된 프로토타입·함수를 100% 참조 동일성으로 원복하는지 검증
+    {
+      const snap = {
+        fetch: globalThis.fetch,
+        httpRequest: http.request,
+        httpGet: http.get,
+        httpsRequest: https.request,
+        httpsGet: https.get,
+        socketConnect: net.Socket.prototype.connect,
+        serverListen: net.Server.prototype.listen,
+        tlsConnect: tls.connect,
+        dnsLookup: dns.lookup,
+        dnsLookupService: dns.lookupService,
+        dnsReverse: dns.reverse,
+        dnsResolve: dns.resolve,
+        dnsResolve4: dns.resolve4,
+        dnsResolve6: dns.resolve6,
+        dnsResolveTxt: dns.resolveTxt,
+        dnsPromisesLookup: dnsPromises.lookup,
+        dnsPromisesLookupService: dnsPromises.lookupService,
+        dnsPromisesReverse: dnsPromises.reverse,
+        dnsPromisesResolve: dnsPromises.resolve,
+        dnsPromisesResolve4: dnsPromises.resolve4,
+        dnsPromisesResolve6: dnsPromises.resolve6,
+        resolverProtoResolve4: dns.Resolver.prototype.resolve4,
+        resolverProtoReverse: dns.Resolver.prototype.reverse,
+        promiseResolverProtoResolve4: dnsPromises.Resolver.prototype.resolve4,
+        promiseResolverProtoReverse: dnsPromises.Resolver.prototype.reverse,
+        dgramCreateSocket: dgram.createSocket,
+        dgramSend: dgram.Socket.prototype.send,
+        dgramConnect: dgram.Socket.prototype.connect,
+        dgramAddMembership: dgram.Socket.prototype.addMembership,
+        dgramAddSourceSpecificMembership: dgram.Socket.prototype.addSourceSpecificMembership,
+      };
+
+      const guard = installDemoOutboundNetworkGuard();
+      assert.notStrictEqual(globalThis.fetch, snap.fetch);
+      assert.notStrictEqual(net.Socket.prototype.connect, snap.socketConnect);
+      assert.notStrictEqual(tls.connect, snap.tlsConnect);
+      assert.notStrictEqual(dns.lookup, snap.dnsLookup);
+      assert.notStrictEqual(dnsPromises.lookup, snap.dnsPromisesLookup);
+      assert.notStrictEqual(dgram.createSocket, snap.dgramCreateSocket);
+      assert.notStrictEqual(dgram.Socket.prototype.send, snap.dgramSend);
+
+      guard.restore();
+
+      assert.strictEqual(globalThis.fetch, snap.fetch);
+      assert.strictEqual(http.request, snap.httpRequest);
+      assert.strictEqual(http.get, snap.httpGet);
+      assert.strictEqual(https.request, snap.httpsRequest);
+      assert.strictEqual(https.get, snap.httpsGet);
+      assert.strictEqual(net.Socket.prototype.connect, snap.socketConnect);
+      assert.strictEqual(net.Server.prototype.listen, snap.serverListen);
+      assert.strictEqual(tls.connect, snap.tlsConnect);
+      assert.strictEqual(dns.lookup, snap.dnsLookup);
+      assert.strictEqual(dns.lookupService, snap.dnsLookupService);
+      assert.strictEqual(dns.reverse, snap.dnsReverse);
+      assert.strictEqual(dns.resolve, snap.dnsResolve);
+      assert.strictEqual(dns.resolve4, snap.dnsResolve4);
+      assert.strictEqual(dns.resolve6, snap.dnsResolve6);
+      assert.strictEqual(dns.resolveTxt, snap.dnsResolveTxt);
+      assert.strictEqual(dnsPromises.lookup, snap.dnsPromisesLookup);
+      assert.strictEqual(dnsPromises.lookupService, snap.dnsPromisesLookupService);
+      assert.strictEqual(dnsPromises.reverse, snap.dnsPromisesReverse);
+      assert.strictEqual(dnsPromises.resolve, snap.dnsPromisesResolve);
+      assert.strictEqual(dnsPromises.resolve4, snap.dnsPromisesResolve4);
+      assert.strictEqual(dnsPromises.resolve6, snap.dnsPromisesResolve6);
+      assert.strictEqual(dns.Resolver.prototype.resolve4, snap.resolverProtoResolve4);
+      assert.strictEqual(dns.Resolver.prototype.reverse, snap.resolverProtoReverse);
+      assert.strictEqual(
+        dnsPromises.Resolver.prototype.resolve4,
+        snap.promiseResolverProtoResolve4,
+      );
+      assert.strictEqual(dnsPromises.Resolver.prototype.reverse, snap.promiseResolverProtoReverse);
+      assert.strictEqual(dgram.createSocket, snap.dgramCreateSocket);
+      assert.strictEqual(dgram.Socket.prototype.send, snap.dgramSend);
+      assert.strictEqual(dgram.Socket.prototype.connect, snap.dgramConnect);
+      assert.strictEqual(dgram.Socket.prototype.addMembership, snap.dgramAddMembership);
+      assert.strictEqual(
+        dgram.Socket.prototype.addSourceSpecificMembership,
+        snap.dgramAddSourceSpecificMembership,
+      );
     }
 
     // (4-b) 실제 자식 Node 프로세스 기동 -> OS SIGTERM 전달 -> 종료 코드 0 -> ledgerId 일치 재기동 확인
@@ -951,6 +1642,7 @@ test('4. [M1] DEMO 오프라인 라우트 503 · fetch 리다이렉트 차단 ·
         cwd: REPO_ROOT,
         env: {
           PATH: process.env.PATH ?? '',
+          ...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}),
           HOME: sigCase.homeDir,
           TZ: 'Asia/Seoul',
           TMPDIR: tmpdir(),
@@ -1079,15 +1771,52 @@ test('5. [B1 · M3 · m1 · m2] container-preflight.ts 물리 inode 차단·Vali
   assert.doesNotMatch(compose, /\benv_file\s*:/);
   assert.match(compose, /"127\.0\.0\.1:4304:4304"/);
   assert.match(compose, /"127\.0\.0\.1:4303:4303"/);
-  assert.match(compose, /demo_isolated:/);
-  const demoBridgeNameMatch =
-    /^networks:\r?\n {2}demo_isolated:\r?\n {4}driver:\s*bridge\r?\n {4}driver_opts:(?:\r?\n {6}[^\r\n#]+)*?\r?\n {6}com\.docker\.network\.bridge\.name:\s*"([^"\r\n]+)"/m.exec(
-      compose,
-    );
-  assert.equal(demoBridgeNameMatch?.[1], 'br-gonstock03');
-  assert.ok(Buffer.byteLength(demoBridgeNameMatch![1]!, 'utf8') <= 15);
-  assert.match(compose, /com\.docker\.network\.bridge\.enable_ip_masquerade:\s*"false"/);
-  assert.match(compose, /com\.docker\.network\.bridge\.enable_icc:\s*"false"/);
+
+  // [PR #538 Minor 1 해소] 정규식 대신 주석·옵션 순서·들여쓰기 변형에 강건한 구조적 파서(parseComposeNetworks)로 검증
+  const parsedNetworks = parseComposeNetworks(compose);
+  const demoIsolatedNet = parsedNetworks.get('demo_isolated');
+  assert.ok(demoIsolatedNet, 'networks.demo_isolated 블록이 존재해야 한다');
+  assert.equal(demoIsolatedNet.driver, 'bridge');
+  const bridgeName = demoIsolatedNet.driverOpts['com.docker.network.bridge.name'];
+  assert.equal(bridgeName, 'br-gonstock03');
+  assert.ok(Buffer.byteLength(bridgeName!, 'utf8') <= 15);
+  assert.equal(demoIsolatedNet.driverOpts['com.docker.network.bridge.enable_ip_masquerade'], 'false');
+  assert.equal(demoIsolatedNet.driverOpts['com.docker.network.bridge.enable_icc'], 'false');
+
+  // 주석·키 순서(driver_opts가 driver보다 앞)·4칸 들여쓰기·단일따옴표/무따옴표 변형에도 동일하게 파싱되는지 검증
+  for (const variantCompose of [
+    [
+      'networks:',
+      '  # 최상위 네트워크 주석',
+      '  demo_isolated: # 인라인 주석',
+      '    driver_opts:',
+      '      # 브리지 인터페이스명 먼저 선언',
+      '      com.docker.network.bridge.enable_icc: "false"',
+      "      com.docker.network.bridge.name: 'br-gonstock03' # 13바이트 고정",
+      '      com.docker.network.bridge.enable_ip_masquerade: false',
+      '    # driver가 driver_opts 뒤에 위치',
+      '    driver: bridge',
+    ].join('\n'),
+    [
+      'networks:',
+      '    other_net:',
+      '        driver: bridge',
+      '    demo_isolated:',
+      '        driver_opts:',
+      '            com.docker.network.bridge.name: br-gonstock03',
+      '            com.docker.network.bridge.enable_ip_masquerade: "false"',
+      '            com.docker.network.bridge.enable_icc: "false"',
+      '        driver: "bridge"',
+    ].join('\n'),
+  ]) {
+    const netMap = parseComposeNetworks(variantCompose);
+    const parsedDemo = netMap.get('demo_isolated');
+    assert.ok(parsedDemo);
+    assert.equal(parsedDemo.driver, 'bridge');
+    assert.equal(parsedDemo.driverOpts['com.docker.network.bridge.name'], 'br-gonstock03');
+    assert.equal(parsedDemo.driverOpts['com.docker.network.bridge.enable_ip_masquerade'], 'false');
+    assert.equal(parsedDemo.driverOpts['com.docker.network.bridge.enable_icc'], 'false');
+  }
 
   const parsedMounts = parseComposeBindMounts(compose);
   assert.equal(parsedMounts.length, 5);
@@ -1269,6 +1998,419 @@ test('5. [B1 · M3 · m1 · m2] container-preflight.ts 물리 inode 차단·Vali
         err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_UNMARKED_OR_UNSAFE_DB',
     );
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('6. [B1-a · M3 · m1] container-preflight.ts 보호 경로 조회 예외 구분 · 역방향 조상/하위 서브마운트 차단 · Phase 1 미존재 중첩 선차단 · Phase 2 롤백 inode 대조 · 비승인/익명 볼륨 차단', () => {
+  const compose = readFileSync(join(REPO_ROOT, 'docker-compose.yml'), 'utf8');
+  const root = mkdtempSync(join(tmpdir(), 'gon-docker-preflight-r3-'));
+  const chmodRestoreDirs: string[] = [];
+
+  try {
+    const rootStat = lstatSync(root);
+    const curUid = rootStat.uid;
+    const curGid = rootStat.gid;
+
+    // (6-a) [B1-a] 보호 경로 조회 시 ENOENT/ENOTDIR만 미존재로 통과하고 EACCES/EPERM/EIO는 즉시 PREFLIGHT_PROTECTED_PATH_PROBE_FAILED로 Fail-Closed 중단!
+    const probeRepo = join(root, 'probe-repo');
+    mkdirSync(probeRepo, { mode: 0o700 });
+    copyFileSync(join(REPO_ROOT, 'docker-compose.yml'), join(probeRepo, 'docker-compose.yml'));
+    const isolatedHome = join(root, 'isolated-home');
+    mkdirSync(isolatedHome, { mode: 0o700 });
+    // ENOTDIR 시뮬레이션: .local 경로에 디렉터리 대신 일반 파일을 두어 하위 경로 조회가 ENOTDIR을 반환하게 함
+    writeFileSync(join(isolatedHome, '.local'), 'not-a-directory', { mode: 0o600 });
+
+    for (const errCode of ['EACCES', 'EPERM', 'EIO'] as const) {
+      const makeErrno = () => {
+        const e = new Error(`simulated ${errCode}`) as NodeJS.ErrnoException;
+        e.code = errCode;
+        return e;
+      };
+      for (const hook of [
+        {
+          lstatBigInt: (p: string) => {
+            if (p.startsWith(isolatedHome)) throw makeErrno();
+            const st = lstatSync(p, { bigint: true });
+            return { dev: st.dev, ino: st.ino };
+          },
+        },
+        {
+          statBigInt: (p: string) => {
+            if (p.startsWith(isolatedHome)) throw makeErrno();
+            const st = lstatSync(p, { bigint: true });
+            return { dev: st.dev, ino: st.ino };
+          },
+        },
+        {
+          realpath: (p: string) => {
+            if (p.startsWith(isolatedHome)) throw makeErrno();
+            return p;
+          },
+        },
+      ]) {
+        assert.throws(
+          () =>
+            runContainerPreflight({
+              repoDir: probeRepo,
+              prepare: true,
+              env: { HOME: isolatedHome },
+              expectedUid: curUid,
+              expectedGid: curGid,
+              getUid: () => curUid,
+              getGid: () => curGid,
+              protectedPathFsProbeForTest: hook,
+            }),
+          (err: unknown) =>
+            err instanceof ContainerPreflightError &&
+            err.code === 'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+          `보호 경로 조회 중 ${errCode} 발생 시 PREFLIGHT_PROTECTED_PATH_PROBE_FAILED여야 한다`,
+        );
+        assert.equal(existsSync(join(probeRepo, 'data')), false);
+      }
+    }
+
+    // 실제 OS 파일시스템 권한(0o000) EACCES 테스트(비루트 실행 시) 및 ENOTDIR 통과 확인
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const lockedHomeParent = join(root, 'locked-home-parent');
+      const lockedHome = join(lockedHomeParent, 'gon');
+      mkdirSync(join(lockedHome, '.local', 'share'), { recursive: true, mode: 0o700 });
+      chmodSync(lockedHomeParent, 0o000);
+      chmodRestoreDirs.push(lockedHomeParent);
+
+      assert.throws(
+        () =>
+          runContainerPreflight({
+            repoDir: probeRepo,
+            prepare: true,
+            env: { HOME: lockedHome },
+            expectedUid: curUid,
+            expectedGid: curGid,
+            getUid: () => curUid,
+            getGid: () => curGid,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerPreflightError &&
+          err.code === 'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+      );
+      chmodSync(lockedHomeParent, 0o700);
+    }
+
+    // ENOENT / ENOTDIR만 있는 경우 미존재로 간주하여 정상 통과
+    const probeOkRes = runContainerPreflight({
+      repoDir: probeRepo,
+      prepare: true,
+      env: { HOME: isolatedHome },
+      expectedUid: curUid,
+      expectedGid: curGid,
+      getUid: () => curUid,
+      getGid: () => curGid,
+    });
+    assert.equal(probeOkRes.createdDirs.length, 5);
+
+    // (6-b) [B1-a] 역방향 조상 inode 검증: 후보 바인드 디렉터리가 실존 보호 경로의 물리적 상위 디렉터리(dev, ino 일치)인 경우 차단!
+    const fakeHomeWithLive = join(root, 'home-with-live');
+    const liveProtectedDir = join(fakeHomeWithLive, '.local', 'share', 'gon-stock03', 'data');
+    mkdirSync(liveProtectedDir, { recursive: true, mode: 0o700 });
+    const liveProtectedParent = dirname(liveProtectedDir); // .../.local/share/gon-stock03
+    const parentKernelStat = lstatSync(liveProtectedParent, { bigint: true });
+
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: probeRepo,
+          prepare: false,
+          env: { HOME: fakeHomeWithLive },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+          statIdentityForTest: (p) => {
+            if (p === join(probeRepo, 'data', 'ledger')) {
+              return { dev: parentKernelStat.dev, ino: parentKernelStat.ino };
+            }
+            const st = lstatSync(p, { bigint: true });
+            return { dev: st.dev, ino: st.ino };
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_LIVE_PATH_OVERLAP',
+    );
+
+    // (6-c) [B1-a] 하위 경계 검사: 후보 바인드 디렉터리 내부 하위 항목이 보호 (dev, ino), 다른 파일시스템(st.dev !== parentDev 서브마운트), 심볼릭 링크, 탐색 깊이 상한 초과 시 차단!
+    const subCheckChildDir = join(probeRepo, 'data', 'ai-alpha', 'nested-sub');
+    mkdirSync(subCheckChildDir, { mode: 0o700 });
+    const liveKernelStat = lstatSync(liveProtectedDir, { bigint: true });
+
+    // 하위 항목이 보호 경로의 (dev, ino)와 일치
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: probeRepo,
+          prepare: false,
+          env: { HOME: fakeHomeWithLive },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+          statIdentityForTest: (p) => {
+            if (p === subCheckChildDir) {
+              return { dev: liveKernelStat.dev, ino: liveKernelStat.ino };
+            }
+            const st = lstatSync(p, { bigint: true });
+            return { dev: st.dev, ino: st.ino };
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_LIVE_PATH_OVERLAP',
+    );
+
+    // 하위 항목이 다른 파일시스템(st.dev !== parentDev 서브마운트 경계)
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: probeRepo,
+          prepare: false,
+          env: { HOME: fakeHomeWithLive },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+          statIdentityForTest: (p) => {
+            const st = lstatSync(p, { bigint: true });
+            if (p === subCheckChildDir) {
+              return { dev: st.dev + 999n, ino: st.ino };
+            }
+            return { dev: st.dev, ino: st.ino };
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+    );
+
+    // 하위 탐색 깊이 상한 초과
+    const deepLeaf = join(subCheckChildDir, 'd2', 'd3');
+    mkdirSync(deepLeaf, { recursive: true, mode: 0o700 });
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: probeRepo,
+          prepare: false,
+          env: { HOME: fakeHomeWithLive },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+          maxSubtreeDepthForTest: 2,
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+    );
+
+    // 하위 심볼릭 링크 거부
+    const innerSymlink = join(subCheckChildDir, 'escape-link');
+    symlinkSync(root, innerSymlink);
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: probeRepo,
+          prepare: false,
+          env: { HOME: fakeHomeWithLive },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_SYMLINK_FORBIDDEN',
+    );
+    rmSync(subCheckChildDir, { recursive: true, force: true });
+
+    // (6-d) [M3] Phase 1 선행 중첩 검사: 미존재 바인드 소스와 타 서비스 미존재 볼륨 소스의 조상/자손/동일 중첩을 mkdirSync 이전에 차단(디렉터리 생성 0건)!
+    const nonExistOverlapRepo = join(root, 'phase1-nonexist-overlap-repo');
+    mkdirSync(nonExistOverlapRepo, { mode: 0o700 });
+    const multiSvcOverlapCompose = compose.replace(
+      '\nnetworks:\n',
+      '\n  helper-worker:\n    image: busybox:1.36\n    volumes:\n      - type: bind\n        source: ./data/ledger/sub-worker\n        target: /worker/data\n        bind:\n          create_host_path: false\n\nnetworks:\n',
+    );
+    writeFileSync(join(nonExistOverlapRepo, 'docker-compose.yml'), multiSvcOverlapCompose, 'utf8');
+
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: nonExistOverlapRepo,
+          prepare: true,
+          env: { HOME: fakeHomeWithLive },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_OVERLAP_OR_ALIAS',
+    );
+    assert.equal(
+      existsSync(join(nonExistOverlapRepo, 'data')),
+      false,
+      'Phase 1 선행 중첩 차단 시 단 하나의 디렉터리도 생성되면 안 된다',
+    );
+    assert.equal(existsSync(join(nonExistOverlapRepo, 'volumes')), false);
+
+    // (6-e) [M3] Phase 2 실패 롤백 회귀 테스트 + 롤백 시 생성 시점 (dev, ino) 일치 대조 방어
+    const rollbackRepo = join(root, 'phase2-rollback-repo');
+    mkdirSync(rollbackRepo, { mode: 0o700 });
+    copyFileSync(join(REPO_ROOT, 'docker-compose.yml'), join(rollbackRepo, 'docker-compose.yml'));
+
+    // 정렬 순서상 ./data/ai-alpha -> ./data/ledger -> ./data/warehouse -> ./volumes/backups -> ./volumes/state 순으로 생성됨.
+    // 4번째(./volumes/backups) 생성 직후 검증 실패를 유도해 앞서 생성된 ./data/* 및 상위 ./data, ./volumes까지 전수 롤백 제거됨을 단언!
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: rollbackRepo,
+          prepare: true,
+          env: { HOME: fakeHomeWithLive },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+          statIdentityForTest: (p) => {
+            if (p === join(rollbackRepo, 'volumes', 'backups')) {
+              const ledgerSt = lstatSync(join(rollbackRepo, 'data', 'ledger'), { bigint: true });
+              return { dev: ledgerSt.dev, ino: ledgerSt.ino };
+            }
+            const st = lstatSync(p, { bigint: true });
+            return { dev: st.dev, ino: st.ino };
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_OVERLAP_OR_ALIAS',
+    );
+    for (const rolledBackPath of [
+      join(rollbackRepo, 'data', 'ai-alpha'),
+      join(rollbackRepo, 'data', 'ledger'),
+      join(rollbackRepo, 'data', 'warehouse'),
+      join(rollbackRepo, 'volumes', 'backups'),
+      join(rollbackRepo, 'volumes', 'state'),
+      join(rollbackRepo, 'data'),
+      join(rollbackRepo, 'volumes'),
+    ]) {
+      assert.equal(
+        existsSync(rolledBackPath),
+        false,
+        `Phase 2 실패 롤백 후 ${rolledBackPath}가 잔류하면 안 된다`,
+      );
+    }
+
+    // 롤백 (dev, ino) 대조 방어: 생성 직후 누군가 디렉터리를 다른 inode 디렉터리로 교체한 경우 교체된 디렉터리는 삭제하지 않음!
+    const swapGuardRepo = join(root, 'phase2-rollback-inode-guard-repo');
+    mkdirSync(swapGuardRepo, { mode: 0o700 });
+    copyFileSync(join(REPO_ROOT, 'docker-compose.yml'), join(swapGuardRepo, 'docker-compose.yml'));
+    const swappedBackupOriginal = join(root, 'swapped-out-ai-alpha-orig');
+    let replacementIno = 0n;
+
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: swapGuardRepo,
+          prepare: true,
+          env: { HOME: fakeHomeWithLive },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+          statIdentityForTest: (p) => {
+            if (p === join(swapGuardRepo, 'volumes', 'backups')) {
+              const aiAlphaDir = join(swapGuardRepo, 'data', 'ai-alpha');
+              renameSync(aiAlphaDir, swappedBackupOriginal);
+              mkdirSync(aiAlphaDir, { mode: 0o700 });
+              replacementIno = lstatSync(aiAlphaDir, { bigint: true }).ino;
+              return { dev: liveKernelStat.dev, ino: liveKernelStat.ino };
+            }
+            const st = lstatSync(p, { bigint: true });
+            return { dev: st.dev, ino: st.ino };
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_LIVE_PATH_OVERLAP',
+    );
+    // inode가 바뀐 ./data/ai-alpha는 rmdirSync 되지 않고 보존되며, 생성 시점 inode가 일치하는 나머지 생성 디렉터리들은 제거됨
+    assert.equal(existsSync(join(swapGuardRepo, 'data', 'ai-alpha')), true);
+    assert.equal(
+      lstatSync(join(swapGuardRepo, 'data', 'ai-alpha'), { bigint: true }).ino,
+      replacementIno,
+    );
+    assert.equal(existsSync(join(swapGuardRepo, 'data', 'ledger')), false);
+    assert.equal(existsSync(join(swapGuardRepo, 'data', 'warehouse')), false);
+    assert.equal(existsSync(join(swapGuardRepo, 'volumes', 'backups')), false);
+    assert.equal(existsSync(join(swapGuardRepo, 'volumes')), false);
+
+    // (6-f) [m1] parseComposeVolumes / parseComposeBindMounts가 type: volume, type: tmpfs, 익명 단축 볼륨(/container/path)도 모두 수집하고
+    //       gon-stock03 서비스에 승인된 5대 bind 외 비승인/익명 볼륨이 섞이면 즉시 Fail-Closed 거부!
+    const mixedYaml = [
+      'services:',
+      '  gon-stock03:',
+      '    volumes:',
+      '      - /app/anonymous-short',
+      '      - named_cache:/app/named-short:ro',
+      '      - type: volume',
+      '        target: /app/long-anon-vol',
+      '      - type: tmpfs',
+      '        target: /app/long-tmpfs',
+    ].join('\n');
+    const mixedParsed = parseComposeVolumes(mixedYaml);
+    assert.equal(mixedParsed.length, 4);
+    assert.deepEqual(
+      mixedParsed.map((m) => ({ type: m.type, target: m.target, anonymous: m.anonymous })),
+      [
+        { type: 'volume', target: '/app/anonymous-short', anonymous: true },
+        { type: 'volume', target: '/app/named-short', anonymous: false },
+        { type: 'volume', target: '/app/long-anon-vol', anonymous: true },
+        { type: 'tmpfs', target: '/app/long-tmpfs', anonymous: true },
+      ],
+    );
+
+    const rogueVolumeInjections = [
+      '      - /app/extra-anon-vol',
+      '      - rogue_named_vol:/app/extra-named',
+      '      - type: volume\n        source: rogue_vol\n        target: /app/extra-vol',
+      '      - type: volume\n        target: /app/anon-long-vol',
+      '      - type: tmpfs\n        target: /app/data/ai-alpha/sub',
+    ];
+    for (let idx = 0; idx < rogueVolumeInjections.length; idx += 1) {
+      const rogueRepo = join(root, `rogue-vol-repo-${idx}`);
+      mkdirSync(rogueRepo, { mode: 0o700 });
+      const injectedCompose = compose.replace(
+        '    volumes:\n',
+        `    volumes:\n${rogueVolumeInjections[idx]!}\n`,
+      );
+      writeFileSync(join(rogueRepo, 'docker-compose.yml'), injectedCompose, 'utf8');
+
+      assert.throws(
+        () =>
+          runContainerPreflight({
+            repoDir: rogueRepo,
+            prepare: true,
+            env: { HOME: fakeHomeWithLive },
+            expectedUid: curUid,
+            expectedGid: curGid,
+            getUid: () => curUid,
+            getGid: () => curGid,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerPreflightError &&
+          err.code === 'PREFLIGHT_MISSING_REQUIRED_MOUNTS',
+        `비승인/익명 볼륨 주입 케이스 #${idx}가 차단되어야 한다`,
+      );
+      assert.equal(existsSync(join(rogueRepo, 'data')), false);
+    }
+  } finally {
+    for (const d of chmodRestoreDirs) {
+      try {
+        chmodSync(d, 0o700);
+      } catch {
+        // ignore
+      }
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });
