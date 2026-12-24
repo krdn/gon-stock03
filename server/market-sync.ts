@@ -62,6 +62,7 @@ export function deduplicateDailyBars<T extends DailyPrice>(bars: readonly T[]): 
 export class MarketDataSync {
   private active: SyncRun | null = null;
   private activeHasExplicitNarrowLimit = false;
+  private pendingMasterRefresh = false;
   private activeJob: Promise<void> | null = null;
   private activeDailyBarsJob: Promise<void> | null = null;
   private resolveDailyBarsDone: (() => void) | null = null;
@@ -118,6 +119,7 @@ export class MarketDataSync {
     this.closed = true;
     this.active = null;
     this.activeHasExplicitNarrowLimit = false;
+    this.pendingMasterRefresh = false;
     this.signalDailyBarsDone();
     try {
       this.market.close();
@@ -276,7 +278,12 @@ export class MarketDataSync {
     const today = koreaDate();
     if (targetDate > today) throw Error('미래일을 수집할 수 없습니다.');
     this.persistFinished();
-    if (this.active) return { code: 202, body: { ...this.active, scopeNotice, deduplicated: true } };
+    if (this.active) {
+      if (includeMaster && !this.active.masterRefreshed) {
+        this.pendingMasterRefresh = true;
+      }
+      return { code: 202, body: { ...this.active, scopeNotice, deduplicated: true } };
+    }
     const nowMs = Date.now();
     const todayNotice = this.market.noticeFor(today);
     const afterRegularWindow =
@@ -346,6 +353,7 @@ export class MarketDataSync {
     }
     this.active = run;
     this.activeHasExplicitNarrowLimit = hasExplicitNarrowLimit;
+    this.pendingMasterRefresh = false;
     this.activeDailyBarsJob = new Promise<void>((resolve) => {
       this.resolveDailyBarsDone = resolve;
     });
@@ -358,10 +366,14 @@ export class MarketDataSync {
       })
       .finally(() => {
         this.signalDailyBarsDone();
-        if (this.activeJob === job) this.activeJob = null;
+        if (this.activeJob === job) {
+          this.activeJob = null;
+          this.pendingMasterRefresh = false;
+        }
         if (!this.canWriteStore()) {
           this.active = null;
           this.activeHasExplicitNarrowLimit = false;
+          this.pendingMasterRefresh = false;
           return;
         }
         if (run.status === 'running') {
@@ -372,6 +384,7 @@ export class MarketDataSync {
         this.persistFinished();
         if (this.active === null) {
           this.activeHasExplicitNarrowLimit = false;
+          this.pendingMasterRefresh = false;
         }
       })
       .catch(() => {
@@ -576,6 +589,8 @@ export class MarketDataSync {
       }
     }
     if (!this.canWriteStore()) return;
+    await this.flushPendingMasterRefresh(run);
+    if (!this.canWriteStore()) return;
     run.status = run.failedSymbols ? (run.succeededSymbols ? 'partial' : 'failed') : 'succeeded';
     if (!run.calendarVerified) run.reasonCode = 'CALENDAR_UNVERIFIED';
     run.finishedAt = new Date().toISOString();
@@ -606,5 +621,25 @@ export class MarketDataSync {
         if (timer !== undefined) clearTimeout(timer);
       }
     }
+    await this.flushPendingMasterRefresh(run);
+  }
+  /**
+   * `includeMaster: false` 실행 중 후속 `start({ includeMaster: true })`가 중복 합류해 승격 래치가 걸린 경우
+   * 종료 직전 1회 마스터 갱신을 수행해 무음 증발을 방지한다.
+   */
+  private async flushPendingMasterRefresh(run: SyncRun): Promise<void> {
+    if (!this.pendingMasterRefresh || run.masterRefreshed || !this.canWriteStore()) return;
+    this.pendingMasterRefresh = false;
+    try {
+      await this.market.syncMastersAtomic(run.runId);
+    } catch (error) {
+      if (this.persistedFinalRunId === run.runId) {
+        this.persistedFinalRunId = null;
+      }
+      throw error;
+    }
+    if (!this.canWriteStore()) return;
+    run.masterRefreshed = true;
+    this.store.saveSync(run);
   }
 }

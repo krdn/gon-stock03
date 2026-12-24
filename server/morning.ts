@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { addDays, masterSourceLabel, type StoredBar } from '../shared/market-data.ts';
+import {
+  addDays,
+  MASTER_FRESHNESS_TTL_MS,
+  masterSourceLabel,
+  type StoredBar,
+} from '../shared/market-data.ts';
 import {
   AFTER_OPEN_BLOCK_REASON,
   APPROVAL_BLOCK_TEXT,
@@ -77,7 +82,7 @@ export function buildMorning(
         (s) =>
           s.phase === 'ready' &&
           masterSourceLabel(s) === 'KIS 공개 종목 마스터' &&
-          fresh(s.lastSuccessAt, 7 * 86400000),
+          fresh(s.lastSuccessAt, MASTER_FRESHNESS_TTL_MS),
       )
       .map((s) => s.exchange),
   );

@@ -7,6 +7,55 @@ export const MARKET_REFRESH_MS = 15_000;
 export const MARKET_STALE_MS = 30_000;
 export const ORDERBOOK_REFRESH_MS = 3_000;
 export const INTRADAY_REFRESH_MS = 15_000;
+/** 공개 종목 마스터 노후 주의 경계(4일). 4일 초과 시 `/data`에서 주의 경고를 표시한다. */
+export const MASTER_STALE_WARN_MS = 4 * 86_400_000;
+/** 공개 종목 마스터 신선도 만료 경계(7일). `buildMorning()` 장전 후보 편입 차단선과 동일한 SSOT다. */
+export const MASTER_FRESHNESS_TTL_MS = 7 * 86_400_000;
+
+export type MasterFreshnessPhase = 'fresh' | 'warn' | 'expired' | 'unknown';
+
+export interface MasterFreshnessEvaluation {
+  phase: MasterFreshnessPhase;
+  ageMs: number | null;
+  ageDays: number | null;
+}
+
+/**
+ * 공개 종목 마스터의 `lastSuccessAt` 기준 신선도 단계를 판정한다.
+ * - `validNowMs`가 무효하거나 `lastSuccessAt`이 비어 있거나 파싱 불가·미래 역전(`ageMs < 0`)이면 `'unknown'`을 반환한다.
+ * - `ageMs > MASTER_FRESHNESS_TTL_MS`(7일 초과): `'expired'` (`buildMorning()` 차단선과 일치).
+ * - `ageMs > MASTER_STALE_WARN_MS`(4일 초과 ~ 7일 이하): `'warn'`.
+ * - 그 외(`0 <= ageMs <= MASTER_STALE_WARN_MS`): `'fresh'`.
+ */
+export function evaluateMasterFreshness(
+  lastSuccessAt: string | null | undefined,
+  validNowMs: number | null | undefined,
+): MasterFreshnessEvaluation {
+  if (
+    !lastSuccessAt
+    || typeof validNowMs !== 'number'
+    || !Number.isFinite(validNowMs)
+    || validNowMs <= 0
+  ) {
+    return { phase: 'unknown', ageMs: null, ageDays: null };
+  }
+  const successMs = Date.parse(lastSuccessAt);
+  if (!Number.isFinite(successMs)) {
+    return { phase: 'unknown', ageMs: null, ageDays: null };
+  }
+  const ageMs = validNowMs - successMs;
+  if (!Number.isFinite(ageMs) || ageMs < 0) {
+    return { phase: 'unknown', ageMs: null, ageDays: null };
+  }
+  const ageDays = Math.floor(ageMs / 86_400_000);
+  if (ageMs > MASTER_FRESHNESS_TTL_MS) {
+    return { phase: 'expired', ageMs, ageDays };
+  }
+  if (ageMs > MASTER_STALE_WARN_MS) {
+    return { phase: 'warn', ageMs, ageDays };
+  }
+  return { phase: 'fresh', ageMs, ageDays };
+}
 
 const isoDate = (value: string) => `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6)}`;
 export const marketDate = z.string().regex(/^\d{8}$/).refine(value => {

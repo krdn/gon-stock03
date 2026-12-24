@@ -1494,3 +1494,258 @@ test('item 535 PR-1 [4]: WS cap 18 preserved; reclampSignalBook recomputes subsc
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('issue #541: includeMaster=false 실행 중 includeMaster=true 중복 합류 시 종료 전 마스터 1회 승격·실패 일관성·false+false 미호출 검증', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T15:45:00+09:00') });
+  const targetDate = '20261208';
+  const expectedDates = krxTradingDates(addDays(targetDate, -135), targetDate);
+
+  const makeMockKis = (getGate: () => Promise<void> | null) =>
+    new KisClient(
+      { key: 'K541', secret: 'S541', account: '12345678', product: '01' },
+      async (input) => {
+        const u = new URL(String(input));
+        if (u.pathname.endsWith('/tokenP')) {
+          return Response.json({ access_token: 'TOK_541', expires_in: 86_400 });
+        }
+        const gate = getGate();
+        if (gate) await gate;
+        const from = u.searchParams.get('FID_INPUT_DATE_1') ?? '';
+        const to = u.searchParams.get('FID_INPUT_DATE_2') ?? '';
+        const slice = expectedDates.filter((d) => d >= from && d <= to).slice(-100);
+        const output2 = [...slice].reverse().map((date) => ({
+          stck_bsop_date: date,
+          stck_oprc: '35000',
+          stck_hgpr: '35500',
+          stck_lwpr: '34800',
+          stck_clpr: '35200',
+          acml_vol: '1000000',
+        }));
+        return Response.json({ rt_cd: '0', output2 });
+      },
+      0,
+      undefined,
+      () => Date.now(),
+      { ipc: false },
+    );
+
+  const fixtureMasterTransport: typeof fetch = async (url) => {
+    const market = String(url).includes('kospi') ? 'kospi' : 'kosdaq';
+    return new Response(readFileSync(new URL(`./fixtures/${market}-master.zip`, import.meta.url)));
+  };
+
+  const seedMaster = (store: Store) => {
+    store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        sha256: 'a'.repeat(64),
+        collectedAt: '2026-12-07T08:00:00.000Z',
+        rows: [
+          {
+            code: '069500',
+            isin: 'KR7069500007',
+            name: 'KODEX 200',
+            exchange: 'KOSPI',
+            kind: 'etf',
+            group: 'EF',
+            tradingHalted: false,
+            liquidation: false,
+          },
+        ],
+      },
+    ]);
+  };
+
+  // 1) includeMaster=false 실행 중 includeMaster=true 다중 중복 합류 → deduplicated=true 후 syncMastersAtomic 정확히 1회 호출 + masterRefreshed=true
+  {
+    const store = new Store(':memory:');
+    seedMaster(store);
+    let gate: Promise<void> | null = null;
+    let releaseGate!: () => void;
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const kis = makeMockKis(() => gate);
+    const market = new MarketData(store, kis, fixtureMasterTransport);
+    const syncCalls: string[] = [];
+    market.syncMastersAtomic = async (syncId?: string) => {
+      syncCalls.push(syncId ?? '');
+      seedMaster(store);
+    };
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    try {
+      const first = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      assert.equal(first.code, 202);
+      assert.equal((first.body as { deduplicated?: boolean }).deduplicated, false);
+
+      // 실행 중 includeMaster: true 중복 요청 2회 연속 도착
+      const dup1 = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      const dup2 = sync.start({ trigger: 'manual', targetDate, limit: 1, includeMaster: true });
+      assert.equal(dup1.code, 202);
+      assert.equal((dup1.body as { deduplicated?: boolean }).deduplicated, true);
+      assert.equal(dup2.code, 202);
+      assert.equal((dup2.body as { deduplicated?: boolean }).deduplicated, true);
+      assert.equal(syncCalls.length, 0, '일봉 수집 완료 전에는 마스터 갱신이 선행 실행되지 않아야 한다');
+
+      releaseGate();
+      gate = null;
+      await sync.waitForIdle();
+
+      assert.equal(syncCalls.length, 1, '승격된 syncMastersAtomic은 정확히 1회만 호출되어야 한다');
+      const run1 = store.syncRuns(1, true)[0];
+      assert.ok(run1);
+      assert.equal(run1.status, 'succeeded');
+      assert.equal(run1.masterRefreshed, true);
+      assert.equal(syncCalls[0], run1.runId);
+
+      // 후속 독립 includeMaster: false 실행에서는 래치가 초기화되어 마스터 미호출
+      const next = sync.start({ trigger: 'manual', targetDate, limit: 1, includeMaster: false });
+      assert.equal(next.code, 202);
+      await sync.waitForIdle();
+      assert.equal(syncCalls.length, 1, '이전 실행의 승격 래치가 다음 실행으로 누수되면 안 된다');
+      const run2 = store.syncRuns(1, true)[0];
+      assert.ok(run2);
+      assert.equal(run2.masterRefreshed, false);
+    } finally {
+      sync.close();
+      kis.close();
+      store.close();
+    }
+  }
+
+  // 2) includeMaster=false + includeMaster=false 중복 합류 시 마스터 미호출
+  {
+    const store = new Store(':memory:');
+    seedMaster(store);
+    let gate: Promise<void> | null = null;
+    let releaseGate!: () => void;
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const kis = makeMockKis(() => gate);
+    const market = new MarketData(store, kis, fixtureMasterTransport);
+    let masterCalls = 0;
+    market.syncMastersAtomic = async () => {
+      masterCalls += 1;
+    };
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    try {
+      const first = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      const dup = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      assert.equal(first.code, 202);
+      assert.equal(dup.code, 202);
+      assert.equal((dup.body as { deduplicated?: boolean }).deduplicated, true);
+
+      releaseGate();
+      gate = null;
+      await sync.waitForIdle();
+
+      assert.equal(masterCalls, 0, 'false + false 중복 합류에서는 syncMastersAtomic이 호출되면 안 된다');
+      const latest = store.syncRuns(1, true)[0];
+      assert.ok(latest);
+      assert.equal(latest.status, 'succeeded');
+      assert.equal(latest.masterRefreshed, false);
+    } finally {
+      sync.close();
+      kis.close();
+      store.close();
+    }
+  }
+
+  // 3) 승격된 syncMastersAtomic 실패 시 기존 일봉 수집 성공 결과 보존 + partial/COLLECTION_FAILED 일관 전파 + 래치 정리
+  {
+    const store = new Store(':memory:');
+    seedMaster(store);
+    let gate: Promise<void> | null = null;
+    let releaseGate!: () => void;
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const kis = makeMockKis(() => gate);
+    const market = new MarketData(store, kis, async () => new Response('down', { status: 503 }));
+    let masterCalls = 0;
+    const origSyncMasters = market.syncMastersAtomic.bind(market);
+    market.syncMastersAtomic = async (syncId?: string) => {
+      masterCalls += 1;
+      return origSyncMasters(syncId);
+    };
+    const sync = new MarketDataSync(store, kis, market, () => false);
+    try {
+      const first = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      assert.equal(first.code, 202);
+      const dup = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      assert.equal((dup.body as { deduplicated?: boolean }).deduplicated, true);
+
+      releaseGate();
+      gate = null;
+      await sync.waitForIdle();
+
+      assert.equal(masterCalls, 1);
+      const latest = store.syncRuns(1, true)[0];
+      assert.ok(latest);
+      assert.equal(latest.succeededSymbols, 1, '일봉 수집 성공 건수는 보존되어야 한다');
+      assert.equal(latest.status, 'partial');
+      assert.equal(latest.reasonCode, 'COLLECTION_FAILED');
+      assert.equal(latest.masterRefreshed, false);
+
+      // 후속 includeMaster: false 실행은 실패한 래치를 물려받지 않고 정상 succeeded
+      const followUp = sync.start({ trigger: 'manual', targetDate, limit: 1, includeMaster: false });
+      assert.equal(followUp.code, 202);
+      await sync.waitForIdle();
+      assert.equal(masterCalls, 1);
+      assert.equal(store.syncRuns(1, true)[0]?.status, 'succeeded');
+    } finally {
+      sync.close();
+      kis.close();
+      store.close();
+    }
+  }
+
+  // 4) onPostSync 훅 실행 중 includeMaster=true 중복 합류 시에도 무음 증발 없이 마스터 1회 갱신 수렴
+  {
+    const store = new Store(':memory:');
+    seedMaster(store);
+    const kis = makeMockKis(() => null);
+    const market = new MarketData(store, kis, fixtureMasterTransport);
+    let masterCalls = 0;
+    market.syncMastersAtomic = async () => {
+      masterCalls += 1;
+      seedMaster(store);
+    };
+    let enteredPostSync!: () => void;
+    const onEnteredPostSync = new Promise<void>((resolve) => {
+      enteredPostSync = resolve;
+    });
+    let releasePostSync!: () => void;
+    const postSyncGate = new Promise<void>((resolve) => {
+      releasePostSync = resolve;
+    });
+    const sync = new MarketDataSync(store, kis, market, () => false, async () => {
+      enteredPostSync();
+      await postSyncGate;
+    });
+    try {
+      const first = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: false });
+      assert.equal(first.code, 202);
+      await onEnteredPostSync;
+
+      const dupDuringPostSync = sync.start({ trigger: 'post_close', targetDate, limit: 1, includeMaster: true });
+      assert.equal(dupDuringPostSync.code, 202);
+      assert.equal((dupDuringPostSync.body as { deduplicated?: boolean }).deduplicated, true);
+
+      releasePostSync();
+      await sync.waitForIdle();
+
+      assert.equal(masterCalls, 1, 'onPostSync 중 합류한 includeMaster=true도 종료 전 1회 실행되어야 한다');
+      const latest = store.syncRuns(1, true)[0];
+      assert.ok(latest);
+      assert.equal(latest.status, 'succeeded');
+      assert.equal(latest.masterRefreshed, true);
+    } finally {
+      sync.close();
+      kis.close();
+      store.close();
+    }
+  }
+});
