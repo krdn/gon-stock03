@@ -9661,6 +9661,52 @@ export class Store {
       return { ok: false, reason: 'store_unreadable' };
     }
   }
+  /**
+   * 2단계 `live_paper` 컨테이너 첫 기동 시 영속 `workspace.sqlite` 내부에 고유 원장 인스턴스 ID를 봉인·조회하고
+   * 현재 `workspace.schema_version`과 함께 반환한다(`.gon-stock03-live-paper-boot.json` 원장 정체성 결합용).
+   */
+  ensureLivePaperLedgerIdentity(): {
+    readonly ledgerInstanceId: string;
+    readonly schemaVersion: number;
+  } {
+    if (this.closed) {
+      throw new Error('닫힌 Store에서는 live_paper 원장 정체성을 봉인할 수 없습니다.');
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS _gon_live_paper_ledger_identity (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        instance_id TEXT NOT NULL,
+        sealed_at TEXT NOT NULL
+      )
+    `);
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const existing = this.db
+      .prepare('SELECT instance_id FROM _gon_live_paper_ledger_identity WHERE id = 1')
+      .get() as { instance_id?: unknown } | undefined;
+    let ledgerInstanceId: string;
+    if (typeof existing?.instance_id === 'string' && uuidRe.test(existing.instance_id)) {
+      ledgerInstanceId = existing.instance_id;
+    } else {
+      ledgerInstanceId = randomUUID().toLowerCase();
+      this.db
+        .prepare(
+          `INSERT INTO _gon_live_paper_ledger_identity (id, instance_id, sealed_at)
+           VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             instance_id = excluded.instance_id,
+             sealed_at = excluded.sealed_at`,
+        )
+        .run(ledgerInstanceId, new Date().toISOString());
+    }
+    const wsRow = this.db
+      .prepare('SELECT schema_version FROM workspace WHERE id = 1')
+      .get() as { schema_version?: unknown } | undefined;
+    const schemaVersion =
+      typeof wsRow?.schema_version === 'number' && Number.isInteger(wsRow.schema_version)
+        ? wsRow.schema_version
+        : 1;
+    return { ledgerInstanceId, schemaVersion };
+  }
   close(options?: { preserveHeldLeases?: boolean }): void {
     if (this.closed) return;
     this.closed = true;

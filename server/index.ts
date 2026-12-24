@@ -33,6 +33,8 @@ export interface StartConfiguredServerOptions {
   forceDisarmOnStartup?: boolean;
   /** `true`이면 외부 CLI 자식 프로세스(`morning-analysis` 등) 실행 경로를 비활성화한다. */
   disableExternalCliSubprocess?: boolean;
+  /** 부팅 마커 확정 전 조기 HTTP 트래픽을 보류/거부하기 위한 게이트 콜백. */
+  isTrafficGateOpen?: () => boolean;
   registerProcessSignals?: boolean;
   exitOnSignal?: boolean;
   silent?: boolean;
@@ -189,11 +191,15 @@ export async function startConfiguredServer(
   const securityOptions =
     options.demoOfflineOnly ||
     options.disableExternalCliSubprocess ||
+    options.isTrafficGateOpen !== undefined ||
     env !== process.env
       ? {
           ...(options.demoOfflineOnly ? { demoOfflineOnly: true } : {}),
           ...(options.disableExternalCliSubprocess
             ? { disableExternalCliSubprocess: true }
+            : {}),
+          ...(options.isTrafficGateOpen !== undefined
+            ? { isTrafficGateOpen: options.isTrafficGateOpen }
             : {}),
           ...(env !== process.env ? { runtimeEnv: env } : {}),
         }

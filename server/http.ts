@@ -579,6 +579,8 @@ export interface HttpServerSecurityOptions {
   disableExternalCliSubprocess?: boolean;
   /** 단위 테스트 격리 기동 시 `process.env` 대신 참조할 환경변수 객체. */
   runtimeEnv?: NodeJS.ProcessEnv;
+  /** 부팅 마커 확정 전 조기 HTTP 트래픽 유입을 차단하기 위한 준비 완료 게이트 콜백. */
+  isTrafficGateOpen?: () => boolean;
 }
 
 const DEMO_OFFLINE_BLOCKED_POST_PATHS: ReadonlySet<string> = new Set([
@@ -1090,6 +1092,19 @@ export function makeServer(
     inFlightHttpHandlers += 1;
     try {
       if (!hosts.has(req.headers.host ?? '') || (req.headers.origin && !origins.has(req.headers.origin)) || req.headers['sec-fetch-site'] === 'cross-site') { json(res, 403, { error: '로컬 워크스페이스에서만 접근할 수 있습니다.' }); return; }
+      if (securityOptions?.isTrafficGateOpen && !securityOptions.isTrafficGateOpen()) {
+        json(
+          res,
+          503,
+          {
+            ok: false,
+            status: 'booting',
+            error: '서버 기동 최종 단계(부팅 마커 확정)가 완료되기 전에는 요청을 처리하지 않습니다.',
+          },
+          req.method,
+        );
+        return;
+      }
     const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     if (path === '/api' || path.startsWith('/api/')) {
       res.setHeader('Content-Security-Policy', API_CSP_HEADER);

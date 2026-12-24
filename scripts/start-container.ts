@@ -40,6 +40,7 @@ import {
   readFileSync,
   readSync,
   realpathSync,
+  renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -122,7 +123,8 @@ export const DEMO_LEDGER_ORIGIN_TABLE = '_gon_demo_ledger_origin' as const;
 export const LIVE_PAPER_INFISICAL_AUTH_FILENAME = 'infisical-auth.json' as const;
 export const LIVE_PAPER_ALERT_WEBHOOK_ENV_FILENAME = 'alert-webhook.env' as const;
 export const LIVE_PAPER_BOOT_MARKER_FILENAME = '.gon-stock03-live-paper-boot.json' as const;
-export const LIVE_PAPER_BOOT_MARKER_SCHEMA = 'gon-stock03-live-paper-boot/1' as const;
+export const LIVE_PAPER_BOOT_MARKER_SCHEMA = 'gon-stock03-live-paper-boot/2' as const;
+export const LIVE_PAPER_LEDGER_IDENTITY_TABLE = '_gon_live_paper_ledger_identity' as const;
 export const ALLOWED_ALERT_WEBHOOK_ENV_KEYS = [
   'GON_STOCK_ALERT_WEBHOOK_URL',
   'GON_STOCK_ALERT_WEBHOOK_FORMAT',
@@ -381,6 +383,34 @@ function assertNoInfisicalAuthFilesPresent(
         '1단계 DEMO 컨테이너에서는 기본 설정 경로 또는 /app/secrets에 infisical-auth.json/alert-webhook.env 시크릿 파일이 존재할 수 없습니다.',
       );
     }
+  }
+}
+
+function assertNoDemoSecretsMountPresentEarly(params: {
+  fixedPaths: FixedContainerPaths;
+  readMountInfo?: () => string;
+}): void {
+  if (process.platform !== 'linux' && !params.readMountInfo) {
+    return;
+  }
+  let rawMountInfo: string;
+  try {
+    rawMountInfo = params.readMountInfo
+      ? params.readMountInfo()
+      : readFileSync('/proc/self/mountinfo', 'utf8');
+  } catch {
+    return;
+  }
+  const entries = parseLinuxMountInfo(rawMountInfo);
+  const normSecretsTarget = posix.normalize(params.fixedPaths.secretsDir);
+  const forbiddenSecretsMount = entries.find((e) =>
+    isPosixSameOrInside(e.mountPoint, normSecretsTarget),
+  );
+  if (forbiddenSecretsMount !== undefined) {
+    throw new ContainerBootstrapError(
+      'DEMO_MODE_SECRET_FORBIDDEN',
+      `1단계 DEMO 컨테이너에서는 시크릿 마운트(${forbiddenSecretsMount.mountPoint})가 감지될 수 없습니다.`,
+    );
   }
 }
 
@@ -1128,10 +1158,17 @@ export interface SqliteFileGenerationEntry {
   readonly ctimeMs: number;
 }
 
+export interface LivePaperLedgerIdentitySnapshot {
+  readonly ledgerInstanceId: string | null;
+  readonly workspaceDbDevIno: string;
+  readonly schemaVersion: number | null;
+}
+
 export interface SqliteFamilyGenerationFingerprint {
   readonly dbFilePath: string;
   readonly label: string;
   readonly files: Readonly<Record<(typeof SQLITE_SIDECARS)[number], SqliteFileGenerationEntry>>;
+  readonly livePaperIdentity: LivePaperLedgerIdentitySnapshot;
 }
 
 function buildAbsentGenerationEntry(
@@ -1669,10 +1706,59 @@ export function verifySqliteIntegrityAndOriginViaTempCopy(params: {
       assertValidDemoLedgerOriginTableAndRow(db, expectedLedgerId, expectedCreatedAt);
     }
 
+    let ledgerInstanceId: string | null = null;
+    try {
+      const hasIdentityTable = db
+        .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?")
+        .get(LIVE_PAPER_LEDGER_IDENTITY_TABLE) as { ok?: unknown } | undefined;
+      if (hasIdentityTable) {
+        const idRow = db
+          .prepare(`SELECT instance_id FROM ${LIVE_PAPER_LEDGER_IDENTITY_TABLE} WHERE id = 1`)
+          .get() as { instance_id?: unknown } | undefined;
+        if (
+          typeof idRow?.instance_id === 'string' &&
+          UUID_V4_LOWER_RE.test(idRow.instance_id)
+        ) {
+          ledgerInstanceId = idRow.instance_id;
+        }
+      }
+    } catch {
+      ledgerInstanceId = null;
+    }
+
+    let schemaVersion: number | null = null;
+    try {
+      const hasWorkspaceTable = db
+        .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'workspace'")
+        .get() as { ok?: unknown } | undefined;
+      if (hasWorkspaceTable) {
+        const wsRow = db
+          .prepare('SELECT schema_version FROM workspace WHERE id = 1')
+          .get() as { schema_version?: unknown } | undefined;
+        if (
+          typeof wsRow?.schema_version === 'number' &&
+          Number.isInteger(wsRow.schema_version) &&
+          wsRow.schema_version >= 1
+        ) {
+          schemaVersion = wsRow.schema_version;
+        }
+      }
+    } catch {
+      schemaVersion = null;
+    }
+
+    const mainDbEntry = preGeneration[''];
+    const workspaceDbDevIno = `${mainDbEntry.dev.toString()}:${mainDbEntry.ino.toString()}`;
+
     return {
       dbFilePath,
       label,
       files: Object.freeze({ ...preGeneration }),
+      livePaperIdentity: Object.freeze({
+        ledgerInstanceId,
+        workspaceDbDevIno,
+        schemaVersion,
+      }),
     };
   } finally {
     try {
@@ -3318,9 +3404,10 @@ function verifyExistingLivePaperBootMarkerReadOnly(params: {
   markerPath: string;
   expectedUid: number | null;
   expectedGid: number | null;
+  expectedIdentity: LivePaperLedgerIdentitySnapshot;
 }): boolean {
-  const { markerPath, expectedUid, expectedGid } = params;
-  const st = lstatSync(markerPath, { throwIfNoEntry: false });
+  const { markerPath, expectedUid, expectedGid, expectedIdentity } = params;
+  const st = lstatSync(markerPath, { bigint: true, throwIfNoEntry: false });
   if (!st) {
     return false;
   }
@@ -3330,53 +3417,211 @@ function verifyExistingLivePaperBootMarkerReadOnly(params: {
       'live_paper 부팅 마커 파일(.gon-stock03-live-paper-boot.json)이 일반 파일이 아니거나 심볼릭 링크입니다.',
     );
   }
-  if (st.nlink !== 1) {
+  if (st.nlink !== 1n) {
     throw new ContainerBootstrapError(
       'CONTAINER_STORAGE_HARDLINK_FORBIDDEN',
       'live_paper 부팅 마커 파일에 다중 하드링크(nlink !== 1)는 허용되지 않습니다.',
     );
   }
   if (
-    (expectedUid !== null && st.uid !== expectedUid) ||
-    (expectedGid !== null && st.gid !== expectedGid)
+    (expectedUid !== null && Number(st.uid) !== expectedUid) ||
+    (expectedGid !== null && Number(st.gid) !== expectedGid)
   ) {
     throw new ContainerBootstrapError(
       'CONTAINER_UID_GID_INVALID',
       'live_paper 부팅 마커 파일의 UID/GID가 컨테이너 실행 사용자와 일치하지 않습니다.',
     );
   }
-  if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o600) {
+  if (process.platform !== 'win32' && Number(st.mode & 0o777n) !== 0o600) {
     throw new ContainerBootstrapError(
       'CONTAINER_STORAGE_PERMISSION_INVALID',
       'live_paper 부팅 마커 파일 권한은 정확히 0600이어야 합니다.',
     );
   }
+  if (st.size <= 0n || st.size > BigInt(MAX_DEMO_MARKER_BYTES)) {
+    // 0바이트 부분 파일 또는 비정상 크기는 완료로 인정하지 않고 첫 기동 disarm을 강제한다.
+    return false;
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(markerPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ELOOP') {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
+        'live_paper 부팅 마커 파일 열기 시 심볼릭 링크(ELOOP)가 감지되었습니다.',
+      );
+    }
+    return false;
+  }
+
+  let rawContent: string;
+  try {
+    const fdSt = fstatSync(fd, { bigint: true });
+    if (!fdSt.isFile() || fdSt.dev !== st.dev || fdSt.ino !== st.ino) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
+        'live_paper 부팅 마커 파일 열기 중 파일 교체가 감지되었습니다.',
+      );
+    }
+    if (fdSt.nlink !== 1n) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_HARDLINK_FORBIDDEN',
+        'live_paper 부팅 마커 파일에 다중 하드링크가 감지되었습니다.',
+      );
+    }
+    if (
+      (expectedUid !== null && Number(fdSt.uid) !== expectedUid) ||
+      (expectedGid !== null && Number(fdSt.gid) !== expectedGid)
+    ) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_UID_GID_INVALID',
+        'live_paper 부팅 마커 파일 FD 소유자(UID/GID)가 컨테이너 실행 사용자와 일치하지 않습니다.',
+      );
+    }
+    if (process.platform !== 'win32' && Number(fdSt.mode & 0o777n) !== 0o600) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_PERMISSION_INVALID',
+        'live_paper 부팅 마커 파일 FD 권한은 정확히 0600이어야 합니다.',
+      );
+    }
+    if (fdSt.size <= 0n || fdSt.size > BigInt(MAX_DEMO_MARKER_BYTES)) {
+      return false;
+    }
+    const buf = Buffer.alloc(Number(fdSt.size));
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    rawContent = buf.subarray(0, offset).toString('utf8');
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    // 손상·부분 JSON 마커는 절대 완료로 인정하지 않는다(첫 기동 disarm 재적용).
+    return false;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (
+    obj.schema !== LIVE_PAPER_BOOT_MARKER_SCHEMA ||
+    obj.mode !== 'live_paper' ||
+    obj.completed !== true ||
+    typeof obj.ledgerInstanceId !== 'string' ||
+    !UUID_V4_LOWER_RE.test(obj.ledgerInstanceId) ||
+    typeof obj.workspaceDbDevIno !== 'string' ||
+    obj.workspaceDbDevIno.length === 0 ||
+    typeof obj.schemaVersion !== 'number' ||
+    !Number.isInteger(obj.schemaVersion) ||
+    obj.schemaVersion < 1 ||
+    typeof obj.initializedAt !== 'string' ||
+    !Number.isFinite(Date.parse(obj.initializedAt))
+  ) {
+    return false;
+  }
+
+  if (
+    expectedIdentity.ledgerInstanceId === null ||
+    expectedIdentity.schemaVersion === null ||
+    obj.ledgerInstanceId !== expectedIdentity.ledgerInstanceId ||
+    obj.workspaceDbDevIno !== expectedIdentity.workspaceDbDevIno ||
+    obj.schemaVersion !== expectedIdentity.schemaVersion
+  ) {
+    // 기존 stateDir을 유지한 채 다른 원장으로 재이관된 경우 첫 기동 disarm을 재강제한다.
+    return false;
+  }
+
   return true;
 }
 
-function commitLivePaperFirstBootMarkerExclusive(markerPath: string): void {
+function commitLivePaperFirstBootMarkerAtomic(params: {
+  markerPath: string;
+  ledgerInstanceId: string;
+  workspaceDbDevIno: string;
+  schemaVersion: number;
+}): void {
+  const { markerPath, ledgerInstanceId, workspaceDbDevIno, schemaVersion } = params;
+  const existing = lstatSync(markerPath, { bigint: true, throwIfNoEntry: false });
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_SYMLINK_FORBIDDEN',
+        'live_paper 부팅 마커 대상 경로가 일반 파일이 아니거나 심볼릭 링크입니다.',
+      );
+    }
+    if (existing.nlink !== 1n) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_STORAGE_HARDLINK_FORBIDDEN',
+        '기존 live_paper 부팅 마커 파일에 다중 하드링크가 감지되어 교체를 차단했습니다.',
+      );
+    }
+  }
+
   const payload = `${JSON.stringify({
     schema: LIVE_PAPER_BOOT_MARKER_SCHEMA,
     mode: 'live_paper',
+    completed: true,
+    ledgerInstanceId,
+    workspaceDbDevIno,
+    schemaVersion,
     initializedAt: new Date().toISOString(),
   })}\n`;
   const bytes = Buffer.from(payload, 'utf8');
+  const tempPath = `${markerPath}.tmp-${process.pid}-${randomUUID().toLowerCase()}`;
+  let committed = false;
+
   const fd = openSync(
-    markerPath,
+    tempPath,
     fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG,
     0o600,
   );
   try {
-    if (process.platform !== 'win32') {
-      fchmodSync(fd, 0o600);
+    try {
+      if (process.platform !== 'win32') {
+        fchmodSync(fd, 0o600);
+      }
+      let written = 0;
+      while (written < bytes.length) {
+        written += writeSync(fd, bytes, written, bytes.length - written);
+      }
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
-    let written = 0;
-    while (written < bytes.length) {
-      written += writeSync(fd, bytes, written, bytes.length - written);
+    renameSync(tempPath, markerPath);
+    committed = true;
+    try {
+      const dirFd = openSync(dirname(markerPath), fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+      try {
+        fsyncSync(dirFd);
+      } finally {
+        closeSync(dirFd);
+      }
+    } catch {
+      // 디렉터리 fsync 미지원 파일시스템에서는 파일 fsync + 원자적 rename으로 보장
     }
-    fsyncSync(fd);
   } finally {
-    closeSync(fd);
+    if (!committed) {
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        // ignore temp cleanup error
+      }
+    }
   }
 }
 
@@ -3451,6 +3696,10 @@ function bootstrapContainerEnvironmentInternal(
       options.containerRootForTest === undefined,
       fixedPaths,
     );
+    assertNoDemoSecretsMountPresentEarly({
+      fixedPaths,
+      readMountInfo: options.readMountInfo,
+    });
   }
 
   // 3) 실행 프로세스 UID/GID(기본 1000:1000 불변) 검증
@@ -3909,19 +4158,18 @@ function bootstrapContainerEnvironmentInternal(
     }
 
     // 원본 무변조 TMPDIR 사본에서 PRAGMA integrity_check 및 _gon_demo_ledger_origin 테이블 부재 확인
-    verifiedFingerprints.push(
-      verifySqliteIntegrityAndOriginViaTempCopy({
-        dbFilePath: workspaceDbPath,
-        label: WORKSPACE_DB_FILENAME,
-        forbidDemoOriginTable: true,
-        expectedUid,
-        expectedGid,
-        env,
-        forbiddenDirs: tmpForbiddenDirs,
-        boundaryRoot: fixedPaths.containerRoot,
-        onAfterMainDbCopyForTest: options.onAfterMainDbCopyForTest,
-      }),
-    );
+    const workspaceFp = verifySqliteIntegrityAndOriginViaTempCopy({
+      dbFilePath: workspaceDbPath,
+      label: WORKSPACE_DB_FILENAME,
+      forbidDemoOriginTable: true,
+      expectedUid,
+      expectedGid,
+      env,
+      forbiddenDirs: tmpForbiddenDirs,
+      boundaryRoot: fixedPaths.containerRoot,
+      onAfterMainDbCopyForTest: options.onAfterMainDbCopyForTest,
+    });
+    verifiedFingerprints.push(workspaceFp);
 
     if (resFamily.mainStat) {
       verifiedFingerprints.push(
@@ -3943,6 +4191,7 @@ function bootstrapContainerEnvironmentInternal(
       markerPath: fixedPaths.livePaperBootMarkerPath,
       expectedUid,
       expectedGid,
+      expectedIdentity: workspaceFp.livePaperIdentity,
     });
 
     // 고정 상수 경로(/app/secrets/infisical-auth.json) 인프로세스 인증 파일 검증 (네트워크 호출 없음)
@@ -4036,10 +4285,12 @@ function bootstrapContainerEnvironmentInternal(
           }
         }
       }
+      const lockedWorkspaceFp = verifiedFingerprints[0]!;
       hasPriorLivePaperBootMarker = verifyExistingLivePaperBootMarkerReadOnly({
         markerPath: fixedPaths.livePaperBootMarkerPath,
         expectedUid,
         expectedGid,
+        expectedIdentity: lockedWorkspaceFp.livePaperIdentity,
       });
     }
 
@@ -4153,6 +4404,11 @@ export interface StartContainerServerOptions extends BootstrapContainerEnvironme
   restoreNetworkGuardOnStop?: boolean;
   /** 단위 테스트 전용: 부트스트랩 사본 검증 직후 ~ 실제 `Store` 열기 직전 동시 변경 경합 시뮬레이션 훅. */
   onBeforeServerStoreOpenForTest?: (fixedPaths: FixedContainerPaths) => void;
+  /** 단위 테스트 전용: `startConfiguredServer` 직후(트래픽 게이트 개방 전) 첫 기동 마커 커밋 실패 주입 훅. */
+  onBeforeCommitLivePaperBootMarkerForTest?: (ctx: {
+    readonly fixedPaths: FixedContainerPaths;
+    readonly handle: ConfiguredServerHandle;
+  }) => void;
   /** 단위 테스트 전용: `live_paper` Universal Auth 요청 타임아웃(ms). */
   livePaperRequestTimeoutMs?: number;
   /** 단위 테스트 전용: `live_paper` Universal Auth 재시도 지연 배열(ms). */
@@ -4188,7 +4444,8 @@ export async function startContainerServerInProcess(
 
   let outboundGuard: { readonly uninstall: () => void } | null = null;
   let prevUmask: number | null = null;
-  let handle: ConfiguredServerHandle;
+  let handle: ConfiguredServerHandle | null = null;
+  let trafficGateOpen = !(mode === 'live_paper' && isFirstLivePaperBoot);
   const preExistingFiles = new Set<string>();
   const allInjectedEnvKeys: string[] = [];
 
@@ -4280,17 +4537,37 @@ export async function startContainerServerInProcess(
       requireExistingPersistentDb: mode === 'live_paper',
       forceDisarmOnStartup: mode === 'live_paper' && isFirstLivePaperBoot,
       disableExternalCliSubprocess: true,
+      isTrafficGateOpen: () => trafficGateOpen,
       registerProcessSignals: options.registerProcessSignals,
       exitOnSignal: options.exitOnSignal,
       silent: options.silent,
     });
 
     if (mode === 'live_paper' && isFirstLivePaperBoot) {
-      if (!lstatSync(fixedPaths.livePaperBootMarkerPath, { throwIfNoEntry: false })) {
-        commitLivePaperFirstBootMarkerExclusive(fixedPaths.livePaperBootMarkerPath);
-      }
+      const { ledgerInstanceId, schemaVersion } = handle.store.ensureLivePaperLedgerIdentity();
+      const wsStatNow = lstatSync(join(fixedPaths.dataDir, WORKSPACE_DB_FILENAME), {
+        bigint: true,
+      });
+      const workspaceDbDevIno = `${wsStatNow.dev.toString()}:${wsStatNow.ino.toString()}`;
+      options.onBeforeCommitLivePaperBootMarkerForTest?.({ fixedPaths, handle });
+      commitLivePaperFirstBootMarkerAtomic({
+        markerPath: fixedPaths.livePaperBootMarkerPath,
+        ledgerInstanceId,
+        workspaceDbDevIno,
+        schemaVersion,
+      });
+      trafficGateOpen = true;
     }
   } catch (err) {
+    if (handle !== null) {
+      const startedHandle = handle;
+      handle = null;
+      try {
+        await startedHandle.stop();
+      } catch {
+        // 1차 부트스트랩 오류 보존을 위해 정리 중 2차 종료 오류는 삼킨다
+      }
+    }
     for (const key of allInjectedEnvKeys) {
       delete env[key];
     }
@@ -4303,6 +4580,8 @@ export async function startContainerServerInProcess(
   } finally {
     bootstrapLock?.release();
   }
+
+  const startedServerHandle = handle!;
 
   if (process.platform !== 'win32') {
     for (const dbName of [WORKSPACE_DB_FILENAME, RESEARCH_DB_FILENAME]) {
@@ -4320,7 +4599,7 @@ export async function startContainerServerInProcess(
   const guardToRestore = outboundGuard!;
   const umaskToRestore = prevUmask;
   const restoreOnStop = options.restoreNetworkGuardOnStop !== false;
-  const rawStop = handle.stop;
+  const rawStop = startedServerHandle.stop;
   const wrappedStop: ConfiguredServerHandle['stop'] = async () => {
     try {
       return await rawStop();
@@ -4339,9 +4618,120 @@ export async function startContainerServerInProcess(
   };
 
   return {
-    ...handle,
+    ...startedServerHandle,
     stop: wrappedStop,
     uninstallOutboundGuard: guardToRestore.uninstall,
+  };
+}
+
+export interface InspectContainerAppProcEnvironOptions {
+  /** 검사할 `/proc` 루트 디렉터리(기본 `'/proc'`, 테스트용 모의 proc 트리 주입 지원). */
+  readonly procRoot?: string;
+  /** 현재 검사기 프로세스 자신의 PID(기본 `process.pid`, 앱 PID 후보에서 제외). */
+  readonly selfPid?: number;
+  /** 앱 엔트리포인트 스크립트 매칭 정규식(기본 `/(?:^|\/)scripts\/start-container\.ts$/`). */
+  readonly appEntrypointPattern?: RegExp;
+}
+
+export interface InspectContainerAppProcEnvironResult {
+  readonly appPids: readonly number[];
+  readonly inspectedEnvironPaths: readonly string[];
+}
+
+/**
+ * `init: true` 컨테이너(`PID 1` = `tini` / `docker-init`) 환경에서 `/proc/[0-9]* /cmdline`을 전수 순회해
+ * 실제 실행 중인 Node 앱 프로세스(`scripts/start-container.ts`) PID를 식별하고,
+ * `/proc/<app_pid>/environ`(및 `/proc/1/environ`, `/proc/self/environ`) 내 시크릿 환경변수 키가 `0건`인지 검증한다.
+ * - 실제 앱 PID를 1개도 찾지 못하면 즉시 Fail-Closed(`APP_PID_NOT_FOUND`) 예외를 던진다.
+ * - 환경변수 값은 절대 파싱·출력하지 않고 오직 키 이름만 대조한다.
+ */
+export function assertZeroSecretsInContainerAppProcEnviron(
+  options: InspectContainerAppProcEnvironOptions = {},
+): InspectContainerAppProcEnvironResult {
+  const procRoot = resolve(options.procRoot ?? '/proc');
+  const selfPid = options.selfPid ?? process.pid;
+  const appPattern = options.appEntrypointPattern ?? /(?:^|\/)scripts\/start-container\.ts$/;
+
+  let procEntries: string[];
+  try {
+    procEntries = readdirSync(procRoot);
+  } catch {
+    throw new Error(`[PROC_UNREADABLE] ${procRoot} 디렉터리를 읽을 수 없습니다.`);
+  }
+
+  const appPids: number[] = [];
+  for (const name of procEntries) {
+    if (!/^[1-9]\d*$/.test(name)) continue;
+    const pid = Number(name);
+    if (!Number.isSafeInteger(pid) || pid === selfPid) continue;
+    let rawCmdline: string;
+    try {
+      rawCmdline = readFileSync(join(procRoot, name, 'cmdline'), 'utf8');
+    } catch {
+      continue;
+    }
+    const argv = rawCmdline.split('\0').filter((tok) => tok.length > 0);
+    if (argv.length === 0) continue;
+    const isEvalOneLiner = argv.includes('-e') || argv.includes('--eval') || argv.includes('-p');
+    if (isEvalOneLiner) continue;
+    if (argv.some((tok) => appPattern.test(tok))) {
+      appPids.push(pid);
+    }
+  }
+  appPids.sort((a, b) => a - b);
+
+  if (appPids.length === 0) {
+    throw new Error(
+      `[APP_PID_NOT_FOUND] ${procRoot}/[0-9]*/cmdline에서 실행 중인 scripts/start-container.ts 앱 프로세스 PID를 찾지 못했습니다.`,
+    );
+  }
+
+  const targetEnvironPaths: Array<{ path: string; required: boolean }> = [
+    { path: join(procRoot, '1', 'environ'), required: false },
+    { path: join(procRoot, 'self', 'environ'), required: false },
+    ...appPids.map((pid) => ({ path: join(procRoot, String(pid), 'environ'), required: true })),
+  ];
+
+  const seenPaths = new Set<string>();
+  const inspectedEnvironPaths: string[] = [];
+
+  for (const item of targetEnvironPaths) {
+    if (seenPaths.has(item.path)) continue;
+    seenPaths.add(item.path);
+
+    let rawEnv: string;
+    try {
+      rawEnv = readFileSync(item.path, 'utf8');
+    } catch {
+      if (item.required) {
+        throw new Error(
+          `[APP_ENVIRON_UNREADABLE] 앱 프로세스 환경 파일(${item.path})을 읽지 못해 Fail-Closed 중단했습니다.`,
+        );
+      }
+      continue;
+    }
+    inspectedEnvironPaths.push(item.path);
+
+    const leakedKeys: string[] = [];
+    for (const entry of rawEnv.split('\0')) {
+      if (!entry) continue;
+      const eqIdx = entry.indexOf('=');
+      const rawKey = eqIdx >= 0 ? entry.slice(0, eqIdx) : entry;
+      if (isForbiddenDemoEnvKey(rawKey)) {
+        leakedKeys.push(sanitizeEnvKeyForLog(rawKey));
+      }
+    }
+    if (leakedKeys.length > 0) {
+      const uniqueSorted = [...new Set(leakedKeys)].sort();
+      throw new Error(
+        `[ENVIRON_SECRET_KEY_LEAKED] ${item.path}에서 금지된 시크릿·오버라이드 키(${uniqueSorted.join(', ')})가 감지되었습니다.`,
+      );
+    }
+  }
+
+  return {
+    appPids,
+    inspectedEnvironPaths,
   };
 }
 

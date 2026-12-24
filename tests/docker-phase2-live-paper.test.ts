@@ -26,6 +26,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
+import workerThreads, { Worker as NamedWorkerThread } from 'node:worker_threads';
 import { WebSocket, WebSocketServer } from 'ws';
 import { analyzeCollectedDocuments } from '../server/morning-analysis.ts';
 import { buildIsolatedWorkerOptions } from '../server/research/worker-options.ts';
@@ -41,6 +42,7 @@ import {
 } from '../scripts/container-preflight.ts';
 import {
   acquireExclusiveContainerBootstrapLock,
+  assertZeroSecretsInContainerAppProcEnviron,
   bootstrapContainerEnvironment,
   CONTAINER_BOOTSTRAP_LOCK_FILENAME,
   ContainerBootstrapError,
@@ -53,6 +55,7 @@ import {
   isGloballyRoutablePublicIp,
   isSqliteBusyOrLockedError,
   LIVE_PAPER_BOOT_MARKER_FILENAME,
+  LIVE_PAPER_BOOT_MARKER_SCHEMA,
   LIVE_PAPER_OFFICIAL_HTTPS_443_HOSTS,
   resolveFixedContainerPaths,
   startContainerServerInProcess,
@@ -793,7 +796,7 @@ test('3. [조건 2 · 4] live_paper 인프로세스 부트스트랩 · /proc/sel
         const all = Boolean(
           optsOrCb && typeof optsOrCb === 'object' && (optsOrCb as { all?: boolean }).all,
         );
-        const ip = hostname === 'app.infisical.com' ? '203.0.113.21' : '203.0.113.22';
+        const ip = hostname === 'app.infisical.com' ? '93.184.216.34' : '151.101.1.69';
         process.nextTick(() => {
           if (all) cb(null, [{ address: ip, family: 4 }]);
           else cb(null, ip, 4);
@@ -884,10 +887,10 @@ test('3. [조건 2 · 4] live_paper 인프로세스 부트스트랩 · /proc/sel
         );
         const ip =
           hostname === 'app.infisical.com'
-            ? '203.0.113.31'
+            ? '93.184.216.34'
             : hostname === 'openapivts.koreainvestment.com'
-              ? '203.0.113.32'
-              : '203.0.113.33';
+              ? '151.101.1.69'
+              : '104.18.32.7';
         process.nextTick(() => {
           if (all) cb(null, [{ address: ip, family: 4 }]);
           else cb(null, ip, 4);
@@ -972,7 +975,7 @@ test('3. [조건 2 · 4] live_paper 인프로세스 부트스트랩 · /proc/sel
         else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTlsReject;
       }
 
-      // 별도 실제 자식 프로세스(Compose 시작 환경 모사: KIS_*/INFISICAL_* 미포함) 기동 시 /proc/self/environ 0건 검증
+      // 별도 실제 자식 프로세스(Compose 시작 환경 모사: KIS_*/INFISICAL_* 미포함) 기동 시 /proc/<app_pid>/environ 0건 검증
       if (process.platform === 'linux') {
         const childOut = await new Promise<string>((res, rej) => {
           const proc = rawSpawn(
@@ -1004,6 +1007,305 @@ test('3. [조건 2 · 4] live_paper 인프로세스 부트스트랩 · /proc/sel
           });
         });
         assert.deepEqual(JSON.parse(childOut), { count: 0 });
+      }
+
+      // [Minor 2] init: true(PID 1 = tini) 환경 모사 /proc/<app_pid>/cmdline 순회 검증 (미발견 시 실패 · 앱 PID 오염 탐지 · 비밀값 비노출)
+      {
+        const mockProc = join(root, 'mock-proc');
+        mkdirSync(join(mockProc, '1'), { recursive: true, mode: 0o700 });
+        mkdirSync(join(mockProc, 'self'), { recursive: true, mode: 0o700 });
+        writeFileSync(
+          join(mockProc, '1', 'cmdline'),
+          '/sbin/docker-init\0--\0node\0--import\0tsx\0scripts/other-init.ts\0',
+        );
+        writeFileSync(join(mockProc, '1', 'environ'), 'PATH=/usr/bin\0TZ=Asia/Seoul\0');
+        writeFileSync(join(mockProc, 'self', 'environ'), 'PATH=/usr/bin\0HOSTNAME=exec\0');
+
+        // 1) 실제 start-container.ts 앱 PID가 없으면 즉시 APP_PID_NOT_FOUND 실패
+        assert.throws(
+          () => assertZeroSecretsInContainerAppProcEnviron({ procRoot: mockProc, selfPid: 999 }),
+          /\[APP_PID_NOT_FOUND\]/,
+        );
+
+        // 2) PID 1(tini)과 self는 깨끗하지만 실제 앱 자식 PID(47)의 environ에 시크릿이 있으면 즉시 탐지(값 비노출!)
+        const secretLeakVal = 'LEAKED_PROC_SECRET_NEVER_PRINT_3319';
+        mkdirSync(join(mockProc, '47'), { recursive: true, mode: 0o700 });
+        writeFileSync(
+          join(mockProc, '47', 'cmdline'),
+          'node\0--import\0tsx\0scripts/start-container.ts\0',
+        );
+        writeFileSync(
+          join(mockProc, '47', 'environ'),
+          `PATH=/usr/bin\0GON_STOCK_CONTAINER_MODE=live_paper\0KIS_APP_SECRET=${secretLeakVal}\0`,
+        );
+        assert.throws(
+          () => assertZeroSecretsInContainerAppProcEnviron({ procRoot: mockProc, selfPid: 999 }),
+          (err: unknown) => {
+            assert.ok(err instanceof Error);
+            assert.match(err.message, /\[ENVIRON_SECRET_KEY_LEAKED\]/);
+            assert.match(err.message, /KIS_APP_SECRET/);
+            assert.equal(err.message.includes(secretLeakVal), false);
+            return true;
+          },
+        );
+
+        // 3) 앱 자식 PID(47)의 environ에도 시크릿 키가 0건이면 통과
+        writeFileSync(
+          join(mockProc, '47', 'environ'),
+          'PATH=/usr/bin\0NODE_ENV=production\0GON_STOCK_CONTAINER_MODE=live_paper\0',
+        );
+        const procOk = assertZeroSecretsInContainerAppProcEnviron({
+          procRoot: mockProc,
+          selfPid: 999,
+        });
+        assert.deepEqual(procOk.appPids, [47]);
+      }
+
+      // [Major 5] 첫 기동 마커의 원장 정체성 결합 · 부분/손상 마커 불인정 · 마커 쓰기 실패 시 서버 stop() 및 포트 폐쇄 검증
+      {
+        const markerPath = join(paths.stateDir, LIVE_PAPER_BOOT_MARKER_FILENAME);
+        const savedMarker = JSON.parse(readFileSync(markerPath, 'utf8')) as Record<string, unknown>;
+        assert.equal(savedMarker.schema, LIVE_PAPER_BOOT_MARKER_SCHEMA);
+        assert.equal(savedMarker.completed, true);
+        assert.equal(typeof savedMarker.ledgerInstanceId, 'string');
+        assert.equal(typeof savedMarker.workspaceDbDevIno, 'string');
+        assert.equal(savedMarker.schemaVersion, 1);
+
+        // ① 기존 stateDir 마커를 그대로 유지한 채 새 원장(priorArmed: true)으로 재이관하면 정체성 불일치로 첫 기동 disarm 재적용!
+        const wsDbPath = join(paths.dataDir, 'workspace.sqlite');
+        for (const suffix of ['', '-wal', '-shm', '-journal']) {
+          rmSync(`${wsDbPath}${suffix}`, { force: true });
+        }
+        createRealLiveWorkspaceSqlite(wsDbPath, {
+          priorArmed: true,
+          armedDay: '2026-12-24',
+        });
+
+        const [rp1, rp2] = await allocateFreeLoopbackPorts(2);
+        const remigEnv: NodeJS.ProcessEnv = {
+          HOME: homeDir,
+          GON_STOCK_CONTAINER_MODE: 'live_paper',
+          HOST: '0.0.0.0',
+          STOCK_CONTAINER_BIND: '1',
+          STOCK_PORT: String(rp1),
+          STOCK_COMPAT_PORT: String(rp2),
+        };
+        process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+        const remigHandle = await startContainerServerInProcess({
+          env: remigEnv,
+          containerRootForTest: appRoot,
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+          isContainerRuntime: () => true,
+          readMountInfo: () => buildLivePaperSixMountInfo(paths),
+          livePaperDnsLookupForTest: testDns,
+          livePaperKernelConnectRewriteForTest: () => ({ host: '127.0.0.1', port: mockHttpsPort }),
+          livePaperRetryDelaysMs: [],
+          registerProcessSignals: false,
+          silent: true,
+        });
+        try {
+          assert.equal(remigHandle.store.autopilotRestartContext().priorArmed, false);
+          const newMarker = JSON.parse(readFileSync(markerPath, 'utf8')) as Record<string, unknown>;
+          assert.equal(newMarker.completed, true);
+          assert.notEqual(newMarker.ledgerInstanceId, savedMarker.ledgerInstanceId);
+        } finally {
+          await remigHandle.stop();
+          if (prevTlsReject === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+          else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTlsReject;
+        }
+
+        // ② 손상/부분 마커('{broken-json' 및 completed: false)는 완료로 인정하지 않고 안전하게 disarmed 재적용!
+        for (const corruptPayload of [
+          '{broken-partial-json',
+          JSON.stringify({
+            schema: LIVE_PAPER_BOOT_MARKER_SCHEMA,
+            mode: 'live_paper',
+            completed: false,
+            ledgerInstanceId: randomUUID().toLowerCase(),
+            workspaceDbDevIno: '1:1',
+            schemaVersion: 1,
+            initializedAt: new Date().toISOString(),
+          }),
+        ]) {
+          for (const suffix of ['', '-wal', '-shm', '-journal']) {
+            rmSync(`${wsDbPath}${suffix}`, { force: true });
+          }
+          createRealLiveWorkspaceSqlite(wsDbPath, {
+            priorArmed: true,
+            armedDay: '2026-12-24',
+          });
+          writeFileSync(markerPath, corruptPayload, { mode: 0o600 });
+          chmodSync(markerPath, 0o600);
+
+          const [cp1, cp2] = await allocateFreeLoopbackPorts(2);
+          const corruptEnv: NodeJS.ProcessEnv = {
+            HOME: homeDir,
+            GON_STOCK_CONTAINER_MODE: 'live_paper',
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+            STOCK_PORT: String(cp1),
+            STOCK_COMPAT_PORT: String(cp2),
+          };
+          process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+          const corruptHandle = await startContainerServerInProcess({
+            env: corruptEnv,
+            containerRootForTest: appRoot,
+            expectedUid: curUid,
+            expectedGid: curGid,
+            getUid: () => curUid,
+            getGid: () => curGid,
+            isContainerRuntime: () => true,
+            readMountInfo: () => buildLivePaperSixMountInfo(paths),
+            livePaperDnsLookupForTest: testDns,
+            livePaperKernelConnectRewriteForTest: () => ({
+              host: '127.0.0.1',
+              port: mockHttpsPort,
+            }),
+            livePaperRetryDelaysMs: [],
+            registerProcessSignals: false,
+            silent: true,
+          });
+          try {
+            assert.equal(corruptHandle.store.autopilotRestartContext().priorArmed, false);
+            const repaired = JSON.parse(readFileSync(markerPath, 'utf8')) as Record<
+              string,
+              unknown
+            >;
+            assert.equal(repaired.completed, true);
+          } finally {
+            await corruptHandle.stop();
+            if (prevTlsReject === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+            else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTlsReject;
+          }
+        }
+
+        // ③ 마커 쓰기 실패 주입 시: 트래픽 게이트 미개방 상태에서 시작된 서버 handle.stop()이 실제로 호출되고 리스너 포트(fp1, fp2)가 완전히 닫힘을 단언!
+        {
+          const {
+            appRoot: failAppRoot,
+            homeDir: failHomeDir,
+            paths: failPaths,
+          } = scaffoldLivePaperContainerTree(join(root, 'marker-write-fail-stop'));
+          createRealLiveWorkspaceSqlite(join(failPaths.dataDir, 'workspace.sqlite'), {
+            priorArmed: true,
+            armedDay: '2026-12-24',
+          });
+          writeMachineAuthJson0600(failPaths.infisicalAuthFilePath);
+
+          const [fp1, fp2] = await allocateFreeLoopbackPorts(2);
+          const failEnv: NodeJS.ProcessEnv = {
+            HOME: failHomeDir,
+            GON_STOCK_CONTAINER_MODE: 'live_paper',
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+            STOCK_PORT: String(fp1),
+            STOCK_COMPAT_PORT: String(fp2),
+          };
+
+          let handleStopCalled = false;
+          let guardStillInstalledDuringStop = false;
+          let capturedStartedHandle: {
+            readonly primaryServer: { readonly listening: boolean };
+            readonly store: { readonly isOpen: boolean };
+          } | null = null;
+          process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+          try {
+            await assert.rejects(
+              () =>
+                startContainerServerInProcess({
+                  env: failEnv,
+                  containerRootForTest: failAppRoot,
+                  expectedUid: curUid,
+                  expectedGid: curGid,
+                  getUid: () => curUid,
+                  getGid: () => curGid,
+                  isContainerRuntime: () => true,
+                  readMountInfo: () => buildLivePaperSixMountInfo(failPaths),
+                  livePaperDnsLookupForTest: testDns,
+                  livePaperKernelConnectRewriteForTest: () => ({
+                    host: '127.0.0.1',
+                    port: mockHttpsPort,
+                  }),
+                  livePaperRetryDelaysMs: [],
+                  registerProcessSignals: false,
+                  silent: true,
+                  onBeforeCommitLivePaperBootMarkerForTest: ({ handle: started }) => {
+                    capturedStartedHandle = started;
+                    assert.equal(started.primaryServer.listening, true);
+                    const origStop = started.stop.bind(started);
+                    Object.defineProperty(started, 'stop', {
+                      configurable: true,
+                      value: async () => {
+                        handleStopCalled = true;
+                        // handle.stop()이 outboundGuard.uninstall()보다 먼저 호출되는지 확인(childProcess.spawn이 여전히 가드 상태)
+                        try {
+                          childProcess.spawn('echo', ['probe']);
+                        } catch (e) {
+                          if (
+                            e instanceof ContainerBootstrapError &&
+                            e.code === 'LIVE_PAPER_CHILD_PROCESS_FORBIDDEN'
+                          ) {
+                            guardStillInstalledDuringStop = true;
+                          }
+                        }
+                        return await origStop();
+                      },
+                    });
+                    // stateDir 쓰기 권한을 0500으로 잠가 실제 commitLivePaperFirstBootMarkerAtomic openSync 실패 유도
+                    chmodSync(failPaths.stateDir, 0o500);
+                  },
+                }),
+            );
+          } finally {
+            chmodSync(failPaths.stateDir, 0o700);
+            if (prevTlsReject === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+            else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prevTlsReject;
+          }
+
+          assert.equal(handleStopCalled, true, '마커 쓰기 실패 시 시작된 서버 handle.stop()이 호출되어야 한다');
+          assert.equal(
+            guardStillInstalledDuringStop,
+            true,
+            'handle.stop()은 outboundGuard.uninstall() 이전에 완료되어야 한다',
+          );
+          assert.ok(capturedStartedHandle !== null);
+          assert.equal(
+            (capturedStartedHandle as { primaryServer: { listening: boolean } }).primaryServer
+              .listening,
+            false,
+          );
+          assert.equal(
+            (capturedStartedHandle as { store: { isOpen: boolean } }).store.isOpen,
+            false,
+          );
+
+          // 두 리스너 포트(fp1, fp2)가 실제로 닫혀 연결 거부(ECONNREFUSED)됨을 단언
+          for (const closedPort of [fp1, fp2]) {
+            await assert.rejects(
+              () =>
+                new Promise<void>((res, rej) => {
+                  const probe = net.createConnection({ host: '127.0.0.1', port: closedPort });
+                  probe.once('connect', () => {
+                    probe.destroy();
+                    res();
+                  });
+                  probe.once('error', (err) => {
+                    probe.destroy();
+                    rej(err);
+                  });
+                }),
+            );
+          }
+
+          // 주입되었던 KIS_* 시크릿도 전량 소거되었음을 확인
+          assert.deepEqual(
+            Object.keys(failEnv).filter((k) => k.startsWith('KIS_') || k.startsWith('INFISICAL_')),
+            [],
+          );
+        }
       }
     }
   } finally {
@@ -1057,7 +1359,7 @@ test('4. [조건 3] installLivePaperOutboundGuard 튜플 허용목록 · 실전 
   });
   const loopbackPort = (loopbackHttp.address() as AddressInfo).port;
 
-  // 공인 IP 검증 단위 매트릭스 (사설망 · CGNAT · 루프백 · 링크로컬/IMDS · ULA · 모든 ::ffff:*)
+  // 공인 IP 검증 단위 매트릭스 (사설망 · CGNAT · 루프백 · 링크로컬/IMDS · ULA · IANA 특수 목적/문서 대역 · 모든 ::ffff:*)
   for (const blockedIp of [
     '0.0.0.0',
     '0.1.2.3',
@@ -1071,32 +1373,45 @@ test('4. [조건 3] installLivePaperOutboundGuard 튜플 허용목록 · 실전 
     '169.254.0.1',
     '172.16.0.1',
     '172.31.255.254',
+    '192.0.0.1',
+    '192.0.2.1',
+    '192.88.99.1',
     '192.168.0.5',
     '192.168.1.1',
+    '198.18.0.1',
+    '198.19.255.254',
+    '198.51.100.1',
+    '203.0.113.10',
     '224.0.0.1',
+    '240.0.0.1',
     '255.255.255.255',
     '::',
     '::1',
+    '100::1',
+    '2001:db8::1',
+    '2001::1',
+    '2001:2::1',
     'fe80::1',
     'fe80::1%eth0',
     'fc00::1',
     'fd12:3456:789a::1',
+    'ff00::1',
     'ff02::1',
     '::ffff:127.0.0.1',
     '::ffff:192.168.0.5',
     '::ffff:10.0.0.1',
     '::ffff:169.254.169.254',
-    '::ffff:203.0.113.10',
-    '0:0:0:0:0:ffff:203.0.113.10',
+    '::ffff:93.184.216.34',
+    '0:0:0:0:0:ffff:93.184.216.34',
     '64:ff9b::192.168.0.5',
   ]) {
     assert.equal(
       isGloballyRoutablePublicIp(blockedIp),
       false,
-      `비공인 또는 매핑 IP(${blockedIp})는 반드시 차단되어야 한다`,
+      `비공인/IANA 특수목적 또는 매핑 IP(${blockedIp})는 반드시 차단되어야 한다`,
     );
   }
-  for (const allowedPublicIp of ['203.0.113.10', '93.184.216.34', '2606:4700:4700::1111']) {
+  for (const allowedPublicIp of ['93.184.216.34', '151.101.1.69', '2606:4700:4700::1111']) {
     assert.equal(isGloballyRoutablePublicIp(allowedPublicIp), true);
   }
 
@@ -1121,10 +1436,10 @@ test('4. [조건 3] installLivePaperOutboundGuard 튜플 허용목록 · 실전 
   }
 
   let simulatedResolvedIpByHost: Record<string, string> = {
-    'openapivts.koreainvestment.com': '203.0.113.41',
-    'ops.koreainvestment.com': '203.0.113.42',
-    'opendart.fss.or.kr': '203.0.113.43',
-    'app.infisical.com': '203.0.113.44',
+    'openapivts.koreainvestment.com': '93.184.216.34',
+    'ops.koreainvestment.com': '151.101.1.69',
+    'opendart.fss.or.kr': '104.18.32.7',
+    'app.infisical.com': '151.101.65.69',
   };
 
   const guard = installLivePaperOutboundGuard({
@@ -1140,7 +1455,7 @@ test('4. [조건 3] installLivePaperOutboundGuard 튜플 허용목록 · 실전 
       const all = Boolean(
         optsOrCb && typeof optsOrCb === 'object' && (optsOrCb as { all?: boolean }).all,
       );
-      const ip = simulatedResolvedIpByHost[hostname] ?? '203.0.113.99';
+      const ip = simulatedResolvedIpByHost[hostname] ?? '1.1.1.1';
       const fam = net.isIP(ip) || 4;
       process.nextTick(() => {
         if (all) cb(null, [{ address: ip, family: fam }]);
@@ -1232,6 +1547,11 @@ test('4. [조건 3] installLivePaperOutboundGuard 튜플 허용목록 · 실전 
       '0.0.0.0',
       '169.254.169.254',
       '127.0.0.1',
+      '192.0.2.1',
+      '198.51.100.1',
+      '203.0.113.10',
+      '2001:db8::1',
+      'ff00::1',
       'fe80::1',
       'fc00::1',
       '::ffff:192.168.0.5',
@@ -1263,33 +1583,70 @@ test('4. [조건 3] installLivePaperOutboundGuard 튜플 허용목록 · 실전 
       );
     }
 
-    // 정상 공인 IP 복원 후 DNS 결과-소켓 연결 IP+포트 핀닝 검증
+    // 정상 공인 IP 복원 후 DNS 결과-소켓 연결 IP+포트 핀닝 및 프로토콜-포트 바인딩 검증
     simulatedResolvedIpByHost = {
       ...simulatedResolvedIpByHost,
-      'openapivts.koreainvestment.com': '203.0.113.41',
+      'openapivts.koreainvestment.com': '93.184.216.34',
     };
     const resolved = await dnsPromises.lookup('openapivts.koreainvestment.com');
-    assert.equal(resolved.address, '203.0.113.41');
+    assert.equal(resolved.address, '93.184.216.34');
 
-    // DNS로 해석되지 않은 임의 공인 IP(198.51.100.77:29443)로 직접 소켓 연결 시 즉시 차단!
+    // DNS로 해석되지 않은 임의 공인 IP(8.8.4.4:29443)로 직접 소켓 연결 시 즉시 차단!
     assert.throws(
       () => {
         const s = new net.Socket();
-        s.connect(29443, '198.51.100.77');
+        s.connect(29443, '8.8.4.4');
       },
       (err: unknown) =>
         err instanceof ContainerBootstrapError && err.code === 'LIVE_PAPER_OUTBOUND_FORBIDDEN',
     );
 
-    // 203.0.113.41은 openapivts.koreainvestment.com(:29443) 전용이므로 다른 포트(:443 또는 :21000)로 연결 시 차단!
+    // 93.184.216.34는 openapivts.koreainvestment.com(:29443) 전용이므로 다른 포트(:21000)로 연결 시 차단!
     assert.throws(
       () => {
         const s = new net.Socket();
-        s.connect(21000, '203.0.113.41');
+        s.connect(21000, '93.184.216.34');
       },
       (err: unknown) =>
         err instanceof ContainerBootstrapError && err.code === 'LIVE_PAPER_OUTBOUND_FORBIDDEN',
     );
+
+    // [Major 4.1] TLS 전용 HTTPS 포트(:443, :29443) 및 WS 전용 포트(:31000)로의 비인가 평문 net.Socket.prototype.connect 직접 호출 차단!
+    for (const [plainHost, plainPort] of [
+      ['opendart.fss.or.kr', 443],
+      ['openapivts.koreainvestment.com', 29443],
+      ['93.184.216.34', 29443],
+      ['ops.koreainvestment.com', 31000],
+    ] as const) {
+      assert.throws(
+        () => {
+          const s = new net.Socket();
+          s.connect(plainPort, plainHost);
+        },
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError && err.code === 'LIVE_PAPER_OUTBOUND_FORBIDDEN',
+      );
+    }
+
+    // [Major 4.1] 별도 실행 영역(child_process 7종 + worker_threads.Worker) 가드 우회 생성 전면 차단!
+    for (const blockedInvoke of [
+      () => childProcess.spawn('node', ['-v']),
+      () => childProcess.spawnSync('node', ['-v']),
+      () => childProcess.exec('node -v'),
+      () => childProcess.execSync('node -v'),
+      () => childProcess.execFile('node', ['-v']),
+      () => childProcess.execFileSync('node', ['-v']),
+      () => childProcess.fork('scripts/start-container.ts'),
+      () => new workerThreads.Worker('1+1', { eval: true }),
+      () => new NamedWorkerThread('1+1', { eval: true }),
+    ]) {
+      assert.throws(
+        blockedInvoke,
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'LIVE_PAPER_CHILD_PROCESS_FORBIDDEN',
+      );
+    }
 
     // 5) Unix 도메인 소켓, HTTP CONNECT / forward-proxy URI, Host 헤더 스푸핑, 커스텀 DNS 서버 변경, UDP 외부 송신 차단
     assert.throws(
@@ -1740,7 +2097,7 @@ test('6. [조건 5 · 6] container-preflight.ts --mode live_paper 및 홈서버 
     rmSync(authPath);
     writeMachineAuthJson0600(authPath, { clientSecret: authSentinel });
 
-    // 정상 통과!
+    // 정상 통과! (실제 docker compose config --no-interpolate --format json 병합 검증 포함)
     const okSummary = runContainerPreflight({
       repoDir: repo,
       mode: 'live_paper',
@@ -1752,9 +2109,10 @@ test('6. [조건 5 · 6] container-preflight.ts --mode live_paper 및 홈서버 
       getGid: () => curGid,
     });
     assert.equal(okSummary.ok, true);
+    assert.equal(okSummary.mergedComposeVerified, true);
     assert.equal(JSON.stringify(okSummary).includes(authSentinel), false);
 
-    // Compose environment에 INFISICAL_AUTH_FILE 주입 시 PREFLIGHT_COMPOSE_SECRET_ENV_FORBIDDEN 차단
+    // (Major 3-a) 블록형 Compose environment에 INFISICAL_AUTH_FILE 주입 시 PREFLIGHT_COMPOSE_SECRET_ENV_FORBIDDEN 차단
     const origLiveCompose = readFileSync(join(repo, 'docker-compose.live-paper.yml'), 'utf8');
     writeFileSync(
       join(repo, 'docker-compose.live-paper.yml'),
@@ -1780,6 +2138,71 @@ test('6. [조건 5 · 6] container-preflight.ts --mode live_paper 및 홈서버 
         err instanceof ContainerPreflightError &&
         err.code === 'PREFLIGHT_COMPOSE_SECRET_ENV_FORBIDDEN',
     );
+
+    // (Major 3-b) 인라인 플로우 environment: { ... } 매핑 우회 시에도 실제 Docker 병합 JSON 검사로 PREFLIGHT_COMPOSE_SECRET_ENV_FORBIDDEN 차단 + 비밀값 비출력!
+    const inlineSecretVal = 'INLINE_COMPOSE_SECRET_NEVER_PRINT_9044';
+    writeFileSync(
+      join(repo, 'docker-compose.live-paper.yml'),
+      origLiveCompose.replace(
+        '    environment:\n      GON_STOCK_CONTAINER_MODE: "live_paper"',
+        `    environment: { GON_STOCK_CONTAINER_MODE: "live_paper", INFISICAL_TOKEN: "${inlineSecretVal}" }`,
+      ),
+      'utf8',
+    );
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: repo,
+          mode: 'live_paper',
+          prepare: false,
+          env: { HOME: isolatedHome },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ContainerPreflightError);
+        assert.equal(err.code, 'PREFLIGHT_COMPOSE_SECRET_ENV_FORBIDDEN');
+        assert.match(err.message, /INFISICAL_TOKEN/);
+        assert.equal(err.message.includes(inlineSecretVal), false);
+        return true;
+      },
+    );
+
+    // (Major 3-c) !override 태그 누락으로 인한 포트 병합(3개 포트 누적) 또는 비루프백(0.0.0.0) 포트 병합 즉시 차단!
+    for (const badPortsOverride of [
+      origLiveCompose.replace(
+        '    ports: !override\n      - "127.0.0.1:4304:4304"\n      - "127.0.0.1:4303:4303"',
+        '    ports:\n      - "127.0.0.1:4305:4304"',
+      ),
+      origLiveCompose.replace(
+        '    ports: !override\n      - "127.0.0.1:4304:4304"\n      - "127.0.0.1:4303:4303"',
+        '    ports: !override\n      - "0.0.0.0:4304:4304"\n      - "127.0.0.1:4303:4303"',
+      ),
+      origLiveCompose.replace(
+        '    ports: !override\n      - "127.0.0.1:4304:4304"\n      - "127.0.0.1:4303:4303"',
+        '    ports: [ "0.0.0.0:4304:4304", "127.0.0.1:4303:4303" ]',
+      ),
+    ]) {
+      writeFileSync(join(repo, 'docker-compose.live-paper.yml'), badPortsOverride, 'utf8');
+      assert.throws(
+        () =>
+          runContainerPreflight({
+            repoDir: repo,
+            mode: 'live_paper',
+            prepare: false,
+            env: { HOME: isolatedHome },
+            expectedUid: curUid,
+            expectedGid: curGid,
+            getUid: () => curUid,
+            getGid: () => curGid,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_COMPOSE_INVALID',
+      );
+    }
+    writeFileSync(join(repo, 'docker-compose.live-paper.yml'), origLiveCompose, 'utf8');
 
     // (6-b) 홈서버 systemd 유닛 4쌍 · 로컬 SSH 터널 유닛 · 런북 정적 계약 검증
     const hsDir = join(REPO_ROOT, 'deploy', 'systemd', 'homeserver');
@@ -1848,12 +2271,29 @@ test('6. [조건 5 · 6] container-preflight.ts --mode live_paper 및 홈서버 
       /-L 127\.0\.0\.1:4303:127\.0\.0\.1:4303 -L 127\.0\.0\.1:4304:127\.0\.0\.1:4304 -N -T -o ExitOnForwardFailure=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10/,
     );
 
-    // runbook 필수 섹션(장후 15:30 이후 3단계 컷오버, 6대 차등 스모크, 17:00 EGW00133, 1분 무손실 원복)
+    // runbook 필수 섹션(장후 15:30 이후 3단계 컷오버, 커널 UFW 방화벽, prod-ops.lock 공유 및 고정 스냅샷/매니페스트, Docker 병합 JSON preflight, 실제 앱 PID environ 검사, 6대 차등 스모크, 17:00 EGW00133, 1분 무손실 원복 Fail-Closed)
     assert.match(runbook, /15:30 KST/);
     assert.match(runbook, /6대 차등 스모크/);
     assert.match(runbook, /17:00 KST/);
     assert.match(runbook, /EGW00133/);
     assert.match(runbook, /1분 무손실 원복/);
+    assert.match(runbook, /sudo ufw insert 1 deny in on br-gonstocklp/);
+    assert.match(runbook, /sudo ufw route insert 1 deny in on br-gonstocklp to 192\.168\.0\.0\/16/);
+    assert.match(runbook, /sudo ufw route insert 1 deny in on br-gonstocklp to 10\.0\.0\.0\/8/);
+    assert.match(runbook, /sudo ufw route insert 1 deny in on br-gonstocklp to 172\.16\.0\.0\/12/);
+    assert.match(runbook, /sudo ufw route insert 1 deny in on br-gonstocklp to 169\.254\.0\.0\/16/);
+    assert.match(runbook, /KERNEL_FIREWALL_EGRESS_BLOCK_OK/);
+    assert.match(runbook, /\.local\/state\/gon-stock03\/prod-ops\.lock/);
+    assert.match(runbook, /\.\/volumes\/state\/prod-ops\.lock/);
+    assert.match(runbook, /--snapshot-name "\$CUTOVER_SNAP_NAME"/);
+    assert.match(runbook, /cutover-local-origin\.sha256/);
+    assert.match(runbook, /sha256sum -c/);
+    assert.match(runbook, /container-preflight\.ts --mode live_paper --json/);
+    assert.match(runbook, /mergedComposeVerified == true/);
+    assert.match(runbook, /assertZeroSecretsInContainerAppProcEnviron/);
+    assert.doesNotMatch(runbook, /config --no-interpolate\s*>\s*\/dev\/null/);
+    assert.doesNotMatch(runbook, /\|\|\s*true\b/);
+    assert.doesNotMatch(runbook, /ls\s+-[a-zA-Z]*t[a-zA-Z]*[^\n]*snapshot-\*/);
   } finally {
     sandbox.cleanup();
   }

@@ -27,6 +27,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import net, { type AddressInfo } from 'node:net';
 import tls from 'node:tls';
 import { promisify } from 'node:util';
+import workerThreads from 'node:worker_threads';
 
 export const KIS_VTS_REST_HOST = 'openapivts.koreainvestment.com' as const;
 export const KIS_VTS_REST_PORT = 29443 as const;
@@ -160,9 +161,13 @@ function isPubliclyRoutableIpv4Octets(octets: readonly [number, number, number, 
   if (a === 127) return false; // 127.0.0.0/8 (루프백)
   if (a === 169 && b === 254) return false; // 169.254.0.0/16 (링크로컬 / 클라우드 IMDS 메타데이터)
   if (a === 172 && b >= 16 && b <= 31) return false; // 172.16.0.0/12 (RFC 1918 사설망 / Docker 브리지)
-  if (a === 192 && b === 0 && c === 0) return false; // 192.0.0.0/24 (IETF 예약)
+  if (a === 192 && b === 0 && c === 0) return false; // 192.0.0.0/24 (IETF 프로토콜 예약)
+  if (a === 192 && b === 0 && c === 2) return false; // 192.0.2.0/24 (TEST-NET-1, RFC 5737)
+  if (a === 192 && b === 88 && c === 99) return false; // 192.88.99.0/24 (6to4 릴레이 애니캐스트 예약)
   if (a === 192 && b === 168) return false; // 192.168.0.0/16 (RFC 1918 사설망 · 홈서버 LAN 포함)
-  if (a === 198 && (b === 18 || b === 19)) return false; // 198.18.0.0/15 (벤치마크 대역)
+  if (a === 198 && (b === 18 || b === 19)) return false; // 198.18.0.0/15 (벤치마크 시험 대역, RFC 2544)
+  if (a === 198 && b === 51 && c === 100) return false; // 198.51.100.0/24 (TEST-NET-2, RFC 5737)
+  if (a === 203 && b === 0 && c === 113) return false; // 203.0.113.0/24 (TEST-NET-3, RFC 5737)
   if (a >= 224) return false; // 224.0.0.0/4 멀티캐스트 및 240.0.0.0/4 예약/브로드캐스트
   return true;
 }
@@ -257,6 +262,10 @@ export function isGloballyRoutablePublicIp(rawAddress: unknown): boolean {
   if (w[0] === 0x0064 && w[1] === 0xff9b) {
     return false;
   }
+  // 100::/64 (Discard-Only, RFC 6666)
+  if (w[0] === 0x0100 && w[1] === 0 && w[2] === 0 && w[3] === 0) {
+    return false;
+  }
   // fc00::/7 (Unique Local Address: fc00::/8, fd00::/8)
   if ((w[0]! & 0xfe00) === 0xfc00) {
     return false;
@@ -269,8 +278,11 @@ export function isGloballyRoutablePublicIp(rawAddress: unknown): boolean {
   if ((w[0]! & 0xff00) === 0xff00) {
     return false;
   }
-  // 2001:db8::/32 (문서 예약 대역) 및 2001:0000::/32 (Teredo 터널링)
-  if (w[0] === 0x2001 && (w[1] === 0x0db8 || w[1] === 0x0000)) {
+  // 2001:db8::/32 (문서 예약 대역), 2001:0000::/32 (Teredo 터널링), 2001:2::/48 (벤치마크 RFC 5180)
+  if (
+    w[0] === 0x2001 &&
+    (w[1] === 0x0db8 || w[1] === 0x0000 || (w[1] === 0x0002 && w[2] === 0))
+  ) {
     return false;
   }
   // 2002::/16 (6to4 임베디드 IPv4 사설망 우회 차단)
@@ -505,6 +517,88 @@ export function installLivePaperOutboundGuard(
   const verifiedDnsIpByHost = new Map<string, Map<string, number>>();
   const authorizedSockets = new WeakMap<net.Socket, { hostname: string; port: number }>();
 
+  interface ActiveProtocolConnectPermit {
+    readonly protocol: 'tls' | 'ws';
+    readonly hostname: string;
+    readonly port: number;
+    consumed: boolean;
+  }
+  const activeProtocolPermits: ActiveProtocolConnectPermit[] = [];
+
+  const withProtocolConnectPermit = <T>(
+    protocol: 'tls' | 'ws',
+    hostname: string,
+    port: number,
+    fn: () => T,
+  ): T => {
+    const permit: ActiveProtocolConnectPermit = {
+      protocol,
+      hostname,
+      port,
+      consumed: false,
+    };
+    activeProtocolPermits.push(permit);
+    try {
+      return fn();
+    } finally {
+      const idx = activeProtocolPermits.lastIndexOf(permit);
+      if (idx >= 0) {
+        activeProtocolPermits.splice(idx, 1);
+      }
+    }
+  };
+
+  const consumeProtocolConnectPermitOrThrow = (
+    sock: net.Socket,
+    hostname: string,
+    port: number,
+  ): void => {
+    if (hostname === KIS_VTS_WS_HOST && port === KIS_VTS_WS_PORT) {
+      if (sock instanceof tls.TLSSocket) {
+        throw createError(
+          'LIVE_PAPER_OUTBOUND_FORBIDDEN',
+          `평문 WS 전용 포트(${hostname}:${port})로의 TLS 소켓 연결은 허용되지 않습니다.`,
+        );
+      }
+      for (let i = activeProtocolPermits.length - 1; i >= 0; i -= 1) {
+        const p = activeProtocolPermits[i]!;
+        if (!p.consumed && p.protocol === 'ws' && p.hostname === hostname && p.port === port) {
+          p.consumed = true;
+          return;
+        }
+      }
+      throw createError(
+        'LIVE_PAPER_OUTBOUND_FORBIDDEN',
+        `WS 전용 포트(${hostname}:${port})로의 비인가 원시 net.Socket 연결이 차단되었습니다(WebSocket Upgrade 전용).`,
+      );
+    }
+
+    const allowedHttps = allowedHttpsPortsByHost.get(hostname);
+    if (!allowedHttps || !allowedHttps.has(port)) {
+      throw createError(
+        'LIVE_PAPER_OUTBOUND_FORBIDDEN',
+        `허용목록에 없는 외부 포트(${hostname}:${port}) 연결이 차단되었습니다.`,
+      );
+    }
+    if (!(sock instanceof tls.TLSSocket)) {
+      throw createError(
+        'LIVE_PAPER_OUTBOUND_FORBIDDEN',
+        `TLS 전용 HTTPS 포트(${hostname}:${port})로의 비-TLS 평문 net.Socket 직접 연결이 차단되었습니다(tls.connect/https/fetch 전용).`,
+      );
+    }
+    for (let i = activeProtocolPermits.length - 1; i >= 0; i -= 1) {
+      const p = activeProtocolPermits[i]!;
+      if (!p.consumed && p.protocol === 'tls' && p.hostname === hostname && p.port === port) {
+        p.consumed = true;
+        return;
+      }
+    }
+    throw createError(
+      'LIVE_PAPER_OUTBOUND_FORBIDDEN',
+      `인가된 tls.connect 경로를 거치지 않은 소켓(${hostname}:${port}) 연결이 차단되었습니다.`,
+    );
+  };
+
   const recordVerifiedDnsIp = (hostname: string, ip: string): void => {
     const normIp = stripIpv6Brackets(ip).toLowerCase();
     let ipMap = verifiedDnsIpByHost.get(hostname);
@@ -684,6 +778,7 @@ export function installLivePaperOutboundGuard(
   const origCpSpawnSync = childProcess.spawnSync;
   const origCpExecSync = childProcess.execSync;
   const origCpExecFileSync = childProcess.execFileSync;
+  const origWorkerThreadClass = workerThreads.Worker;
 
   let inServerListenInaddrAnyDepth = 0;
 
@@ -990,7 +1085,12 @@ export function installLivePaperOutboundGuard(
     defaultProtocol: 'http:' | 'https:',
     isGetHelper: boolean,
     args: unknown[],
-  ): void => {
+  ): {
+    readonly protocol: string;
+    readonly resolvedHost: string;
+    readonly resolvedPort: number;
+    readonly isWsUpgrade: boolean;
+  } => {
     const first = args[0];
     const second = args[1];
 
@@ -1167,7 +1267,14 @@ export function installLivePaperOutboundGuard(
     if (optObj && typeof optObj.createConnection === 'function') {
       const origCreateConn = optObj.createConnection as (...cArgs: unknown[]) => unknown;
       optObj.createConnection = ((...cArgs: unknown[]) => {
-        const stream = origCreateConn(...cArgs);
+        const invokeCreate = () => origCreateConn(...cArgs);
+        const stream =
+          protocol === 'http:' &&
+          isWsUpgrade &&
+          resolvedHost === KIS_VTS_WS_HOST &&
+          resolvedPort === KIS_VTS_WS_PORT
+            ? withProtocolConnectPermit('ws', resolvedHost, resolvedPort, invokeCreate)
+            : invokeCreate();
         if (!(stream instanceof net.Socket)) {
           throw createError(
             'LIVE_PAPER_OUTBOUND_FORBIDDEN',
@@ -1188,10 +1295,22 @@ export function installLivePaperOutboundGuard(
         return stream;
       }) as unknown;
     }
+
+    return { protocol, resolvedHost, resolvedPort, isWsUpgrade };
   };
 
   const guardedHttpRequest = ((...args: unknown[]) => {
-    validateNodeHttpCall('http:', false, args);
+    const validated = validateNodeHttpCall('http:', false, args);
+    if (
+      validated.protocol === 'http:' &&
+      validated.isWsUpgrade &&
+      validated.resolvedHost === KIS_VTS_WS_HOST &&
+      validated.resolvedPort === KIS_VTS_WS_PORT
+    ) {
+      return withProtocolConnectPermit('ws', validated.resolvedHost, validated.resolvedPort, () =>
+        Reflect.apply(origHttpRequest, http, args),
+      );
+    }
     return Reflect.apply(origHttpRequest, http, args);
   }) as typeof http.request;
 
@@ -1370,7 +1489,12 @@ export function installLivePaperOutboundGuard(
     };
     delete (safeTlsOpts as Record<string, unknown>).lookup;
     const callArgs = cb ? [safeTlsOpts, cb] : [safeTlsOpts];
-    return Reflect.apply(origTlsConnect, tls, callArgs) as tls.TLSSocket;
+    return withProtocolConnectPermit(
+      'tls',
+      verifiedDomainHost,
+      finalPort,
+      () => Reflect.apply(origTlsConnect, tls, callArgs) as tls.TLSSocket,
+    );
   } as typeof tls.connect;
 
   const guardedSocketConnect = function (this: net.Socket, ...rawArgs: unknown[]) {
@@ -1512,6 +1636,7 @@ export function installLivePaperOutboundGuard(
           `소켓 servername(${baseOpts.servername})이 DNS 핀닝 도메인(${pinnedHostname})과 일치하지 않습니다.`,
         );
       }
+      consumeProtocolConnectPermitOrThrow(this, pinnedHostname, port);
       authorizedSockets.set(this, { hostname: pinnedHostname, port });
 
       let finalHost = targetHost;
@@ -1570,6 +1695,7 @@ export function installLivePaperOutboundGuard(
       );
     }
 
+    consumeProtocolConnectPermitOrThrow(this, targetHost, port);
     authorizedSockets.set(this, { hostname: targetHost, port });
 
     // 테스트 전용 오프라인 커널 리다이렉트가 설정된 경우, 공인 DNS 검증을 먼저 수행한 뒤 최종 포트/주소를 매핑한다.
@@ -1807,6 +1933,9 @@ export function installLivePaperOutboundGuard(
     throwChildProcessForbidden(
       'child_process.execFileSync',
     )) as unknown as typeof childProcess.execFileSync;
+  const guardedWorkerThreadClass = function (this: unknown) {
+    return throwChildProcessForbidden('worker_threads.Worker');
+  } as unknown as typeof workerThreads.Worker;
 
   const guardedDnsLookupService = (() =>
     throwDnsApiForbidden('dns.lookupService')) as unknown as typeof dns.lookupService;
@@ -1896,6 +2025,7 @@ export function installLivePaperOutboundGuard(
   childProcess.spawnSync = guardedCpSpawnSync;
   childProcess.execSync = guardedCpExecSync;
   childProcess.execFileSync = guardedCpExecFileSync;
+  workerThreads.Worker = guardedWorkerThreadClass;
 
   syncBuiltinESMExports();
 
@@ -1987,6 +2117,9 @@ export function installLivePaperOutboundGuard(
     if (childProcess.execSync === guardedCpExecSync) childProcess.execSync = origCpExecSync;
     if (childProcess.execFileSync === guardedCpExecFileSync) {
       childProcess.execFileSync = origCpExecFileSync;
+    }
+    if (workerThreads.Worker === guardedWorkerThreadClass) {
+      workerThreads.Worker = origWorkerThreadClass;
     }
 
     syncBuiltinESMExports();
