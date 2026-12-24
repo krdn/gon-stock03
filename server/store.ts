@@ -2718,6 +2718,111 @@ export class Store {
       .run(requestId, signalKey);
     return res.changes === 1;
   }
+  /**
+   * 전송 펜스 진입 직전(`beforeDispatch`) 시장가 보호매도(`side === 'sell' && intent === 'protective_exit'`)의
+   * 최신 시세·호가 재평가 결과(`reservedAmount` 및 `sending` 메시지)를 `autopilot_claims`와 `paper_orders`에
+   * 단일 `BEGIN IMMEDIATE` 트랜잭션으로 원자적 동기화한다(`#540` Major 3).
+   * - `status === 'sending'`인 활성 로컬 주문과 클레임이 정확히 1건씩 일치할 때만 갱신하며,
+   *   아카이브·종결 상태·관리 수량 부족·선행 불변식(`assertBeforeCommit`) 실패 시 예외를 던져 발주를 차단한다.
+   */
+  syncSendingProtectiveAutopilotReservation(params: {
+    signalKey: string;
+    requestId: string;
+    account: string;
+    code: string;
+    qty: number;
+    reservedAmount: number;
+    sendingMessage: string;
+    managedSellCap?: number;
+    assertBeforeCommit?: () => void;
+  }): void {
+    if (!Number.isSafeInteger(params.reservedAmount) || params.reservedAmount <= 0) {
+      throw new Error('보호매도 예약 갱신 금액이 유효한 양의 안전정수가 아닙니다.');
+    }
+    this.runInImmediateTx(() => {
+      params.assertBeforeCommit?.();
+      if (
+        this.db
+          .prepare('SELECT 1 FROM paper_orders_archive WHERE request_id=?')
+          .get(params.requestId)
+      ) {
+        throw new Error('이미 아카이브된 주문 요청 ID의 예약을 갱신할 수 없습니다.');
+      }
+      const txOwners = this.symbolPositionOwners(params.account, params.code);
+      const latestPosInTx = this.autopilotPositions(params.account).find(
+        (p) => p.code === params.code,
+      );
+      if (latestPosInTx) {
+        const txManagedCap = latestPosInTx.managedByAutopilot
+          ? Math.min(
+              txOwners.hasRows
+                ? txOwners.autopilot
+                : (latestPosInTx.managedQty ?? latestPosInTx.qty),
+              Math.max(0, latestPosInTx.managedQty ?? latestPosInTx.qty),
+            )
+          : 0;
+        if (txManagedCap <= 0 || params.qty > txManagedCap) {
+          throw new Error(
+            `전송 직전 자율 관리 가능 수량(${txManagedCap}주)이 주문 수량(${params.qty}주)보다 적어 매도를 차단했습니다.`,
+          );
+        }
+      } else if (txOwners.hasRows && (txOwners.autopilot <= 0 || params.qty > txOwners.autopilot)) {
+        throw new Error('전송 직전 자율 관리 가능 수량이 부족하여 매도를 차단했습니다.');
+      } else if (params.managedSellCap !== undefined && params.qty > params.managedSellCap) {
+        throw new Error('전송 직전 자율 관리 가능 수량이 부족하여 매도를 차단했습니다.');
+      }
+
+      const paperRow = this.db
+        .prepare('SELECT body FROM paper_orders WHERE request_id=?')
+        .get(params.requestId) as { body?: unknown } | undefined;
+      if (!paperRow?.body) {
+        throw new Error('전송 대기 중인 로컬 보호매도 주문 행을 찾을 수 없습니다.');
+      }
+      const parsedOrder = JSON.parse(String(paperRow.body)) as PaperOrder;
+      if (
+        parsedOrder.status !== 'sending' ||
+        parsedOrder.side !== 'sell' ||
+        parsedOrder.code !== params.code ||
+        parsedOrder.qty !== params.qty
+      ) {
+        throw new Error('로컬 보호매도 주문 상태가 sending이 아니어서 예약 동기화를 차단했습니다.');
+      }
+
+      const claimUpdate = this.db
+        .prepare(
+          `UPDATE autopilot_claims
+           SET reserved_amount = ?
+           WHERE signal_key = ?
+             AND request_id = ?
+             AND account = ?
+             AND code = ?
+             AND side = 'sell'
+             AND intent = 'protective_exit'
+             AND status = 'sending'`,
+        )
+        .run(
+          params.reservedAmount,
+          params.signalKey,
+          params.requestId,
+          params.account,
+          params.code,
+        );
+      if (claimUpdate.changes !== 1) {
+        throw new Error('전송 대기 중인 보호매도 예약 클레임을 확정할 수 없어 전송을 차단했습니다.');
+      }
+
+      const updatedOrder: PaperOrder = {
+        ...parsedOrder,
+        message: params.sendingMessage,
+      };
+      const orderUpdate = this.db
+        .prepare('UPDATE paper_orders SET body = ? WHERE request_id = ?')
+        .run(JSON.stringify(updatedOrder), params.requestId);
+      if (orderUpdate.changes !== 1) {
+        throw new Error('로컬 보호매도 주문 메시지 동기화에 실패했습니다.');
+      }
+    });
+  }
   private markAutopilotPositionClosedInTx(account: string, code: string, closedAt: string): void {
     const earliestOpenBuy = this.db
       .prepare(
