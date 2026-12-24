@@ -251,6 +251,87 @@ export function resolveProtectiveMarketSellCaps(
   };
 }
 
+/** 자율 시장가 보호매도(`protective_exit`)를 위한 신선 호가창 1호가 분류 결과. */
+export interface ProtectiveOrderbookInspection {
+  /**
+   * `resolveProtectiveMarketSellValuationPrice(quote, valuationBid1Input)`에 전달할 1호가 입력값:
+   * - 신선·비교차·정규 밴드 내 양수 잔량 1호가: `rawBid1.price`
+   * - 호가 공백·잔량 0·정규 밴드 내 잠김/교차(`ask1 <= bid1`): `undefined` (`quote_price` 평가)
+   * - 신선 호가 최우선 단가가 비정수·0 이하·가격제한폭(`[quote.lower, quote.upper]`) 이탈: `Number.NaN` (`upper_fallback` 강제)
+   * - 신선 동일 종목 호가 미존재/만료(`> MAX_ORDERBOOK_AGE_MS`): `fallbackBestBid1`
+   */
+  readonly valuationBid1Input: number | undefined;
+  /** 신선·비교차·정규 밴드 내 유효 매수 1호가(`plan.bestBid1`). 그 외 `undefined`. */
+  readonly validBestBid1?: number;
+  /** 신선·비교차·정규 밴드 내 유효 최우선 중간가(`plan.bestMidPrice`). 그 외 `undefined`. */
+  readonly validBestMidPrice?: number;
+}
+
+/**
+ * 플래너(`planAutopilotSellOrder`)와 브로커(`PaperBroker.submit`)가 단일 진실 원천으로 공유하는
+ * 시장가 보호매도용 신선 호가창 분류 헬퍼(`#540` Major 2).
+ * - 신선한 동일 종목 호가(`-500ms <= bookAgeMs <= MAX_ORDERBOOK_AGE_MS`)가 존재할 때:
+ *   1) 존재하는 최우선 매수/매도 호가(`bids[0]` / `asks[0]`, 단 `price === 0 && qty === 0` 빈 슬롯 제외) 중 하나라도
+ *      양의 안전정수가 아니거나 `[quote.lower, quote.upper]` 밴드를 벗어나면 `valuationBid1Input: Number.NaN`을 반환해
+ *      플래너와 브로커가 동일하게 보수적 `upper_fallback`(Fail-Closed)으로 평가하도록 정렬한다.
+ *   2) 밴드 이탈이 없으면서 1단계 호가 결측(`level !== 1`), 잔량 0 이하, 또는 밴드 내 잠김/교차(`ask1.price <= bid1.price`)이면
+ *      `valuationBid1Input: undefined`를 반환해 `quote_price`로 평가한다.
+ *   3) 밴드 내 정상 비교차(`ask1.price > bid1.price`) 양수 잔량 1호가이면 `rawBid1.price` 및 중간가를 반환한다.
+ * - 신선 동일 종목 호가가 없거나 만료된 경우 `fallbackBestBid1`을 그대로 반환한다.
+ */
+export function inspectProtectiveOrderbook(params: {
+  code: string;
+  quote: Pick<KisQuote, 'price' | 'lower' | 'upper'> | null | undefined;
+  orderbook?: KisOrderbook;
+  nowMs: number;
+  fallbackBestBid1?: number;
+}): ProtectiveOrderbookInspection {
+  const { code, quote, orderbook, nowMs, fallbackBestBid1 } = params;
+  if (!isValidQuotePriceBand(quote)) {
+    return { valuationBid1Input: Number.NaN };
+  }
+  if (!orderbook || orderbook.code !== code) {
+    return { valuationBid1Input: fallbackBestBid1 };
+  }
+  const bookAgeMs = nowMs - Date.parse(orderbook.observedAt);
+  if (!Number.isFinite(bookAgeMs) || bookAgeMs < -500 || bookAgeMs > MAX_ORDERBOOK_AGE_MS) {
+    return { valuationBid1Input: fallbackBestBid1 };
+  }
+
+  const rawBid1 = orderbook.bids[0];
+  const rawAsk1 = orderbook.asks[0];
+  const isOutOfBandTopRow = (row: KisOrderbook['bids'][number] | undefined): boolean => {
+    if (row === undefined) return false;
+    if (row.price === 0 && row.qty === 0) return false;
+    return (
+      !isPositiveSafeInteger(row.price) ||
+      row.price < quote.lower ||
+      row.price > quote.upper
+    );
+  };
+  if (isOutOfBandTopRow(rawBid1) || isOutOfBandTopRow(rawAsk1)) {
+    return { valuationBid1Input: Number.NaN };
+  }
+
+  if (
+    rawBid1 === undefined ||
+    rawAsk1 === undefined ||
+    rawBid1.level !== 1 ||
+    rawAsk1.level !== 1 ||
+    !isPositiveSafeInteger(rawBid1.qty) ||
+    !isPositiveSafeInteger(rawAsk1.qty) ||
+    rawAsk1.price <= rawBid1.price
+  ) {
+    return { valuationBid1Input: undefined };
+  }
+
+  return {
+    valuationBid1Input: rawBid1.price,
+    validBestBid1: rawBid1.price,
+    validBestMidPrice: (rawAsk1.price + rawBid1.price) / 2,
+  };
+}
+
 /**
  * 자율 시장가 보호매도의 계획·접수 감사 사유 문자열을 단일 형식으로 생성한다.
  * 평가 단가 출처(`quote_price` | `bid1` | `upper_fallback`), 적용 보호청산 한도, 전역 상한가 한도 및 1주 예외 적용 여부를 명시한다.
@@ -853,34 +934,17 @@ export function planAutopilotSellOrder(params: SellPlanningParams): PlannedExecu
       };
     }
 
-    const rawBid1 = orderbook?.bids[0];
-    const rawAsk1 = orderbook?.asks[0];
-    const bookAgeMs = orderbook ? nowMs - Date.parse(orderbook.observedAt) : Infinity;
-    const hasUncrossedTopOfBook =
-      orderbook !== undefined &&
-      orderbook.code === code &&
-      Number.isFinite(bookAgeMs) &&
-      bookAgeMs >= -500 &&
-      bookAgeMs <= MAX_ORDERBOOK_AGE_MS &&
-      rawBid1 !== undefined &&
-      rawBid1.level === 1 &&
-      isPositiveSafeInteger(rawBid1.price) &&
-      rawBid1.price >= quote.lower &&
-      rawBid1.price <= quote.upper &&
-      isPositiveSafeInteger(rawBid1.qty) &&
-      rawAsk1 !== undefined &&
-      rawAsk1.level === 1 &&
-      isPositiveSafeInteger(rawAsk1.price) &&
-      rawAsk1.price > rawBid1.price &&
-      rawAsk1.price <= quote.upper &&
-      isPositiveSafeInteger(rawAsk1.qty);
-    const validProtectiveBid1 = hasUncrossedTopOfBook ? rawBid1.price : undefined;
-    const validProtectiveMidPrice = hasUncrossedTopOfBook
-      ? (rawAsk1.price + rawBid1.price) / 2
-      : undefined;
+    const bookInspection = inspectProtectiveOrderbook({
+      code,
+      quote,
+      orderbook,
+      nowMs,
+    });
+    const validProtectiveBid1 = bookInspection.validBestBid1;
+    const validProtectiveMidPrice = bookInspection.validBestMidPrice;
 
     const { valuationPrice, source: valuationSource } =
-      resolveProtectiveMarketSellValuationPrice(quote, validProtectiveBid1);
+      resolveProtectiveMarketSellValuationPrice(quote, bookInspection.valuationBid1Input);
     if (
       !isPositiveSafeInteger(valuationPrice) ||
       valuationPrice < quote.price ||

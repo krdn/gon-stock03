@@ -13,9 +13,11 @@ import {
   paperAutopilotSnapshotSchema,
 } from '../shared/paper-autopilot.ts';
 import {
+  MAX_BUY_QUOTE_AGE_MS,
   MAX_SELL_QUOTE_AGE_MS,
   SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE,
   computeAutopilotSignalKey,
+  inspectProtectiveOrderbook,
   planAutopilotBuyOrder,
   planAutopilotSellOrder,
   resolveProtectiveMarketSellCaps,
@@ -559,6 +561,72 @@ test('resolveProtectiveMarketSellValuationPrice & resolveProtectiveMarketSellCap
     effectiveProtectiveMaxOrder: 3_500_000,
     globalUpperOrderCap: 5_000_000,
   });
+
+  // 7) inspectProtectiveOrderbook 단일 호가 분류: 정상 비교차 · 잠김/결측 · 양측/단측 밴드 이탈 · 만료 폴백
+  const freshValidBook = makeOrderbook('003230', TEST_NOW_MS, 1_085_000, 1_086_000, 12);
+  assert.deepEqual(
+    inspectProtectiveOrderbook({
+      code: '003230',
+      quote,
+      orderbook: freshValidBook,
+      nowMs: TEST_NOW_MS,
+      fallbackBestBid1: 1_083_000,
+    }),
+    {
+      valuationBid1Input: 1_085_000,
+      validBestBid1: 1_085_000,
+      validBestMidPrice: 1_085_500,
+    },
+  );
+  // 정규 밴드 내 잠김/교차 또는 잔량 0/한쪽 결측은 undefined(quote_price)
+  assert.deepEqual(
+    inspectProtectiveOrderbook({
+      code: '003230',
+      quote,
+      orderbook: makeOrderbook('003230', TEST_NOW_MS, 1_085_000, 1_085_000, 12),
+      nowMs: TEST_NOW_MS,
+      fallbackBestBid1: 1_100_000,
+    }),
+    { valuationBid1Input: undefined },
+  );
+  assert.deepEqual(
+    inspectProtectiveOrderbook({
+      code: '003230',
+      quote,
+      orderbook: { ...freshValidBook, asks: [] },
+      nowMs: TEST_NOW_MS,
+    }),
+    { valuationBid1Input: undefined },
+  );
+  // 양측 또는 단측이라도 가격제한폭을 이탈한 최우선 호가는 NaN -> upper_fallback
+  for (const outOfBandBook of [
+    makeOrderbook('003230', TEST_NOW_MS, 1_480_000, 1_481_000, 10),
+    { ...freshValidBook, asks: [], bids: [{ level: 1, price: 1_480_000, qty: 10 }] },
+    { ...freshValidBook, bids: [], asks: [{ level: 1, price: 796_000, qty: 10 }] },
+  ]) {
+    const inspected = inspectProtectiveOrderbook({
+      code: '003230',
+      quote,
+      orderbook: outOfBandBook,
+      nowMs: TEST_NOW_MS,
+    });
+    assert.equal(Number.isNaN(inspected.valuationBid1Input), true);
+    assert.deepEqual(
+      resolveProtectiveMarketSellValuationPrice(quote, inspected.valuationBid1Input),
+      { valuationPrice: 1_479_000, source: 'upper_fallback' },
+    );
+  }
+  // 만료(>2s) 또는 타 종목 호가는 fallbackBestBid1 유지
+  assert.deepEqual(
+    inspectProtectiveOrderbook({
+      code: '003230',
+      quote,
+      orderbook: freshValidBook,
+      nowMs: TEST_NOW_MS + 2_500,
+      fallbackBestBid1: 1_084_000,
+    }),
+    { valuationBid1Input: 1_084_000 },
+  );
 });
 
 // ============================================================================
@@ -1788,5 +1856,542 @@ test('시나리오 6: 시장가 매수(quote.upper 평가), take_profit_exit/rul
     }
   } finally {
     h.cleanup();
+  }
+});
+
+// ============================================================================
+// 7. PR #545 R1 감사 보완 회귀 (Major 1 · Major 2 · Major 3)
+// ============================================================================
+
+test('R1 Major 1 회귀: 시장가 매수 및 지정가 청산 등 비보호 자율 주문은 호가창 유효기간(2초) 이내일 때 예약·전송 콜백 진입 시 현재가 TTL만 경과해도 새 보호매도 전용 만료 가드에 차단되지 않는다', async (t) => {
+  // 1) 시장가 매수(buyOrderMode: 'market', MAX_BUY_QUOTE_AGE_MS = 8,000ms):
+  //    선행 조회된 prefetchedQuote(7,000ms 경과)와 신선 호가창(0ms)이 L4076·L4245를 통과한 뒤
+  //    pre_reserve 단계에서 1,200ms 전진해 quote 경과(8,200ms > 8,000ms)하더라도 호가창(1,200ms <= 2,000ms)이 유효하면 정상 접수
+  const hBuy = createIssue540Harness(t);
+  try {
+    hBuy.store.update((s) => {
+      s.risk.maxOrder = 5_000_000;
+      s.risk.maxPosition = 10_000_000;
+    });
+    const initCfg = hBuy.store.autopilotConfig();
+    hBuy.store.updateAutopilotPolicy(initCfg.revision, {
+      buyOrderMode: 'market',
+      maxOrderAmount: 2_500_000,
+      maxPositionAmount: 5_000_000,
+    });
+    hBuy.seedManagedHolding({ qty: 0 });
+    await hBuy.kis.orderbook('003230', true);
+    const prefetchedQuote = makeSamyangQuote(hBuy.now() - (MAX_BUY_QUOTE_AGE_MS - 1_000));
+
+    const buyOrder = await hBuy.paper.submit(
+      {
+        requestId: randomUUID(),
+        code: '003230',
+        side: 'buy',
+        qty: 1,
+        price: 0,
+        orderType: 'market',
+      },
+      (_waitMs?: number, signalCtx?: AutopilotSignalCheckContext) => {
+        if (signalCtx?.stage === 'pre_reserve') {
+          hBuy.advanceMs(1_200);
+        }
+      },
+      undefined,
+      undefined,
+      hBuy.makeSubmitContext('entry', 'r1-major1-market-buy-reserve-ttl', 0, {
+        prefetchedQuote,
+      }),
+    );
+    assert.equal(buyOrder.status, 'accepted');
+    assert.equal(hBuy.submittedOrders.length, 1);
+  } finally {
+    hBuy.cleanup();
+  }
+
+  // 2) 지정가 익절 청산(take_profit_exit, MAX_SELL_QUOTE_AGE_MS = 10,000ms):
+  //    quote 조회 후 orderbook 응답까지 9,000ms가 경과해 L4245를 통과(quote 9.0s <= 10s, orderbook 0s <= 2s)한 뒤
+  //    reserve 콜백 진입 시 1,200ms 추가 경과(quote 10.2s > 10s, orderbook 1.2s <= 2s)해도 차단되지 않고 정상 접수
+  const hSell = createIssue540Harness(t);
+  try {
+    hSell.store.update((s) => {
+      s.risk.maxOrder = 5_000_000;
+      s.risk.maxPosition = 10_000_000;
+    });
+    const initCfg2 = hSell.store.autopilotConfig();
+    hSell.store.updateAutopilotPolicy(initCfg2.revision, {
+      maxOrderAmount: 2_500_000,
+      maxPositionAmount: 5_000_000,
+    });
+    hSell.seedManagedHolding({
+      qty: 1,
+      avgPrice: 1_000_000,
+      currentPrice: 1_083_000,
+      effectiveStopPrice: 965_000,
+    });
+    const origOrderbook = hSell.kis.orderbook.bind(hSell.kis);
+    hSell.kis.orderbook = async (code: string, fresh?: boolean) => {
+      // L4245에서는 quoteAge > 2s이면 quote를 먼저 1회 재조회한 직후 orderbook을 호출하므로,
+      // orderbook 응답 시점에 시계를 9,000ms 전진시키면 quoteAge=9,000ms(<=10s), bookAge=0ms(<=2s)가 된다.
+      hSell.advanceMs(9_000);
+      return origOrderbook(code, fresh);
+    };
+
+    const tpOrder = await hSell.paper.submit(
+      {
+        requestId: randomUUID(),
+        code: '003230',
+        side: 'sell',
+        qty: 1,
+        price: 1_083_000,
+      },
+      (_waitMs?: number, signalCtx?: AutopilotSignalCheckContext) => {
+        if (signalCtx?.stage === 'reserve') {
+          hSell.advanceMs(1_200);
+        }
+      },
+      undefined,
+      undefined,
+      hSell.makeSubmitContext('take_profit_exit', 'r1-major1-limit-exit-reserve-ttl', 1),
+    );
+    assert.equal(tpOrder.status, 'accepted');
+    assert.equal(hSell.submittedOrders.length, 1);
+  } finally {
+    hSell.cleanup();
+  }
+});
+
+test('R1 Major 2 회귀: 동일한 신선 밴드 이탈 호가(current=1,083,000 · upper=1,479,000 · bid1=1,480,000 · ask1=1,481,000 · protectiveMax=2.5M · globalMax=5M · 보유 2주)에서 플래너와 브로커가 동일하게 upper_fallback(1,479,000원) 1주 청산으로 일치한다', async (t) => {
+  const h = createIssue540Harness(t);
+  const realtime = new Realtime(h.store, h.paper, h.rtConfig, h.connect, h.now);
+  const market = new MarketData(h.store, h.kis, fetch, () => false);
+  const sync = new MarketDataSync(h.store, h.kis, market, () => false);
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper: h.paper,
+    realtime,
+    sync,
+    dedicatedRun: false,
+    now: h.now,
+  });
+
+  try {
+    h.store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        sha256: 'f'.repeat(64),
+        collectedAt: '2026-12-23T08:00:00.000Z',
+        rows: [
+          {
+            code: '069500',
+            isin: 'KR7069500007',
+            name: 'KODEX 200',
+            exchange: 'KOSPI',
+            kind: 'etf',
+            group: 'EF',
+            sector: '지수',
+            tradingHalted: false,
+            liquidation: false,
+          },
+          {
+            code: '003230',
+            isin: 'KR7003230000',
+            name: '삼양식품',
+            exchange: 'KOSPI',
+            kind: 'stock',
+            group: 'ST',
+            sector: '음식료·담배',
+            tradingHalted: false,
+            liquidation: false,
+          },
+        ],
+      },
+    ]);
+    for (const [code, close] of [
+      ['069500', 80_000],
+      ['003230', 1_138_000],
+    ] as const) {
+      const bars = buildDailyBars(code, TEST_DAY_COMPACT, close, 75);
+      h.store.saveMorningScanSymbol(code, bars.at(-1)!.date, 'cal-540-m2', 'passed', bars);
+    }
+
+    h.store.update((s) => {
+      s.risk.maxOrder = 5_000_000;
+      s.risk.maxPosition = 10_000_000;
+    });
+    const initCfg = h.store.autopilotConfig();
+    autopilot.updatePolicy({
+      expectedRevision: initCfg.revision,
+      policy: {
+        executionMode: 'live_paper',
+        maxOrderAmount: 2_500_000,
+        maxPositionAmount: 2_500_000,
+        useChandelierTrail: false,
+        stopLossPct: 3.5,
+      },
+    });
+
+    // KIS 호가 캐시에 상한가(1,479,000)를 이탈한 신선 1호가(bid1=1,480,000, ask1=1,481,000) 적재
+    h.mockState.orderbookByCode.set('003230', {
+      asks: [{ price: 1_481_000, qty: 10 }],
+      bids: [{ price: 1_480_000, qty: 10 }],
+    });
+    const cachedOutOfBandBook = await h.kis.orderbook('003230', true);
+
+    // 1) 플래너 직접 검증: quote_price(2주)로 오판하지 않고 upper_fallback(1,479,000원) 1/2주 계획
+    const cfg = h.store.autopilotConfig();
+    const quote = makeSamyangQuote(h.now());
+    const plan = planAutopilotSellOrder({
+      code: '003230',
+      kind: 'stock',
+      intent: 'protective_exit',
+      policy: cfg.policy,
+      risk: h.store.read().risk,
+      quote,
+      orderbook: cachedOutOfBandBook,
+      nowMs: h.now(),
+      sellableQty: 2,
+    });
+    assert.equal(plan.ok, true);
+    if (plan.ok) {
+      assert.equal(plan.valuationPrice, 1_479_000);
+      assert.equal(plan.valuationSource, 'upper_fallback');
+      assert.equal(plan.order.qty, 1);
+      assert.equal(plan.tranche, true);
+      assert.equal(plan.remainingAfterOrder, 1);
+      assert.equal(plan.bestBid1, undefined);
+      assert.equal(plan.bestMidPrice, undefined);
+    }
+
+    // 2) PaperAutopilot -> PaperBroker 통합 실행: 동일 신선 캐시를 양쪽이 공유해 거부/보류 없이 1주 즉시 청산 접수
+    await autopilot.arm({ adoptExistingHoldings: ['003230'] });
+    await h.kis.orderbook('003230', true);
+    await autopilot.runDefensePollOnce();
+    await autopilot.flushQueue();
+
+    assert.equal(h.submittedOrders.length, 1);
+    assert.equal(h.submittedOrders[0]!.body.ORD_QTY, '1');
+    const submittedLocal = h.store.paperOrders()[0]!;
+    assert.equal(submittedLocal.status, 'accepted');
+    assert.equal(
+      h.store.autopilotClaimsByRequestId(h.account).get(submittedLocal.requestId)?.reservedAmount,
+      1_479_000,
+    );
+    const ev = h.store
+      .autopilotEvents(h.account)
+      .find((e) => e.kind === 'order_submitted' && e.code === '003230');
+    assert.ok(ev);
+    assert.match(ev.detail, /1\/2주/);
+    assert.match(ev.detail, /평가 1479000원\[upper_fallback\]/);
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+});
+
+test('R1 Major 3 회귀: 예약 커밋 이후 전송 직전(beforeDispatch · TTL 이내) 호가 변동 시 (1) 1주 예외->정상 복귀 및 (2) 한도 내 상승 드리프트에서 원장 예약액·접수 메시지·order_submitted 감사 이벤트 3자가 원자적으로 일치하며 한도 초과 상승은 미전송·환급된다', async (t) => {
+  // 1) 예약 시 1주 예외(3,600,000 bid > 보호한도 3,500,000)로 커밋 후,
+  //    전송 직전(stage === 'dispatch', TTL 이내) 신선 잠김 호가(3,600,000 / 3,600,000)로 정상 한도(quote_price 3,400,000 <= 3,500,000) 복귀
+  const h1 = createIssue540Harness(t);
+  const rt1 = new Realtime(h1.store, h1.paper, h1.rtConfig, h1.connect, h1.now);
+  const mkt1 = new MarketData(h1.store, h1.kis, fetch, () => false);
+  const sync1 = new MarketDataSync(h1.store, h1.kis, mkt1, () => false);
+  const ap1 = new PaperAutopilot({
+    store: h1.store,
+    kis: h1.kis,
+    paper: h1.paper,
+    realtime: rt1,
+    sync: sync1,
+    dedicatedRun: false,
+    now: h1.now,
+  });
+
+  try {
+    h1.store.saveMasters([
+      {
+        exchange: 'KOSPI',
+        source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+        sha256: 'a'.repeat(64),
+        collectedAt: '2026-12-23T08:00:00.000Z',
+        rows: [
+          {
+            code: '069500',
+            isin: 'KR7069500007',
+            name: 'KODEX 200',
+            exchange: 'KOSPI',
+            kind: 'etf',
+            group: 'EF',
+            sector: '지수',
+            tradingHalted: false,
+            liquidation: false,
+          },
+          {
+            code: '003230',
+            isin: 'KR7003230000',
+            name: '삼양식품',
+            exchange: 'KOSPI',
+            kind: 'stock',
+            group: 'ST',
+            sector: '음식료·담배',
+            tradingHalted: false,
+            liquidation: false,
+          },
+        ],
+      },
+    ]);
+    for (const [code, close] of [
+      ['069500', 80_000],
+      ['003230', 3_500_000],
+    ] as const) {
+      const bars = buildDailyBars(code, TEST_DAY_COMPACT, close, 75);
+      h1.store.saveMorningScanSymbol(code, bars.at(-1)!.date, 'cal-540-m3a', 'passed', bars);
+    }
+
+    h1.store.update((s) => {
+      s.risk.maxOrder = 5_000_000;
+      s.risk.maxPosition = 3_500_000;
+    });
+    const initCfg1 = h1.store.autopilotConfig();
+    ap1.updatePolicy({
+      expectedRevision: initCfg1.revision,
+      policy: {
+        executionMode: 'live_paper',
+        maxOrderAmount: 2_500_000,
+        maxPositionAmount: 3_500_000,
+        useChandelierTrail: false,
+        stopLossPct: 3.5,
+      },
+    });
+    h1.mockState.positions = [
+      {
+        pdno: '003230',
+        prdt_name: '삼양식품',
+        hldg_qty: '1',
+        ord_psbl_qty: '1',
+        pchs_avg_pric: '3800000',
+        prpr: '3400000',
+      },
+    ];
+    h1.mockState.quoteByCode.set('003230', {
+      price: 3_400_000,
+      upper: 4_500_000,
+      lower: 2_700_000,
+      tickSize: 1_000,
+      stopped: false,
+      liquidation: false,
+    });
+    // 예약 시점까지 유효한 비교차 호가(bid1=3,600,000 > 3,500,000 -> 1주 예외로 예약 커밋)
+    h1.mockState.orderbookByCode.set('003230', {
+      asks: [{ price: 3_601_000, qty: 10 }],
+      bids: [{ price: 3_600_000, qty: 10 }],
+    });
+
+    await ap1.arm({ adoptExistingHoldings: ['003230'] });
+    await h1.kis.orderbook('003230', true);
+
+    // PaperBroker.submit의 savePaper('sending') 직후(beforeDispatch 진입 시) 신선 잠김 호가(3,600,000 / 3,600,000)로 교체
+    const origPeek1 = h1.kis.peekFreshOrderbook.bind(h1.kis);
+    let sawSendingWith3600k = false;
+    h1.kis.peekFreshOrderbook = (code: string, maxAgeMs?: number) => {
+      const sendingOrder = h1.store.paperOrders().find((o) => o.code === code && o.status === 'sending');
+      if (sendingOrder) {
+        const currentReserved = h1.store
+          .autopilotClaimsByRequestId(h1.account)
+          .get(sendingOrder.requestId)?.reservedAmount;
+        if (currentReserved === 3_600_000) {
+          sawSendingWith3600k = true;
+        }
+        return {
+          code,
+          asprTime: '140626',
+          observedAt: new Date(h1.now()).toISOString(),
+          asks: [{ level: 1, price: 3_600_000, qty: 10 }],
+          bids: [{ level: 1, price: 3_600_000, qty: 10 }],
+          totalAskQty: 10,
+          totalBidQty: 10,
+        };
+      }
+      return origPeek1(code, maxAgeMs);
+    };
+
+    await ap1.runDefensePollOnce();
+    await ap1.flushQueue();
+    h1.kis.peekFreshOrderbook = origPeek1;
+
+    assert.equal(sawSendingWith3600k, true, '예약 시점에는 3,600,000원으로 커밋되었어야 함');
+    assert.equal(h1.submittedOrders.length, 1);
+    const order1 = h1.store.paperOrders()[0]!;
+    assert.equal(order1.status, 'accepted');
+    assert.equal(order1.message.includes(SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE), false);
+    assert.equal(
+      h1.store.autopilotClaimsByRequestId(h1.account).get(order1.requestId)?.reservedAmount,
+      3_400_000,
+    );
+    const ev1 = h1.store
+      .autopilotEvents(h1.account)
+      .find((e) => e.kind === 'order_submitted' && e.code === '003230');
+    assert.ok(ev1);
+    assert.match(ev1.detail, /평가 3400000원\[quote_price\]/);
+    assert.equal(ev1.detail.includes(SINGLE_SHARE_LIQUIDATION_CAP_EXEMPTION_NOTE), false);
+  } finally {
+    ap1.close();
+    h1.cleanup();
+  }
+
+  // 2) 예약 시 정상가(2주 × 1,600,000 = 3,200,000 quote_price)로 커밋 후,
+  //    전송 직전(stage === 'dispatch', TTL 이내) 한도 내 상승 호가(bid1 = 1,700,000 -> 3,400,000 <= 3,500,000) 유입 시
+  //    과소 예약(3,200,000)으로 전송되지 않고 원장 예약액(3,400,000)과 감사 콜백(1,700,000[bid1])이 일관 갱신된 뒤 전송
+  const h2 = createIssue540Harness(t);
+  try {
+    h2.store.update((s) => {
+      s.risk.maxOrder = 5_000_000;
+      s.risk.maxPosition = 3_500_000;
+    });
+    const initCfg2 = h2.store.autopilotConfig();
+    h2.store.updateAutopilotPolicy(initCfg2.revision, {
+      maxOrderAmount: 2_500_000,
+      maxPositionAmount: 3_500_000,
+    });
+    h2.mockState.quoteByCode.set('003230', {
+      price: 1_600_000,
+      upper: 2_080_000,
+      lower: 1_120_000,
+      tickSize: 1_000,
+      stopped: false,
+      liquidation: false,
+    });
+    h2.seedManagedHolding({
+      qty: 2,
+      avgPrice: 1_750_000,
+      currentPrice: 1_600_000,
+      effectiveStopPrice: 1_688_750,
+    });
+
+    const origPeek2 = h2.kis.peekFreshOrderbook.bind(h2.kis);
+    let injectHigherBidAtDispatch = false;
+    let initialCommittedReserve: number | undefined;
+    const resolvedAudits: Array<{ price: number; source: string }> = [];
+    h2.kis.peekFreshOrderbook = (code: string, maxAgeMs?: number) => {
+      if (injectHigherBidAtDispatch) {
+        return makeOrderbook(code, h2.now(), 1_700_000, 1_701_000, 15);
+      }
+      return origPeek2(code, maxAgeMs);
+    };
+
+    const reqUpWithinCap = randomUUID();
+    const orderUp = await h2.paper.submit(
+      {
+        requestId: reqUpWithinCap,
+        code: '003230',
+        side: 'sell',
+        qty: 2,
+        price: 0,
+        orderType: 'market',
+      },
+      (_waitMs?: number, signalCtx?: AutopilotSignalCheckContext) => {
+        if (signalCtx?.stage === 'dispatch') {
+          initialCommittedReserve = h2.store
+            .autopilotClaimsByRequestId(h2.account)
+            .get(reqUpWithinCap)?.reservedAmount;
+          h2.advanceMs(150);
+          injectHigherBidAtDispatch = true;
+        }
+      },
+      undefined,
+      undefined,
+      h2.makeSubmitContext('protective_exit', 'r1-major3-upward-within-cap', 2, {
+        onProtectiveValuationResolved: (audit) => {
+          resolvedAudits.push({
+            price: audit.valuationPrice,
+            source: audit.valuationSource,
+          });
+        },
+      }),
+    );
+    h2.kis.peekFreshOrderbook = origPeek2;
+
+    assert.equal(initialCommittedReserve, 3_200_000);
+    assert.equal(orderUp.status, 'accepted');
+    assert.equal(
+      h2.store.autopilotClaimsByRequestId(h2.account).get(reqUpWithinCap)?.reservedAmount,
+      3_400_000,
+    );
+    assert.deepEqual(resolvedAudits.at(-1), { price: 1_700_000, source: 'bid1' });
+  } finally {
+    h2.cleanup();
+  }
+
+  // 3) 예약 커밋(3,200,000) 이후 전송 직전 호가 상승이 보호 한도(3,500,000)를 초과(bid1=1,800,000 -> 3,600,000)하면
+  //    미전송 차단(notSent: true) + claim 해제 + 보호청산 일일 쿼터 1회 환급
+  const h3 = createIssue540Harness(t);
+  try {
+    h3.store.update((s) => {
+      s.risk.maxOrder = 5_000_000;
+      s.risk.maxPosition = 3_500_000;
+    });
+    const initCfg3 = h3.store.autopilotConfig();
+    h3.store.updateAutopilotPolicy(initCfg3.revision, {
+      maxOrderAmount: 2_500_000,
+      maxPositionAmount: 3_500_000,
+    });
+    h3.mockState.quoteByCode.set('003230', {
+      price: 1_600_000,
+      upper: 2_080_000,
+      lower: 1_120_000,
+      tickSize: 1_000,
+      stopped: false,
+      liquidation: false,
+    });
+    h3.seedManagedHolding({
+      qty: 2,
+      avgPrice: 1_750_000,
+      currentPrice: 1_600_000,
+      effectiveStopPrice: 1_688_750,
+    });
+
+    const origPeek3 = h3.kis.peekFreshOrderbook.bind(h3.kis);
+    let injectOverCapBidAtDispatch = false;
+    h3.kis.peekFreshOrderbook = (code: string, maxAgeMs?: number) => {
+      if (injectOverCapBidAtDispatch) {
+        return makeOrderbook(code, h3.now(), 1_800_000, 1_801_000, 15);
+      }
+      return origPeek3(code, maxAgeMs);
+    };
+
+    const overCapCtx = h3.makeSubmitContext('protective_exit', 'r1-major3-upward-over-cap', 2);
+    const blockedOverCap = await h3.paper.submit(
+      {
+        requestId: randomUUID(),
+        code: '003230',
+        side: 'sell',
+        qty: 2,
+        price: 0,
+        orderType: 'market',
+      },
+      (_waitMs?: number, signalCtx?: AutopilotSignalCheckContext) => {
+        if (signalCtx?.stage === 'dispatch') {
+          h3.advanceMs(150);
+          injectOverCapBidAtDispatch = true;
+        }
+      },
+      undefined,
+      undefined,
+      overCapCtx,
+    );
+    h3.kis.peekFreshOrderbook = origPeek3;
+
+    assert.equal(blockedOverCap.status, 'rejected');
+    assert.equal(blockedOverCap.notSent, true);
+    assert.equal(blockedOverCap.quotaRefunded, true);
+    assert.equal(h3.submittedOrders.length, 0);
+    assert.equal(h3.store.hasAutopilotClaim(overCapCtx.signalKey), false);
+    assert.equal(
+      h3.store.autopilotDailyAttemptCount(h3.account, TEST_DAY_ISO, 'protective_exit'),
+      0,
+    );
+  } finally {
+    h3.cleanup();
   }
 });
