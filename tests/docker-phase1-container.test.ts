@@ -3253,23 +3253,40 @@ test('7. [PR #539 1R Major 1~5 전수 검증] 동일 dev 하위 bind mount 차�
     }
 
     // =========================================================================
-    // [R3 핀포인트 3건 회귀 검증]
-    //   1) [R3 Major 1] initializeFreshDemoLedgerWithOrigin 실패 시 제3자 기존 마커 파일 보존 + 본인이 만든 DB만 (dev,ino) 대조 정리
-    //   2) [R3 Major 2] 보조 서비스 비허용 속성(env_file:), 매핑 값 YAML 태그(image: !custom foo), 목록 블록 스칼라(- |) 차단
-    //   3) [R3 Minor 1] 커널 락 비경합 I/O·권한/손상 오류 시 CONTAINER_BOOTSTRAP_LOCK_IO_ERROR 분리 보고
+    // [R3·R4 Track A 조건 회귀 검증]
+    //   1) [R3·R4 Major 1] initializeFreshDemoLedgerWithOrigin 격리 0700 임시 디렉터리 초기화 + 단일 O_EXCL 커밋:
+    //      마커 O_EXCL 충돌 시 본인이 생성한 workspace.sqlite만 (dev,ino) 대조 후 정리하고,
+    //      제3자가 둔 마커 파일 및 사이드카(workspace.sqlite-wal 등)는 삭제·권한(mode) 변경 없이 100% 보존됨!
+    //   2) [R3 Major 2 · R4 Minor 1] 보조 서비스 비허용 속성(env_file:), 매핑 값 YAML 태그(image: !custom foo),
+    //      공백 분리 비특정 YAML 태그(image: ! foo), 목록 블록 스칼라(- |) 차단
+    //   3) [R3 Minor 1 · R4 Minor 2] 커널 락 초기 lstatSync 부모 경로 접근 예외(EACCES 등) 포함
+    //      비경합 I/O·권한/손상 오류 시 CONTAINER_BOOTSTRAP_LOCK_IO_ERROR 분리 보고
     // =========================================================================
     {
-      // (1) [R3 Major 1] O_EXCL 직전 제3자가 마커 파일을 생성한 경우: 제3자 마커는 절대 삭제되지 않고 보존되며, 본인이 만든 workspace.sqlite만 정리됨!
+      // (1) [R3·R4 Major 1] 마커 O_EXCL 충돌 시 제3자 마커 + 제3자 사이드카(workspace.sqlite-wal, mode 0o640)가 삭제·권한 변경 없이 100% 보존됨!
       const r3InitDir = join(root, 'r3-major1-safe-rollback');
       mkdirSync(r3InitDir, { mode: 0o700 });
       const r3WsPath = join(r3InitDir, 'workspace.sqlite');
+      const r3ThirdPartyWalPath = `${r3WsPath}-wal`;
+      const r3ThirdPartyJournalPath = `${r3WsPath}-journal`;
       const r3MarkerPath = join(r3InitDir, DEMO_LEDGER_MARKER_FILENAME);
       const thirdPartyMarkerContent = '{"thirdParty":true}\n';
+      const thirdPartyWalContent = 'THIRD_PARTY_EXTERNAL_WAL_BYTES_DO_NOT_TOUCH';
+      const thirdPartyJournalContent = 'THIRD_PARTY_EXTERNAL_JOURNAL_BYTES_DO_NOT_TOUCH';
+
+      writeFileSync(r3ThirdPartyWalPath, thirdPartyWalContent, { mode: 0o640 });
+      chmodSync(r3ThirdPartyWalPath, 0o640);
+      const thirdPartyWalBefore = lstatSync(r3ThirdPartyWalPath, { bigint: true });
+
       let thirdPartyMarkerIno = 0n;
+      let thirdPartyJournalBeforeIno = 0n;
 
       assert.throws(
         () =>
           initializeFreshDemoLedgerWithOrigin(r3WsPath, r3MarkerPath, () => {
+            writeFileSync(r3ThirdPartyJournalPath, thirdPartyJournalContent, { mode: 0o644 });
+            chmodSync(r3ThirdPartyJournalPath, 0o644);
+            thirdPartyJournalBeforeIno = lstatSync(r3ThirdPartyJournalPath, { bigint: true }).ino;
             writeFileSync(r3MarkerPath, thirdPartyMarkerContent, { mode: 0o600 });
             thirdPartyMarkerIno = lstatSync(r3MarkerPath, { bigint: true }).ino;
           }),
@@ -3284,13 +3301,55 @@ test('7. [PR #539 1R Major 1~5 전수 검증] 동일 dev 하위 bind mount 차�
       );
       assert.equal(readFileSync(r3MarkerPath, 'utf8'), thirdPartyMarkerContent);
       assert.equal(lstatSync(r3MarkerPath, { bigint: true }).ino, thirdPartyMarkerIno);
+
+      // 제3자 사이드카(사전 존재 -wal 및 도중 생성된 -journal) 모두 삭제·내용 변이·mode(0o640 / 0o644) 변경 0건 단언!
+      assert.equal(
+        existsSync(r3ThirdPartyWalPath),
+        true,
+        'ledgerDir에 제3자가 둔 workspace.sqlite-wal 사이드카가 롤백 중 삭제되면 절대 안 된다',
+      );
+      const thirdPartyWalAfter = lstatSync(r3ThirdPartyWalPath, { bigint: true });
+      assert.equal(thirdPartyWalAfter.ino, thirdPartyWalBefore.ino);
+      assert.equal(Number(thirdPartyWalAfter.mode & 0o777n), 0o640);
+      assert.equal(readFileSync(r3ThirdPartyWalPath, 'utf8'), thirdPartyWalContent);
+
+      assert.equal(
+        existsSync(r3ThirdPartyJournalPath),
+        true,
+        'ledgerDir에 제3자가 둔 workspace.sqlite-journal 사이드카가 롤백 중 삭제되면 절대 안 된다',
+      );
+      const thirdPartyJournalAfter = lstatSync(r3ThirdPartyJournalPath, { bigint: true });
+      assert.equal(thirdPartyJournalAfter.ino, thirdPartyJournalBeforeIno);
+      assert.equal(Number(thirdPartyJournalAfter.mode & 0o777n), 0o644);
+      assert.equal(readFileSync(r3ThirdPartyJournalPath, 'utf8'), thirdPartyJournalContent);
+
       assert.equal(
         existsSync(r3WsPath),
         false,
-        '자신이 선점 생성한 workspace.sqlite는 (dev, ino) 대조 후 정리되어야 한다',
+        '자신이 단일 O_EXCL로 커밋했던 workspace.sqlite는 (dev, ino) 대조 후 정리되어야 한다',
       );
 
-      // (2) [R3 Major 2] ALLOWED_COMPOSE_SERVICE_KEYS 외 보조 서비스 env_file:, 일반 매핑 값 태그(:\s+!), 목록 항목 블록 스칼라(- |) 차단
+      // 추가: 기존 제3자 workspace.sqlite(0o640)가 이미 존재해 DB O_EXCL 커밋이 즉시 거부될 때도 기존 DB·사이드카 모두 무변조 보존!
+      const preExistingDbContent = 'THIRD_PARTY_EXISTING_SQLITE_BYTES';
+      writeFileSync(r3WsPath, preExistingDbContent, { mode: 0o640 });
+      chmodSync(r3WsPath, 0o640);
+      const preExistingDbStat = lstatSync(r3WsPath, { bigint: true });
+      rmSync(r3MarkerPath, { force: true });
+
+      assert.throws(
+        () => initializeFreshDemoLedgerWithOrigin(r3WsPath, r3MarkerPath),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+      );
+      const postDbStat = lstatSync(r3WsPath, { bigint: true });
+      assert.equal(postDbStat.ino, preExistingDbStat.ino);
+      assert.equal(Number(postDbStat.mode & 0o777n), 0o640);
+      assert.equal(readFileSync(r3WsPath, 'utf8'), preExistingDbContent);
+      assert.equal(Number(lstatSync(r3ThirdPartyWalPath, { bigint: true }).mode & 0o777n), 0o640);
+      assert.equal(existsSync(r3MarkerPath), false);
+
+      // (2) [R3 Major 2 · R4 Minor 1] ALLOWED_COMPOSE_SERVICE_KEYS 외 보조 서비스 env_file:, 일반 매핑 값 태그(:\s+!), 공백 분리 비특정 태그(! foo), 목록 항목 블록 스칼라(- |) 차단
       const r3SyntaxCases: ReadonlyArray<{ name: string; yaml: string }> = [
         {
           name: '보조 서비스 비허용 속성 env_file:',
@@ -3304,6 +3363,13 @@ test('7. [PR #539 1R Major 1~5 전수 검증] 동일 dev 하위 bind mount 차�
           yaml: compose.replace(
             'image: gon-stock03:phase1-demo',
             'image: !custom gon-stock03:phase1-demo',
+          ),
+        },
+        {
+          name: '공백 분리 비특정 YAML 태그(image: ! foo)',
+          yaml: compose.replace(
+            'image: gon-stock03:phase1-demo',
+            'image: ! gon-stock03:phase1-demo',
           ),
         },
         {
@@ -3335,12 +3401,12 @@ test('7. [PR #539 1R Major 1~5 전수 검증] 동일 dev 하위 bind mount 차�
           (err: unknown) =>
             err instanceof ContainerPreflightError &&
             err.code === 'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
-          `[R3 Major 2] '${sc.name}' 케이스가 PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX로 차단되어야 한다`,
+          `[R3 Major 2 / R4 Minor 1] '${sc.name}' 케이스가 PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX로 차단되어야 한다`,
         );
         assert.equal(existsSync(join(scRepo, 'data')), false);
       }
 
-      // (3) [R3 Minor 1] 비경합 파일시스템/권한/I/O 오류는 CONTAINER_BOOTSTRAP_LOCK_HELD가 아닌 CONTAINER_BOOTSTRAP_LOCK_IO_ERROR로 분리 보고
+      // (3) [R3 Minor 1 · R4 Minor 2] 비경합 파일시스템/권한/I/O 오류(초기 lstatSync 부모 경로 접근 불가 포함)는 CONTAINER_BOOTSTRAP_LOCK_IO_ERROR로 분리 보고
       const ioErrStateDir = join(root, 'r3-minor1-lock-io-err');
       mkdirSync(ioErrStateDir, { mode: 0o700 });
       writeFileSync(
@@ -3369,6 +3435,29 @@ test('7. [PR #539 1R Major 1~5 전수 검증] 동일 dev 하위 bind mount 차�
           );
         } finally {
           chmodSync(roStateDir, 0o700);
+        }
+
+        // [R4 Minor 2] 부모 디렉터리 traverse(x) 권한 차단(0o000)으로 인해 초기 lstatSync 자체가 EACCES를 던질 때도 CONTAINER_BOOTSTRAP_LOCK_IO_ERROR로 일관 매핑!
+        const noAccessParent = join(root, 'r4-minor2-noaccess-parent');
+        const unreachableStateDir = join(noAccessParent, 'state');
+        mkdirSync(unreachableStateDir, { recursive: true, mode: 0o700 });
+        chmodSync(noAccessParent, 0o000);
+        try {
+          assert.throws(
+            () =>
+              lstatSync(join(unreachableStateDir, CONTAINER_BOOTSTRAP_LOCK_FILENAME), {
+                throwIfNoEntry: false,
+              }),
+            (err: unknown) => (err as NodeJS.ErrnoException)?.code === 'EACCES',
+          );
+          assert.throws(
+            () => acquireExclusiveContainerBootstrapLock(unreachableStateDir, curUid, curGid),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'CONTAINER_BOOTSTRAP_LOCK_IO_ERROR',
+          );
+        } finally {
+          chmodSync(noAccessParent, 0o700);
         }
       }
     }

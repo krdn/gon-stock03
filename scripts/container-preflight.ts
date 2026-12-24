@@ -264,10 +264,10 @@ export function assertStrictSupportedComposeStructure(yamlContent: string): void
         `docker-compose.yml(${lineNo}행)에 인용된 YAML 매핑 키 문법은 Fail-Closed 정책에 의해 허용되지 않습니다.`,
       );
     }
-    // YAML 명시적 복합 키(? key), 모든 위치(일반 매핑 값 `:\s+!` 포함)의 태그(!tag / !!str), 문서 구분자(--- / ...), 매핑·목록 블록 스칼라(| / >) 거부
+    // YAML 명시적 복합 키(? key), 모든 위치(일반 매핑 값 `:\s+!` 및 공백 분리 비특정 태그 `! ` 포함)의 태그(!tag / !!str / ! foo), 문서 구분자(--- / ...), 매핑·목록 블록 스칼라(| / >) 거부
     if (
       /^\?(?:\s|$)/.test(unquotedTrimmed) ||
-      /(?:^|[\s:,\[\{])!(?:!|[a-zA-Z0-9_<]|$)/.test(unquoted) ||
+      /(?:^|[\s:,\[\{])!(?:!|[a-zA-Z0-9_<]|\s|$)/.test(unquoted) ||
       /^(?:---|\.\.\.)(?:\s|$)/.test(unquotedTrimmed) ||
       /(?:^|:\s*|-\s*)[|>][+-0-9]*\s*$/.test(unquotedTrimmed)
     ) {
