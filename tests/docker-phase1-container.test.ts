@@ -56,6 +56,7 @@ import {
   DEMO_LEDGER_ORIGIN_TABLE,
   FIXED_CONTAINER_PATHS,
   formatSafeContainerStartupError,
+  initializeFreshDemoLedgerWithOrigin,
   installDemoOutboundNetworkGuard,
   resolveFixedContainerPaths,
   startContainerServerInProcess,
@@ -3249,6 +3250,127 @@ test('7. [PR #539 1R Major 1~5 전수 검증] 동일 dev 하위 bind mount 차�
       );
       assert.equal(existsSync(join(qRepo, 'data')), false);
       assert.equal(existsSync(join(qRepo, 'volumes')), false);
+    }
+
+    // =========================================================================
+    // [R3 핀포인트 3건 회귀 검증]
+    //   1) [R3 Major 1] initializeFreshDemoLedgerWithOrigin 실패 시 제3자 기존 마커 파일 보존 + 본인이 만든 DB만 (dev,ino) 대조 정리
+    //   2) [R3 Major 2] 보조 서비스 비허용 속성(env_file:), 매핑 값 YAML 태그(image: !custom foo), 목록 블록 스칼라(- |) 차단
+    //   3) [R3 Minor 1] 커널 락 비경합 I/O·권한/손상 오류 시 CONTAINER_BOOTSTRAP_LOCK_IO_ERROR 분리 보고
+    // =========================================================================
+    {
+      // (1) [R3 Major 1] O_EXCL 직전 제3자가 마커 파일을 생성한 경우: 제3자 마커는 절대 삭제되지 않고 보존되며, 본인이 만든 workspace.sqlite만 정리됨!
+      const r3InitDir = join(root, 'r3-major1-safe-rollback');
+      mkdirSync(r3InitDir, { mode: 0o700 });
+      const r3WsPath = join(r3InitDir, 'workspace.sqlite');
+      const r3MarkerPath = join(r3InitDir, DEMO_LEDGER_MARKER_FILENAME);
+      const thirdPartyMarkerContent = '{"thirdParty":true}\n';
+      let thirdPartyMarkerIno = 0n;
+
+      assert.throws(
+        () =>
+          initializeFreshDemoLedgerWithOrigin(r3WsPath, r3MarkerPath, () => {
+            writeFileSync(r3MarkerPath, thirdPartyMarkerContent, { mode: 0o600 });
+            thirdPartyMarkerIno = lstatSync(r3MarkerPath, { bigint: true }).ino;
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+      );
+      assert.equal(
+        existsSync(r3MarkerPath),
+        true,
+        'O_EXCL 시점에 이미 존재하던 제3자 마커 파일은 롤백에서 삭제되면 절대 안 된다',
+      );
+      assert.equal(readFileSync(r3MarkerPath, 'utf8'), thirdPartyMarkerContent);
+      assert.equal(lstatSync(r3MarkerPath, { bigint: true }).ino, thirdPartyMarkerIno);
+      assert.equal(
+        existsSync(r3WsPath),
+        false,
+        '자신이 선점 생성한 workspace.sqlite는 (dev, ino) 대조 후 정리되어야 한다',
+      );
+
+      // (2) [R3 Major 2] ALLOWED_COMPOSE_SERVICE_KEYS 외 보조 서비스 env_file:, 일반 매핑 값 태그(:\s+!), 목록 항목 블록 스칼라(- |) 차단
+      const r3SyntaxCases: ReadonlyArray<{ name: string; yaml: string }> = [
+        {
+          name: '보조 서비스 비허용 속성 env_file:',
+          yaml: compose.replace(
+            '\nnetworks:\n',
+            '\n  helper-svc:\n    image: busybox:1.36\n    env_file:\n      - ./.env.secret\n\nnetworks:\n',
+          ),
+        },
+        {
+          name: '일반 매핑 값 YAML 태그(image: !custom foo)',
+          yaml: compose.replace(
+            'image: gon-stock03:phase1-demo',
+            'image: !custom gon-stock03:phase1-demo',
+          ),
+        },
+        {
+          name: '목록 항목 블록 스칼라(- |)',
+          yaml: compose.replace(
+            '      - ALL',
+            '      - |\n        ALL',
+          ),
+        },
+      ];
+
+      for (let idx = 0; idx < r3SyntaxCases.length; idx += 1) {
+        const sc = r3SyntaxCases[idx]!;
+        const scRepo = join(root, `r3-major2-syntax-${idx}`);
+        mkdirSync(scRepo, { mode: 0o700 });
+        writeFileSync(join(scRepo, 'docker-compose.yml'), sc.yaml, 'utf8');
+
+        assert.throws(
+          () =>
+            runContainerPreflight({
+              repoDir: scRepo,
+              prepare: true,
+              env: { HOME: isolatedHome },
+              expectedUid: curUid,
+              expectedGid: curGid,
+              getUid: () => curUid,
+              getGid: () => curGid,
+            }),
+          (err: unknown) =>
+            err instanceof ContainerPreflightError &&
+            err.code === 'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+          `[R3 Major 2] '${sc.name}' 케이스가 PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX로 차단되어야 한다`,
+        );
+        assert.equal(existsSync(join(scRepo, 'data')), false);
+      }
+
+      // (3) [R3 Minor 1] 비경합 파일시스템/권한/I/O 오류는 CONTAINER_BOOTSTRAP_LOCK_HELD가 아닌 CONTAINER_BOOTSTRAP_LOCK_IO_ERROR로 분리 보고
+      const ioErrStateDir = join(root, 'r3-minor1-lock-io-err');
+      mkdirSync(ioErrStateDir, { mode: 0o700 });
+      writeFileSync(
+        join(ioErrStateDir, CONTAINER_BOOTSTRAP_LOCK_FILENAME),
+        Buffer.from('NOT_A_VALID_SQLITE_LOCK_HEADER_BYTES_0000'),
+        { mode: 0o600 },
+      );
+      chmodSync(join(ioErrStateDir, CONTAINER_BOOTSTRAP_LOCK_FILENAME), 0o600);
+      assert.throws(
+        () => acquireExclusiveContainerBootstrapLock(ioErrStateDir, curUid, curGid),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'CONTAINER_BOOTSTRAP_LOCK_IO_ERROR',
+      );
+
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const roStateDir = join(root, 'r3-minor1-ro-statedir');
+        mkdirSync(roStateDir, { mode: 0o700 });
+        chmodSync(roStateDir, 0o500);
+        try {
+          assert.throws(
+            () => acquireExclusiveContainerBootstrapLock(roStateDir, curUid, curGid),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'CONTAINER_BOOTSTRAP_LOCK_IO_ERROR',
+          );
+        } finally {
+          chmodSync(roStateDir, 0o700);
+        }
+      }
     }
   } finally {
     sandbox.cleanup();

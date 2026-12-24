@@ -39,6 +39,7 @@ import {
   readSync,
   realpathSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -178,6 +179,7 @@ export type ContainerBootstrapErrorCode =
   | 'CONTAINER_STORAGE_OVERLAP_OR_ALIAS'
   | 'CONTAINER_TMPDIR_OVERLAP_FORBIDDEN'
   | 'CONTAINER_BOOTSTRAP_LOCK_HELD'
+  | 'CONTAINER_BOOTSTRAP_LOCK_IO_ERROR'
   | 'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER'
   | 'CONTAINER_SQLITE_INTEGRITY_FAILED'
   | 'CONTAINER_LISTENER_CONFIG_INVALID'
@@ -1345,10 +1347,12 @@ export function verifySqliteIntegrityAndOriginViaTempCopy(params: {
 
 /**
  * 최초 빈 `DEMO` 디렉터리에 `workspace.sqlite`(`_gon_demo_ledger_origin`)와 `.gon-stock03-demo-ledger.json`을 동일 `ledgerId`로 봉인 생성한다.
+ * 실패 롤백 시 자신이 `O_CREAT | O_EXCL | O_NOFOLLOW`로 실제 생성한 `(dev, ino)`와 정확히 일치하는 파일만 `unlinkSync`로 정리한다.
  */
-function initializeFreshDemoLedgerWithOrigin(
+export function initializeFreshDemoLedgerWithOrigin(
   workspaceDbPath: string,
   markerPath: string,
+  onBeforeMarkerCreateForTest?: () => void,
 ): DemoLedgerMarkerV1 {
   for (const suffix of SQLITE_SIDECARS) {
     if (lstatSync(`${workspaceDbPath}${suffix}`, { throwIfNoEntry: false })) {
@@ -1370,8 +1374,35 @@ function initializeFreshDemoLedgerWithOrigin(
   const prevUmask = process.platform !== 'win32' ? process.umask(0o077) : null;
 
   let db: DatabaseSync | null = null;
+  let dbCreatedId: DirectoryDeviceInode | null = null;
+  let markerCreatedId: DirectoryDeviceInode | null = null;
+  const createdSidecarIds = new Map<string, DirectoryDeviceInode>();
   let committed = false;
+
   try {
+    let claimDbFd: number;
+    try {
+      claimDbFd = openSync(
+        workspaceDbPath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG,
+        0o600,
+      );
+    } catch {
+      throw new ContainerBootstrapError(
+        'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+        '초기 DEMO 원장 파일(workspace.sqlite)을 배타적(O_EXCL)으로 선점하지 못해 초기화를 중단했습니다.',
+      );
+    }
+    try {
+      if (process.platform !== 'win32') {
+        fchmodSync(claimDbFd, 0o600);
+      }
+      const dbSt = fstatSync(claimDbFd, { bigint: true });
+      dbCreatedId = { dev: dbSt.dev, ino: dbSt.ino };
+    } finally {
+      closeSync(claimDbFd);
+    }
+
     db = new DatabaseSync(workspaceDbPath);
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec(
@@ -1383,26 +1414,52 @@ function initializeFreshDemoLedgerWithOrigin(
     db.prepare(
       `INSERT INTO ${DEMO_LEDGER_ORIGIN_TABLE} (ledger_id, created_at) VALUES (?, ?)`,
     ).run(ledgerId, createdAt);
+    for (const suffix of SQLITE_ONLY_SIDECARS) {
+      const scPath = `${workspaceDbPath}${suffix}`;
+      const scSt = lstatSync(scPath, { bigint: true, throwIfNoEntry: false });
+      if (scSt && !scSt.isSymbolicLink() && scSt.isFile()) {
+        createdSidecarIds.set(scPath, { dev: scSt.dev, ino: scSt.ino });
+      }
+    }
     db.close();
     db = null;
 
     if (process.platform !== 'win32') {
       for (const suffix of SQLITE_SIDECARS) {
         const target = `${workspaceDbPath}${suffix}`;
-        if (lstatSync(target, { throwIfNoEntry: false })) {
+        const curSt = lstatSync(target, { bigint: true, throwIfNoEntry: false });
+        if (!curSt || curSt.isSymbolicLink() || !curSt.isFile()) continue;
+        if (suffix === '') {
+          if (curSt.dev === dbCreatedId.dev && curSt.ino === dbCreatedId.ino) {
+            chmodSync(target, 0o600);
+          }
+        } else {
+          createdSidecarIds.set(target, { dev: curSt.dev, ino: curSt.ino });
           chmodSync(target, 0o600);
         }
       }
     }
 
-    const fd = openSync(
-      markerPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG,
-      0o600,
-    );
+    onBeforeMarkerCreateForTest?.();
+
+    let markerFd: number;
     try {
+      markerFd = openSync(
+        markerPath,
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG,
+        0o600,
+      );
+    } catch {
+      throw new ContainerBootstrapError(
+        'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+        '초기 DEMO 마커 파일(.gon-stock03-demo-ledger.json)이 이미 존재하거나 배타 생성(O_EXCL)에 실패해 중단했습니다.',
+      );
+    }
+    try {
+      const markerSt = fstatSync(markerFd, { bigint: true });
+      markerCreatedId = { dev: markerSt.dev, ino: markerSt.ino };
       if (process.platform !== 'win32') {
-        fchmodSync(fd, 0o600);
+        fchmodSync(markerFd, 0o600);
       }
       const payload: DemoLedgerMarkerV1 = {
         schema: DEMO_LEDGER_MARKER_SCHEMA,
@@ -1410,27 +1467,69 @@ function initializeFreshDemoLedgerWithOrigin(
         createdAt,
         ledgerId,
       };
-      writeFileSync(fd, `${JSON.stringify(payload)}\n`, 'utf8');
+      writeFileSync(markerFd, `${JSON.stringify(payload)}\n`, 'utf8');
       committed = true;
       return payload;
     } finally {
-      closeSync(fd);
+      closeSync(markerFd);
     }
   } finally {
-    try {
-      db?.close();
-    } catch {
-      // ignore
+    if (db !== null) {
+      for (const suffix of SQLITE_ONLY_SIDECARS) {
+        const scPath = `${workspaceDbPath}${suffix}`;
+        if (createdSidecarIds.has(scPath)) continue;
+        const scSt = lstatSync(scPath, { bigint: true, throwIfNoEntry: false });
+        if (scSt && !scSt.isSymbolicLink() && scSt.isFile()) {
+          createdSidecarIds.set(scPath, { dev: scSt.dev, ino: scSt.ino });
+        }
+      }
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
     }
     if (!committed) {
-      try {
-        rmSync(markerPath, { force: true });
-      } catch {
-        // ignore rollback cleanup
-      }
-      for (const suffix of SQLITE_SIDECARS) {
+      if (markerCreatedId !== null) {
         try {
-          rmSync(`${workspaceDbPath}${suffix}`, { force: true });
+          const curMarker = lstatSync(markerPath, { bigint: true, throwIfNoEntry: false });
+          if (
+            curMarker &&
+            !curMarker.isSymbolicLink() &&
+            curMarker.dev === markerCreatedId.dev &&
+            curMarker.ino === markerCreatedId.ino
+          ) {
+            unlinkSync(markerPath);
+          }
+        } catch {
+          // ignore rollback cleanup
+        }
+      }
+      if (dbCreatedId !== null) {
+        try {
+          const curDb = lstatSync(workspaceDbPath, { bigint: true, throwIfNoEntry: false });
+          if (
+            curDb &&
+            !curDb.isSymbolicLink() &&
+            curDb.dev === dbCreatedId.dev &&
+            curDb.ino === dbCreatedId.ino
+          ) {
+            unlinkSync(workspaceDbPath);
+            for (const suffix of SQLITE_ONLY_SIDECARS) {
+              const scPath = `${workspaceDbPath}${suffix}`;
+              const scId = createdSidecarIds.get(scPath);
+              if (!scId) continue;
+              const curSc = lstatSync(scPath, { bigint: true, throwIfNoEntry: false });
+              if (
+                curSc &&
+                !curSc.isSymbolicLink() &&
+                curSc.dev === scId.dev &&
+                curSc.ino === scId.ino
+              ) {
+                unlinkSync(scPath);
+              }
+            }
+          }
         } catch {
           // ignore rollback cleanup
         }
@@ -2591,6 +2690,21 @@ export interface ExclusiveContainerBootstrapLockHandle {
   readonly release: () => void;
 }
 
+function isSqliteBusyOrLockedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const errObj = err as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  if (typeof errObj.errcode === 'number') {
+    const primary = errObj.errcode & 0xff;
+    if (primary === 5 || primary === 6) {
+      return true;
+    }
+  }
+  const combinedMsg = `${String(errObj.errstr ?? '')} ${String(errObj.message ?? '')}`;
+  return /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(
+    combinedMsg,
+  );
+}
+
 const ACTIVE_BOOTSTRAP_LOCK_DBS = new Set<DatabaseSync>();
 
 /**
@@ -2687,9 +2801,15 @@ export function acquireExclusiveContainerBootstrapLock(
     if (err instanceof ContainerBootstrapError) {
       throw err;
     }
+    if (isSqliteBusyOrLockedError(err)) {
+      throw new ContainerBootstrapError(
+        'CONTAINER_BOOTSTRAP_LOCK_HELD',
+        '동일 stateDir에서 다른 컨테이너 부트스트랩 커널 배타 락(container-bootstrap.lock.sqlite)이 보유 중이어서 기동을 차단했습니다.',
+      );
+    }
     throw new ContainerBootstrapError(
-      'CONTAINER_BOOTSTRAP_LOCK_HELD',
-      '동일 stateDir에서 다른 컨테이너 부트스트랩 커널 배타 락(container-bootstrap.lock.sqlite)이 보유 중이어서 기동을 차단했습니다.',
+      'CONTAINER_BOOTSTRAP_LOCK_IO_ERROR',
+      '부트스트랩 커널 배타 락(container-bootstrap.lock.sqlite) 파일시스템·권한 또는 I/O 오류가 발생해 기동을 차단했습니다.',
     );
   } finally {
     if (prevUmask !== null) {

@@ -58,6 +58,30 @@ const APPROVED_REL_SOURCE_RE = /^\.\/(?:data|volumes)\/[a-zA-Z0-9._/-]+$/;
 const MAX_BIND_SUBTREE_DEPTH = 16;
 const MAX_BIND_SUBTREE_ENTRIES = 50_000;
 
+export const ALLOWED_COMPOSE_SERVICE_KEYS: ReadonlySet<string> = new Set([
+  'image',
+  'build',
+  'container_name',
+  'restart',
+  'init',
+  'stop_grace_period',
+  'user',
+  'read_only',
+  'tmpfs',
+  'cap_drop',
+  'security_opt',
+  'cpus',
+  'mem_limit',
+  'pids_limit',
+  'logging',
+  'networks',
+  'dns',
+  'ports',
+  'environment',
+  'volumes',
+  'healthcheck',
+]);
+
 export interface ComposeBindMountSpec {
   readonly service: string;
   readonly type?: string;
@@ -240,12 +264,12 @@ export function assertStrictSupportedComposeStructure(yamlContent: string): void
         `docker-compose.yml(${lineNo}행)에 인용된 YAML 매핑 키 문법은 Fail-Closed 정책에 의해 허용되지 않습니다.`,
       );
     }
-    // YAML 명시적 복합 키(? key), 태그(!tag / !!str), 문서 구분자(--- / ...), 블록 스칼라(| / >) 거부
+    // YAML 명시적 복합 키(? key), 모든 위치(일반 매핑 값 `:\s+!` 포함)의 태그(!tag / !!str), 문서 구분자(--- / ...), 매핑·목록 블록 스칼라(| / >) 거부
     if (
       /^\?(?:\s|$)/.test(unquotedTrimmed) ||
-      /^(?:-\s*)?!(?:!|[a-zA-Z0-9_<])/.test(unquotedTrimmed) ||
+      /(?:^|[\s:,\[\{])!(?:!|[a-zA-Z0-9_<]|$)/.test(unquoted) ||
       /^(?:---|\.\.\.)(?:\s|$)/.test(unquotedTrimmed) ||
-      /(?:^|:\s*)[|>][+-0-9]*\s*$/.test(unquotedTrimmed)
+      /(?:^|:\s*|-\s*)[|>][+-0-9]*\s*$/.test(unquotedTrimmed)
     ) {
       throw new ContainerPreflightError(
         'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
@@ -335,16 +359,10 @@ export function assertStrictSupportedComposeStructure(yamlContent: string): void
         volItemIndent = -1;
         const inlineRest = secMatch[2]!.trim();
 
-        if (
-          currentSection === 'extends' ||
-          currentSection === 'volumes_from' ||
-          currentSection === 'configs' ||
-          currentSection === 'secrets' ||
-          currentSection === 'devices'
-        ) {
+        if (!ALLOWED_COMPOSE_SERVICE_KEYS.has(currentSection)) {
           throw new ContainerPreflightError(
             'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
-            `서비스(${currentService}, ${lineNo}행)의 '${currentSection}:' 선언은 Fail-Closed 정책에 의해 허용되지 않습니다.`,
+            `서비스(${currentService}, ${lineNo}행)의 '${currentSection}:' 속성은 허용 목록(ALLOWED_COMPOSE_SERVICE_KEYS)에 없어 차단되었습니다.`,
           );
         }
         if (currentSection === 'volumes' && inlineRest.length > 0) {
