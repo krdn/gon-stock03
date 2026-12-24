@@ -4663,7 +4663,8 @@ export function assertZeroSecretsInContainerAppProcEnviron(
   for (const name of procEntries) {
     if (!/^[1-9]\d*$/.test(name)) continue;
     const pid = Number(name);
-    if (!Number.isSafeInteger(pid) || pid === selfPid) continue;
+    // init: true 컨테이너의 PID 1(docker-init / tini 슈퍼바이저) 및 검사 프로세스 자신은 앱 후보에서 제외한다.
+    if (!Number.isSafeInteger(pid) || pid === 1 || pid === selfPid) continue;
     let rawCmdline: string;
     try {
       rawCmdline = readFileSync(join(procRoot, name, 'cmdline'), 'utf8');
@@ -4672,9 +4673,23 @@ export function assertZeroSecretsInContainerAppProcEnviron(
     }
     const argv = rawCmdline.split('\0').filter((tok) => tok.length > 0);
     if (argv.length === 0) continue;
-    const isEvalOneLiner = argv.includes('-e') || argv.includes('--eval') || argv.includes('-p');
+    const exeBase = posix.basename(argv[0]!.replace(/\\/g, '/')).toLowerCase();
+    if (
+      exeBase === 'docker-init' ||
+      exeBase === 'tini' ||
+      exeBase.startsWith('docker-init-') ||
+      exeBase.startsWith('tini-') ||
+      (exeBase !== 'node' && exeBase !== 'nodejs')
+    ) {
+      continue;
+    }
+    const isEvalOneLiner =
+      argv.includes('-e') ||
+      argv.includes('--eval') ||
+      argv.includes('-p') ||
+      argv.includes('--print');
     if (isEvalOneLiner) continue;
-    if (argv.some((tok) => appPattern.test(tok))) {
+    if (argv.slice(1).some((tok) => appPattern.test(tok))) {
       appPids.push(pid);
     }
   }

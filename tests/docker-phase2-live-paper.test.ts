@@ -28,6 +28,8 @@ import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import workerThreads, { Worker as NamedWorkerThread } from 'node:worker_threads';
 import { WebSocket, WebSocketServer } from 'ws';
+import { SNAPSHOT_MANIFEST_FILENAME } from '../server/backup.ts';
+import { startConfiguredServer } from '../server/index.ts';
 import { analyzeCollectedDocuments } from '../server/morning-analysis.ts';
 import { buildIsolatedWorkerOptions } from '../server/research/worker-options.ts';
 import { Store } from '../server/store.ts';
@@ -38,6 +40,7 @@ import {
   parseComposeNetworks,
   parseComposeServiceContract,
   parseContainerPreflightArgs,
+  resolveMergedComposeConfigViaDockerCli,
   runContainerPreflight,
 } from '../scripts/container-preflight.ts';
 import {
@@ -1009,33 +1012,34 @@ test('3. [조건 2 · 4] live_paper 인프로세스 부트스트랩 · /proc/sel
         assert.deepEqual(JSON.parse(childOut), { count: 0 });
       }
 
-      // [Minor 2] init: true(PID 1 = tini) 환경 모사 /proc/<app_pid>/cmdline 순회 검증 (미발견 시 실패 · 앱 PID 오염 탐지 · 비밀값 비노출)
+      // [Minor 2 & R2 Minor 1] init: true(PID 1 = docker-init/tini, cmdline에 scripts/start-container.ts 포함) 제외 및 실제 node 자식 PID environ 검증
       {
         const mockProc = join(root, 'mock-proc');
         mkdirSync(join(mockProc, '1'), { recursive: true, mode: 0o700 });
         mkdirSync(join(mockProc, 'self'), { recursive: true, mode: 0o700 });
+        // 실제 Docker init: true와 동일하게 PID 1 docker-init cmdline 내부에도 scripts/start-container.ts 인자가 포함된 상태 모사
         writeFileSync(
           join(mockProc, '1', 'cmdline'),
-          '/sbin/docker-init\0--\0node\0--import\0tsx\0scripts/other-init.ts\0',
+          '/sbin/docker-init\0--\0node\0--import\0tsx\0scripts/start-container.ts\0',
         );
         writeFileSync(join(mockProc, '1', 'environ'), 'PATH=/usr/bin\0TZ=Asia/Seoul\0');
         writeFileSync(join(mockProc, 'self', 'environ'), 'PATH=/usr/bin\0HOSTNAME=exec\0');
 
-        // 1) 실제 start-container.ts 앱 PID가 없으면 즉시 APP_PID_NOT_FOUND 실패
+        // 1) PID 1(docker-init)의 cmdline에 scripts/start-container.ts가 있어도 실제 node 자식 PID가 없으면 즉시 APP_PID_NOT_FOUND 실패!
         assert.throws(
           () => assertZeroSecretsInContainerAppProcEnviron({ procRoot: mockProc, selfPid: 999 }),
           /\[APP_PID_NOT_FOUND\]/,
         );
 
-        // 2) PID 1(tini)과 self는 깨끗하지만 실제 앱 자식 PID(47)의 environ에 시크릿이 있으면 즉시 탐지(값 비노출!)
+        // 2) PID 1(docker-init)과 self는 무오염이고 실제 node 앱 자식 PID(7)의 environ에 시크릿이 있으면 PID 1을 건너뛰고 PID 7 오염을 정확히 탐지(값 비노출!)
         const secretLeakVal = 'LEAKED_PROC_SECRET_NEVER_PRINT_3319';
-        mkdirSync(join(mockProc, '47'), { recursive: true, mode: 0o700 });
+        mkdirSync(join(mockProc, '7'), { recursive: true, mode: 0o700 });
         writeFileSync(
-          join(mockProc, '47', 'cmdline'),
-          'node\0--import\0tsx\0scripts/start-container.ts\0',
+          join(mockProc, '7', 'cmdline'),
+          '/usr/local/bin/node\0--import\0tsx\0scripts/start-container.ts\0',
         );
         writeFileSync(
-          join(mockProc, '47', 'environ'),
+          join(mockProc, '7', 'environ'),
           `PATH=/usr/bin\0GON_STOCK_CONTAINER_MODE=live_paper\0KIS_APP_SECRET=${secretLeakVal}\0`,
         );
         assert.throws(
@@ -1043,22 +1047,70 @@ test('3. [조건 2 · 4] live_paper 인프로세스 부트스트랩 · /proc/sel
           (err: unknown) => {
             assert.ok(err instanceof Error);
             assert.match(err.message, /\[ENVIRON_SECRET_KEY_LEAKED\]/);
+            assert.match(err.message, /\/7\/environ/);
             assert.match(err.message, /KIS_APP_SECRET/);
             assert.equal(err.message.includes(secretLeakVal), false);
             return true;
           },
         );
 
-        // 3) 앱 자식 PID(47)의 environ에도 시크릿 키가 0건이면 통과
+        // 3) 앱 자식 PID(7)의 environ에도 시크릿 키가 0건이면 PID 1을 제외한 [7]만 appPids로 반환하며 통과
         writeFileSync(
-          join(mockProc, '47', 'environ'),
+          join(mockProc, '7', 'environ'),
           'PATH=/usr/bin\0NODE_ENV=production\0GON_STOCK_CONTAINER_MODE=live_paper\0',
         );
         const procOk = assertZeroSecretsInContainerAppProcEnviron({
           procRoot: mockProc,
           selfPid: 999,
         });
-        assert.deepEqual(procOk.appPids, [47]);
+        assert.deepEqual(procOk.appPids, [7]);
+      }
+
+      // [R2 Minor 2] isTrafficGateOpen: false 시 실제 런타임 HTTP 요청이 503(status: 'booting')을 반환하고 true 전환 직후 200('ready')을 반환함을 검증
+      {
+        const gateDir = join(root, 'traffic-gate-http');
+        mkdirSync(gateDir, { recursive: true, mode: 0o700 });
+        const gateDbPath = join(gateDir, 'workspace.sqlite');
+        createRealLiveWorkspaceSqlite(gateDbPath);
+        const [gp] = await allocateFreeLoopbackPorts(1);
+        let gateOpen = false;
+        const gatedHandle = await startConfiguredServer({
+          env: {
+            HOME: homeDir,
+            NODE_ENV: 'production',
+            HOST: '127.0.0.1',
+            STOCK_PORT: String(gp),
+            STOCK_DATA_DIR: gateDir,
+            XDG_STATE_HOME: join(gateDir, 'state'),
+          },
+          strictProductionLoopback: true,
+          disallowZeroPort: true,
+          demoOfflineOnly: true,
+          requireExistingPersistentDb: true,
+          isTrafficGateOpen: () => gateOpen,
+          registerProcessSignals: false,
+          silent: true,
+        });
+        try {
+          const bootingRes = await fetch(`http://127.0.0.1:${gp}/api/readyz`, {
+            headers: { Host: `127.0.0.1:${gp}` },
+          });
+          assert.equal(bootingRes.status, 503);
+          const bootingJson = (await bootingRes.json()) as { ok: boolean; status: string };
+          assert.equal(bootingJson.ok, false);
+          assert.equal(bootingJson.status, 'booting');
+
+          gateOpen = true;
+          const readyAfterOpen = await fetch(`http://127.0.0.1:${gp}/api/readyz`, {
+            headers: { Host: `127.0.0.1:${gp}` },
+          });
+          assert.equal(readyAfterOpen.status, 200);
+          const readyJson = (await readyAfterOpen.json()) as { ok: boolean; status: string };
+          assert.equal(readyJson.ok, true);
+          assert.equal(readyJson.status, 'ready');
+        } finally {
+          await gatedHandle.stop();
+        }
       }
 
       // [Major 5] 첫 기동 마커의 원장 정체성 결합 · 부분/손상 마커 불인정 · 마커 쓰기 실패 시 서버 stop() 및 포트 폐쇄 검증
@@ -1391,6 +1443,12 @@ test('4. [조건 3] installLivePaperOutboundGuard 튜플 허용목록 · 실전 
     '2001:db8::1',
     '2001::1',
     '2001:2::1',
+    '2001:10::1',
+    '2001:1f:ffff::1',
+    '2001:20::1',
+    '2001:2f:ffff::1',
+    '3fff::1',
+    '3fff:fff:ffff::1',
     'fe80::1',
     'fe80::1%eth0',
     'fc00::1',
@@ -1411,7 +1469,12 @@ test('4. [조건 3] installLivePaperOutboundGuard 튜플 허용목록 · 실전 
       `비공인/IANA 특수목적 또는 매핑 IP(${blockedIp})는 반드시 차단되어야 한다`,
     );
   }
-  for (const allowedPublicIp of ['93.184.216.34', '151.101.1.69', '2606:4700:4700::1111']) {
+  for (const allowedPublicIp of [
+    '93.184.216.34',
+    '151.101.1.69',
+    '2606:4700:4700::1111',
+    '2001:4860:4860::8888',
+  ]) {
     assert.equal(isGloballyRoutablePublicIp(allowedPublicIp), true);
   }
 
@@ -1551,6 +1614,9 @@ test('4. [조건 3] installLivePaperOutboundGuard 튜플 허용목록 · 실전 
       '198.51.100.1',
       '203.0.113.10',
       '2001:db8::1',
+      '2001:10::1',
+      '2001:20::1',
+      '3fff::1',
       'ff00::1',
       'fe80::1',
       'fc00::1',
@@ -2204,6 +2270,83 @@ test('6. [조건 5 · 6] container-preflight.ts --mode live_paper 및 홈서버 
     }
     writeFileSync(join(repo, 'docker-compose.live-paper.yml'), origLiveCompose, 'utf8');
 
+    // (R2 Minor 3) resolveMergedComposeConfigViaDockerCli: timeout(15_000ms 기본) · CLI 실패 · 비JSON 출력 Fail-Closed 및 비밀값 비노출 단위 검증
+    {
+      const preflightSrc = readFileSync(
+        join(REPO_ROOT, 'scripts', 'container-preflight.ts'),
+        'utf8',
+      );
+      assert.match(preflightSrc, /timeout:\s*cliOverridesForTest\?\.timeoutMs\s*\?\?\s*15_000/);
+
+      const stubDir = join(root, 'docker-cli-stubs');
+      mkdirSync(stubDir, { mode: 0o700 });
+      const cliCanary = 'DOCKER_CLI_RAW_SECRET_NEVER_PRINT_6192';
+
+      const failStub = join(stubDir, 'docker-fail.sh');
+      writeFileSync(failStub, `#!/bin/sh\necho "${cliCanary}" >&2\nexit 1\n`, { mode: 0o700 });
+      chmodSync(failStub, 0o700);
+      assert.throws(
+        () =>
+          resolveMergedComposeConfigViaDockerCli(
+            {
+              repoDir: repo,
+              mode: 'live_paper',
+              composeFiles: [
+                join(repo, 'docker-compose.yml'),
+                join(repo, 'docker-compose.live-paper.yml'),
+              ],
+            },
+            { dockerBin: failStub },
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof ContainerPreflightError);
+          assert.equal(err.code, 'PREFLIGHT_COMPOSE_INVALID');
+          assert.equal(err.message.includes(cliCanary), false);
+          return true;
+        },
+      );
+
+      const nonJsonStub = join(stubDir, 'docker-nonjson.sh');
+      writeFileSync(nonJsonStub, `#!/bin/sh\necho "NOT_JSON_${cliCanary}"\nexit 0\n`, {
+        mode: 0o700,
+      });
+      chmodSync(nonJsonStub, 0o700);
+      assert.throws(
+        () =>
+          resolveMergedComposeConfigViaDockerCli(
+            {
+              repoDir: repo,
+              mode: 'live_paper',
+              composeFiles: [join(repo, 'docker-compose.yml')],
+            },
+            { dockerBin: nonJsonStub },
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof ContainerPreflightError);
+          assert.equal(err.code, 'PREFLIGHT_COMPOSE_INVALID');
+          assert.equal(err.message.includes(cliCanary), false);
+          return true;
+        },
+      );
+
+      const timeoutStub = join(stubDir, 'docker-timeout.sh');
+      writeFileSync(timeoutStub, '#!/bin/sh\nsleep 2\n', { mode: 0o700 });
+      chmodSync(timeoutStub, 0o700);
+      assert.throws(
+        () =>
+          resolveMergedComposeConfigViaDockerCli(
+            {
+              repoDir: repo,
+              mode: 'demo',
+              composeFiles: [join(repo, 'docker-compose.yml')],
+            },
+            { dockerBin: timeoutStub, timeoutMs: 80 },
+          ),
+        (err: unknown) =>
+          err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_COMPOSE_INVALID',
+      );
+    }
+
     // (6-b) 홈서버 systemd 유닛 4쌍 · 로컬 SSH 터널 유닛 · 런북 정적 계약 검증
     const hsDir = join(REPO_ROOT, 'deploy', 'systemd', 'homeserver');
     const hsBackupSvc = readFileSync(join(hsDir, 'gon-stock03-backup.service'), 'utf8');
@@ -2271,21 +2414,33 @@ test('6. [조건 5 · 6] container-preflight.ts --mode live_paper 및 홈서버 
       /-L 127\.0\.0\.1:4303:127\.0\.0\.1:4303 -L 127\.0\.0\.1:4304:127\.0\.0\.1:4304 -N -T -o ExitOnForwardFailure=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10/,
     );
 
-    // runbook 필수 섹션(장후 15:30 이후 3단계 컷오버, 커널 UFW 방화벽, prod-ops.lock 공유 및 고정 스냅샷/매니페스트, Docker 병합 JSON preflight, 실제 앱 PID environ 검사, 6대 차등 스모크, 17:00 EGW00133, 1분 무손실 원복 Fail-Closed)
+    // runbook 필수 섹션(장후 15:30 이후 3단계 컷오버, UFW + DOCKER-USER 커널 방화벽, prod-ops.lock 공유 및 backup.ts 실제 계약 정합성, Docker 병합 JSON preflight, 실제 앱 PID environ 검사, ECONNREFUSED 위양성 제거 스모크, 17:00 EGW00133, 1분 무손실 원복 Fail-Closed)
+    assert.equal(SNAPSHOT_MANIFEST_FILENAME, 'backup-manifest.json');
     assert.match(runbook, /15:30 KST/);
     assert.match(runbook, /6대 차등 스모크/);
     assert.match(runbook, /17:00 KST/);
     assert.match(runbook, /EGW00133/);
     assert.match(runbook, /1분 무손실 원복/);
     assert.match(runbook, /sudo ufw insert 1 deny in on br-gonstocklp/);
-    assert.match(runbook, /sudo ufw route insert 1 deny in on br-gonstocklp to 192\.168\.0\.0\/16/);
-    assert.match(runbook, /sudo ufw route insert 1 deny in on br-gonstocklp to 10\.0\.0\.0\/8/);
-    assert.match(runbook, /sudo ufw route insert 1 deny in on br-gonstocklp to 172\.16\.0\.0\/12/);
-    assert.match(runbook, /sudo ufw route insert 1 deny in on br-gonstocklp to 169\.254\.0\.0\/16/);
+    assert.match(runbook, /\/etc\/ufw\/after\.rules/);
+    assert.match(
+      runbook,
+      /iptables -I DOCKER-USER(?: 1)? -i br-gonstocklp -d 192\.168\.0\.0\/16,10\.0\.0\.0\/8,172\.16\.0\.0\/12,169\.254\.0\.0\/16 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP/,
+    );
     assert.match(runbook, /KERNEL_FIREWALL_EGRESS_BLOCK_OK/);
+    assert.match(runbook, /EHOSTUNREACH/);
+    assert.match(runbook, /ENETUNREACH/);
+    assert.match(runbook, /REJECTED_NOT_DROPPED:/);
+    assert.match(runbook, /\[\\"192\.168\.0\.1\\",80\]/);
     assert.match(runbook, /\.local\/state\/gon-stock03\/prod-ops\.lock/);
     assert.match(runbook, /\.\/volumes\/state\/prod-ops\.lock/);
     assert.match(runbook, /--snapshot-name "\$CUTOVER_SNAP_NAME"/);
+    assert.match(runbook, /sqlite_backup_verified.*\| \.targetSnapshotOrFile/);
+    assert.doesNotMatch(runbook, /sqlite_backup_verified[^\n]*\.snapshotDir/);
+    assert.match(runbook, /backup-manifest\.json/);
+    assert.doesNotMatch(runbook, /(?<!backup-)manifest\.json/);
+    assert.match(runbook, /STAGING_SHA_FILE="\$\{STAGING_DIR\}\.sha256"/);
+    assert.doesNotMatch(runbook, /\$STAGING_DIR\/rollback-transfer\.sha256/);
     assert.match(runbook, /cutover-local-origin\.sha256/);
     assert.match(runbook, /sha256sum -c/);
     assert.match(runbook, /container-preflight\.ts --mode live_paper --json/);
@@ -2294,6 +2449,22 @@ test('6. [조건 5 · 6] container-preflight.ts --mode live_paper 및 홈서버 
     assert.doesNotMatch(runbook, /config --no-interpolate\s*>\s*\/dev\/null/);
     assert.doesNotMatch(runbook, /\|\|\s*true\b/);
     assert.doesNotMatch(runbook, /ls\s+-[a-zA-Z]*t[a-zA-Z]*[^\n]*snapshot-\*/);
+
+    // 원복 경로 B: 반드시 docker compose down으로 쓰기를 완전 중지·배수한 뒤 호스트 backup-sqlite.ts --and-verify를 실행해야 함
+    const rollbackSectionIdx = runbook.indexOf('## 5. 1분 무손실 원복');
+    assert.ok(rollbackSectionIdx >= 0);
+    const rollbackSection = runbook.slice(rollbackSectionIdx);
+    const pathBIdx = rollbackSection.indexOf('경로 B (홈서버 기동 중');
+    assert.ok(pathBIdx >= 0);
+    const pathBBlock = rollbackSection.slice(pathBIdx);
+    const downBeforeBackupIdx = pathBBlock.indexOf(
+      'docker compose -f docker-compose.yml -f docker-compose.live-paper.yml down',
+    );
+    const hostBackupAfterDownIdx = pathBBlock.indexOf(
+      'scripts/backup-sqlite.ts --and-verify',
+    );
+    assert.ok(downBeforeBackupIdx >= 0 && hostBackupAfterDownIdx > downBeforeBackupIdx);
+    assert.doesNotMatch(rollbackSection, /exec -T gon-stock03[^\n]*backup-sqlite\.ts/);
   } finally {
     sandbox.cleanup();
   }

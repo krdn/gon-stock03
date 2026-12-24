@@ -278,11 +278,20 @@ export function isGloballyRoutablePublicIp(rawAddress: unknown): boolean {
   if ((w[0]! & 0xff00) === 0xff00) {
     return false;
   }
-  // 2001:db8::/32 (문서 예약 대역), 2001:0000::/32 (Teredo 터널링), 2001:2::/48 (벤치마크 RFC 5180)
+  // 2001:db8::/32 (문서 예약 대역), 2001:0000::/32 (Teredo 터널링), 2001:2::/48 (벤치마크 RFC 5180),
+  // 2001:10::/28 (ORCHID RFC 4843), 2001:20::/28 (ORCHIDv2 RFC 7343)
   if (
     w[0] === 0x2001 &&
-    (w[1] === 0x0db8 || w[1] === 0x0000 || (w[1] === 0x0002 && w[2] === 0))
+    (w[1] === 0x0db8 ||
+      w[1] === 0x0000 ||
+      (w[1] === 0x0002 && w[2] === 0) ||
+      (w[1]! & 0xfff0) === 0x0010 ||
+      (w[1]! & 0xfff0) === 0x0020)
   ) {
+    return false;
+  }
+  // 3fff::/20 (문서 예약 대역 RFC 9637)
+  if (w[0] === 0x3fff && (w[1]! & 0xf000) === 0x0000) {
     return false;
   }
   // 2002::/16 (6to4 임베디드 IPv4 사설망 우회 차단)

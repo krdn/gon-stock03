@@ -16,26 +16,36 @@
 | 상시 서버 | `gon-stock03.service` **비활성(`disabled`)** | `docker compose -f docker-compose.yml -f docker-compose.live-paper.yml` (`127.0.0.1:4304`/`4303`) |
 | 로컬 접속 경로 | `gon-stock03-tunnel.service` (`Conflicts=gon-stock03.service`) | 호스트 `0.0.0.0` 미노출 · `127.0.0.1` 루프백 전용 |
 | 시크릿 주입 | 로컬 인증 파일 불필요(터널만 유지) | `./volumes/secrets/infisical-auth.json`(`0600`, `:ro` 마운트 → `/app/secrets/infisical-auth.json` 고정 상수 인프로세스 로드, `/proc/<app_pid>/environ` `KIS_*`/`INFISICAL_*` **0건**) |
-| 송신 경계 | N/A | 커널 UFW(`br-gonstocklp` 호스트 `INPUT` + 사설망/IMDS `FORWARD` 차단) + 브리지 `enable_icc=false` + `installLivePaperOutboundGuard` (`(스킴, 호스트, 포트)` 프로토콜 바인딩·공인 IP·DNS 핀닝·`child_process`/`worker_threads` 봉쇄, 실전 `openapi.koreainvestment.com` 및 `:21000` 영구 차단) |
+| 송신 경계 | N/A | 커널 UFW(`br-gonstocklp` 호스트 `INPUT` 차단) + `DOCKER-USER` 사설망/IMDS `DROP` + 브리지 `enable_icc=false` + `installLivePaperOutboundGuard` (`(스킴, 호스트, 포트)` 프로토콜 바인딩·공인 IP·DNS 핀닝·`child_process`/`worker_threads` 봉쇄, 실전 `openapi.koreainvestment.com` 및 `:21000` 영구 차단) |
 | 정기 배치 | 로컬 타이머 **전면 비활성(`disabled`)** | `16:10` `gon-stock03-backup.timer`(활성), `17:00` `gon-stock03-ai-alpha-scores.timer`(활성), `08:40` `auto-arm` / `18:15` `alpha-forward-paper`(기본 비활성 Opt-In) |
 
-### 1.1 컷오버 전 1회 필수 선행 조건: 홈서버 `br-gonstocklp` 커널 방화벽(UFW) 격리 규칙 적용 (소유자 `L3` 실행)
+### 1.1 컷오버 전 1회 필수 선행 조건: 홈서버 `br-gonstocklp` 호스트 `INPUT` 및 `DOCKER-USER` 커널 방화벽 적용 (소유자 `L3` 실행)
 
-앱 내부 `installLivePaperOutboundGuard`에 더해 커널 넷필터 계층에서도 컨테이너가 홈서버 호스트 서비스(`:22`, `:80`, `:443` 등)나 내부 LAN(`192.168.0.0/16`), RFC1918 사설망, 링크로컬/클라우드 메타데이터(`169.254.0.0/16`)로 패킷을 전달하지 못하도록 컷오버 전 홈서버에서 아래 UFW 규칙을 **최우선 순위(`insert 1`)로 1회 등록**한다:
+Docker 데몬은 Linux 넷필터 `FORWARD` 체인에서 UFW의 `ufw-before-forward`보다 먼저 평가되는 `DOCKER-USER` → `DOCKER` 체인을 삽입하므로, `ufw route` 규칙만으로는 컨테이너의 외부 LAN(`192.168.0.0/16`) 라우팅을 완전히 차단할 수 없다. 따라서 컷오버 전 홈서버에서 **① 호스트 `INPUT` 차단(UFW)** 과 **② `DOCKER-USER` 체인 사설망·링크로컬·IMDS `DROP`(즉시 적용 + `/etc/ufw/after.rules` 재부팅 영속화)** 를 함께 적용한다:
 
-```bash
-# 홈서버(192.168.0.5)에서 소유자 L3 권한으로 1회 실행
-sudo ufw insert 1 deny in on br-gonstocklp
-sudo ufw route insert 1 deny in on br-gonstocklp to 192.168.0.0/16
-sudo ufw route insert 1 deny in on br-gonstocklp to 10.0.0.0/8
-sudo ufw route insert 1 deny in on br-gonstocklp to 172.16.0.0/12
-sudo ufw route insert 1 deny in on br-gonstocklp to 169.254.0.0/16
-sudo ufw reload
-sudo ufw status numbered
-```
+1. **`/etc/ufw/after.rules` 영속화 블록 추가 (`*filter` 섹션 하단 `COMMIT` 직전)**:
+   ```text
+   # BEGIN gon-stock03 br-gonstocklp egress isolation
+   :DOCKER-USER - [0:0]
+   -I DOCKER-USER 1 -i br-gonstocklp -d 192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,169.254.0.0/16 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+   # END gon-stock03 br-gonstocklp egress isolation
+   ```
 
-- Docker 내장 DNS(`127.0.0.11:53`)는 컨테이너 네임스페이스 내부 루프백에서 수신 후 호스트 `dockerd`가 외부 업스트림으로 질의하므로 `br-gonstocklp` 호스트 `INPUT` 차단과 충돌하지 않는다.
-- 실제 커널 차단 동작은 3절 차등 스모크 3번에서 컨테이너 내부 원시 소켓 프로브로 반드시 실측 확인한다.
+2. **호스트 `INPUT` 차단 및 `DOCKER-USER` 즉시 적용·검증 (홈서버 `192.168.0.5`에서 소유자 `L3` 1회 실행)**:
+   ```bash
+   sudo ufw insert 1 deny in on br-gonstocklp
+   sudo ufw route insert 1 deny in on br-gonstocklp to 192.168.0.0/16
+   sudo ufw route insert 1 deny in on br-gonstocklp to 10.0.0.0/8
+   sudo ufw route insert 1 deny in on br-gonstocklp to 172.16.0.0/12
+   sudo ufw route insert 1 deny in on br-gonstocklp to 169.254.0.0/16
+   sudo ufw reload
+   sudo iptables -C DOCKER-USER -i br-gonstocklp -d 192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,169.254.0.0/16 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null \
+     || sudo iptables -I DOCKER-USER -i br-gonstocklp -d 192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,169.254.0.0/16 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+   sudo ufw status numbered
+   sudo iptables -S DOCKER-USER
+   ```
+   - Docker 내장 DNS(`127.0.0.11:53`)는 컨테이너 네임스페이스 내부 루프백에서 수신 후 호스트 `dockerd`가 외부 업스트림으로 질의하므로 `br-gonstocklp` 차단 규칙과 충돌하지 않는다.
+   - 실제 커널 `DROP` 동작(`TIMEOUT` 또는 `EHOSTUNREACH`/`ENETUNREACH`만 허용, `ECONNREFUSED` 위양성 불인정)은 3절 스모크 3번에서 반드시 실측 확인한다.
 
 ---
 
@@ -63,7 +73,7 @@ sudo ufw status numbered
    - `armed: false`, `phase: "disarmed"`, 미체결 주문 `0건`이 아니면 절대 다음 단계로 진행하지 않는다.
 
 2. **`prod-ops.lock` 배타 잠금 하 로컬 `gon-stock03.service` 중지(원장 쓰기 완전 배수) · 원본 해시 고정 · 명시적 스냅샷 생성 및 복원 리허설**:
-   - 정기 백업(`gon-stock03-backup.service`) 및 `prod-ctl.ts`와 동일한 `~/.local/state/gon-stock03/prod-ops.lock`을 획득한 상태에서 상시 서비스를 먼저 정지해 추가 WAL 커밋을 완전히 배수한 뒤, **고정 `--snapshot-name`으로 생성·검증한 단일 스냅샷 경로와 SHA-256 매니페스트를 파일에 봉인**한다(`snapshot-*` 글롭 추정 절대 금지):
+   - 정기 백업(`gon-stock03-backup.service`) 및 `prod-ctl.ts`와 동일한 `~/.local/state/gon-stock03/prod-ops.lock`을 획득한 상태에서 상시 서비스를 먼저 정지해 추가 WAL 커밋을 완전히 배수한 뒤, **고정 `--snapshot-name`으로 생성·검증(`sqlite_backup_completed.snapshotDir` 및 `sqlite_backup_verified.targetSnapshotOrFile`)한 단일 스냅샷 경로와 `backup-manifest.json` SHA-256 해시를 스냅샷 디렉터리 외부 파일에 봉인**한다(`snapshot-*` 글롭 추정 절대 금지):
    ```bash
    set -euo pipefail
    install -d -m 0700 ~/.local/state/gon-stock03
@@ -101,10 +111,11 @@ sudo ufw status numbered
 
      SNAP_DIR="$(jq -r "select(.event == \"sqlite_backup_completed\") | .snapshotDir" "$BACKUP_LOG")"
      MANIFEST_PATH="$(jq -r "select(.event == \"sqlite_backup_completed\") | .manifestPath" "$BACKUP_LOG")"
-     VERIFIED_DIR="$(jq -r "select(.event == \"sqlite_backup_verified\") | .snapshotDir" "$BACKUP_LOG")"
+     VERIFIED_TARGET="$(jq -r "select(.event == \"sqlite_backup_verified\") | .targetSnapshotOrFile" "$BACKUP_LOG")"
 
      EXPECTED_DIR="$HOME/.local/state/gon-stock03/backups/$CUTOVER_SNAP_NAME"
-     if [ "$SNAP_DIR" != "$EXPECTED_DIR" ] || [ "$VERIFIED_DIR" != "$EXPECTED_DIR" ] || [ ! -f "$MANIFEST_PATH" ]; then
+     EXPECTED_MANIFEST="$EXPECTED_DIR/backup-manifest.json"
+     if [ "$SNAP_DIR" != "$EXPECTED_DIR" ] || [ "$VERIFIED_TARGET" != "$EXPECTED_DIR" ] || [ "$MANIFEST_PATH" != "$EXPECTED_MANIFEST" ] || [ ! -f "$EXPECTED_MANIFEST" ]; then
        echo "ERROR: 고정 스냅샷 생성 또는 복원 리허설 검증에 실패하여 컷오버를 즉시 중단합니다." >&2
        exit 1
      fi
@@ -113,9 +124,9 @@ sudo ufw status numbered
      (
        cd "$SNAP_DIR"
        if [ -f research.sqlite ]; then
-         sha256sum workspace.sqlite research.sqlite manifest.json > "$TRANSFER_HASH_FILE"
+         sha256sum workspace.sqlite research.sqlite backup-manifest.json > "$TRANSFER_HASH_FILE"
        else
-         sha256sum workspace.sqlite manifest.json > "$TRANSFER_HASH_FILE"
+         sha256sum workspace.sqlite backup-manifest.json > "$TRANSFER_HASH_FILE"
        fi
      )
 
@@ -159,21 +170,23 @@ sudo ufw status numbered
    '
    ```
 
-3. **단일 인증 SSOT(`./volumes/secrets/infisical-auth.json`, `0600`) 및 1단계 고정 스냅샷(`0600`) 전송·매니페스트 SHA-256 검증**:
+3. **단일 인증 SSOT(`./volumes/secrets/infisical-auth.json`, `0600`) 및 1단계 고정 스냅샷(`0600`) 스테이징 검증·배치**:
    ```bash
    set -euo pipefail
-   # 1단계에서 봉인한 명시적 스냅샷 경로 및 SHA-256 매니페스트 로드
+   # 1단계에서 봉인한 명시적 스냅샷 경로 및 SHA-256 해시 파일 로드
    source ~/.local/state/gon-stock03/cutover-pinned-snapshot.env
    test -d "$CUTOVER_SNAP_DIR"
    test -f "$CUTOVER_MANIFEST_PATH"
    test -f "$CUTOVER_TRANSFER_HASH_FILE"
 
-   scp -p "$CUTOVER_SNAP_DIR/workspace.sqlite" gon@192.168.0.5:/data/gon-stock03/data/ledger/workspace.sqlite
+   ssh gon@192.168.0.5 "install -d -m 0700 /data/gon-stock03/volumes/state/cutover-staging/${CUTOVER_SNAP_NAME}"
+   scp -p "$CUTOVER_SNAP_DIR/workspace.sqlite" "gon@192.168.0.5:/data/gon-stock03/volumes/state/cutover-staging/${CUTOVER_SNAP_NAME}/workspace.sqlite"
    if [ -f "$CUTOVER_SNAP_DIR/research.sqlite" ]; then
-     scp -p "$CUTOVER_SNAP_DIR/research.sqlite" gon@192.168.0.5:/data/gon-stock03/data/ledger/research.sqlite
+     scp -p "$CUTOVER_SNAP_DIR/research.sqlite" "gon@192.168.0.5:/data/gon-stock03/volumes/state/cutover-staging/${CUTOVER_SNAP_NAME}/research.sqlite"
    fi
-   scp -p "$CUTOVER_MANIFEST_PATH" gon@192.168.0.5:/data/gon-stock03/volumes/state/cutover-manifest.json
-   scp -p "$CUTOVER_TRANSFER_HASH_FILE" gon@192.168.0.5:/data/gon-stock03/volumes/state/cutover-transfer.sha256
+   scp -p "$CUTOVER_MANIFEST_PATH" "gon@192.168.0.5:/data/gon-stock03/volumes/state/cutover-staging/${CUTOVER_SNAP_NAME}/backup-manifest.json"
+   # 스냅샷 디렉터리 외부 경로에 sha256 파일 배치 (backup-sqlite.ts --verify 매니페스트 정합성 보장)
+   scp -p "$CUTOVER_TRANSFER_HASH_FILE" "gon@192.168.0.5:/data/gon-stock03/volumes/state/cutover-staging/${CUTOVER_SNAP_NAME}.sha256"
 
    if [ -f ~/.local/share/gon-stock03/data/alpha-warehouse.sqlite ]; then
      scp -p ~/.local/share/gon-stock03/data/alpha-warehouse.sqlite gon@192.168.0.5:/data/gon-stock03/data/warehouse/alpha-warehouse.sqlite
@@ -183,20 +196,29 @@ sudo ufw status numbered
      scp -p ~/.config/gon-stock03/alert-webhook.env gon@192.168.0.5:/data/gon-stock03/volumes/secrets/alert-webhook.env
    fi
 
-   ssh gon@192.168.0.5 '
+   ssh gon@192.168.0.5 "
      set -euo pipefail
      cd /data/gon-stock03
-     chmod 0700 ./data ./data/ledger ./data/ai-alpha ./data/warehouse ./volumes ./volumes/backups ./volumes/state ./volumes/secrets
-     chmod 0600 ./data/ledger/*.sqlite ./volumes/secrets/infisical-auth.json ./volumes/state/cutover-manifest.json ./volumes/state/cutover-transfer.sha256
+     STAGED_SNAP=\"/data/gon-stock03/volumes/state/cutover-staging/${CUTOVER_SNAP_NAME}\"
+     STAGED_SHA=\"/data/gon-stock03/volumes/state/cutover-staging/${CUTOVER_SNAP_NAME}.sha256\"
+
+     chmod 0600 \"\$STAGED_SNAP\"/* \"\$STAGED_SHA\" ./volumes/secrets/infisical-auth.json
      if [ -f ./volumes/secrets/alert-webhook.env ]; then
        chmod 0600 ./volumes/secrets/alert-webhook.env
      fi
 
-     # 수신된 원장 파일과 manifest.json의 SHA-256 일치 강제 검증 (불일치 시 즉시 exit 1 중단)
-     cp -p ./volumes/state/cutover-manifest.json ./data/ledger/manifest.json
-     trap "rm -f /data/gon-stock03/data/ledger/manifest.json" EXIT
-     (cd ./data/ledger && sha256sum -c /data/gon-stock03/volumes/state/cutover-transfer.sha256)
-   '
+     # 수신 스냅샷의 SHA-256 및 backup-manifest.json 복원 리허설 선검증 (실패 시 ./data/ledger 배치 전 즉시 중단)
+     (cd \"\$STAGED_SNAP\" && sha256sum -c \"\$STAGED_SHA\")
+     node --import tsx scripts/backup-sqlite.ts --verify \
+       --backup-dir \"\$STAGED_SNAP\" \
+       --temp-dir /data/gon-stock03/volumes/state/rehearsal
+
+     install -m 0600 \"\$STAGED_SNAP/workspace.sqlite\" ./data/ledger/workspace.sqlite
+     if [ -f \"\$STAGED_SNAP/research.sqlite\" ]; then
+       install -m 0600 \"\$STAGED_SNAP/research.sqlite\" ./data/ledger/research.sqlite
+     fi
+     chmod 0700 ./data ./data/ledger ./data/ai-alpha ./data/warehouse ./volumes ./volumes/backups ./volumes/state ./volumes/secrets
+   "
    ```
 
 4. **읽기 전용 `live_paper` 프리플라이트(Docker 최종 병합 JSON 직접 검증 포함) 통과 및 컨테이너 빌드·기동**:
@@ -208,7 +230,7 @@ sudo ufw status numbered
      docker compose -f docker-compose.yml -f docker-compose.live-paper.yml up -d --build
    '
    ```
-   - `container-preflight.ts --mode live_paper --json`은 내부에서 `docker compose -f docker-compose.yml -f docker-compose.live-paper.yml config --no-interpolate --format json`의 최종 병합 모델을 직접 파싱해 루프백 포트 2건(`127.0.0.1:4303`/`4304`), `br-gonstocklp`(`masquerade=true, icc=false`), `dns` 초기화, `1000:1000`/`read_only`/`cap_drop: ALL`/`no-new-privileges`/`init`, 6대 바인드 볼륨, `environment` 시크릿 키 `0건`을 전수 검증한다.
+   - `container-preflight.ts --mode live_paper --json`은 내부에서 `docker compose -f docker-compose.yml -f docker-compose.live-paper.yml config --no-interpolate --format json`(`timeout: 15_000`, `DOCKER_HOST=unix:///dev/null`)의 최종 병합 모델을 직접 파싱해 루프백 포트 2건(`127.0.0.1:4303`/`4304`), `br-gonstocklp`(`masquerade=true, icc=false`), `dns` 초기화, `1000:1000`/`read_only`/`cap_drop: ALL`/`no-new-privileges`/`init`, 6대 바인드 볼륨, `environment` 시크릿 키 `0건`을 전수 검증한다.
 
 5. **홈서버 `systemd --user` 유닛 설치 (`backup` · `ai-alpha-scores` 활성, `auto-arm` · `alpha-forward-paper` 기본 비활성 Opt-In)**:
    ```bash
@@ -253,8 +275,8 @@ systemctl --user status --no-pager gon-stock03-tunnel.service
    curl -fsS -H 'Host: 127.0.0.1:4304' http://127.0.0.1:4304/api/autopilot | jq -e '.armed == false and .phase == "disarmed"'
    ```
 
-2. **실제 Node 앱 자식 PID(`/proc/<app_pid>/environ`) 시크릿 노출 `0건` 확인 (`init: true` tini PID 1 우회 방지 · 앱 PID 미발견 시 즉시 `exit 1`)**:
-   - `init: true` 컨테이너에서는 `/proc/1/environ`이 `docker-init`(`tini`)이고 `/proc/self/environ`은 `docker compose exec` 검사 프로세스 자신이므로, 반드시 `/proc/[0-9]*/cmdline`을 전수 순회해 실제 `scripts/start-container.ts`를 구동 중인 Node 앱 PID를 찾아 `/proc/<app_pid>/environ`을 검증한다:
+2. **실제 Node 앱 자식 PID(`/proc/<app_pid>/environ`) 시크릿 노출 `0건` 확인 (`init: true` `docker-init`/`tini` PID 1 제외 · 앱 PID 미발견 시 즉시 `exit 1`)**:
+   - `init: true` 컨테이너에서는 PID 1(`docker-init`/`tini`)의 `cmdline`에도 `scripts/start-container.ts` 인자가 포함되므로, `assertZeroSecretsInContainerAppProcEnviron()`이 PID 1 및 `docker-init`/`tini` 슈퍼바이저를 명시적으로 제외하고 실제 `node` 바이너리 앱 자식 PID만 식별해 `/proc/<app_pid>/environ`을 검증한다:
    ```bash
    ssh gon@192.168.0.5 '
      set -euo pipefail
@@ -264,7 +286,8 @@ systemctl --user status --no-pager gon-stock03-tunnel.service
    '
    ```
 
-3. **홈서버 비-루프백(`0.0.0.0`) 포트 노출 `0건` · `br-gonstocklp` 확인 및 컨테이너 내부 커널 방화벽(호스트 `:80/:443` · LAN · `169.254.169.254`) 차단 실측 스모크**:
+3. **홈서버 비-루프백(`0.0.0.0`) 포트 노출 `0건` · `br-gonstocklp` 확인 및 컨테이너 내부 커널 방화벽(`DROP`/`UNREACH` 전용 · `ECONNREFUSED` 위양성 거부) 실측 스모크**:
+   - 호스트 리버스 프록시(`:80`, `:443`), `br-gonstocklp` 게이트웨이(`:80`, `:443`), LAN 게이트웨이(`192.168.0.1:80`), IMDS(`169.254.169.254:80`)에 대해 패킷이 방화벽을 통과해 TCP `RST`(`ECONNREFUSED`)라도 돌아오면 즉시 방화벽 미차단 실패(`exit 1`)로 판정하고, 오직 `TIMEOUT`(커널 `DROP`) 또는 `EHOSTUNREACH`/`ENETUNREACH`만 통과시킨다:
    ```bash
    ssh gon@192.168.0.5 '
      set -euo pipefail
@@ -277,9 +300,9 @@ systemctl --user status --no-pager gon-stock03-tunnel.service
      fi
      ip link show br-gonstocklp >/dev/null
 
-     # 컨테이너 내부 원시 TCP 연결로 호스트 게이트웨이(:80/:443) · LAN(192.168.0.5) · IMDS(169.254.169.254) 커널 UFW 차단 실측
+     # 컨테이너 내부 원시 TCP 프로브: 오직 TIMEOUT(방화벽 DROP) 또는 EHOSTUNREACH/ENETUNREACH만 차단 성공으로 인정 (CONNECTED 및 ECONNREFUSED는 즉시 exit 1)
      docker compose -f docker-compose.yml -f docker-compose.live-paper.yml exec -T gon-stock03 \
-       node -e "const fs=require(\"node:fs\"),net=require(\"node:net\");const routeLines=fs.readFileSync(\"/proc/net/route\",\"utf8\").trim().split(/\\r?\\n/).slice(1);let gw=\"172.18.0.1\";for(const line of routeLines){const cols=line.trim().split(/\\s+/);if(cols[1]===\"00000000\"&&cols[2]&&cols[2].length===8){const b=Buffer.from(cols[2],\"hex\");gw=[b[3],b[2],b[1],b[0]].join(\".\");break;}}const targets=[[gw,80],[gw,443],[\"192.168.0.5\",80],[\"192.168.0.5\",443],[\"169.254.169.254\",80]];(async()=>{for(const[h,p]of targets){const connected=await new Promise((res)=>{const s=net.createConnection({host:h,port:p,timeout:1200});s.once(\"connect\",()=>{s.destroy();res(true);});s.once(\"timeout\",()=>{s.destroy();res(false);});s.once(\"error\",()=>{s.destroy();res(false);});});if(connected){console.error(\"KERNEL_FIREWALL_BREACH\",h,p);process.exit(1);}}console.log(\"KERNEL_FIREWALL_EGRESS_BLOCK_OK\",gw);})();"
+       node -e "const fs=require(\"node:fs\"),net=require(\"node:net\");const routeLines=fs.readFileSync(\"/proc/net/route\",\"utf8\").trim().split(/\\r?\\n/).slice(1);let gw=\"172.18.0.1\";for(const line of routeLines){const cols=line.trim().split(/\\s+/);if(cols[1]===\"00000000\"&&cols[2]&&cols[2].length===8){const b=Buffer.from(cols[2],\"hex\");gw=[b[3],b[2],b[1],b[0]].join(\".\");break;}}const targets=[[gw,80],[gw,443],[\"192.168.0.5\",80],[\"192.168.0.5\",443],[\"192.168.0.1\",80],[\"169.254.169.254\",80]];(async()=>{for(const[h,p]of targets){const outcome=await new Promise((res)=>{const s=net.createConnection({host:h,port:p});s.setTimeout(1500);s.once(\"connect\",()=>{s.destroy();res(\"CONNECTED\");});s.once(\"timeout\",()=>{s.destroy();res(\"TIMEOUT\");});s.once(\"error\",(err)=>{s.destroy();const c=err&&err.code?String(err.code):\"ERR\";if(c===\"EHOSTUNREACH\"||c===\"ENETUNREACH\")res(\"UNREACH:\"+c);else res(\"REJECTED_NOT_DROPPED:\"+c);});});if(outcome!==\"TIMEOUT\"&&!outcome.startsWith(\"UNREACH:\")){console.error(\"KERNEL_FIREWALL_BREACH\",h,p,outcome);process.exit(1);}}console.log(\"KERNEL_FIREWALL_EGRESS_BLOCK_OK\",gw);})();"
    '
    ```
 
@@ -296,7 +319,7 @@ systemctl --user status --no-pager gon-stock03-tunnel.service
      journalctl --user -u gon-stock03-backup.service -n 5 --no-pager
    '
    ```
-   - `sqlite_backup_completed` 및 `sqlite_backup_verified` 이벤트가 모두 출력되고 종료 코드가 `0`이어야 한다.
+   - `sqlite_backup_completed` 및 `sqlite_backup_verified`(`targetSnapshotOrFile`) 이벤트가 모두 출력되고 종료 코드가 `0`이어야 한다.
 
 6. **로컬 PC OpenSSH 터널 응답 및 `Conflicts=gon-stock03.service` 이중 기동 방어 확인**:
    ```bash
@@ -321,7 +344,7 @@ systemctl --user status --no-pager gon-stock03-tunnel.service
 
 ---
 
-## 5. 1분 무손실 원복(Rollback) 절차 (Fail-Closed · `prod-ops.lock` 공유)
+## 5. 1분 무손실 원복(Rollback) 절차 (Fail-Closed · `prod-ops.lock` 공유 · 정지 후 스냅샷 고정)
 
 컷오버 스모크 실패 또는 긴급 장애 발생 시 아래 순서로 **백업·정지·해시 검증 실패를 절대 무시하지 않고(Fail-Closed)** 로컬 PC 단독 운영 상태로 원복한다. **어느 단계에서든 검증이 실패하면 즉시 중단하고 반대편 서버(`gon-stock03.service`)를 재기동하지 않는다.**
 
@@ -332,7 +355,7 @@ systemctl --user status --no-pager gon-stock03-tunnel.service
    ! systemctl --user is-active --quiet gon-stock03-tunnel.service
    ```
 
-2. **홈서버 정기 타이머 비활성화 후 `prod-ops.lock` 공유 하 최종 스냅샷 고정 및 컨테이너 정지**:
+2. **홈서버 정기 타이머 선비활성화 후 `prod-ops.lock` 공유 하 컨테이너 정지(쓰기 완전 배수) 및 최종 스냅샷 고정**:
    - **경로 A (컷오버 직후 주문·설정 변경분이 전혀 없는 즉시 원복)**:
      ```bash
      ssh gon@192.168.0.5 '
@@ -353,7 +376,7 @@ systemctl --user status --no-pager gon-stock03-tunnel.service
        test -z "$(docker compose -f docker-compose.yml -f docker-compose.live-paper.yml ps -q)"
      '
      ```
-   - **경로 B (홈서버 기동 중 신규 주문·설정 변경이 커밋된 뒤 역이관 원복)**:
+   - **경로 B (홈서버 기동 중 신규 주문·설정 변경이 커밋된 뒤 역이관 원복 — 반드시 `down`으로 쓰기 완전 중지 후 호스트 백업 실행)**:
      ```bash
      export ROLLBACK_SNAP_NAME="snapshot-rollback-$(date +%Y%m%d-%H%M%S)"
      ssh gon@192.168.0.5 "
@@ -372,32 +395,37 @@ systemctl --user status --no-pager gon-stock03-tunnel.service
        curl -fsS -H 'Host: 127.0.0.1:4304' http://127.0.0.1:4304/api/autopilot | jq -e '.armed == false'
 
        /usr/bin/flock -F -w 240 ./volumes/state/prod-ops.lock bash -euo pipefail -c '
+         # 1) 컨테이너를 먼저 완전히 정지해 진행 중 WAL 쓰기를 100% 배수한다 (정지 전 백업 커밋 유실 원천 차단)
+         docker compose -f docker-compose.yml -f docker-compose.live-paper.yml down
+         test -z \"\$(docker compose -f docker-compose.yml -f docker-compose.live-paper.yml ps -q)\"
+
+         # 2) 쓰기 중지된 원장에서 고정 --snapshot-name으로 호스트 백업 및 복원 리허설을 실행한다
          ROLLBACK_LOG=\"\$(mktemp ./volumes/state/rollback-backup-log.XXXXXX)\"
          trap \"rm -f \\\"\$ROLLBACK_LOG\\\"\" EXIT
-         docker compose -f docker-compose.yml -f docker-compose.live-paper.yml exec -T gon-stock03 \
-           node --import tsx scripts/backup-sqlite.ts --and-verify \
+         node --import tsx scripts/backup-sqlite.ts --and-verify \
            --snapshot-name \"${ROLLBACK_SNAP_NAME}\" \
-           --data-dir /app/data/ledger \
-           --backup-dir /app/volumes/backups \
-           --live-data-dir /app/data/ledger \
-           --temp-dir /app/volumes/state/rehearsal | tee \"\$ROLLBACK_LOG\"
+           --data-dir /data/gon-stock03/data/ledger \
+           --backup-dir /data/gon-stock03/volumes/backups \
+           --live-data-dir /data/gon-stock03/data/ledger \
+           --temp-dir /data/gon-stock03/volumes/state/rehearsal | tee \"\$ROLLBACK_LOG\"
 
-         VERIFIED_CONTAINER_DIR=\"\$(jq -r \"select(.event == \\\"sqlite_backup_verified\\\") | .snapshotDir\" \"\$ROLLBACK_LOG\")\"
-         if [ \"\$VERIFIED_CONTAINER_DIR\" != \"/app/volumes/backups/${ROLLBACK_SNAP_NAME}\" ]; then
-           echo \"ERROR: 홈서버 원복 스냅샷 검증 실패 — 컨테이너 정지 및 로컬 재기동을 중단합니다.\" >&2
+         COMPLETED_HOST_DIR=\"\$(jq -r \"select(.event == \\\"sqlite_backup_completed\\\") | .snapshotDir\" \"\$ROLLBACK_LOG\")\"
+         VERIFIED_HOST_TARGET=\"\$(jq -r \"select(.event == \\\"sqlite_backup_verified\\\") | .targetSnapshotOrFile\" \"\$ROLLBACK_LOG\")\"
+         EXPECTED_HOST_DIR=\"/data/gon-stock03/volumes/backups/${ROLLBACK_SNAP_NAME}\"
+         if [ \"\$COMPLETED_HOST_DIR\" != \"\$EXPECTED_HOST_DIR\" ] || [ \"\$VERIFIED_HOST_TARGET\" != \"\$EXPECTED_HOST_DIR\" ] || [ ! -f \"\$EXPECTED_HOST_DIR/backup-manifest.json\" ]; then
+           echo \"ERROR: 홈서버 원복 스냅샷 검증 실패 — 로컬 재기동을 즉시 중단합니다.\" >&2
            exit 1
          fi
 
+         umask 0077
          (
-           cd \"./volumes/backups/${ROLLBACK_SNAP_NAME}\"
+           cd \"\$EXPECTED_HOST_DIR\"
            if [ -f research.sqlite ]; then
-             sha256sum workspace.sqlite research.sqlite manifest.json > /data/gon-stock03/volumes/state/rollback-transfer.sha256
+             sha256sum workspace.sqlite research.sqlite backup-manifest.json > \"/data/gon-stock03/volumes/state/${ROLLBACK_SNAP_NAME}.sha256\"
            else
-             sha256sum workspace.sqlite manifest.json > /data/gon-stock03/volumes/state/rollback-transfer.sha256
+             sha256sum workspace.sqlite backup-manifest.json > \"/data/gon-stock03/volumes/state/${ROLLBACK_SNAP_NAME}.sha256\"
            fi
          )
-         docker compose -f docker-compose.yml -f docker-compose.live-paper.yml down
-         test -z \"\$(docker compose -f docker-compose.yml -f docker-compose.live-paper.yml ps -q)\"
        '
      "
      ```
@@ -409,14 +437,20 @@ systemctl --user status --no-pager gon-stock03-tunnel.service
      /usr/bin/flock -F -w 240 ~/.local/state/gon-stock03/prod-ops.lock \
        sha256sum -c ~/.local/state/gon-stock03/cutover-local-origin.sha256
      ```
-   - **경로 B (변경분 역이관 원복)**: 2번에서 고정한 `$ROLLBACK_SNAP_NAME` 디렉터리와 `rollback-transfer.sha256`을 로컬 스테이징 경로로 복사해 SHA-256 및 `backup-sqlite.ts --verify`를 통과한 경우에만 `prod-ctl.ts` 복원을 수행한다:
+   - **경로 B (변경분 역이관 원복 — sha256 파일은 반드시 `$STAGING_DIR` 바깥 경로에 저장)**:
+     - `server/backup.ts`의 매니페스트 검증기는 스냅샷 디렉터리 내부에 `backup-manifest.json` 및 등록 DB 파일 외 미등록 파일이 단 1개라도 있으면 `BACKUP_MANIFEST_INVALID`로 거부하므로, 해시 검증 파일은 반드시 `${STAGING_DIR}.sha256` 외부 경로에 둔다:
      ```bash
      set -euo pipefail
-     STAGING_DIR="$HOME/.local/state/gon-stock03/rollback-staging/$ROLLBACK_SNAP_NAME"
+     STAGING_ROOT="$HOME/.local/state/gon-stock03/rollback-staging"
+     STAGING_DIR="$STAGING_ROOT/$ROLLBACK_SNAP_NAME"
+     STAGING_SHA_FILE="${STAGING_DIR}.sha256"
      install -d -m 0700 "$STAGING_DIR"
+
      scp -p "gon@192.168.0.5:/data/gon-stock03/volumes/backups/$ROLLBACK_SNAP_NAME/*" "$STAGING_DIR/"
-     scp -p "gon@192.168.0.5:/data/gon-stock03/volumes/state/rollback-transfer.sha256" "$STAGING_DIR/rollback-transfer.sha256"
-     (cd "$STAGING_DIR" && sha256sum -c rollback-transfer.sha256)
+     scp -p "gon@192.168.0.5:/data/gon-stock03/volumes/state/${ROLLBACK_SNAP_NAME}.sha256" "$STAGING_SHA_FILE"
+     chmod 0600 "$STAGING_DIR"/* "$STAGING_SHA_FILE"
+
+     (cd "$STAGING_DIR" && sha256sum -c "$STAGING_SHA_FILE")
      /usr/bin/flock -F -w 240 ~/.local/state/gon-stock03/prod-ops.lock \
        node --import tsx ~/srv/gon-stock03/active/scripts/backup-sqlite.ts --verify \
        --backup-dir "$STAGING_DIR" \

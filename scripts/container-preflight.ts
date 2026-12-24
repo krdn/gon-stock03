@@ -1025,6 +1025,11 @@ function sanitizeComposeEnvKeyName(rawKey: string): string {
  */
 export function resolveMergedComposeConfigViaDockerCli(
   params: ResolveMergedComposeConfigParams,
+  cliOverridesForTest?: {
+    readonly dockerBin?: string;
+    readonly envPath?: string;
+    readonly timeoutMs?: number;
+  },
 ): unknown {
   const args: string[] = ['compose'];
   for (const file of params.composeFiles) {
@@ -1034,15 +1039,16 @@ export function resolveMergedComposeConfigViaDockerCli(
 
   let rawJson: string;
   try {
-    rawJson = execFileSync('docker', args, {
+    rawJson = execFileSync(cliOverridesForTest?.dockerBin ?? 'docker', args, {
       cwd: params.repoDir,
       env: {
-        PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+        PATH: cliOverridesForTest?.envPath ?? process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
         HOME: process.env.HOME ?? '/tmp',
         DOCKER_HOST: 'unix:///dev/null',
       },
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: cliOverridesForTest?.timeoutMs ?? 15_000,
       maxBuffer: 8 * 1024 * 1024,
     });
   } catch {
