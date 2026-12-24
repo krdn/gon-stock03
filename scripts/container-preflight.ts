@@ -43,14 +43,21 @@ import {
   DEFAULT_CONTAINER_GID,
   DEFAULT_CONTAINER_UID,
   DEMO_LEDGER_MARKER_FILENAME,
+  findForbiddenProxyEnvKeys,
   isPosixSameOrInside,
   isPosixStrictDescendant,
+  LIVE_PAPER_ALERT_WEBHOOK_ENV_FILENAME,
+  LIVE_PAPER_INFISICAL_AUTH_FILENAME,
   parseLinuxMountInfo,
+  parseValidatedExternalHttpsOriginTuple,
+  readOptionalLivePaperAlertWebhookEnvFile,
   readVerifiedDemoLedgerMarkerReadOnly,
   verifySqliteIntegrityAndOriginViaTempCopy,
+  type ContainerRuntimeMode,
   type DirectoryDeviceInode,
   type ParsedMountInfoEntry,
 } from './start-container.ts';
+import { ProdBootstrapError, readStrictProductionMachineAuthFile } from './start-prod.ts';
 
 const SQLITE_SIDECARS = ['', '-wal', '-shm', '-journal'] as const;
 const SQLITE_ONLY_SIDECARS = ['-wal', '-shm', '-journal'] as const;
@@ -138,9 +145,42 @@ export const EXPECTED_GON_STOCK03_BIND_MOUNTS: readonly ComposeBindMountSpec[] =
   },
 ]);
 
+export const EXPECTED_LIVE_PAPER_GON_STOCK03_BIND_MOUNTS: readonly ComposeBindMountSpec[] =
+  Object.freeze([
+    ...EXPECTED_GON_STOCK03_BIND_MOUNTS,
+    {
+      service: 'gon-stock03',
+      source: './volumes/secrets',
+      target: '/app/secrets',
+      readOnly: true,
+      createHostPath: false,
+    },
+  ]);
+
+const FORBIDDEN_COMPOSE_ENV_PREFIXES = [
+  'KIS_',
+  'INFISICAL_',
+  'OPENDART_',
+  'FRED_',
+  'GON_STOCK_ALERT_',
+  'STOCK_MORNING_',
+] as const;
+
+const ALLOWED_COMPOSE_OVERRIDE_TAG_SECTIONS: ReadonlySet<string> = new Set([
+  'networks',
+  'dns',
+  'ports',
+  'volumes',
+  'tmpfs',
+  'cap_drop',
+  'security_opt',
+]);
+
 export type ContainerPreflightErrorCode =
   | 'PREFLIGHT_CLI_ARG_INVALID'
   | 'PREFLIGHT_COMPOSE_INVALID'
+  | 'PREFLIGHT_COMPOSE_SECRET_ENV_FORBIDDEN'
+  | 'PREFLIGHT_NETWORK_CONFIG_INVALID'
   | 'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX'
   | 'PREFLIGHT_CREATE_HOST_PATH_MUST_BE_FALSE'
   | 'PREFLIGHT_INVALID_SOURCE'
@@ -153,6 +193,8 @@ export type ContainerPreflightErrorCode =
   | 'PREFLIGHT_DIR_MISSING'
   | 'PREFLIGHT_PERMISSION_INVALID'
   | 'PREFLIGHT_OVERLAP_OR_ALIAS'
+  | 'PREFLIGHT_AUTH_FILE_INVALID'
+  | 'PREFLIGHT_DEMO_LEDGER_FORBIDDEN'
   | 'PREFLIGHT_UNMARKED_OR_UNSAFE_DB';
 
 export class ContainerPreflightError extends Error {
@@ -237,7 +279,11 @@ function maskQuotedYamlLiterals(noCommentLine: string): string {
  * 3) 서비스 `volumes:` 인라인 배열/객체/스칼라(`volumes: [...]` / `volumes: {...}`) 및 인라인 플로우 항목(`- {...}`)
  * 4) 임의 서비스의 `volumes_from:` 간접 볼륨 상속 및 최상위 `volumes:`(named volume · `driver_opts.device` 바인드 포함)
  */
-export function assertStrictSupportedComposeStructure(yamlContent: string): void {
+export function assertStrictSupportedComposeStructure(
+  yamlContent: string,
+  options: { allowComposeOverrideTags?: boolean } = {},
+): void {
+  const allowOverrideTags = options.allowComposeOverrideTags === true;
   const lines = yamlContent.split(/\r?\n/);
 
   let topKey: string | null = null;
@@ -264,10 +310,36 @@ export function assertStrictSupportedComposeStructure(yamlContent: string): void
         `docker-compose.yml(${lineNo}행)에 인용된 YAML 매핑 키 문법은 Fail-Closed 정책에 의해 허용되지 않습니다.`,
       );
     }
-    // YAML 명시적 복합 키(? key), 모든 위치(일반 매핑 값 `:\s+!` 및 공백 분리 비특정 태그 `! ` 포함)의 태그(!tag / !!str / ! foo), 문서 구분자(--- / ...), 매핑·목록 블록 스칼라(| / >) 거부
+
+    // live_paper 오버라이드 파일에 한해 승인된 서비스 섹션의 공식 Docker Compose 병합 태그(!override / dns: !reset [])만 선택 허용
+    let tagCheckUnquoted = unquoted;
+    let approvedOverrideTagOnSection = false;
+    if (
+      allowOverrideTags &&
+      topKey === 'services' &&
+      currentService !== null &&
+      indent > serviceIndent &&
+      (sectionIndent === -1 || indent <= sectionIndent)
+    ) {
+      const secPreview = /^([a-zA-Z0-9._-]+)\s*:\s*(.*)$/.exec(unquotedTrimmed);
+      if (secPreview && ALLOWED_COMPOSE_OVERRIDE_TAG_SECTIONS.has(secPreview[1]!)) {
+        const keyName = secPreview[1]!;
+        const restPart = secPreview[2]!.trim();
+        if (
+          (keyName === 'dns' && /^!reset\s*\[\s*\]$/.test(restPart)) ||
+          (keyName === 'networks' && /^!override(?:\s+\[\s*[a-zA-Z0-9._-]+\s*\])?$/.test(restPart)) ||
+          (keyName !== 'dns' && keyName !== 'networks' && restPart === '!override')
+        ) {
+          tagCheckUnquoted = unquoted.replace(/!(?:override|reset)\b/, ' ');
+          approvedOverrideTagOnSection = true;
+        }
+      }
+    }
+
+    // YAML 명시적 복합 키(? key), 모든 위치의 비승인 태그(!tag / !!str / ! foo), 문서 구분자(--- / ...), 매핑·목록 블록 스칼라(| / >) 거부
     if (
       /^\?(?:\s|$)/.test(unquotedTrimmed) ||
-      /(?:^|[\s:,\[\{])!(?:!|[a-zA-Z0-9_<]|\s|$)/.test(unquoted) ||
+      /(?:^|[\s:,\[\{])!(?:!|[a-zA-Z0-9_<]|\s|$)/.test(tagCheckUnquoted) ||
       /^(?:---|\.\.\.)(?:\s|$)/.test(unquotedTrimmed) ||
       /(?:^|:\s*|-\s*)[|>][+-0-9]*\s*$/.test(unquotedTrimmed)
     ) {
@@ -365,13 +437,21 @@ export function assertStrictSupportedComposeStructure(yamlContent: string): void
             `서비스(${currentService}, ${lineNo}행)의 '${currentSection}:' 속성은 허용 목록(ALLOWED_COMPOSE_SERVICE_KEYS)에 없어 차단되었습니다.`,
           );
         }
-        if (currentSection === 'volumes' && inlineRest.length > 0) {
+        if (
+          currentSection === 'volumes' &&
+          inlineRest.length > 0 &&
+          !(approvedOverrideTagOnSection && inlineRest === '!override')
+        ) {
           throw new ContainerPreflightError(
             'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
             `서비스(${currentService}, ${lineNo}행)의 인라인 'volumes: ${inlineRest}' 문법은 허용되지 않습니다.`,
           );
         }
-        if (currentSection === 'tmpfs' && inlineRest.length > 0) {
+        if (
+          currentSection === 'tmpfs' &&
+          inlineRest.length > 0 &&
+          !(approvedOverrideTagOnSection && inlineRest === '!override')
+        ) {
           throw new ContainerPreflightError(
             'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
             `서비스(${currentService}, ${lineNo}행)의 인라인 'tmpfs:' 문법은 허용되지 않습니다.`,
@@ -755,6 +835,129 @@ export function parseComposeNetworks(yamlContent: string): Map<string, ComposeNe
   return networks;
 }
 
+export interface ParsedComposeServiceContract {
+  readonly image?: string;
+  readonly user?: string;
+  readonly readOnly?: boolean;
+  readonly dnsResetEmpty: boolean;
+  readonly networks: readonly string[];
+  readonly ports: readonly string[];
+  readonly environment: Readonly<Record<string, string>>;
+}
+
+/**
+ * 지정 서비스의 핵심 스칼라·네트워크·포트·`dns: !reset []`·`environment` 키/값을 구조적으로 파싱한다.
+ */
+export function parseComposeServiceContract(
+  yamlContent: string,
+  targetService = 'gon-stock03',
+): ParsedComposeServiceContract {
+  const lines = yamlContent.split(/\r?\n/);
+  let inServices = false;
+  let serviceIndent = -1;
+  let currentService: string | null = null;
+  let sectionIndent = -1;
+  let currentSection: string | null = null;
+
+  let image: string | undefined;
+  let user: string | undefined;
+  let readOnly: boolean | undefined;
+  let dnsResetEmpty = false;
+  const networks: string[] = [];
+  const ports: string[] = [];
+  const environment: Record<string, string> = {};
+
+  for (const rawLine of lines) {
+    const noComment = stripYamlComment(rawLine);
+    if (!noComment.trim()) continue;
+    const indent = noComment.match(/^ */)?.[0].length ?? 0;
+    const trimmed = noComment.trim();
+
+    if (indent === 0) {
+      inServices = /^services\s*:\s*$/.test(trimmed);
+      serviceIndent = -1;
+      currentService = null;
+      sectionIndent = -1;
+      currentSection = null;
+      continue;
+    }
+    if (!inServices) continue;
+
+    if (
+      (serviceIndent === -1 && indent > 0 && /^[a-zA-Z0-9._-]+\s*:\s*$/.test(trimmed)) ||
+      (serviceIndent !== -1 && indent === serviceIndent && /^[a-zA-Z0-9._-]+\s*:\s*$/.test(trimmed))
+    ) {
+      serviceIndent = indent;
+      currentService = trimmed.replace(/:\s*$/, '').trim();
+      sectionIndent = -1;
+      currentSection = null;
+      continue;
+    }
+    if (currentService !== targetService) continue;
+
+    if (indent > serviceIndent && (sectionIndent === -1 || indent <= sectionIndent)) {
+      const m = /^([a-zA-Z0-9._-]+)\s*:\s*(.*)$/.exec(trimmed);
+      if (!m) continue;
+      sectionIndent = indent;
+      currentSection = m[1]!;
+      const rest = m[2]!.trim();
+
+      if (currentSection === 'image' && rest) {
+        image = unquoteYamlScalar(rest);
+      } else if (currentSection === 'user' && rest) {
+        user = unquoteYamlScalar(rest);
+      } else if (currentSection === 'read_only' && rest) {
+        const u = unquoteYamlScalar(rest);
+        readOnly = u === 'true' ? true : u === 'false' ? false : undefined;
+      } else if (currentSection === 'dns' && /^!reset\s*\[\s*\]$/.test(rest)) {
+        dnsResetEmpty = true;
+      } else if (currentSection === 'networks') {
+        const inlineNet = /^(?:!override\s+)?\[\s*([^\]]*)\s*\]$/.exec(rest);
+        if (inlineNet && inlineNet[1]!.trim().length > 0) {
+          for (const item of inlineNet[1]!.split(',')) {
+            const n = unquoteYamlScalar(item.trim());
+            if (n) networks.push(n);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (indent > sectionIndent && currentSection === 'networks' && trimmed.startsWith('-')) {
+      const n = unquoteYamlScalar(trimmed.slice(1).trim());
+      if (n) networks.push(n);
+    } else if (indent > sectionIndent && currentSection === 'ports' && trimmed.startsWith('-')) {
+      const p = unquoteYamlScalar(trimmed.slice(1).trim());
+      if (p) ports.push(p);
+    } else if (indent > sectionIndent && currentSection === 'environment') {
+      if (trimmed.startsWith('-')) {
+        const item = unquoteYamlScalar(trimmed.slice(1).trim());
+        const eqIdx = item.indexOf('=');
+        if (eqIdx > 0) {
+          environment[item.slice(0, eqIdx).trim()] = item.slice(eqIdx + 1).trim();
+        } else if (item) {
+          environment[item] = '';
+        }
+      } else {
+        const kv = /^([a-zA-Z0-9_]+)\s*:\s*(.*)$/.exec(trimmed);
+        if (kv) {
+          environment[kv[1]!] = unquoteYamlScalar(kv[2] ?? '');
+        }
+      }
+    }
+  }
+
+  return {
+    image,
+    user,
+    readOnly,
+    dnsResetEmpty,
+    networks,
+    ports,
+    environment,
+  };
+}
+
 export interface ProtectedPathFsProbe {
   readonly lstatBigInt?: (targetPath: string) => { dev: bigint; ino: bigint };
   readonly statBigInt?: (targetPath: string) => { dev: bigint; ino: bigint };
@@ -763,7 +966,9 @@ export interface ProtectedPathFsProbe {
 
 export interface ContainerPreflightOptions {
   repoDir?: string;
+  mode?: ContainerRuntimeMode;
   composeFileName?: string;
+  livePaperComposeFileName?: string;
   prepare?: boolean;
   env?: NodeJS.ProcessEnv;
   expectedUid?: number | null;
@@ -783,6 +988,7 @@ export interface ContainerPreflightOptions {
 
 export interface ContainerPreflightSummary {
   readonly ok: true;
+  readonly mode: ContainerRuntimeMode;
   readonly prepared: boolean;
   readonly repoDir: string;
   readonly createdDirs: readonly string[];
@@ -1405,15 +1611,246 @@ function verifyExistingHostDemoLedgerDirReadOnly(params: {
 }
 
 /**
+ * `--mode live_paper`에서 호스트 `./data/ledger`(`workspace.sqlite` 실존 · `DEMO` 마커/`_gon_demo_ledger_origin` 부재)와
+ * `./volumes/secrets`(`infisical-auth.json` `0600` · `O_NOFOLLOW` · `nlink === 1` · 스키마 및 선택 `alert-webhook.env`)를
+ * 시크릿 값을 절대 출력·반환하지 않고 읽기 전용으로 검증한다.
+ */
+function verifyHostLivePaperSecretsAndLedgerReadOnly(params: {
+  secretsDir: string;
+  ledgerDir: string;
+  requireFilesPresent: boolean;
+  expectedUid: number | null;
+  expectedGid: number | null;
+  env: NodeJS.ProcessEnv;
+  forbiddenDirs: readonly string[];
+  boundaryRoot: string;
+}): void {
+  const {
+    secretsDir,
+    ledgerDir,
+    requireFilesPresent,
+    expectedUid,
+    expectedGid,
+    env,
+    forbiddenDirs,
+    boundaryRoot,
+  } = params;
+
+  const secretsDirStat = lstatSync(secretsDir, { throwIfNoEntry: false });
+  if (secretsDirStat) {
+    const authFilePath = join(secretsDir, LIVE_PAPER_INFISICAL_AUTH_FILENAME);
+    const authStat = lstatSync(authFilePath, { throwIfNoEntry: false });
+    if (requireFilesPresent || authStat !== undefined) {
+      try {
+        const machineAuth = readStrictProductionMachineAuthFile({
+          env: {},
+          expectedUid,
+          expectedGid,
+          pinnedAuthFilePath: authFilePath,
+          requireSingleHardlink: true,
+          ignoreEnvDomainFallback: true,
+        });
+        parseValidatedExternalHttpsOriginTuple(
+          machineAuth.domain,
+          'Infisical domain',
+          (_code, message) => new ContainerPreflightError('PREFLIGHT_AUTH_FILE_INVALID', message),
+        );
+      } catch (err) {
+        if (err instanceof ContainerPreflightError) {
+          throw err;
+        }
+        if (err instanceof ProdBootstrapError) {
+          if (err.code === 'AUTH_FILE_SYMLINK_FORBIDDEN') {
+            throw new ContainerPreflightError('PREFLIGHT_SYMLINK_FORBIDDEN', err.message);
+          }
+          if (err.code === 'AUTH_FILE_PERMISSION_INVALID') {
+            throw new ContainerPreflightError('PREFLIGHT_PERMISSION_INVALID', err.message);
+          }
+          if (err.code === 'AUTH_FILE_UID_MISMATCH') {
+            throw new ContainerPreflightError('PREFLIGHT_UID_GID_INVALID', err.message);
+          }
+          throw new ContainerPreflightError('PREFLIGHT_AUTH_FILE_INVALID', err.message);
+        }
+        throw new ContainerPreflightError(
+          'PREFLIGHT_AUTH_FILE_INVALID',
+          '호스트 ./volumes/secrets/infisical-auth.json 검증에 실패했습니다.',
+        );
+      }
+    }
+
+    const webhookEnvPath = join(secretsDir, LIVE_PAPER_ALERT_WEBHOOK_ENV_FILENAME);
+    try {
+      readOptionalLivePaperAlertWebhookEnvFile({
+        filePath: webhookEnvPath,
+        expectedUid,
+        expectedGid,
+      });
+    } catch (err) {
+      if (err instanceof ContainerBootstrapError) {
+        if (err.code === 'CONTAINER_STORAGE_SYMLINK_FORBIDDEN') {
+          throw new ContainerPreflightError('PREFLIGHT_SYMLINK_FORBIDDEN', err.message);
+        }
+        if (err.code === 'CONTAINER_STORAGE_PERMISSION_INVALID') {
+          throw new ContainerPreflightError('PREFLIGHT_PERMISSION_INVALID', err.message);
+        }
+        if (err.code === 'CONTAINER_UID_GID_INVALID') {
+          throw new ContainerPreflightError('PREFLIGHT_UID_GID_INVALID', err.message);
+        }
+        throw new ContainerPreflightError('PREFLIGHT_AUTH_FILE_INVALID', err.message);
+      }
+      throw new ContainerPreflightError(
+        'PREFLIGHT_AUTH_FILE_INVALID',
+        '호스트 ./volumes/secrets/alert-webhook.env 검증에 실패했습니다.',
+      );
+    }
+  } else if (requireFilesPresent) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_DIR_MISSING',
+      `호스트 시크릿 바인드 디렉터리(${secretsDir})가 존재하지 않습니다.`,
+    );
+  }
+
+  const ledgerDirStat = lstatSync(ledgerDir, { throwIfNoEntry: false });
+  if (!ledgerDirStat) {
+    if (requireFilesPresent) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_DIR_MISSING',
+        `호스트 원장 바인드 디렉터리(${ledgerDir})가 존재하지 않습니다.`,
+      );
+    }
+    return;
+  }
+
+  const markerPath = join(ledgerDir, DEMO_LEDGER_MARKER_FILENAME);
+  if (lstatSync(markerPath, { throwIfNoEntry: false })) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_DEMO_LEDGER_FORBIDDEN',
+      'live_paper 모드에서는 DEMO 원장 마커(.gon-stock03-demo-ledger.json)가 존재하는 디렉터리를 사용할 수 없습니다.',
+    );
+  }
+
+  const workspaceDbPath = join(ledgerDir, WORKSPACE_DB_FILENAME);
+  const researchDbPath = join(ledgerDir, RESEARCH_DB_FILENAME);
+
+  const inspectFamily = (basePath: string, label: string) => {
+    let mainStat: ReturnType<typeof lstatSync> | undefined;
+    let sidecars = 0;
+    for (const suffix of SQLITE_SIDECARS) {
+      const candidate = `${basePath}${suffix}`;
+      const st = lstatSync(candidate, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_UNMARKED_OR_UNSAFE_DB',
+          `원장 파일(${label}${suffix})이 심볼릭 링크이거나 다중 하드링크(nlink !== 1)입니다.`,
+        );
+      }
+      if (
+        (expectedUid !== null && st.uid !== expectedUid) ||
+        (expectedGid !== null && st.gid !== expectedGid)
+      ) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_UID_GID_INVALID',
+          `원장 파일(${label}${suffix})의 UID/GID가 일치하지 않습니다.`,
+        );
+      }
+      if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o600) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_PERMISSION_INVALID',
+          `원장 파일(${label}${suffix}) 권한은 정확히 0600이어야 합니다.`,
+        );
+      }
+      if (suffix === '') mainStat = st;
+      else if ((SQLITE_ONLY_SIDECARS as readonly string[]).includes(suffix)) sidecars += 1;
+    }
+    return { mainStat, sidecars };
+  };
+
+  const ws = inspectFamily(workspaceDbPath, WORKSPACE_DB_FILENAME);
+  const res = inspectFamily(researchDbPath, RESEARCH_DB_FILENAME);
+
+  if ((!ws.mainStat && ws.sidecars > 0) || (!res.mainStat && res.sidecars > 0)) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_UNMARKED_OR_UNSAFE_DB',
+      '메인 SQLite 원장 없이 -wal/-shm/-journal 사이드카만 단독 존재합니다.',
+    );
+  }
+  if ((ws.mainStat && ws.mainStat.size <= 0) || (res.mainStat && res.mainStat.size <= 0)) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_UNMARKED_OR_UNSAFE_DB',
+      '0바이트 빈 SQLite 파일은 허용되지 않습니다.',
+    );
+  }
+  if (!ws.mainStat && requireFilesPresent) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_UNMARKED_OR_UNSAFE_DB',
+      'live_paper 컷오버 검증에는 기존 비공백 workspace.sqlite 원장이 반드시 존재해야 합니다.',
+    );
+  }
+
+  try {
+    if (ws.mainStat) {
+      verifySqliteIntegrityAndOriginViaTempCopy({
+        dbFilePath: workspaceDbPath,
+        label: WORKSPACE_DB_FILENAME,
+        forbidDemoOriginTable: true,
+        expectedUid,
+        expectedGid,
+        env,
+        forbiddenDirs,
+        boundaryRoot,
+      });
+    }
+    if (res.mainStat) {
+      verifySqliteIntegrityAndOriginViaTempCopy({
+        dbFilePath: researchDbPath,
+        label: RESEARCH_DB_FILENAME,
+        forbidDemoOriginTable: true,
+        expectedUid,
+        expectedGid,
+        env,
+        forbiddenDirs,
+        boundaryRoot,
+      });
+    }
+  } catch (err) {
+    if (err instanceof ContainerPreflightError) {
+      throw err;
+    }
+    if (err instanceof ContainerBootstrapError) {
+      if (err.code === 'LIVE_PAPER_DEMO_LEDGER_FORBIDDEN') {
+        throw new ContainerPreflightError('PREFLIGHT_DEMO_LEDGER_FORBIDDEN', err.message);
+      }
+      throw new ContainerPreflightError('PREFLIGHT_UNMARKED_OR_UNSAFE_DB', err.message);
+    }
+    throw new ContainerPreflightError(
+      'PREFLIGHT_UNMARKED_OR_UNSAFE_DB',
+      'live_paper 원장 무결성 또는 출처 검증에 실패했습니다.',
+    );
+  }
+}
+
+/**
  * 호스트 Docker Compose 바인드 마운트 경로의 보안 불변식을 2단계(Phase 1 읽기 전용 → Phase 2 선택 생성)로 검증한다.
  */
 export function runContainerPreflight(
   options: ContainerPreflightOptions = {},
 ): ContainerPreflightSummary {
   const env = options.env ?? process.env;
+  const mode: ContainerRuntimeMode = options.mode ?? 'demo';
+  if (mode !== 'demo' && mode !== 'live_paper') {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_CLI_ARG_INVALID',
+      `지원되지 않는 컨테이너 프리플라이트 모드입니다: ${String(mode)}`,
+    );
+  }
   const prepare = options.prepare === true;
   const repoDir = resolve(options.repoDir ?? process.cwd());
   const composePath = join(repoDir, options.composeFileName ?? 'docker-compose.yml');
+  const livePaperComposePath = join(
+    repoDir,
+    options.livePaperComposeFileName ?? 'docker-compose.live-paper.yml',
+  );
 
   const readIdentity =
     options.statIdentityForTest ??
@@ -1482,7 +1919,7 @@ export function runContainerPreflight(
   const composeRaw = readFileSync(composePath, 'utf8');
   assertStrictSupportedComposeStructure(composeRaw);
 
-  const mounts = parseComposeVolumes(composeRaw);
+  let mounts = parseComposeVolumes(composeRaw);
   if (mounts.length === 0) {
     throw new ContainerPreflightError(
       'PREFLIGHT_COMPOSE_INVALID',
@@ -1490,13 +1927,153 @@ export function runContainerPreflight(
     );
   }
 
+  // 기본 docker-compose.yml 5대 바인드 마운트 계약은 두 모드 모두에서 100% 무변경 확인
+  const baseGonMounts = mounts.filter((m) => m.service === 'gon-stock03');
+  if (baseGonMounts.length !== EXPECTED_GON_STOCK03_BIND_MOUNTS.length) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_MISSING_REQUIRED_MOUNTS',
+      `gon-stock03 서비스의 기본 바인드 마운트 수(${baseGonMounts.length})가 필수 5개와 일치하지 않습니다.`,
+    );
+  }
+  for (const expectedTuple of EXPECTED_GON_STOCK03_BIND_MOUNTS) {
+    const matching = baseGonMounts.filter(
+      (m) =>
+        m.type === 'bind' &&
+        m.anonymous !== true &&
+        m.source === expectedTuple.source &&
+        m.target === expectedTuple.target &&
+        m.readOnly === expectedTuple.readOnly &&
+        m.createHostPath === false,
+    );
+    if (matching.length !== 1) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_MISSING_REQUIRED_MOUNTS',
+        `gon-stock03 필수 마운트 계약 불일치 또는 누락: ${expectedTuple.source} -> ${expectedTuple.target} (ro=${expectedTuple.readOnly})`,
+      );
+    }
+  }
+
+  if (mode === 'live_paper') {
+    try {
+      assertNoSymlinkInChain(livePaperComposePath);
+    } catch {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_SYMLINK_FORBIDDEN',
+        'docker-compose.live-paper.yml 경로 체인에 심볼릭 링크는 허용되지 않습니다.',
+      );
+    }
+    const overStat = lstatSync(livePaperComposePath, { throwIfNoEntry: false });
+    if (!overStat || overStat.isSymbolicLink() || !overStat.isFile()) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_COMPOSE_INVALID',
+        `유효한 일반 docker-compose.live-paper.yml 파일을 찾을 수 없습니다: ${livePaperComposePath}`,
+      );
+    }
+    const overrideRaw = readFileSync(livePaperComposePath, 'utf8');
+    assertStrictSupportedComposeStructure(overrideRaw, { allowComposeOverrideTags: true });
+
+    const baseSvc = parseComposeServiceContract(composeRaw, 'gon-stock03');
+    const overSvc = parseComposeServiceContract(overrideRaw, 'gon-stock03');
+
+    if (overSvc.image !== 'gon-stock03:phase2-live-paper') {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_COMPOSE_INVALID',
+        `docker-compose.live-paper.yml의 image는 'gon-stock03:phase2-live-paper'여야 합니다(현재: ${overSvc.image ?? 'missing'}).`,
+      );
+    }
+    if ((overSvc.readOnly ?? baseSvc.readOnly) !== true) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_COMPOSE_INVALID',
+        'live_paper 컨테이너는 read_only: true 루트 파일시스템이 필수입니다.',
+      );
+    }
+    if (!overSvc.dnsResetEmpty) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_NETWORK_CONFIG_INVALID',
+        "docker-compose.live-paper.yml에는 DEMO DNS 블랙홀을 해제하는 'dns: !reset []' 선언이 필수입니다.",
+      );
+    }
+    if (overSvc.networks.length !== 1 || overSvc.networks[0] !== 'live_paper_egress') {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_NETWORK_CONFIG_INVALID',
+        "docker-compose.live-paper.yml의 gon-stock03 네트워크는 단독 'live_paper_egress'(!override)여야 합니다.",
+      );
+    }
+
+    const overNetworks = parseComposeNetworks(overrideRaw);
+    const egressNet = overNetworks.get('live_paper_egress');
+    const bridgeName = egressNet?.driverOpts['com.docker.network.bridge.name'];
+    if (
+      !egressNet ||
+      egressNet.driver !== 'bridge' ||
+      egressNet.internal === true ||
+      bridgeName !== 'br-gonstocklp' ||
+      Buffer.byteLength(bridgeName, 'utf8') > 15 ||
+      egressNet.driverOpts['com.docker.network.bridge.enable_ip_masquerade'] !== 'true' ||
+      egressNet.driverOpts['com.docker.network.bridge.enable_icc'] !== 'false'
+    ) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_NETWORK_CONFIG_INVALID',
+        'live_paper_egress 브리지 계약(driver=bridge, name=br-gonstocklp, enable_ip_masquerade=true, enable_icc=false)이 일치하지 않습니다.',
+      );
+    }
+
+    const effectivePorts = overSvc.ports.length > 0 ? overSvc.ports : baseSvc.ports;
+    const expectedPortSet = new Set(['127.0.0.1:4304:4304', '127.0.0.1:4303:4303']);
+    if (
+      effectivePorts.length !== 2 ||
+      !effectivePorts.every((p) => expectedPortSet.has(p)) ||
+      new Set(effectivePorts).size !== 2
+    ) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_COMPOSE_INVALID',
+        'live_paper 컨테이너 포트는 오직 127.0.0.1:4304:4304 및 127.0.0.1:4303:4303 루프백 매핑만 허용됩니다.',
+      );
+    }
+
+    const mergedEnv: Record<string, string> = {
+      ...baseSvc.environment,
+      ...overSvc.environment,
+    };
+    if (mergedEnv.GON_STOCK_CONTAINER_MODE !== 'live_paper') {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_COMPOSE_INVALID',
+        "docker-compose.live-paper.yml의 GON_STOCK_CONTAINER_MODE는 'live_paper'여야 합니다.",
+      );
+    }
+    const forbiddenComposeEnvKeys = Object.keys(mergedEnv).filter((k) =>
+      FORBIDDEN_COMPOSE_ENV_PREFIXES.some((prefix) => k.startsWith(prefix)),
+    );
+    const forbiddenProxyKeys = findForbiddenProxyEnvKeys(mergedEnv);
+    if (forbiddenComposeEnvKeys.length > 0 || forbiddenProxyKeys.length > 0) {
+      const badNames = [...forbiddenComposeEnvKeys, ...forbiddenProxyKeys].sort().join(', ');
+      throw new ContainerPreflightError(
+        'PREFLIGHT_COMPOSE_SECRET_ENV_FORBIDDEN',
+        `Compose environment에 금지된 시크릿·오버라이드·프록시 변수(${badNames})가 포함되어 있습니다(/proc/PID/environ 노출 차단).`,
+      );
+    }
+
+    mounts = parseComposeVolumes(overrideRaw);
+    if (mounts.length === 0) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_COMPOSE_INVALID',
+        'docker-compose.live-paper.yml에서 6대 바인드 마운트 설정을 찾지 못했습니다.',
+      );
+    }
+  }
+
+  const expectedRequiredMounts =
+    mode === 'live_paper'
+      ? EXPECTED_LIVE_PAPER_GON_STOCK03_BIND_MOUNTS
+      : EXPECTED_GON_STOCK03_BIND_MOUNTS;
+
   // [m1 · Major 5] gon-stock03 및 모든 서비스의 비승인·익명·named·tmpfs 볼륨을 전수 차단하고 승인된 bind 마운트만 허용
   const gonMounts = mounts.filter((m) => m.service === 'gon-stock03');
   for (const gm of gonMounts) {
     if (gm.type !== 'bind' || gm.anonymous === true || gm.source.length === 0) {
       throw new ContainerPreflightError(
         'PREFLIGHT_MISSING_REQUIRED_MOUNTS',
-        `gon-stock03 서비스에는 승인된 5대 bind 마운트 외의 볼륨(type=${gm.type ?? 'unknown'}, target=${gm.target})을 사용할 수 없습니다.`,
+        `gon-stock03 서비스에는 승인된 ${expectedRequiredMounts.length}대 bind 마운트 외의 볼륨(type=${gm.type ?? 'unknown'}, target=${gm.target})을 사용할 수 없습니다.`,
       );
     }
   }
@@ -1548,13 +2125,13 @@ export function runContainerPreflight(
     hostMountCandidates.push({ spec: m, absSource, expectedCanonical });
   }
 
-  if (gonMounts.length !== EXPECTED_GON_STOCK03_BIND_MOUNTS.length) {
+  if (gonMounts.length !== expectedRequiredMounts.length) {
     throw new ContainerPreflightError(
       'PREFLIGHT_MISSING_REQUIRED_MOUNTS',
-      `gon-stock03 서비스의 바인드 마운트 수(${gonMounts.length})가 필수 5개와 일치하지 않습니다.`,
+      `gon-stock03 서비스의 바인드 마운트 수(${gonMounts.length})가 필수 ${expectedRequiredMounts.length}개와 일치하지 않습니다.`,
     );
   }
-  for (const expectedTuple of EXPECTED_GON_STOCK03_BIND_MOUNTS) {
+  for (const expectedTuple of expectedRequiredMounts) {
     const matching = gonMounts.filter(
       (m) =>
         m.type === 'bind' &&
@@ -1785,9 +2362,23 @@ export function runContainerPreflight(
   }
 
   const ledgerHostDir = resolve(repoDir, './data/ledger');
-  if (lstatSync(ledgerHostDir, { throwIfNoEntry: false })) {
-    verifyExistingHostDemoLedgerDirReadOnly({
+  if (mode === 'demo') {
+    if (lstatSync(ledgerHostDir, { throwIfNoEntry: false })) {
+      verifyExistingHostDemoLedgerDirReadOnly({
+        ledgerDir: ledgerHostDir,
+        expectedUid,
+        expectedGid,
+        env,
+        forbiddenDirs: tmpForbiddenDirs,
+        boundaryRoot: repoDir,
+      });
+    }
+  } else {
+    const secretsHostDir = resolve(repoDir, './volumes/secrets');
+    verifyHostLivePaperSecretsAndLedgerReadOnly({
+      secretsDir: secretsHostDir,
       ledgerDir: ledgerHostDir,
+      requireFilesPresent: !prepare,
       expectedUid,
       expectedGid,
       env,
@@ -1933,6 +2524,7 @@ export function runContainerPreflight(
 
   return {
     ok: true,
+    mode,
     prepared: prepare,
     repoDir,
     createdDirs: createdBindDirs,
@@ -1942,10 +2534,12 @@ export function runContainerPreflight(
 
 export function parseContainerPreflightArgs(argv: readonly string[]): {
   repoDir?: string;
+  mode: ContainerRuntimeMode;
   prepare: boolean;
   json: boolean;
 } {
   let repoDir: string | undefined;
+  let mode: ContainerRuntimeMode = 'demo';
   let prepare = false;
   let json = false;
 
@@ -1955,6 +2549,15 @@ export function parseContainerPreflightArgs(argv: readonly string[]): {
       prepare = true;
     } else if (arg === '--json') {
       json = true;
+    } else if (arg === '--mode') {
+      const val = argv[++i];
+      if (val !== 'demo' && val !== 'live_paper') {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_CLI_ARG_INVALID',
+          "--mode 옵션은 'demo' 또는 'live_paper'만 허용됩니다.",
+        );
+      }
+      mode = val;
     } else if (arg === '--repo-dir') {
       const val = argv[++i];
       if (!val || val.startsWith('--')) {
@@ -1971,7 +2574,7 @@ export function parseContainerPreflightArgs(argv: readonly string[]): {
       );
     }
   }
-  return { repoDir, prepare, json };
+  return { repoDir, mode, prepare, json };
 }
 
 const isDirectEntry = (() => {
@@ -1987,7 +2590,11 @@ const isDirectEntry = (() => {
 if (isDirectEntry) {
   try {
     const cli = parseContainerPreflightArgs(process.argv.slice(2));
-    const summary = runContainerPreflight({ repoDir: cli.repoDir, prepare: cli.prepare });
+    const summary = runContainerPreflight({
+      repoDir: cli.repoDir,
+      mode: cli.mode,
+      prepare: cli.prepare,
+    });
     console.log(JSON.stringify({ event: 'container_preflight_ok', ...summary }));
   } catch (err) {
     const code = err instanceof ContainerPreflightError ? err.code : 'PREFLIGHT_FAILED';

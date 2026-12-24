@@ -1,0 +1,15 @@
+# ~/.config/systemd/user/gon-stock03-ai-alpha-scores.timer (홈서버 192.168.0.5 전용 · Opt-In)
+# 평일 장후(17:00 KST) AI Alpha 일일 스코어(latest-scores.json) 자동 갱신 타이머 (비루트 systemd --user)
+# - Persistent=false 필수: 호스트 재부팅 시 비정상 시각 추격 실행 및 장중 KIS 토큰 쿨다운(EGW00133) 경합을 원천 차단합니다.
+
+[Unit]
+Description=Weekday Post-Close AI Alpha Daily Scores Update Timer for GON Stock03 Homeserver (17:00 KST, Opt-In)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 17:00:00 Asia/Seoul
+Persistent=false
+AccuracySec=1min
+Unit=gon-stock03-ai-alpha-scores.service
+
+[Install]
+WantedBy=timers.target

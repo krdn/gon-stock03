@@ -1,0 +1,31 @@
+# ~/.config/systemd/user/gon-stock03-auto-arm.service (홈서버 192.168.0.5 전용 · 기본 비활성 Opt-In)
+# GON Stock03 홈서버 평일 08:40 KST KIS 모의 전용 결정론적 HTTP-only 자동 무장 유닛 (비루트 systemd --user · TIER_2 Opt-In)
+#
+# 핵심 불변식:
+# 1. 기본 비활성(Opt-In) 유지: 소유자 TIER_2 별도 승인 전에는 절대 enable 하지 않습니다.
+# 2. PrivateTmp=no + /usr/bin/flock -F -w 60 /tmp/gon-stock03-kis.lock으로 호스트 외부 KIS 스크립트와 직렬화합니다.
+# 3. 순수 루프백 HTTP(http://127.0.0.1:4304)만 호출하며 컨테이너 SQLite 원장·시크릿 볼륨은 InaccessiblePaths=-로 차단합니다.
+
+[Unit]
+Description=GON Stock03 Homeserver Pre-Open Paper Autopilot Auto-Arm Guard (User Service, Opt-In)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=240
+Restart=no
+WorkingDirectory=/data/gon-stock03
+
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=no
+
+InaccessiblePaths=-/data/gon-stock03/data/ledger
+InaccessiblePaths=-/data/gon-stock03/volumes/backups
+InaccessiblePaths=-/data/gon-stock03/volumes/state
+InaccessiblePaths=-/data/gon-stock03/volumes/secrets
+
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Seoul
+Environment=GON_STOCK_API_BASE_URL=http://127.0.0.1:4304
+
+ExecStart=/usr/bin/flock -F -w 60 /tmp/gon-stock03-kis.lock /usr/bin/node --import tsx /data/gon-stock03/scripts/pre-open-auto-arm.ts

@@ -53,7 +53,7 @@ const DEFAULT_PROD_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_RETRY_DELAYS_MS = [250, 750] as const;
 const SQLITE_SIDECARS = ['', '-wal', '-shm', '-journal'] as const;
 
-const FORBIDDEN_CONTRACT_OR_APPROVAL_ENV_KEYS = [
+export const FORBIDDEN_CONTRACT_OR_APPROVAL_ENV_KEYS = [
   'KIS_STRATEGY_CONTRACT',
   'KIS_STRATEGY_CONTRACT_FILE',
   'KIS_PAPER_APPROVAL',
@@ -320,13 +320,24 @@ function basenameOrPath(filePath: string): string {
   return idx >= 0 ? filePath.slice(idx + 1) : filePath;
 }
 
+export interface ReadStrictProductionMachineAuthFileOptions {
+  env: NodeJS.ProcessEnv;
+  expectedUid?: number | null;
+  expectedGid?: number | null;
+  /** 고정 경로 핀닝 시 환경변수(INFISICAL_AUTH_FILE)를 참조하지 않고 해당 절대 경로만 검증·로드한다. */
+  pinnedAuthFilePath?: string;
+  /** `true`이면 다중 하드링크(`nlink !== 1`)를 거부한다. */
+  requireSingleHardlink?: boolean;
+  /** `true`이면 `domain` 미기재 시 `INFISICAL_DOMAIN` 환경변수를 읽지 않고 `DEFAULT_INFISICAL_DOMAIN`으로 고정한다. */
+  ignoreEnvDomainFallback?: boolean;
+}
+
 /**
  * 프로덕션 `INFISICAL_AUTH_FILE`을 `assertNoSymlinkInChain` + `O_NOFOLLOW` + 파일 `0600` + 부모 `0700` + UID 일치로 읽는다.
  */
-export function readStrictProductionMachineAuthFile(options: {
-  env: NodeJS.ProcessEnv;
-  expectedUid?: number | null;
-}): MachineAuthConfig {
+export function readStrictProductionMachineAuthFile(
+  options: ReadStrictProductionMachineAuthFileOptions,
+): MachineAuthConfig {
   const { env } = options;
   const expectedUid =
     options.expectedUid !== undefined
@@ -334,6 +345,7 @@ export function readStrictProductionMachineAuthFile(options: {
       : typeof process.getuid === 'function'
         ? process.getuid()
         : null;
+  const expectedGid = options.expectedGid !== undefined ? options.expectedGid : null;
 
   // 유닛 Environment=에 토큰·시크릿을 직접 주입해 /proc/PID/environ에 노출되는 것을 원천 거부
   if (
@@ -346,19 +358,24 @@ export function readStrictProductionMachineAuthFile(options: {
     );
   }
 
-  const baseHome =
-    env.HOME?.trim() && isAbsolute(env.HOME.trim()) ? resolve(env.HOME.trim()) : homedir();
-  const defaultAuthPath = join(baseHome, '.config', 'gon-stock03', 'infisical-auth.json');
-  const rawAuthFile = env.INFISICAL_AUTH_FILE?.trim();
+  let candidatePath: string;
+  if (options.pinnedAuthFilePath !== undefined) {
+    candidatePath = options.pinnedAuthFilePath.trim();
+  } else {
+    const baseHome =
+      env.HOME?.trim() && isAbsolute(env.HOME.trim()) ? resolve(env.HOME.trim()) : homedir();
+    const defaultAuthPath = join(baseHome, '.config', 'gon-stock03', 'infisical-auth.json');
+    const rawAuthFile = env.INFISICAL_AUTH_FILE?.trim();
 
-  if (env.INFISICAL_AUTH_FILE !== undefined && rawAuthFile === '') {
-    throw new ProdBootstrapError(
-      'AUTH_FILE_INVALID',
-      '프로덕션 기동에서는 INFISICAL_AUTH_FILE을 빈 문자열로 비활성화할 수 없습니다.',
-    );
+    if (env.INFISICAL_AUTH_FILE !== undefined && rawAuthFile === '') {
+      throw new ProdBootstrapError(
+        'AUTH_FILE_INVALID',
+        '프로덕션 기동에서는 INFISICAL_AUTH_FILE을 빈 문자열로 비활성화할 수 없습니다.',
+      );
+    }
+    candidatePath = rawAuthFile || defaultAuthPath;
   }
 
-  const candidatePath = rawAuthFile || defaultAuthPath;
   if (!isAbsolute(candidatePath)) {
     throw new ProdBootstrapError(
       'AUTH_FILE_INVALID',
@@ -402,6 +419,12 @@ export function readStrictProductionMachineAuthFile(options: {
       `머신 인증 디렉터리 소유자 UID(${parentStat.uid})가 실행 프로세스 UID(${expectedUid})와 일치하지 않습니다.`,
     );
   }
+  if (expectedGid !== null && parentStat.gid !== expectedGid) {
+    throw new ProdBootstrapError(
+      'AUTH_FILE_UID_MISMATCH',
+      `머신 인증 디렉터리 소유 그룹 GID(${parentStat.gid})가 실행 프로세스 GID(${expectedGid})와 일치하지 않습니다.`,
+    );
+  }
 
   const preOpenStat = lstatSync(authFilePath, { throwIfNoEntry: false });
   if (!preOpenStat) {
@@ -414,6 +437,12 @@ export function readStrictProductionMachineAuthFile(options: {
     throw new ProdBootstrapError(
       'AUTH_FILE_SYMLINK_FORBIDDEN',
       '머신 인증 파일에 심볼릭 링크는 허용하지 않습니다.',
+    );
+  }
+  if (options.requireSingleHardlink && preOpenStat.nlink !== 1) {
+    throw new ProdBootstrapError(
+      'AUTH_FILE_INVALID',
+      '머신 인증 파일에 다중 하드링크(nlink !== 1)는 허용되지 않습니다.',
     );
   }
 
@@ -439,7 +468,8 @@ export function readStrictProductionMachineAuthFile(options: {
       fdStat.size <= 0 ||
       fdStat.size > MAX_AUTH_FILE_BYTES ||
       fdStat.dev !== preOpenStat.dev ||
-      fdStat.ino !== preOpenStat.ino
+      fdStat.ino !== preOpenStat.ino ||
+      (options.requireSingleHardlink && fdStat.nlink !== 1)
     ) {
       throw new ProdBootstrapError(
         'AUTH_FILE_INVALID',
@@ -456,6 +486,12 @@ export function readStrictProductionMachineAuthFile(options: {
       throw new ProdBootstrapError(
         'AUTH_FILE_UID_MISMATCH',
         `머신 인증 파일 소유자 UID(${fdStat.uid})가 실행 프로세스 UID(${expectedUid})와 일치하지 않습니다.`,
+      );
+    }
+    if (expectedGid !== null && fdStat.gid !== expectedGid) {
+      throw new ProdBootstrapError(
+        'AUTH_FILE_UID_MISMATCH',
+        `머신 인증 파일 소유 그룹 GID(${fdStat.gid})가 실행 프로세스 GID(${expectedGid})와 일치하지 않습니다.`,
       );
     }
 
@@ -479,14 +515,18 @@ export function readStrictProductionMachineAuthFile(options: {
 
     let resolvedDomain = parsed.data.domain?.replace(/\/+$/, '');
     if (!resolvedDomain) {
-      const envDomain = resolveInfisicalDomain(env);
-      if (!envDomain) {
-        throw new ProdBootstrapError(
-          'AUTH_FILE_INVALID',
-          'INFISICAL_DOMAIN은 인증정보·쿼리가 없는 HTTPS 주소여야 합니다.',
-        );
+      if (options.ignoreEnvDomainFallback) {
+        resolvedDomain = DEFAULT_INFISICAL_DOMAIN;
+      } else {
+        const envDomain = resolveInfisicalDomain(env);
+        if (!envDomain) {
+          throw new ProdBootstrapError(
+            'AUTH_FILE_INVALID',
+            'INFISICAL_DOMAIN은 인증정보·쿼리가 없는 HTTPS 주소여야 합니다.',
+          );
+        }
+        resolvedDomain = envDomain || DEFAULT_INFISICAL_DOMAIN;
       }
-      resolvedDomain = envDomain || DEFAULT_INFISICAL_DOMAIN;
     }
 
     return {
@@ -528,72 +568,40 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-export interface BootstrapProdEnvironmentOptions {
-  env?: NodeJS.ProcessEnv;
-  expectedUid?: number | null;
+export interface InjectVerifiedKisSecretsOptions {
+  env: NodeJS.ProcessEnv;
+  machineAuth: MachineAuthConfig;
   transport?: typeof fetch;
   requestTimeoutMs?: number;
   retryDelaysMs?: readonly number[];
+  stockTarget?: {
+    projectId: string;
+    secretPath: string;
+  };
 }
 
 /**
- * 프로덕션 환경·원장·머신 인증을 검증하고 인프로세스로 KIS 비밀을 주입한 뒤 모든 `INFISICAL_*` 변수를 소거한다.
- * 어떠한 단계라도 실패하면 `INFISICAL_*` 변수를 먼저 소거하고 Fail-Closed `ProdBootstrapError`를 던진다.
+ * 검증된 `MachineAuthConfig`로 Universal Auth 조회·KIS 필수 4대 키 및 선택 키 인프로세스 주입·`KisClient.configured()` 형식 검증·
+ * 모든 `INFISICAL_*` 환경변수 소거를 단일 공통 계약으로 수행한다(`start-prod.ts` · `start-container.ts` `live_paper` 공유).
+ * 실패 시 주입된 부분 키를 전량 회수하고 `INFISICAL_*` 변수를 소거한 뒤 `ProdBootstrapError`를 던진다.
  */
-export async function bootstrapProductionEnvironment(
-  options: BootstrapProdEnvironmentOptions = {},
-): Promise<{
-  dataDir: string;
-  workspaceDbPath: string;
-  researchDbPath: string;
-  attemptsUsed: number;
-}> {
-  const env = options.env ?? process.env;
+export async function injectVerifiedKisSecretsInProcess(
+  options: InjectVerifiedKisSecretsOptions,
+): Promise<{ attemptsUsed: number; injectedSecretKeys: readonly string[] }> {
+  const { env, machineAuth } = options;
   const transport = createTimeoutWrappedTransport(
     options.transport ?? fetch,
     options.requestTimeoutMs ?? DEFAULT_PROD_REQUEST_TIMEOUT_MS,
   );
   const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   const maxRetries = Math.min(2, retryDelays.length);
+  const stockTarget = options.stockTarget ?? {
+    projectId: env.INFISICAL_STOCK_PROJECT_ID?.trim() || DEFAULT_STOCK_PROJECT_ID,
+    secretPath: env.INFISICAL_STOCK_PATH?.trim() || DEFAULT_STOCK_SECRET_PATH,
+  };
   const injectedSecretKeys: string[] = [];
 
   try {
-    env.NODE_ENV = 'production';
-
-    // 0) 전용 계약/승인 파일(STOCK_DATA_DIR 우회) 및 사전 평문 KIS_* 환경변수(/proc/PID/environ 노출) 즉시 거부
-    assertNoContractOrApprovalEnvOverride(env);
-    assertNoPreInjectedPlaintextKisEnv(env);
-
-    // 1) 리스너 설정 선검증 (HOST=127.0.0.1 단독, 포트 1..65535, 중복 포트 차단)
-    try {
-      resolveRuntimeListenerConfig(env, {
-        strictProductionLoopback: true,
-        disallowZeroPort: true,
-      });
-    } catch (err) {
-      throw new ProdBootstrapError(
-        'LISTENER_CONFIG_INVALID',
-        err instanceof Error ? err.message : '리스너 포트/호스트 설정이 유효하지 않습니다.',
-      );
-    }
-
-    // 2) 데이터 디렉터리(0700) 및 기존 workspace.sqlite(0600) 존재·권한·비-심볼릭·UID 검증
-    const dbPaths = validateProductionDataDirectory({
-      env,
-      expectedUid: options.expectedUid,
-    });
-
-    // 3) 머신 인증 파일(0600, 부모 0700, O_NOFOLLOW, UID 일치) 로드
-    const machineAuth = readStrictProductionMachineAuthFile({
-      env,
-      expectedUid: options.expectedUid,
-    });
-    const stockTarget = {
-      projectId: env.INFISICAL_STOCK_PROJECT_ID?.trim() || DEFAULT_STOCK_PROJECT_ID,
-      secretPath: env.INFISICAL_STOCK_PATH?.trim() || DEFAULT_STOCK_SECRET_PATH,
-    };
-
-    // 4) 제한 타임아웃 + 최대 2회 짧은 백오프 재시도로 Universal Auth 조회
     let attemptsUsed = 0;
     let lastFailReason = '알 수 없는 Infisical 조회 오류';
     let fetchedRecords: Awaited<ReturnType<typeof fetchKisSecretsViaUniversalAuth>> | null = null;
@@ -675,17 +683,94 @@ export async function bootstrapProductionEnvironment(
       );
     }
 
-    // 5) 주입 직후 모든 INFISICAL_* 환경변수 완전 소거
     deleteAllInfisicalEnvInPlace(env);
+
+    return {
+      attemptsUsed,
+      injectedSecretKeys,
+    };
+  } catch (err) {
+    for (const key of injectedSecretKeys) {
+      delete env[key];
+    }
+    deleteAllInfisicalEnvInPlace(env);
+    throw err;
+  }
+}
+
+export interface BootstrapProdEnvironmentOptions {
+  env?: NodeJS.ProcessEnv;
+  expectedUid?: number | null;
+  transport?: typeof fetch;
+  requestTimeoutMs?: number;
+  retryDelaysMs?: readonly number[];
+}
+
+/**
+ * 프로덕션 환경·원장·머신 인증을 검증하고 인프로세스로 KIS 비밀을 주입한 뒤 모든 `INFISICAL_*` 변수를 소거한다.
+ * 어떠한 단계라도 실패하면 `INFISICAL_*` 변수를 먼저 소거하고 Fail-Closed `ProdBootstrapError`를 던진다.
+ */
+export async function bootstrapProductionEnvironment(
+  options: BootstrapProdEnvironmentOptions = {},
+): Promise<{
+  dataDir: string;
+  workspaceDbPath: string;
+  researchDbPath: string;
+  attemptsUsed: number;
+}> {
+  const env = options.env ?? process.env;
+
+  try {
+    env.NODE_ENV = 'production';
+
+    // 0) 전용 계약/승인 파일(STOCK_DATA_DIR 우회) 및 사전 평문 KIS_* 환경변수(/proc/PID/environ 노출) 즉시 거부
+    assertNoContractOrApprovalEnvOverride(env);
+    assertNoPreInjectedPlaintextKisEnv(env);
+
+    // 1) 리스너 설정 선검증 (HOST=127.0.0.1 단독, 포트 1..65535, 중복 포트 차단)
+    try {
+      resolveRuntimeListenerConfig(env, {
+        strictProductionLoopback: true,
+        disallowZeroPort: true,
+      });
+    } catch (err) {
+      throw new ProdBootstrapError(
+        'LISTENER_CONFIG_INVALID',
+        err instanceof Error ? err.message : '리스너 포트/호스트 설정이 유효하지 않습니다.',
+      );
+    }
+
+    // 2) 데이터 디렉터리(0700) 및 기존 workspace.sqlite(0600) 존재·권한·비-심볼릭·UID 검증
+    const dbPaths = validateProductionDataDirectory({
+      env,
+      expectedUid: options.expectedUid,
+    });
+
+    // 3) 머신 인증 파일(0600, 부모 0700, O_NOFOLLOW, UID 일치) 로드
+    const machineAuth = readStrictProductionMachineAuthFile({
+      env,
+      expectedUid: options.expectedUid,
+    });
+    const stockTarget = {
+      projectId: env.INFISICAL_STOCK_PROJECT_ID?.trim() || DEFAULT_STOCK_PROJECT_ID,
+      secretPath: env.INFISICAL_STOCK_PATH?.trim() || DEFAULT_STOCK_SECRET_PATH,
+    };
+
+    // 4) 제한 타임아웃 + 최대 2회 짧은 백오프 재시도로 Universal Auth 조회 및 INFISICAL_* 소거
+    const { attemptsUsed } = await injectVerifiedKisSecretsInProcess({
+      env,
+      machineAuth,
+      transport: options.transport,
+      requestTimeoutMs: options.requestTimeoutMs,
+      retryDelaysMs: options.retryDelaysMs,
+      stockTarget,
+    });
 
     return {
       ...dbPaths,
       attemptsUsed,
     };
   } catch (err) {
-    for (const key of injectedSecretKeys) {
-      delete env[key];
-    }
     deleteAllInfisicalEnvInPlace(env);
     throw err;
   }

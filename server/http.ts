@@ -575,6 +575,10 @@ export function readPromotedStudioCandidatesFromResearchDb(
 export interface HttpServerSecurityOptions {
   /** `true`이면 외부 네트워크 수집·전송을 유발할 수 있는 HTTP 엔드포인트와 스케줄러를 오프라인 차단(503)한다. */
   demoOfflineOnly?: boolean;
+  /** `true`이면 `morning-analysis` 등 외부 CLI 자식 프로세스 실행 경로를 비활성화한다. */
+  disableExternalCliSubprocess?: boolean;
+  /** 단위 테스트 격리 기동 시 `process.env` 대신 참조할 환경변수 객체. */
+  runtimeEnv?: NodeJS.ProcessEnv;
 }
 
 const DEMO_OFFLINE_BLOCKED_POST_PATHS: ReadonlySet<string> = new Set([
@@ -621,6 +625,11 @@ export function makeServer(
   securityOptions?: HttpServerSecurityOptions,
 ) {
   const demoOfflineOnly = securityOptions?.demoOfflineOnly === true;
+  const runtimeEnv = securityOptions?.runtimeEnv ?? process.env;
+  const disableExternalCliSubprocess =
+    securityOptions?.disableExternalCliSubprocess === true ||
+    runtimeEnv.GON_STOCK_CONTAINER_MODE === 'live_paper' ||
+    runtimeEnv.GON_STOCK_CONTAINER_MODE === 'demo';
   const paper = new PaperBroker(store, kis, approval, contract, checkInstrument);
   let research: ResearchMountHandle;
   try {
@@ -664,7 +673,7 @@ export function makeServer(
     macroHistoryService ??
     new MacroHistoryService({
       now: morningNow,
-      fredApiKey: process.env.FRED_API_KEY,
+      fredApiKey: runtimeEnv.FRED_API_KEY,
     });
   const etfPdfSync =
     etfPdfSyncService ??
@@ -685,7 +694,7 @@ export function makeServer(
   const realtime = new Realtime(
     store,
     paper,
-    realtimeOptions?.config ?? Realtime.configuration(startupNotice),
+    realtimeOptions?.config ?? Realtime.configuration(startupNotice, runtimeEnv),
     realtimeOptions?.connect,
     realtimeOptions?.now,
     undefined,
@@ -694,7 +703,8 @@ export function makeServer(
   const account = () => (kis.configured() ? kis.accountFingerprint() : 'unconfigured');
   const notifier =
     alertNotifier ??
-    P0AlertNotifier.fromEnvironment({
+    new P0AlertNotifier({
+      env: runtimeEnv,
       now: realtimeOptions?.now,
       extraSecretsProvider: () => [realtime.configuredHtsId(), realtime.configuredApprovalKey()],
     });
@@ -957,13 +967,17 @@ export function makeServer(
         await applyExposure(report, store, kis, morningNow());
         report.createdAt = new Date(morningNow()).toISOString();
       }
-      if (process.env.STOCK_MORNING_ANALYST_MODEL && morningNow() < opening) {
+      if (
+        !disableExternalCliSubprocess &&
+        runtimeEnv.STOCK_MORNING_ANALYST_MODEL &&
+        morningNow() < opening
+      ) {
         try {
           const { docs, coverage } = await collectPublicDocuments(report.news);
           if (coverage.attempted > 0) report.analysisCoverage = coverage;
           report.analysis = await analyzeCollectedDocuments(
             docs,
-            process.env.STOCK_MORNING_ANALYST_MODEL,
+            runtimeEnv.STOCK_MORNING_ANALYST_MODEL,
             coverage,
             report.candidates,
           );

@@ -1,0 +1,49 @@
+# ~/.config/systemd/user/gon-stock03-ai-alpha-scores.service (홈서버 192.168.0.5 전용 · Opt-In)
+# GON Stock03 홈서버 평일 17:00 KST AI Alpha 트랙 S 일일 스코어(latest-scores.json) 자동 갱신 단발 유닛 (비루트 systemd --user)
+#
+# 운영 안전 및 격리 불변식:
+# 1. 주문 0건 · 자동매매 무접촉(shadowOnly: true), Holdout 292거래일 봉인 유지.
+# 2. 단일 인증 SSOT: /data/gon-stock03/volumes/secrets/infisical-auth.json(0600)을 읽기 전용으로 참조합니다.
+# 3. InaccessiblePaths=- 접두로 컨테이너 라이브 원장(/data/gon-stock03/data/ledger), 백업(/data/gon-stock03/volumes/backups),
+#    컨테이너 런타임 state(/data/gon-stock03/volumes/state) 접근을 커널 수준에서 원천 차단합니다.
+# 4. 독립 XDG_STATE_HOME=%h/.local/state를 사용하며 KIS IPC 경로 override(GON_STOCK_KIS_IPC_DIR)는 절대 지정하지 않습니다.
+# 5. 호스트 /tmp/gon-stock03-kis.lock을 공유하도록 PrivateTmp=no를 명시하며, Restart=no로 무한 재시도를 금지합니다.
+
+[Unit]
+Description=GON Stock03 Homeserver Weekday Post-Close AI Alpha Daily Scores Update (User Service, Opt-In)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=900
+Restart=no
+WorkingDirectory=/data/gon-stock03
+
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=no
+
+StandardOutput=journal
+StandardError=journal
+
+# 컨테이너 라이브 원장 · 백업 · state 및 전진검증 원장 접근 차단 (- 접두로 미생성 경로 기동 실패 방지)
+InaccessiblePaths=-/data/gon-stock03/data/ledger
+InaccessiblePaths=-/data/gon-stock03/volumes/backups
+InaccessiblePaths=-/data/gon-stock03/volumes/state
+InaccessiblePaths=-/data/gon-stock03/paper-forward
+InaccessiblePaths=-%h/.local/share/gon-stock03/data
+InaccessiblePaths=-%h/.local/share/gon-stock03/paper-forward
+InaccessiblePaths=-%h/.local/state/gon-stock03/backups
+InaccessiblePaths=-%h/.local/state/gon-stock03/account-leases
+
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Seoul
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=XDG_STATE_HOME=%h/.local/state
+Environment=INFISICAL_AUTH_FILE=/data/gon-stock03/volumes/secrets/infisical-auth.json
+Environment=GON_ALPHA_WAREHOUSE_DB_PATH=/data/gon-stock03/data/warehouse/alpha-warehouse.sqlite
+Environment=GON_AI_ALPHA_DIR=/data/gon-stock03/data/ai-alpha
+Environment=GON_AI_ALPHA_ARTIFACT_PATH=/data/gon-stock03/data/ai-alpha/artifacts/ai-alpha-v1-krx_stock_s-h20.artifact.json
+Environment=GON_AI_ALPHA_SNAPSHOT_DIR=%h/.local/state/gon-stock03/ai-alpha-snapshots
+Environment=GON_STOCK_API_BASE_URL=http://127.0.0.1:4304
+
+ExecStart=/usr/bin/node --import tsx /data/gon-stock03/scripts/update-ai-alpha-daily-scores.ts --json

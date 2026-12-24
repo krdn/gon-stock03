@@ -1,0 +1,23 @@
+# ~/.config/systemd/user/gon-stock03-backup.service (홈서버 192.168.0.5 전용)
+# GON Stock03 홈서버 2단계 live_paper 컨테이너 일일 SQLite 온라인 백업 및 격리 사본 복원 리허설 유닛 (비루트 systemd --user)
+#
+# 핵심 불변식:
+# 1. 호스트에서 컨테이너 바인드 마운트 중인 workspace.sqlite를 직접 열지 않고(SIGBUS · WAL 락 경합 차단),
+#    반드시 실행 중인 gon-stock03 컨테이너 내부에서 docker compose exec -T로 온라인 백업과 복원 리허설을 수행합니다.
+# 2. ./volumes/state/prod-ops.lock 배타 잠금(flock)으로 장후 배포·수동 복원과의 동시 실행을 차단합니다.
+# 3. read_only: true 컨테이너에서도 복원 리허설이 안전하게 동작하도록 쓰기 가능한 --temp-dir /app/volumes/state/rehearsal을 지정합니다.
+
+[Unit]
+Description=GON Stock03 Homeserver Container Online SQLite Backup and Restore Rehearsal (User Service)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/data/gon-stock03
+
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+Environment=TZ=Asia/Seoul
+
+ExecStart=/usr/bin/flock -F -w 240 ./volumes/state/prod-ops.lock /usr/bin/docker compose -f docker-compose.yml -f docker-compose.live-paper.yml exec -T gon-stock03 node --import tsx scripts/backup-sqlite.ts --and-verify --data-dir /app/data/ledger --backup-dir /app/volumes/backups --live-data-dir /app/data/ledger --temp-dir /app/volumes/state/rehearsal

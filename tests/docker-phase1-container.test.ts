@@ -446,7 +446,17 @@ test('2. start-container.ts DEMO 모드 잠금·시크릿 Fail-Closed 차단 및
   try {
     const { appRoot, homeDir, paths } = scaffoldContainerTree(root);
 
-    for (const badMode of ['', '   ', ' demo ', 'DEMO', 'live_paper', 'prod', 'paper']) {
+    for (const badMode of [
+      '',
+      '   ',
+      ' demo ',
+      'DEMO',
+      ' live_paper ',
+      'LIVE_PAPER',
+      'live-paper',
+      'prod',
+      'paper',
+    ]) {
       assert.throws(
         () =>
           bootstrapContainerEnvironment({
@@ -465,6 +475,24 @@ test('2. start-container.ts DEMO 모드 잠금·시크릿 Fail-Closed 차단 및
       assert.equal(existsSync(join(paths.dataDir, 'workspace.sqlite')), false);
       assert.equal(existsSync(paths.demoMarkerPath), false);
     }
+
+    // 2단계 live_paper 모드는 필수 6대 마운트(/app/secrets:ro 포함) 미충족 시 즉시 CONTAINER_REQUIRED_MOUNT_MISSING 차단
+    assert.throws(
+      () =>
+        bootstrapContainerEnvironment({
+          env: {
+            HOME: homeDir,
+            GON_STOCK_CONTAINER_MODE: 'live_paper',
+            HOST: '0.0.0.0',
+            STOCK_CONTAINER_BIND: '1',
+          },
+          containerRootForTest: appRoot,
+          isContainerRuntime: () => true,
+          readMountInfo: () => buildSafeMountInfo(paths),
+        }),
+      (err: unknown) =>
+        err instanceof ContainerBootstrapError && err.code === 'CONTAINER_REQUIRED_MOUNT_MISSING',
+    );
 
     const secretSentinel = 'CANARY_SECRET_VALUE_NEVER_PRINT_8842';
     const forbiddenCases: Array<[string, string]> = [

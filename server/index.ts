@@ -27,8 +27,12 @@ export interface StartConfiguredServerOptions {
   isContainerRuntime?: () => boolean;
   /** `true`이면 외부 네트워크 수집·전송 HTTP 라우트와 장전 스케줄러를 오프라인 차단(503)한다(`DEMO` 컨테이너 전용). */
   demoOfflineOnly?: boolean;
-  /** `true`이면 `workspace.sqlite` 미존재 시 암묵적 빈 DB·디렉터리 생성을 거부한다(`start-prod.ts` 전용). */
+  /** `true`이면 `workspace.sqlite` 미존재 시 암묵적 빈 DB·디렉터리 생성을 거부한다(`start-prod.ts` · `live_paper` 전용). */
   requireExistingPersistentDb?: boolean;
+  /** `true`이면 기동 직후 `Store`의 이전 `armed` 상태를 `disarmed` + `clearPriorRestartContext`로 초기화해 자동 `arm`을 차단한다(`live_paper` 첫 컷오버 기동용). */
+  forceDisarmOnStartup?: boolean;
+  /** `true`이면 외부 CLI 자식 프로세스(`morning-analysis` 등) 실행 경로를 비활성화한다. */
+  disableExternalCliSubprocess?: boolean;
   registerProcessSignals?: boolean;
   exitOnSignal?: boolean;
   silent?: boolean;
@@ -155,6 +159,14 @@ export async function startConfiguredServer(
   }
 
   const store = new Store(path, { contract, leaseOptions: { env } });
+  if (options.forceDisarmOnStartup) {
+    try {
+      store.setAutopilotArmedState(false, null, { clearPriorRestartContext: true });
+    } catch (err) {
+      store.close();
+      throw err;
+    }
+  }
   if ((contract || approval) && kis.configured()) {
     try {
       store.accountLease.acquire(kis.accountFingerprint());
@@ -174,6 +186,19 @@ export async function startConfiguredServer(
           nodeEnv: env.NODE_ENV,
         };
 
+  const securityOptions =
+    options.demoOfflineOnly ||
+    options.disableExternalCliSubprocess ||
+    env !== process.env
+      ? {
+          ...(options.demoOfflineOnly ? { demoOfflineOnly: true } : {}),
+          ...(options.disableExternalCliSubprocess
+            ? { disableExternalCliSubprocess: true }
+            : {}),
+          ...(env !== process.env ? { runtimeEnv: env } : {}),
+        }
+      : undefined;
+
   const server = makeServer(
     store,
     kis,
@@ -186,7 +211,7 @@ export async function startConfiguredServer(
     undefined,
     undefined,
     undefined,
-    options.demoOfflineOnly ? { demoOfflineOnly: true } : undefined,
+    securityOptions,
   );
 
   const playback = setInterval(() => {
