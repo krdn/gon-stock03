@@ -21,12 +21,13 @@ import {
   chmodSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmdirSync,
   statSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, parse, posix, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   assertNoSymlinkInChain,
@@ -36,26 +37,66 @@ import {
   WORKSPACE_DB_FILENAME,
 } from '../server/backup.ts';
 import {
+  assertSafeContainerTmpDir,
   buildProtectedHostMountTargets,
   ContainerBootstrapError,
   DEFAULT_CONTAINER_GID,
   DEFAULT_CONTAINER_UID,
   DEMO_LEDGER_MARKER_FILENAME,
+  isPosixSameOrInside,
+  isPosixStrictDescendant,
+  parseLinuxMountInfo,
   readVerifiedDemoLedgerMarkerReadOnly,
   verifySqliteIntegrityAndOriginViaTempCopy,
   type DirectoryDeviceInode,
+  type ParsedMountInfoEntry,
 } from './start-container.ts';
 
 const SQLITE_SIDECARS = ['', '-wal', '-shm', '-journal'] as const;
 const SQLITE_ONLY_SIDECARS = ['-wal', '-shm', '-journal'] as const;
 const APPROVED_REL_SOURCE_RE = /^\.\/(?:data|volumes)\/[a-zA-Z0-9._/-]+$/;
+const MAX_BIND_SUBTREE_DEPTH = 16;
+const MAX_BIND_SUBTREE_ENTRIES = 50_000;
+
+export const ALLOWED_COMPOSE_SERVICE_KEYS: ReadonlySet<string> = new Set([
+  'image',
+  'build',
+  'container_name',
+  'restart',
+  'init',
+  'stop_grace_period',
+  'user',
+  'read_only',
+  'tmpfs',
+  'cap_drop',
+  'security_opt',
+  'cpus',
+  'mem_limit',
+  'pids_limit',
+  'logging',
+  'networks',
+  'dns',
+  'ports',
+  'environment',
+  'volumes',
+  'healthcheck',
+]);
 
 export interface ComposeBindMountSpec {
   readonly service: string;
+  readonly type?: string;
   readonly source: string;
   readonly target: string;
   readonly readOnly: boolean;
   readonly createHostPath: boolean | null;
+  readonly anonymous?: boolean;
+}
+
+export interface ComposeNetworkSpec {
+  readonly name: string;
+  readonly driver?: string;
+  readonly internal?: boolean;
+  readonly driverOpts: Readonly<Record<string, string>>;
 }
 
 /** `gon-stock03` 서비스가 반드시 가져야 하는 5대 바인드 마운트 정준 튜플. */
@@ -100,11 +141,14 @@ export const EXPECTED_GON_STOCK03_BIND_MOUNTS: readonly ComposeBindMountSpec[] =
 export type ContainerPreflightErrorCode =
   | 'PREFLIGHT_CLI_ARG_INVALID'
   | 'PREFLIGHT_COMPOSE_INVALID'
+  | 'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX'
   | 'PREFLIGHT_CREATE_HOST_PATH_MUST_BE_FALSE'
   | 'PREFLIGHT_INVALID_SOURCE'
   | 'PREFLIGHT_MISSING_REQUIRED_MOUNTS'
   | 'PREFLIGHT_SYMLINK_FORBIDDEN'
   | 'PREFLIGHT_LIVE_PATH_OVERLAP'
+  | 'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED'
+  | 'PREFLIGHT_SUBMOUNT_FORBIDDEN'
   | 'PREFLIGHT_UID_GID_INVALID'
   | 'PREFLIGHT_DIR_MISSING'
   | 'PREFLIGHT_PERMISSION_INVALID'
@@ -121,10 +165,287 @@ export class ContainerPreflightError extends Error {
   }
 }
 
+function stripYamlComment(rawLine: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < rawLine.length; i += 1) {
+    const ch = rawLine[i]!;
+    if (quote !== null) {
+      if (quote === '"' && ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(rawLine[i - 1]!))) {
+      return rawLine.slice(0, i);
+    }
+  }
+  return rawLine;
+}
+
+function unquoteYamlScalar(rawVal: string): string {
+  const trimmed = rawVal.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function maskQuotedYamlLiterals(noCommentLine: string): string {
+  let out = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < noCommentLine.length; i += 1) {
+    const ch = noCommentLine[i]!;
+    if (quote !== null) {
+      if (quote === '"' && ch === '\\') {
+        out += '  ';
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        out += ch;
+      } else {
+        out += ' ';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 /**
- * `docker-compose.yml`에서 서비스별 `volumes` 바인드 마운트 명세를 파싱한다.
+ * [Major 5 & R2 Major 2] 간이 YAML 파서 우회 가능성이 있는 Compose 문법·인용 매핑 키·간접 볼륨 선언을 Phase 1에서 전수 탐지해 Fail-Closed 거부한다:
+ * 1) 모든 인용된 YAML 매핑 키(`'volumes':`, `"volumes_from":`, `'other-svc':`, `- 'type': ...` 등) 및 미인식 키/태그/명시 키(`? `) 문법
+ * 2) YAML 앵커(`&anchor`), 별칭(`*alias`), 머지 키(`<<:`), `include:`, `x-*:` 확장, 서비스 `extends:`, `configs:`, `secrets:`, `devices:`
+ * 3) 서비스 `volumes:` 인라인 배열/객체/스칼라(`volumes: [...]` / `volumes: {...}`) 및 인라인 플로우 항목(`- {...}`)
+ * 4) 임의 서비스의 `volumes_from:` 간접 볼륨 상속 및 최상위 `volumes:`(named volume · `driver_opts.device` 바인드 포함)
  */
-export function parseComposeBindMounts(yamlContent: string): ComposeBindMountSpec[] {
+export function assertStrictSupportedComposeStructure(yamlContent: string): void {
+  const lines = yamlContent.split(/\r?\n/);
+
+  let topKey: string | null = null;
+  let serviceIndent = -1;
+  let currentService: string | null = null;
+  let sectionIndent = -1;
+  let currentSection: string | null = null;
+  let volItemIndent = -1;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const lineNo = idx + 1;
+    const noComment = stripYamlComment(lines[idx]!);
+    if (!noComment.trim()) continue;
+
+    const unquoted = maskQuotedYamlLiterals(noComment);
+    const indent = noComment.match(/^ */)?.[0].length ?? 0;
+    const trimmed = noComment.trim();
+    const unquotedTrimmed = unquoted.trim();
+
+    // 인용된 YAML 매핑 키(단일/이중 따옴표 키: 'volumes':, "volumes_from":, - 'type': 등) 전수 거부
+    if (/^(?:-\s*)?(?:"[^"]*"|'[^']*')+\s*:/.test(unquotedTrimmed)) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        `docker-compose.yml(${lineNo}행)에 인용된 YAML 매핑 키 문법은 Fail-Closed 정책에 의해 허용되지 않습니다.`,
+      );
+    }
+    // YAML 명시적 복합 키(? key), 모든 위치(일반 매핑 값 `:\s+!` 및 공백 분리 비특정 태그 `! ` 포함)의 태그(!tag / !!str / ! foo), 문서 구분자(--- / ...), 매핑·목록 블록 스칼라(| / >) 거부
+    if (
+      /^\?(?:\s|$)/.test(unquotedTrimmed) ||
+      /(?:^|[\s:,\[\{])!(?:!|[a-zA-Z0-9_<]|\s|$)/.test(unquoted) ||
+      /^(?:---|\.\.\.)(?:\s|$)/.test(unquotedTrimmed) ||
+      /(?:^|:\s*|-\s*)[|>][+-0-9]*\s*$/.test(unquotedTrimmed)
+    ) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        `docker-compose.yml(${lineNo}행)에 허용되지 않는 고급 YAML 문법(태그/복합 키/블록 스칼라)이 포함되어 있습니다.`,
+      );
+    }
+    if (/^(?:-\s+)?<<\s*:/.test(unquotedTrimmed)) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        `docker-compose.yml(${lineNo}행)에 YAML 머지 키(<<:)는 Fail-Closed 정책에 의해 허용되지 않습니다.`,
+      );
+    }
+    if (/(?:^|[\s:,\[\{])(?:&|\*)[a-zA-Z0-9_.-]+/.test(unquoted)) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        `docker-compose.yml(${lineNo}행)에 YAML 앵커(&) 또는 별칭(*) 문법은 허용되지 않습니다.`,
+      );
+    }
+
+    if (indent === 0) {
+      const topMatch = /^([a-zA-Z0-9._-]+)\s*:(.*)$/.exec(trimmed);
+      if (!topMatch) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+          `docker-compose.yml(${lineNo}행) 최상위 매핑 키 문법을 인식할 수 없습니다.`,
+        );
+      }
+      topKey = topMatch[1]!;
+      const topInlineRest = topMatch[2]!.trim();
+      serviceIndent = -1;
+      currentService = null;
+      sectionIndent = -1;
+      currentSection = null;
+      volItemIndent = -1;
+
+      if (topKey !== 'services' && topKey !== 'networks') {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+          `docker-compose.yml(${lineNo}행)의 최상위 '${topKey}:' 섹션은 허용되지 않습니다(services, networks만 허용).`,
+        );
+      }
+      if (topInlineRest.length > 0) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+          `docker-compose.yml(${lineNo}행)의 최상위 '${topKey}:' 인라인 선언은 허용되지 않습니다.`,
+        );
+      }
+      continue;
+    }
+
+    if (topKey === 'services') {
+      if (serviceIndent === -1 || indent <= serviceIndent) {
+        if (
+          (serviceIndent !== -1 && indent !== serviceIndent) ||
+          !/^[a-zA-Z0-9._-]+\s*:\s*$/.test(trimmed)
+        ) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `docker-compose.yml(${lineNo}행) 서비스 선언 키 문법을 인식할 수 없습니다.`,
+          );
+        }
+        serviceIndent = indent;
+        currentService = trimmed.replace(/:\s*$/, '').trim();
+        sectionIndent = -1;
+        currentSection = null;
+        volItemIndent = -1;
+        continue;
+      }
+      if (!currentService) continue;
+
+      if (sectionIndent === -1 || indent <= sectionIndent) {
+        if (sectionIndent !== -1 && indent !== sectionIndent) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행) 속성 들여쓰기가 일관되지 않습니다.`,
+          );
+        }
+        const secMatch = /^([a-zA-Z0-9._-]+)\s*:(.*)$/.exec(trimmed);
+        if (!secMatch) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행) 속성 매핑 키 문법을 인식할 수 없습니다.`,
+          );
+        }
+        sectionIndent = indent;
+        currentSection = secMatch[1]!;
+        volItemIndent = -1;
+        const inlineRest = secMatch[2]!.trim();
+
+        if (!ALLOWED_COMPOSE_SERVICE_KEYS.has(currentSection)) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행)의 '${currentSection}:' 속성은 허용 목록(ALLOWED_COMPOSE_SERVICE_KEYS)에 없어 차단되었습니다.`,
+          );
+        }
+        if (currentSection === 'volumes' && inlineRest.length > 0) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행)의 인라인 'volumes: ${inlineRest}' 문법은 허용되지 않습니다.`,
+          );
+        }
+        if (currentSection === 'tmpfs' && inlineRest.length > 0) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+            `서비스(${currentService}, ${lineNo}행)의 인라인 'tmpfs:' 문법은 허용되지 않습니다.`,
+          );
+        }
+        continue;
+      }
+
+      if (currentSection === 'volumes' && indent > sectionIndent) {
+        if (trimmed.startsWith('-')) {
+          if (volItemIndent !== -1 && indent !== volItemIndent) {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+              `서비스(${currentService}, ${lineNo}행) volumes 목록 들여쓰기가 유효하지 않습니다.`,
+            );
+          }
+          volItemIndent = indent;
+          const afterDash = trimmed.slice(1).trim();
+          if (!afterDash || afterDash.startsWith('{') || afterDash.startsWith('[')) {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+              `서비스(${currentService}, ${lineNo}행) volumes 항목의 인라인 플로우 객체/배열 또는 빈 항목 문법은 허용되지 않습니다.`,
+            );
+          }
+          const unquotedAfterDash = unquotedTrimmed.replace(/^-\s*/, '');
+          if (/^[^:]+:(?:\s+.*)?$/.test(unquotedAfterDash)) {
+            const keyPart = unquotedAfterDash.split(':')[0]!.trim();
+            if (!/^[a-zA-Z0-9_]+$/.test(keyPart)) {
+              throw new ContainerPreflightError(
+                'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+                `서비스(${currentService}, ${lineNo}행) volumes 매핑 키(${keyPart}) 문법은 허용되지 않습니다.`,
+              );
+            }
+          }
+        } else {
+          if (volItemIndent === -1 || indent <= volItemIndent) {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+              `서비스(${currentService}, ${lineNo}행) volumes 하위 매핑 들여쓰기를 인식할 수 없습니다.`,
+            );
+          }
+          if (!/^([a-zA-Z0-9_]+)\s*:(.*)$/.test(trimmed)) {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+              `서비스(${currentService}, ${lineNo}행) volumes 하위 속성 키 문법을 인식할 수 없습니다.`,
+            );
+          }
+        }
+      }
+
+      if (currentSection === 'tmpfs' && currentService === 'gon-stock03' && indent > sectionIndent) {
+        if (trimmed.startsWith('-')) {
+          const rawTmpfs = unquoteYamlScalar(trimmed.slice(1).trim());
+          const tmpfsTarget = posix.normalize((rawTmpfs.split(':')[0] ?? '').trim());
+          if (tmpfsTarget !== '/tmp') {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+              `gon-stock03 서비스의 tmpfs 마운트는 '/tmp'만 허용됩니다(감지됨: ${tmpfsTarget}).`,
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+function isHostPathLikeVolumeSource(src: string): boolean {
+  return src.startsWith('.') || src.startsWith('/') || src.startsWith('~');
+}
+
+/**
+ * `docker-compose.yml`에서 서비스별 모든 `volumes` 항목(`bind`, `volume`, `tmpfs`, 익명 단축 볼륨 포함)을 빠짐없이 파싱한다.
+ */
+export function parseComposeVolumes(yamlContent: string): ComposeBindMountSpec[] {
   const lines = yamlContent.split(/\r?\n/);
   const mounts: ComposeBindMountSpec[] = [];
 
@@ -150,22 +471,37 @@ export function parseComposeBindMounts(yamlContent: string): ComposeBindMountSpe
 
   const flushActive = () => {
     if (!activeItem) return;
-    if (activeItem.type === 'bind' || activeItem.source) {
-      mounts.push({
-        service: activeItem.service,
-        source: activeItem.source ?? '',
-        target: activeItem.target ?? '',
-        readOnly: activeItem.readOnly,
-        createHostPath: activeItem.createHostPath,
-      });
-    }
+    const rawSource = (activeItem.source ?? '').trim();
+    const resolvedType =
+      activeItem.type && activeItem.type.length > 0
+        ? activeItem.type
+        : rawSource.length > 0 && isHostPathLikeVolumeSource(rawSource)
+          ? 'bind'
+          : 'volume';
+    const anonymous = resolvedType !== 'bind' && rawSource.length === 0;
+    mounts.push({
+      service: activeItem.service,
+      type: resolvedType,
+      source: rawSource,
+      target: (activeItem.target ?? '').trim(),
+      readOnly: activeItem.readOnly,
+      createHostPath: activeItem.createHostPath,
+      anonymous,
+    });
     activeItem = null;
     itemIndent = -1;
   };
 
   for (const rawLine of lines) {
-    const noComment = rawLine.replace(/\s+#.*$/, '').replace(/^#.*$/, '');
+    const noComment = stripYamlComment(rawLine);
     if (!noComment.trim()) continue;
+    const unquotedTrimmed = maskQuotedYamlLiterals(noComment).trim();
+    if (/^(?:-\s*)?(?:"[^"]*"|'[^']*')+\s*:/.test(unquotedTrimmed)) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        'docker-compose.yml에 인용된 YAML 매핑 키 문법은 허용되지 않습니다.',
+      );
+    }
     const indent = noComment.match(/^ */)?.[0].length ?? 0;
     const trimmed = noComment.trim();
 
@@ -173,6 +509,8 @@ export function parseComposeBindMounts(yamlContent: string): ComposeBindMountSpe
       flushActive();
       currentService = null;
       currentSection = null;
+      serviceIndent = -1;
+      sectionIndent = -1;
       inServices = /^services\s*:\s*$/.test(trimmed);
       continue;
     }
@@ -209,17 +547,44 @@ export function parseComposeBindMounts(yamlContent: string): ComposeBindMountSpe
       flushActive();
       itemIndent = indent;
       const afterDash = trimmed.slice(1).trim();
-      if (afterDash.includes(':') && !/^(?:type|source|target|read_only|bind)\s*:/.test(afterDash)) {
-        const parts = afterDash.replace(/^['"]|['"]$/g, '').split(':');
+      // YAML long-syntax 매핑 키는 `key:` 뒤가 줄 끝이거나 공백이어야 한다(`source:target` 단축 문법과 구분).
+      const longMappingMatch = /^([a-zA-Z_][a-zA-Z0-9_-]*)\s*:(?:\s+(.*))?$/.exec(afterDash);
+
+      if (!longMappingMatch) {
+        const unquoted = unquoteYamlScalar(afterDash);
+        if (!unquoted.includes(':')) {
+          // 단축 익명 볼륨 (예: `- /app/extra` 또는 `- "/app/extra"`)
+          mounts.push({
+            service: currentService,
+            type: 'volume',
+            source: '',
+            target: unquoted.trim(),
+            readOnly: false,
+            createHostPath: null,
+            anonymous: true,
+          });
+          continue;
+        }
+        const parts = unquoted.split(':');
+        const srcPart = (parts[0] ?? '').trim();
+        const targetPart = (parts[1] ?? '').trim();
+        const modeTokens = (parts[2] ?? '')
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const isBind = srcPart.length > 0 && isHostPathLikeVolumeSource(srcPart);
         mounts.push({
           service: currentService,
-          source: (parts[0] ?? '').trim(),
-          target: (parts[1] ?? '').trim(),
-          readOnly: (parts[2] ?? '').trim() === 'ro',
-          createHostPath: true,
+          type: isBind ? 'bind' : 'volume',
+          source: srcPart,
+          target: targetPart,
+          readOnly: modeTokens.includes('ro'),
+          createHostPath: isBind ? true : null,
+          anonymous: srcPart.length === 0,
         });
         continue;
       }
+
       activeItem = {
         service: currentService,
         readOnly: false,
@@ -227,15 +592,19 @@ export function parseComposeBindMounts(yamlContent: string): ComposeBindMountSpe
         inBindBlock: false,
         bindBlockIndent: -1,
       };
-      if (afterDash) {
-        const kv = /^([a-zA-Z0-9_]+)\s*:\s*(.*)$/.exec(afterDash);
-        if (kv) {
-          const k = kv[1]!;
-          const v = kv[2]!.trim().replace(/^['"]|['"]$/g, '');
-          if (k === 'type') activeItem.type = v;
-          else if (k === 'source') activeItem.source = v;
-          else if (k === 'target') activeItem.target = v;
-          else if (k === 'read_only') activeItem.readOnly = v === 'true';
+      const k = longMappingMatch[1]!;
+      const v = unquoteYamlScalar(longMappingMatch[2] ?? '');
+      if (k === 'type') activeItem.type = v;
+      else if (k === 'source') activeItem.source = v;
+      else if (k === 'target') activeItem.target = v;
+      else if (k === 'read_only') activeItem.readOnly = v === 'true';
+      else if (k === 'bind') {
+        activeItem.inBindBlock = true;
+        activeItem.bindBlockIndent = indent;
+        const inlineMatch = /create_host_path\s*:\s*(true|false)/.exec(v);
+        if (inlineMatch) {
+          activeItem.createHostPath = inlineMatch[1] === 'true';
+          activeItem.inBindBlock = false;
         }
       }
       continue;
@@ -248,7 +617,7 @@ export function parseComposeBindMounts(yamlContent: string): ComposeBindMountSpe
       const kv = /^([a-zA-Z0-9_]+)\s*:\s*(.*)$/.exec(trimmed);
       if (!kv) continue;
       const k = kv[1]!;
-      const v = kv[2]!.trim().replace(/^['"]|['"]$/g, '');
+      const v = unquoteYamlScalar(kv[2] ?? '');
       if (activeItem.inBindBlock) {
         if (k === 'create_host_path') {
           activeItem.createHostPath = v === 'true' ? true : v === 'false' ? false : null;
@@ -276,6 +645,122 @@ export function parseComposeBindMounts(yamlContent: string): ComposeBindMountSpe
   return mounts;
 }
 
+export const parseComposeBindMounts = parseComposeVolumes;
+
+/**
+ * `docker-compose.yml`의 최상위 `networks` 블록을 주석·키 순서·들여쓰기(2칸/4칸 등)에 무관하게 구조적으로 파싱한다.
+ */
+export function parseComposeNetworks(yamlContent: string): Map<string, ComposeNetworkSpec> {
+  const lines = yamlContent.split(/\r?\n/);
+  const networks = new Map<
+    string,
+    { name: string; driver?: string; internal?: boolean; driverOpts: Record<string, string> }
+  >();
+
+  let inNetworks = false;
+  let networkIndent = -1;
+  let currentNet: {
+    name: string;
+    driver?: string;
+    internal?: boolean;
+    driverOpts: Record<string, string>;
+  } | null = null;
+  let propIndent = -1;
+  let inDriverOpts = false;
+  let driverOptsIndent = -1;
+
+  for (const rawLine of lines) {
+    const noComment = stripYamlComment(rawLine);
+    if (!noComment.trim()) continue;
+    const unquotedTrimmed = maskQuotedYamlLiterals(noComment).trim();
+    if (/^(?:-\s*)?(?:"[^"]*"|'[^']*')+\s*:/.test(unquotedTrimmed)) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        'docker-compose.yml에 인용된 YAML 매핑 키 문법은 허용되지 않습니다.',
+      );
+    }
+    const indent = noComment.match(/^ */)?.[0].length ?? 0;
+    const trimmed = noComment.trim();
+
+    if (indent === 0) {
+      currentNet = null;
+      networkIndent = -1;
+      propIndent = -1;
+      inDriverOpts = false;
+      driverOptsIndent = -1;
+      inNetworks = /^networks\s*:\s*$/.test(trimmed);
+      continue;
+    }
+    if (!inNetworks) continue;
+
+    if (
+      (networkIndent === -1 && indent > 0 && /^[a-zA-Z0-9._-]+\s*:\s*$/.test(trimmed)) ||
+      (networkIndent !== -1 && indent === networkIndent && /^[a-zA-Z0-9._-]+\s*:\s*$/.test(trimmed))
+    ) {
+      networkIndent = indent;
+      const netName = unquoteYamlScalar(trimmed.replace(/:\s*$/, ''));
+      currentNet = { name: netName, driverOpts: {} };
+      networks.set(netName, currentNet);
+      propIndent = -1;
+      inDriverOpts = false;
+      driverOptsIndent = -1;
+      continue;
+    }
+    if (!currentNet) continue;
+
+    if (inDriverOpts && indent > driverOptsIndent) {
+      const optMatch = /^(['"]?[a-zA-Z0-9._-]+['"]?)\s*:\s*(.*)$/.exec(trimmed);
+      if (optMatch) {
+        const optKey = unquoteYamlScalar(optMatch[1]!);
+        const optVal = unquoteYamlScalar(optMatch[2]!);
+        currentNet.driverOpts[optKey] = optVal;
+      }
+      continue;
+    }
+    if (inDriverOpts && indent <= driverOptsIndent) {
+      inDriverOpts = false;
+      driverOptsIndent = -1;
+    }
+
+    if (indent > networkIndent && (propIndent === -1 || indent === propIndent)) {
+      const propMatch = /^([a-zA-Z0-9._-]+)\s*:\s*(.*)$/.exec(trimmed);
+      if (!propMatch) continue;
+      propIndent = indent;
+      const key = propMatch[1]!;
+      const rawVal = propMatch[2]!.trim();
+      if (key === 'driver') {
+        currentNet.driver = unquoteYamlScalar(rawVal);
+      } else if (key === 'internal') {
+        const u = unquoteYamlScalar(rawVal);
+        currentNet.internal = u === 'true' ? true : u === 'false' ? false : undefined;
+      } else if (key === 'driver_opts') {
+        if (!rawVal) {
+          inDriverOpts = true;
+          driverOptsIndent = indent;
+        } else if (rawVal.startsWith('{') && rawVal.endsWith('}')) {
+          const inner = rawVal.slice(1, -1).trim();
+          if (inner.length > 0) {
+            for (const pair of inner.split(',')) {
+              const kv = /^(['"]?[a-zA-Z0-9._-]+['"]?)\s*:\s*(.*)$/.exec(pair.trim());
+              if (kv) {
+                currentNet.driverOpts[unquoteYamlScalar(kv[1]!)] = unquoteYamlScalar(kv[2]!);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return networks;
+}
+
+export interface ProtectedPathFsProbe {
+  readonly lstatBigInt?: (targetPath: string) => { dev: bigint; ino: bigint };
+  readonly statBigInt?: (targetPath: string) => { dev: bigint; ino: bigint };
+  readonly realpath?: (targetPath: string) => string;
+}
+
 export interface ContainerPreflightOptions {
   repoDir?: string;
   composeFileName?: string;
@@ -288,6 +773,12 @@ export interface ContainerPreflightOptions {
   statIdentityForTest?: (targetPath: string) => DirectoryDeviceInode;
   /** 단위 테스트용 추가 호스트 보호 디렉터리 물리 `(dev, ino)` 목록 주입. */
   protectedDeviceInodesForTest?: readonly DirectoryDeviceInode[];
+  /** 단위 테스트용 보호 경로 조회(`lstatSync`/`statSync`/`realpathSync`) 예외(EACCES/EPERM/EIO 등) 시뮬레이션 훅. */
+  protectedPathFsProbeForTest?: ProtectedPathFsProbe;
+  /** 단위 테스트용 하위 디렉터리 탐색 깊이 상한 오버라이드(기본 16). */
+  maxSubtreeDepthForTest?: number;
+  /** 단위 테스트용 호스트 `/proc/self/mountinfo` 원문 주입 콜백(동일 dev 비순환 하위 bind mount 시뮬레이션용). */
+  readHostMountInfo?: () => string;
 }
 
 export interface ContainerPreflightSummary {
@@ -302,43 +793,189 @@ function inodeKey(id: DirectoryDeviceInode): string {
   return `${id.dev.toString()}:${id.ino.toString()}`;
 }
 
-/**
- * 실존하는 호스트 보호 디렉터리들의 물리 `(dev, ino)` 집합을 수집한다(`lstatSync` 및 `statSync` 모두 포함).
- */
-function collectExistingProtectedHostInodes(
-  protectedPaths: readonly string[],
-  extraForTest?: readonly DirectoryDeviceInode[],
-): Map<string, string> {
-  const inodes = new Map<string, string>();
-  for (const p of protectedPaths) {
-    try {
-      const lst = lstatSync(p, { bigint: true, throwIfNoEntry: false });
-      if (lst) {
-        inodes.set(inodeKey({ dev: lst.dev, ino: lst.ino }), p);
-      }
-    } catch {
-      // 접근 불가 경로 무시
-    }
-    try {
-      const st = statSync(p, { bigint: true, throwIfNoEntry: false });
-      if (st) {
-        inodes.set(inodeKey({ dev: st.dev, ino: st.ino }), p);
-      }
-    } catch {
-      // 접근 불가 경로 무시
-    }
-  }
-  if (extraForTest) {
-    for (const id of extraForTest) {
-      inodes.set(inodeKey(id), 'protectedDeviceInodesForTest');
-    }
-  }
-  return inodes;
+function isMissingPathErrno(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+interface ProbedProtectedHostState {
+  readonly protectedInodes: Map<string, string>;
+  readonly protectedAncestorInodes: Map<string, string>;
+  readonly canonicalProtectedPaths: readonly string[];
 }
 
 /**
- * 대상 경로와 루트까지의 모든 실존 상위 디렉터리(`dirname` climbing)를 순회하며
- * 보호 디렉터리 물리 `(dev, ino)` 집합과 일치하는 지점이 있으면 즉시 `PREFLIGHT_LIVE_PATH_OVERLAP`을 던진다.
+ * 호스트 보호 경로 집합을 `lstatSync`/`statSync`/`realpathSync`로 조회한다.
+ * - `ENOENT`/`ENOTDIR`만 미존재로 간주하며, `EACCES`/`EPERM`/`EIO`/`ELOOP` 등 모든 조회 오류는 즉시 Fail-Closed 차단한다.
+ * - 실존 보호 경로 자체의 `(dev, ino)`(`protectedInodes`)와 실존 보호 경로의 루트까지 모든 조상 체인 `(dev, ino)`(`protectedAncestorInodes`)를 함께 수집한다.
+ */
+function collectProbedProtectedHostState(params: {
+  protectedPaths: readonly string[];
+  readIdentity: (targetPath: string) => DirectoryDeviceInode;
+  extraForTest?: readonly DirectoryDeviceInode[];
+  fsProbe?: ProtectedPathFsProbe;
+}): ProbedProtectedHostState {
+  const { protectedPaths, readIdentity, extraForTest, fsProbe } = params;
+  const doLstat =
+    fsProbe?.lstatBigInt ??
+    ((targetPath: string) => {
+      const st = lstatSync(targetPath, { bigint: true });
+      return { dev: st.dev, ino: st.ino };
+    });
+  const doStat =
+    fsProbe?.statBigInt ??
+    ((targetPath: string) => {
+      const st = statSync(targetPath, { bigint: true });
+      return { dev: st.dev, ino: st.ino };
+    });
+  const doRealpath = fsProbe?.realpath ?? ((targetPath: string) => realpathSync(targetPath));
+
+  const safeProbeLstat = (targetPath: string): DirectoryDeviceInode | undefined => {
+    try {
+      return doLstat(targetPath);
+    } catch (err) {
+      if (isMissingPathErrno(err)) return undefined;
+      const errCode = (err as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
+      throw new ContainerPreflightError(
+        'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+        `호스트 보호 경로(${targetPath}) lstat 조회 중 오류(${errCode})가 발생해 Fail-Closed 중단했습니다.`,
+      );
+    }
+  };
+
+  const safeProbeStat = (targetPath: string): DirectoryDeviceInode | undefined => {
+    try {
+      return doStat(targetPath);
+    } catch (err) {
+      if (isMissingPathErrno(err)) return undefined;
+      const errCode = (err as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
+      throw new ContainerPreflightError(
+        'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+        `호스트 보호 경로(${targetPath}) stat 조회 중 오류(${errCode})가 발생해 Fail-Closed 중단했습니다.`,
+      );
+    }
+  };
+
+  const safeProbeRealpath = (targetPath: string): string | undefined => {
+    try {
+      return doRealpath(targetPath);
+    } catch (err) {
+      if (isMissingPathErrno(err)) return undefined;
+      const errCode = (err as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
+      throw new ContainerPreflightError(
+        'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+        `호스트 보호 경로(${targetPath}) realpath 조회 중 오류(${errCode})가 발생해 Fail-Closed 중단했습니다.`,
+      );
+    }
+  };
+
+  const protectedInodes = new Map<string, string>();
+  const protectedAncestorInodes = new Map<string, string>();
+  const canonicalSet = new Set<string>();
+
+  const recordProtectedAncestorChain = (existingPath: string, originLabel: string) => {
+    let curr = resolve(existingPath);
+    const rootPath = parse(curr).root;
+    while (true) {
+      const lst = safeProbeLstat(curr);
+      if (lst) {
+        protectedAncestorInodes.set(inodeKey(lst), originLabel);
+        try {
+          const customId = readIdentity(curr);
+          protectedAncestorInodes.set(inodeKey(customId), originLabel);
+        } catch (err) {
+          if (!isMissingPathErrno(err)) {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+              `호스트 보호 조상 경로(${curr}) 식별자 조회에 실패했습니다.`,
+            );
+          }
+        }
+      }
+      if (curr === rootPath) break;
+      const next = dirname(curr);
+      if (next === curr) break;
+      curr = next;
+    }
+  };
+
+  for (const rawPath of protectedPaths) {
+    const absPath = resolve(rawPath);
+    canonicalSet.add(posix.normalize(absPath));
+
+    const lst = safeProbeLstat(absPath);
+    const st = safeProbeStat(absPath);
+    const real = safeProbeRealpath(absPath);
+
+    if (lst) {
+      protectedInodes.set(inodeKey(lst), absPath);
+      try {
+        const customId = readIdentity(absPath);
+        protectedInodes.set(inodeKey(customId), absPath);
+      } catch (err) {
+        if (!isMissingPathErrno(err)) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+            `호스트 보호 경로(${absPath}) 식별자 조회에 실패했습니다.`,
+          );
+        }
+      }
+      recordProtectedAncestorChain(absPath, absPath);
+    }
+
+    if (st) {
+      protectedInodes.set(inodeKey(st), absPath);
+    }
+
+    if (real !== undefined) {
+      const normReal = posix.normalize(real);
+      canonicalSet.add(normReal);
+      const realLst = safeProbeLstat(real);
+      if (realLst) {
+        protectedInodes.set(inodeKey(realLst), absPath);
+      }
+      recordProtectedAncestorChain(real, absPath);
+    } else {
+      // 미존재 보호 경로도 가장 깊은 실존 조상까지 lstat/realpath를 조회해 도중의 EACCES/EPERM/EIO를 놓치지 않는다.
+      const parsed = parse(absPath);
+      const trailing: string[] = [];
+      let probe = absPath;
+      while (probe !== parsed.root) {
+        const pLst = safeProbeLstat(probe);
+        if (pLst) break;
+        trailing.unshift(posix.basename(probe));
+        const next = dirname(probe);
+        if (next === probe) break;
+        probe = next;
+      }
+      const ancestorReal = safeProbeRealpath(probe);
+      if (ancestorReal !== undefined) {
+        const combined =
+          trailing.length > 0
+            ? posix.normalize(join(ancestorReal, ...trailing))
+            : posix.normalize(ancestorReal);
+        canonicalSet.add(combined);
+      }
+    }
+  }
+
+  if (extraForTest) {
+    for (const id of extraForTest) {
+      protectedInodes.set(inodeKey(id), 'protectedDeviceInodesForTest');
+      protectedAncestorInodes.set(inodeKey(id), 'protectedDeviceInodesForTest');
+    }
+  }
+
+  return {
+    protectedInodes,
+    protectedAncestorInodes,
+    canonicalProtectedPaths: [...canonicalSet],
+  };
+}
+
+/**
+ * [정방향] 대상 경로와 루트까지의 모든 실존 상위 디렉터리(`dirname` climbing)를 순회하며
+ * 실존 보호 경로의 물리 `(dev, ino)` 집합과 일치하는 지점이 있으면 즉시 `PREFLIGHT_LIVE_PATH_OVERLAP`을 던진다.
  */
 function assertNoAncestorInodeOverlapWithProtected(
   targetPath: string,
@@ -350,15 +987,28 @@ function assertNoAncestorInodeOverlapWithProtected(
   const rootPath = parse(current).root;
 
   while (true) {
-    const st = lstatSync(current, { throwIfNoEntry: false });
-    if (st) {
-      const id = readIdentity(current);
-      const matchedProtected = protectedInodes.get(inodeKey(id));
-      if (matchedProtected !== undefined) {
+    let lst: ReturnType<typeof lstatSync> | undefined;
+    try {
+      lst = lstatSync(current, { bigint: true });
+    } catch (err) {
+      if (!isMissingPathErrno(err)) {
+        const errCode = (err as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
         throw new ContainerPreflightError(
-          'PREFLIGHT_LIVE_PATH_OVERLAP',
-          `바인드 마운트 경로 체인(${current})의 물리 디바이스·inode가 호스트 보호 경로(${matchedProtected})와 일치합니다.`,
+          'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+          `바인드 후보 조상 경로(${current}) 조회 중 오류(${errCode})가 발생해 Fail-Closed 중단했습니다.`,
         );
+      }
+      lst = undefined;
+    }
+    if (lst) {
+      for (const id of [{ dev: lst.dev, ino: lst.ino }, readIdentity(current)]) {
+        const matchedProtected = protectedInodes.get(inodeKey(id));
+        if (matchedProtected !== undefined) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_LIVE_PATH_OVERLAP',
+            `바인드 마운트 경로 체인(${current})의 물리 디바이스·inode가 호스트 보호 경로(${matchedProtected})와 일치합니다.`,
+          );
+        }
       }
     }
     if (current === rootPath) break;
@@ -369,14 +1019,284 @@ function assertNoAncestorInodeOverlapWithProtected(
 }
 
 /**
+ * [역방향] 실존하는 후보 바인드(또는 상위 볼륨) 디렉터리의 `(dev, ino)`가
+ * 실존 호스트 보호 경로의 조상 체인 `(dev, ino)`와 일치하면(후보가 보호 경로의 물리적 상위 디렉터리인 경우) 즉시 차단한다.
+ */
+function assertNoReverseProtectedAncestorInodeOverlap(
+  candidateDir: string,
+  protectedAncestorInodes: ReadonlyMap<string, string>,
+  readIdentity: (p: string) => DirectoryDeviceInode,
+): void {
+  if (protectedAncestorInodes.size === 0) return;
+  let lst: ReturnType<typeof lstatSync> | undefined;
+  try {
+    lst = lstatSync(candidateDir, { bigint: true });
+  } catch (err) {
+    if (isMissingPathErrno(err)) return;
+    const errCode = (err as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
+    throw new ContainerPreflightError(
+      'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+      `후보 바인드 디렉터리(${candidateDir}) 역방향 inode 조회 중 오류(${errCode})가 발생했습니다.`,
+    );
+  }
+  if (!lst) return;
+
+  for (const id of [{ dev: lst.dev, ino: lst.ino }, readIdentity(candidateDir)]) {
+    const matchedProtected = protectedAncestorInodes.get(inodeKey(id));
+    if (matchedProtected !== undefined) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_LIVE_PATH_OVERLAP',
+        `후보 바인드 디렉터리(${candidateDir})가 호스트 보호 경로(${matchedProtected})의 물리적 상위 디렉터리와 일치하여 차단했습니다.`,
+      );
+    }
+  }
+}
+
+function findCoveringMountEntry(
+  entries: readonly ParsedMountInfoEntry[],
+  targetPosixPath: string,
+): ParsedMountInfoEntry | undefined {
+  const normTarget = posix.normalize(targetPosixPath).replace(/\/+$/, '') || '/';
+  let best: ParsedMountInfoEntry | undefined;
+  let bestLen = -1;
+  for (const entry of entries) {
+    if (isPosixSameOrInside(normTarget, entry.mountPoint)) {
+      const mpLen = entry.mountPoint === '/' ? 1 : entry.mountPoint.length;
+      if (mpLen >= bestLen) {
+        best = entry;
+        bestLen = mpLen;
+      }
+    }
+  }
+  return best;
+}
+
+function loadAndParseHostMountInfo(
+  readHostMountInfo?: () => string,
+): readonly ParsedMountInfoEntry[] {
+  if (process.platform !== 'linux' && readHostMountInfo === undefined) {
+    return [];
+  }
+  let raw: string;
+  try {
+    raw = readHostMountInfo ? readHostMountInfo() : readFileSync('/proc/self/mountinfo', 'utf8');
+  } catch {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+      '호스트 /proc/self/mountinfo를 읽지 못해 동일 파일시스템 하위 바인드 마운트 부재를 검증할 수 없습니다.',
+    );
+  }
+  if (!raw || raw.trim().length === 0) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+      '호스트 /proc/self/mountinfo가 비어 있어 하위 바인드 마운트 부재를 검증할 수 없습니다.',
+    );
+  }
+  let parsed: ParsedMountInfoEntry[];
+  try {
+    parsed = parseLinuxMountInfo(raw);
+  } catch {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+      '호스트 /proc/self/mountinfo 형식을 안전하게 파싱할 수 없어 Fail-Closed 중단했습니다.',
+    );
+  }
+  if (parsed.length === 0) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+      '호스트 /proc/self/mountinfo 엔트리가 0건이어서 Fail-Closed 중단했습니다.',
+    );
+  }
+  return parsed;
+}
+
+function assertNoHostSubmountsUnderBindCandidates(
+  hostMounts: readonly ParsedMountInfoEntry[],
+  candidatePaths: readonly string[],
+): void {
+  if (hostMounts.length === 0) return;
+  for (const rawCandidate of candidatePaths) {
+    const normCand = posix.normalize(rawCandidate).replace(/\/+$/, '') || '/';
+    const exactMatches = hostMounts.filter((e) => e.mountPoint === normCand);
+    if (exactMatches.length > 1) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+        `호스트 바인드 후보 디렉터리(${normCand})에 중복 중첩 마운트(${exactMatches.length}개)가 감지되어 차단했습니다.`,
+      );
+    }
+    const covering = findCoveringMountEntry(hostMounts, normCand);
+    for (const entry of hostMounts) {
+      if (isPosixStrictDescendant(entry.mountPoint, normCand)) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+          `호스트 바인드 후보 디렉터리(${normCand}) 하위에 별도 서브마운트(${entry.mountPoint}, mountId=${entry.mountId}, parentCover=${covering?.mountId ?? 'none'})가 감지되어 차단했습니다.`,
+        );
+      }
+    }
+  }
+}
+
+/**
+ * [하위 경계 검사] 실존하는 후보 바인드 디렉터리 내부의 직속·하위 항목을 안전하게 순회하며:
+ * 1) 심볼릭 링크 발견 시 `PREFLIGHT_SYMLINK_FORBIDDEN`,
+ * 2) 보호 경로(및 조상) `(dev, ino)` 일치 시 `PREFLIGHT_LIVE_PATH_OVERLAP`,
+ * 3) 서로 다른 파일시스템(`st.dev !== parentDev`)·`/proc/self/mountinfo` `mountId` 불일치(동일 `st.dev` 비순환 bind mount 포함)·탐색 깊이 상한 초과 시 `PREFLIGHT_SUBMOUNT_FORBIDDEN`으로 Fail-Closed 차단한다.
+ */
+function assertExistingBindDirSubtreeSafe(params: {
+  bindDir: string;
+  protectedInodes: ReadonlyMap<string, string>;
+  protectedAncestorInodes: ReadonlyMap<string, string>;
+  readIdentity: (p: string) => DirectoryDeviceInode;
+  maxDepth: number;
+  hostMounts: readonly ParsedMountInfoEntry[];
+}): void {
+  const {
+    bindDir,
+    protectedInodes,
+    protectedAncestorInodes,
+    readIdentity,
+    maxDepth,
+    hostMounts,
+  } = params;
+  const rootStat = lstatSync(bindDir, { bigint: true });
+  const rootId = readIdentity(bindDir);
+  const realBindDir = posix.normalize(realpathSync(bindDir));
+  const rootCoveringMount =
+    hostMounts.length > 0 ? findCoveringMountEntry(hostMounts, realBindDir) : undefined;
+  if (hostMounts.length > 0 && !rootCoveringMount) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+      `호스트 바인드 디렉터리(${bindDir})의 상위 마운트 엔트리를 /proc/self/mountinfo에서 확인할 수 없습니다.`,
+    );
+  }
+  let visitedEntries = 0;
+
+  const activeAncestry = new Set<string>([
+    inodeKey({ dev: rootStat.dev, ino: rootStat.ino }),
+    inodeKey(rootId),
+  ]);
+
+  const walk = (
+    currentDir: string,
+    parentKernelDev: bigint,
+    parentCustomDev: bigint,
+    depth: number,
+  ): void => {
+    let names: string[];
+    try {
+      names = readdirSync(currentDir);
+    } catch (err) {
+      const errCode = (err as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
+      throw new ContainerPreflightError(
+        'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+        `후보 바인드 디렉터리 하위 경로(${currentDir}) 읽기 중 오류(${errCode})가 발생해 Fail-Closed 중단했습니다.`,
+      );
+    }
+
+    for (const name of names) {
+      visitedEntries += 1;
+      if (visitedEntries > MAX_BIND_SUBTREE_ENTRIES) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+          `후보 바인드 디렉터리(${bindDir}) 내부 항목 수가 안전 상한(${MAX_BIND_SUBTREE_ENTRIES})을 초과했습니다.`,
+        );
+      }
+
+      const childPath = join(currentDir, name);
+      let childStat: ReturnType<typeof lstatSync>;
+      try {
+        childStat = lstatSync(childPath, { bigint: true });
+      } catch (err) {
+        const errCode = (err as NodeJS.ErrnoException | undefined)?.code ?? 'UNKNOWN';
+        throw new ContainerPreflightError(
+          'PREFLIGHT_PROTECTED_PATH_PROBE_FAILED',
+          `후보 바인드 디렉터리 하위 항목(${childPath}) 메타데이터 조회 중 오류(${errCode})가 발생했습니다.`,
+        );
+      }
+
+      if (childStat.isSymbolicLink()) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_SYMLINK_FORBIDDEN',
+          `후보 바인드 디렉터리(${bindDir}) 내부에 심볼릭 링크(${childPath})는 허용되지 않습니다.`,
+        );
+      }
+
+      const childKernelId: DirectoryDeviceInode = { dev: childStat.dev, ino: childStat.ino };
+      const childCustomId = readIdentity(childPath);
+
+      for (const id of [childKernelId, childCustomId]) {
+        const key = inodeKey(id);
+        const matchedProtected = protectedInodes.get(key) ?? protectedAncestorInodes.get(key);
+        if (matchedProtected !== undefined) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_LIVE_PATH_OVERLAP',
+            `후보 바인드 디렉터리(${bindDir}) 하위 항목(${childPath})이 호스트 보호 경로(${matchedProtected})와 물리적으로 겹칩니다.`,
+          );
+        }
+      }
+
+      if (childKernelId.dev !== parentKernelDev || childCustomId.dev !== parentCustomDev) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+          `후보 바인드 디렉터리(${bindDir}) 내부 하위 경로(${childPath})에서 서브마운트 파일시스템 경계(dev 불일치)가 감지되어 차단했습니다.`,
+        );
+      }
+
+      if (rootCoveringMount !== undefined) {
+        for (const probePath of [
+          posix.normalize(resolve(childPath)),
+          posix.normalize(realpathSync(childPath)),
+        ]) {
+          const childCover = findCoveringMountEntry(hostMounts, probePath);
+          if (!childCover || childCover.mountId !== rootCoveringMount.mountId) {
+            throw new ContainerPreflightError(
+              'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+              `후보 바인드 디렉터리(${bindDir}) 내부 하위 경로(${childPath})의 mountId(${childCover?.mountId ?? 'none'})가 상위 마운트(${rootCoveringMount.mountId})와 달라 동일 파일시스템 서브마운트로 차단했습니다.`,
+            );
+          }
+        }
+      }
+
+      if (childStat.isDirectory()) {
+        if (depth >= maxDepth) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+            `후보 바인드 디렉터리(${bindDir}) 하위 디렉터리 탐색 깊이(${depth + 1})가 안전 상한(${maxDepth})을 초과했습니다.`,
+          );
+        }
+        const kernelKey = inodeKey(childKernelId);
+        if (activeAncestry.has(kernelKey)) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+            `후보 바인드 디렉터리(${bindDir}) 내부에서 순환 디렉터리 마운트가 감지되어 차단했습니다.`,
+          );
+        }
+        activeAncestry.add(kernelKey);
+        try {
+          walk(childPath, childKernelId.dev, childCustomId.dev, depth + 1);
+        } finally {
+          activeAncestry.delete(kernelKey);
+        }
+      }
+    }
+  };
+
+  walk(bindDir, rootStat.dev, rootId.dev, 0);
+}
+
+/**
  * `start-container.ts`와 동일한 공용 마커 검증 함수(`readVerifiedDemoLedgerMarkerReadOnly`) 및
  * 임시 사본 무결성·`ledgerId` 대조 함수(`verifySqliteIntegrityAndOriginViaTempCopy`)를 사용해 호스트 `./data/ledger`를 읽기 전용으로 검증한다.
  */
-function verifyExistingHostDemoLedgerDirReadOnly(
-  ledgerDir: string,
-  expectedUid: number | null,
-  expectedGid: number | null,
-): void {
+function verifyExistingHostDemoLedgerDirReadOnly(params: {
+  ledgerDir: string;
+  expectedUid: number | null;
+  expectedGid: number | null;
+  env: NodeJS.ProcessEnv;
+  forbiddenDirs: readonly string[];
+  boundaryRoot: string;
+}): void {
+  const { ledgerDir, expectedUid, expectedGid, env, forbiddenDirs, boundaryRoot } = params;
   const markerPath = join(ledgerDir, DEMO_LEDGER_MARKER_FILENAME);
   const workspaceDbPath = join(ledgerDir, WORKSPACE_DB_FILENAME);
   const researchDbPath = join(ledgerDir, RESEARCH_DB_FILENAME);
@@ -452,11 +1372,22 @@ function verifyExistingHostDemoLedgerDirReadOnly(
       dbFilePath: workspaceDbPath,
       label: WORKSPACE_DB_FILENAME,
       expectedLedgerId: marker.ledgerId,
+      expectedCreatedAt: marker.createdAt,
+      expectedUid,
+      expectedGid,
+      env,
+      forbiddenDirs,
+      boundaryRoot,
     });
     if (res.mainStat) {
       verifySqliteIntegrityAndOriginViaTempCopy({
         dbFilePath: researchDbPath,
         label: RESEARCH_DB_FILENAME,
+        expectedUid,
+        expectedGid,
+        env,
+        forbiddenDirs,
+        boundaryRoot,
       });
     }
   } catch (err) {
@@ -548,16 +1479,42 @@ export function runContainerPreflight(
     );
   }
 
-  const mounts = parseComposeBindMounts(readFileSync(composePath, 'utf8'));
+  const composeRaw = readFileSync(composePath, 'utf8');
+  assertStrictSupportedComposeStructure(composeRaw);
+
+  const mounts = parseComposeVolumes(composeRaw);
   if (mounts.length === 0) {
     throw new ContainerPreflightError(
       'PREFLIGHT_COMPOSE_INVALID',
-      'docker-compose.yml에서 바인드 마운트 설정을 찾지 못했습니다.',
+      'docker-compose.yml에서 볼륨 마운트 설정을 찾지 못했습니다.',
     );
   }
 
-  // [m1] gon-stock03 서비스의 5대 필수 마운트 튜플(service, source, target, readOnly, createHostPath:false) 1:1 정확 검증
+  // [m1 · Major 5] gon-stock03 및 모든 서비스의 비승인·익명·named·tmpfs 볼륨을 전수 차단하고 승인된 bind 마운트만 허용
+  const gonMounts = mounts.filter((m) => m.service === 'gon-stock03');
+  for (const gm of gonMounts) {
+    if (gm.type !== 'bind' || gm.anonymous === true || gm.source.length === 0) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_MISSING_REQUIRED_MOUNTS',
+        `gon-stock03 서비스에는 승인된 5대 bind 마운트 외의 볼륨(type=${gm.type ?? 'unknown'}, target=${gm.target})을 사용할 수 없습니다.`,
+      );
+    }
+  }
+
+  interface HostMountCandidate {
+    readonly spec: ComposeBindMountSpec;
+    readonly absSource: string;
+    readonly expectedCanonical: string;
+  }
+  const hostMountCandidates: HostMountCandidate[] = [];
+
   for (const m of mounts) {
+    if (m.type !== 'bind' || m.anonymous === true || m.source.length === 0) {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_INVALID_SOURCE',
+        `허용되지 않은 볼륨 마운트 형식입니다(service=${m.service}, type=${m.type ?? 'unknown'}, source=${m.source}).`,
+      );
+    }
     if (!APPROVED_REL_SOURCE_RE.test(m.source) || m.source.includes('..')) {
       throw new ContainerPreflightError(
         'PREFLIGHT_INVALID_SOURCE',
@@ -570,9 +1527,27 @@ export function runContainerPreflight(
         `바인드 마운트(${m.source})에는 bind.create_host_path: false가 필수입니다(Docker root 자동 생성 방지).`,
       );
     }
+    const absSource = resolve(repoDir, m.source);
+    try {
+      assertNoSymlinkInChain(absSource);
+    } catch {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_SYMLINK_FORBIDDEN',
+        `바인드 마운트 경로 체인에 심볼릭 링크가 감지되었습니다: ${absSource}`,
+      );
+    }
+    let expectedCanonical: string;
+    try {
+      expectedCanonical = posix.normalize(resolveCanonicalPhysicalPath(absSource));
+    } catch {
+      throw new ContainerPreflightError(
+        'PREFLIGHT_SYMLINK_FORBIDDEN',
+        `바인드 마운트 경로(${absSource})의 예상 정규 물리 경로 계산에 실패했습니다.`,
+      );
+    }
+    hostMountCandidates.push({ spec: m, absSource, expectedCanonical });
   }
 
-  const gonMounts = mounts.filter((m) => m.service === 'gon-stock03');
   if (gonMounts.length !== EXPECTED_GON_STOCK03_BIND_MOUNTS.length) {
     throw new ContainerPreflightError(
       'PREFLIGHT_MISSING_REQUIRED_MOUNTS',
@@ -580,14 +1555,16 @@ export function runContainerPreflight(
     );
   }
   for (const expectedTuple of EXPECTED_GON_STOCK03_BIND_MOUNTS) {
-    const exactMatch = gonMounts.find(
+    const matching = gonMounts.filter(
       (m) =>
+        m.type === 'bind' &&
+        m.anonymous !== true &&
         m.source === expectedTuple.source &&
         m.target === expectedTuple.target &&
         m.readOnly === expectedTuple.readOnly &&
         m.createHostPath === false,
     );
-    if (!exactMatch) {
+    if (matching.length !== 1) {
       throw new ContainerPreflightError(
         'PREFLIGHT_MISSING_REQUIRED_MOUNTS',
         `gon-stock03 필수 마운트 계약 불일치 또는 누락: ${expectedTuple.source} -> ${expectedTuple.target} (ro=${expectedTuple.readOnly})`,
@@ -595,10 +1572,38 @@ export function runContainerPreflight(
     }
   }
 
-  const parentDirs = [resolve(repoDir, 'data'), resolve(repoDir, 'volumes')];
-  const resolvedBindDirs = [...new Set(mounts.map((m) => m.source))]
-    .sort()
-    .map((relSrc) => resolve(repoDir, relSrc));
+  // [M3] Phase 1 선행 중첩 검사: 미존재 바인드 소스를 포함한 전체 예상 정규 경로(및 타 서비스 볼륨 소스) 간 조상/자손/동일 중첩을 mkdirSync 전에 전수 차단!
+  for (let i = 0; i < hostMountCandidates.length; i += 1) {
+    for (let j = i + 1; j < hostMountCandidates.length; j += 1) {
+      const a = hostMountCandidates[i]!;
+      const b = hostMountCandidates[j]!;
+      if (
+        isSameOrInsidePath(a.expectedCanonical, b.expectedCanonical) ||
+        isSameOrInsidePath(b.expectedCanonical, a.expectedCanonical)
+      ) {
+        throw new ContainerPreflightError(
+          'PREFLIGHT_OVERLAP_OR_ALIAS',
+          `호스트 바인드 마운트 예상 정규 경로 간 조상/자손 또는 중복 중첩이 감지되었습니다(${a.spec.service}:${a.spec.source} <-> ${b.spec.service}:${b.spec.source}).`,
+        );
+      }
+    }
+  }
+
+  const resolvedBindDirs = [...new Set(hostMountCandidates.map((c) => c.absSource))].sort();
+  const bindDirSet = new Set<string>(resolvedBindDirs);
+  const parentDirSet = new Set<string>([resolve(repoDir, 'data'), resolve(repoDir, 'volumes')]);
+  for (const bDir of resolvedBindDirs) {
+    const rel = relative(repoDir, bDir);
+    const parts = rel.split(sep).filter(Boolean);
+    let cursor = repoDir;
+    for (let idx = 0; idx < parts.length - 1; idx += 1) {
+      cursor = join(cursor, parts[idx]!);
+      if (!bindDirSet.has(cursor)) {
+        parentDirSet.add(cursor);
+      }
+    }
+  }
+  const parentDirs = [...parentDirSet].sort((a, b) => a.length - b.length || a.localeCompare(b));
 
   for (const targetPath of [...parentDirs, ...resolvedBindDirs]) {
     try {
@@ -611,16 +1616,19 @@ export function runContainerPreflight(
     }
   }
 
-  // [B1] 호스트 보호 경로 문자열/정규 경로 비교 + 실존 보호 디렉터리 물리 (dev, ino) 조상 체인 비교
+  // [B1-a] 호스트 보호 경로 조회(ENOENT/ENOTDIR만 미존재, EACCES/EPERM/EIO 즉시 Fail-Closed) + 양방향 조상 inode 검증
   const protectedLivePaths = buildProtectedHostMountTargets(env);
-  const protectedInodes = collectExistingProtectedHostInodes(
-    protectedLivePaths,
-    options.protectedDeviceInodesForTest,
-  );
+  const { protectedInodes, protectedAncestorInodes, canonicalProtectedPaths } =
+    collectProbedProtectedHostState({
+      protectedPaths: protectedLivePaths,
+      readIdentity,
+      extraForTest: options.protectedDeviceInodesForTest,
+      fsProbe: options.protectedPathFsProbeForTest,
+    });
 
   for (const candidateDir of [repoDir, ...parentDirs, ...resolvedBindDirs]) {
     const canonical = posix.normalize(resolveCanonicalPhysicalPath(candidateDir));
-    for (const protectedPath of protectedLivePaths) {
+    for (const protectedPath of canonicalProtectedPaths) {
       if (
         isSameOrInsidePath(canonical, protectedPath) ||
         (candidateDir !== repoDir && isSameOrInsidePath(protectedPath, canonical))
@@ -632,6 +1640,13 @@ export function runContainerPreflight(
       }
     }
     assertNoAncestorInodeOverlapWithProtected(candidateDir, protectedInodes, readIdentity);
+    if (candidateDir !== repoDir) {
+      assertNoReverseProtectedAncestorInodeOverlap(
+        candidateDir,
+        protectedAncestorInodes,
+        readIdentity,
+      );
+    }
   }
 
   // [M3] 기존 상위 디렉터리(./data, ./volumes) 정확한 0700 권한 및 소유권 검증
@@ -719,6 +1734,30 @@ export function runContainerPreflight(
     }
   }
 
+  // [Major 1] 호스트 /proc/self/mountinfo 기반 동일 dev 비순환 하위 bind mount 선차단
+  const hostMounts = loadAndParseHostMountInfo(options.readHostMountInfo);
+  const candidateMountCheckPaths = new Set<string>();
+  for (const c of hostMountCandidates) {
+    candidateMountCheckPaths.add(posix.normalize(c.absSource));
+    candidateMountCheckPaths.add(c.expectedCanonical);
+  }
+  for (const existingDir of existingBindDirs) {
+    candidateMountCheckPaths.add(posix.normalize(realpathSync(existingDir)));
+  }
+  assertNoHostSubmountsUnderBindCandidates(hostMounts, [...candidateMountCheckPaths]);
+
+  const maxSubtreeDepth = options.maxSubtreeDepthForTest ?? MAX_BIND_SUBTREE_DEPTH;
+  for (const existingDir of existingBindDirs) {
+    assertExistingBindDirSubtreeSafe({
+      bindDir: existingDir,
+      protectedInodes,
+      protectedAncestorInodes,
+      readIdentity,
+      maxDepth: maxSubtreeDepth,
+      hostMounts,
+    });
+  }
+
   const seenInodes = new Set<string>();
   for (const existingDir of existingBindDirs) {
     const key = inodeKey(readIdentity(existingDir));
@@ -731,37 +1770,92 @@ export function runContainerPreflight(
     seenInodes.add(key);
   }
 
+  const tmpForbiddenDirs = [...resolvedBindDirs, ...canonicalProtectedPaths];
+  try {
+    assertSafeContainerTmpDir({
+      env,
+      forbiddenDirs: tmpForbiddenDirs,
+      boundaryRoot: repoDir,
+    });
+  } catch (err) {
+    throw new ContainerPreflightError(
+      'PREFLIGHT_OVERLAP_OR_ALIAS',
+      err instanceof Error ? err.message : '임시 검증 디렉터리(TMPDIR)가 바인드/보호 경로와 중첩됩니다.',
+    );
+  }
+
   const ledgerHostDir = resolve(repoDir, './data/ledger');
   if (lstatSync(ledgerHostDir, { throwIfNoEntry: false })) {
-    verifyExistingHostDemoLedgerDirReadOnly(ledgerHostDir, expectedUid, expectedGid);
+    verifyExistingHostDemoLedgerDirReadOnly({
+      ledgerDir: ledgerHostDir,
+      expectedUid,
+      expectedGid,
+      env,
+      forbiddenDirs: tmpForbiddenDirs,
+      boundaryRoot: repoDir,
+    });
   }
 
   // =========================================================================
-  // PHASE 2: 모든 읽기 전용 검증 전수 통과 후에만 누락 디렉터리 0700 생성 + 사후 재검증(실패 시 롤백)
+  // PHASE 2: 모든 읽기 전용 검증 전수 통과 후에만 누락 디렉터리 0700 생성 + 사후 재검증(실패 시 생성 시점 dev/ino 일치 롤백)
   // =========================================================================
 
+  interface RollbackDirEntry {
+    readonly dirPath: string;
+    readonly dev: bigint;
+    readonly ino: bigint;
+  }
+
   const createdBindDirs: string[] = [];
-  const rollbackStack: string[] = [];
+  const rollbackStack: RollbackDirEntry[] = [];
   if (prepare && (missingParentDirs.length > 0 || missingBindDirs.length > 0)) {
     try {
-      const verifyNewlyCreatedDir = (dirPath: string, trackBindInode: boolean) => {
-        const st = lstatSync(dirPath, { throwIfNoEntry: false });
-        if (!st || st.isSymbolicLink() || !st.isDirectory()) {
+      const createAndVerifyDir = (dirPath: string, trackBindInode: boolean) => {
+        mkdirSync(dirPath, { mode: 0o700 });
+        const createdKernelStat = lstatSync(dirPath, { bigint: true, throwIfNoEntry: false });
+        if (
+          !createdKernelStat ||
+          createdKernelStat.isSymbolicLink() ||
+          !createdKernelStat.isDirectory()
+        ) {
+          throw new ContainerPreflightError(
+            'PREFLIGHT_SYMLINK_FORBIDDEN',
+            `생성된 디렉터리(${dirPath}) 초기 메타데이터 확인에 실패했습니다.`,
+          );
+        }
+        rollbackStack.push({
+          dirPath,
+          dev: createdKernelStat.dev,
+          ino: createdKernelStat.ino,
+        });
+
+        if (process.platform !== 'win32') {
+          chmodSync(dirPath, 0o700);
+        }
+
+        const st = lstatSync(dirPath, { bigint: true, throwIfNoEntry: false });
+        if (
+          !st ||
+          st.isSymbolicLink() ||
+          !st.isDirectory() ||
+          st.dev !== createdKernelStat.dev ||
+          st.ino !== createdKernelStat.ino
+        ) {
           throw new ContainerPreflightError(
             'PREFLIGHT_SYMLINK_FORBIDDEN',
             `생성된 디렉터리(${dirPath}) 검증에 실패했습니다.`,
           );
         }
         if (
-          (expectedUid !== null && st.uid !== expectedUid) ||
-          (expectedGid !== null && st.gid !== expectedGid)
+          (expectedUid !== null && Number(st.uid) !== expectedUid) ||
+          (expectedGid !== null && Number(st.gid) !== expectedGid)
         ) {
           throw new ContainerPreflightError(
             'PREFLIGHT_UID_GID_INVALID',
-            `생성된 디렉터리(${dirPath})의 소유권(${st.uid}:${st.gid})이 기대값(${expectedUid}:${expectedGid})과 다릅니다.`,
+            `생성된 디렉터리(${dirPath})의 소유권(${st.uid.toString()}:${st.gid.toString()})이 기대값(${expectedUid}:${expectedGid})과 다릅니다.`,
           );
         }
-        if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o700) {
+        if (process.platform !== 'win32' && Number(st.mode & 0o777n) !== 0o700) {
           throw new ContainerPreflightError(
             'PREFLIGHT_PERMISSION_INVALID',
             `생성된 디렉터리(${dirPath})의 권한이 0700이 아닙니다.`,
@@ -769,10 +1863,16 @@ export function runContainerPreflight(
         }
         const id = readIdentity(dirPath);
         const key = inodeKey(id);
-        if (protectedInodes.has(key)) {
+        const kernelKey = inodeKey({ dev: st.dev, ino: st.ino });
+        if (
+          protectedInodes.has(key) ||
+          protectedInodes.has(kernelKey) ||
+          protectedAncestorInodes.has(key) ||
+          protectedAncestorInodes.has(kernelKey)
+        ) {
           throw new ContainerPreflightError(
             'PREFLIGHT_LIVE_PATH_OVERLAP',
-            `생성된 디렉터리(${dirPath})가 호스트 보호 경로와 동일한 inode입니다.`,
+            `생성된 디렉터리(${dirPath})가 호스트 보호 경로(또는 상위 조상)와 동일한 inode입니다.`,
           );
         }
         if (trackBindInode) {
@@ -787,22 +1887,26 @@ export function runContainerPreflight(
       };
 
       for (const pDir of missingParentDirs) {
-        mkdirSync(pDir, { mode: 0o700 });
-        rollbackStack.push(pDir);
-        if (process.platform !== 'win32') chmodSync(pDir, 0o700);
-        verifyNewlyCreatedDir(pDir, false);
+        createAndVerifyDir(pDir, false);
       }
       for (const bDir of missingBindDirs) {
-        mkdirSync(bDir, { mode: 0o700 });
-        rollbackStack.push(bDir);
-        if (process.platform !== 'win32') chmodSync(bDir, 0o700);
-        verifyNewlyCreatedDir(bDir, true);
+        createAndVerifyDir(bDir, true);
         createdBindDirs.push(bDir);
       }
     } catch (err) {
       for (let i = rollbackStack.length - 1; i >= 0; i -= 1) {
+        const entry = rollbackStack[i]!;
         try {
-          rmdirSync(rollbackStack[i]!);
+          const curStat = lstatSync(entry.dirPath, { bigint: true, throwIfNoEntry: false });
+          if (
+            curStat &&
+            !curStat.isSymbolicLink() &&
+            curStat.isDirectory() &&
+            curStat.dev === entry.dev &&
+            curStat.ino === entry.ino
+          ) {
+            rmdirSync(entry.dirPath);
+          }
         } catch {
           // 롤백 정리 보조 예외 무시
         }
