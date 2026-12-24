@@ -61,6 +61,34 @@ import {
 } from '../scripts/start-container.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const BASE_RUNNER_TMPDIR = tmpdir();
+
+function createIsolatedSiblingSandbox(prefix: string): {
+  sandboxRoot: string;
+  fixtureRoot: string;
+  verifyTmpDir: string;
+  cleanup: () => void;
+} {
+  const prevTmpDir = process.env.TMPDIR;
+  const sandboxRoot = mkdtempSync(join(BASE_RUNNER_TMPDIR, prefix));
+  const fixtureRoot = join(sandboxRoot, 'fixtures');
+  const verifyTmpDir = join(sandboxRoot, 'verify-tmp');
+  mkdirSync(fixtureRoot, { mode: 0o700 });
+  mkdirSync(verifyTmpDir, { mode: 0o700 });
+  chmodSync(fixtureRoot, 0o700);
+  chmodSync(verifyTmpDir, 0o700);
+  process.env.TMPDIR = verifyTmpDir;
+  return {
+    sandboxRoot,
+    fixtureRoot,
+    verifyTmpDir,
+    cleanup: () => {
+      if (prevTmpDir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmpDir;
+      rmSync(sandboxRoot, { recursive: true, force: true });
+    },
+  };
+}
 
 const FORBIDDEN_ENV_PREFIXES = [
   'KIS_',
@@ -410,7 +438,8 @@ test('1. 컨테이너 4중 증명 바인딩 가드: 리터럴 정확 일치(공�
 });
 
 test('2. start-container.ts DEMO 모드 잠금·시크릿 Fail-Closed 차단 및 비밀값 비출력 검증', () => {
-  const root = mkdtempSync(join(tmpdir(), 'gon-docker-demo-lock-'));
+  const sandbox = createIsolatedSiblingSandbox('gon-docker-demo-lock-');
+  const root = sandbox.fixtureRoot;
   try {
     const { appRoot, homeDir, paths } = scaffoldContainerTree(root);
 
@@ -493,12 +522,13 @@ test('2. start-container.ts DEMO 모드 잠금·시크릿 Fail-Closed 차단 및
         !err.message.includes(secretSentinel),
     );
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    sandbox.cleanup();
   }
 });
 
 test('3. [B1 · M2] 5대 마운트 개별 확인 · ledgerId 출처 대조 · 0바이트/고아 사이드카 차단 · 임시 사본 검증(원본 디렉터리 -shm/-wal/mtime 무변조)', () => {
-  const root = mkdtempSync(join(tmpdir(), 'gon-docker-storage-r2-'));
+  const sandbox = createIsolatedSiblingSandbox('gon-docker-storage-r2-');
+  const root = sandbox.fixtureRoot;
   try {
     assert.equal(FIXED_CONTAINER_PATHS.dataDir, '/app/data/ledger');
     assert.equal(FIXED_CONTAINER_PATHS.backupDir, '/app/volumes/backups');
@@ -987,7 +1017,7 @@ test('3. [B1 · M2] 5대 마운트 개별 확인 · ledgerId 출처 대조 · 0�
 
     const beforeLedgerDirMtimeMs = lstatSync(m2Case.paths.dataDir).mtimeMs;
     const beforeM2Snap = snapshotLedgerDir(m2Case.paths.dataDir);
-    const isolatedVerifyTmp = join(root, 'm2-isolated-tmp');
+    const isolatedVerifyTmp = join(sandbox.sandboxRoot, 'm2-isolated-tmp');
     mkdirSync(isolatedVerifyTmp, { mode: 0o700 });
 
     assert.throws(
@@ -1143,12 +1173,13 @@ test('3. [B1 · M2] 5대 마운트 개별 확인 · ledgerId 출처 대조 · 0�
         err.code === 'CONTAINER_STORAGE_HARDLINK_FORBIDDEN',
     );
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    sandbox.cleanup();
   }
 });
 
 test('4. [M1] DEMO 오프라인 라우트 503 · fetch 리다이렉트 차단 · net.Socket 저수준 차단 · 유휴 타이머/보호재개 미호출 · 실제 자식 SIGTERM 재기동', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'gon-docker-m1-sigterm-'));
+  const sandbox = createIsolatedSiblingSandbox('gon-docker-m1-sigterm-');
+  const root = sandbox.fixtureRoot;
   try {
     // (4-a) 로컬 루프백 302 리다이렉트 함정 서버 + 리다이렉트 목적지 미접속 검증용 타겟 서버 준비
     let targetHitCount = 0;
@@ -1754,7 +1785,7 @@ test('4. [M1] DEMO 오프라인 라우트 503 · fetch 리다이렉트 차단 ·
       }
     });
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    sandbox.cleanup();
   }
 });
 
@@ -1846,7 +1877,8 @@ test('5. [B1 · M3 · m1 · m2] container-preflight.ts 물리 inode 차단·Vali
   assert.ok(gitignore.includes('/data/'));
   assert.ok(gitignore.includes('/volumes/'));
 
-  const root = mkdtempSync(join(tmpdir(), 'gon-docker-preflight-r2-'));
+  const sandbox = createIsolatedSiblingSandbox('gon-docker-preflight-r2-');
+  const root = sandbox.fixtureRoot;
   try {
     const rootStat = lstatSync(root);
     const curUid = rootStat.uid;
@@ -1998,13 +2030,14 @@ test('5. [B1 · M3 · m1 · m2] container-preflight.ts 물리 inode 차단·Vali
         err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_UNMARKED_OR_UNSAFE_DB',
     );
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    sandbox.cleanup();
   }
 });
 
 test('6. [B1-a · M3 · m1] container-preflight.ts 보호 경로 조회 예외 구분 · 역방향 조상/하위 서브마운트 차단 · Phase 1 미존재 중첩 선차단 · Phase 2 롤백 inode 대조 · 비승인/익명 볼륨 차단', () => {
   const compose = readFileSync(join(REPO_ROOT, 'docker-compose.yml'), 'utf8');
-  const root = mkdtempSync(join(tmpdir(), 'gon-docker-preflight-r3-'));
+  const sandbox = createIsolatedSiblingSandbox('gon-docker-preflight-r3-');
+  const root = sandbox.fixtureRoot;
   const chmodRestoreDirs: string[] = [];
 
   try {
@@ -2411,6 +2444,505 @@ test('6. [B1-a · M3 · m1] container-preflight.ts 보호 경로 조회 예외 �
         // ignore
       }
     }
-    rmSync(root, { recursive: true, force: true });
+    sandbox.cleanup();
+  }
+});
+
+test('7. [PR #539 1R Major 1~5 전수 검증] 동일 dev 하위 bind mount 차단 · DNS 무송신(원본 스파이 0건) · 시작 TMPDIR 상위 경로 차단 · SQLite 세대 일치/락 · Compose 우회 문법 차단', async () => {
+  const compose = readFileSync(join(REPO_ROOT, 'docker-compose.yml'), 'utf8');
+  const sandbox = createIsolatedSiblingSandbox('gon-docker-pr539-majors-');
+  const root = sandbox.fixtureRoot;
+
+  try {
+    const rootStat = lstatSync(root);
+    const curUid = rootStat.uid;
+    const curGid = rootStat.gid;
+    const isolatedHome = join(root, 'isolated-home');
+    mkdirSync(isolatedHome, { mode: 0o700 });
+
+    // =========================================================================
+    // [Major 1] 동일 파일시스템(st.dev 동일) 비순환 하위 bind mount 차단 (호스트 preflight + 컨테이너 5대 타깃 전수)
+    // =========================================================================
+    const m1Repo = join(root, 'major1-host-submount-repo');
+    mkdirSync(m1Repo, { mode: 0o700 });
+    copyFileSync(join(REPO_ROOT, 'docker-compose.yml'), join(m1Repo, 'docker-compose.yml'));
+    runContainerPreflight({
+      repoDir: m1Repo,
+      prepare: true,
+      env: { HOME: isolatedHome },
+      expectedUid: curUid,
+      expectedGid: curGid,
+      getUid: () => curUid,
+      getGid: () => curGid,
+    });
+    const sameDevSubmountDir = join(m1Repo, 'data', 'ledger', 'same-dev-bind');
+    mkdirSync(sameDevSubmountDir, { mode: 0o700 });
+
+    // st.dev는 부모와 100% 동일(259:2)하지만 /proc/self/mountinfo에 별도 mountId(88 !== 36)로 마운트된 비순환 하위 bind mount
+    const mockedHostMountInfo = [
+      '36 1 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw',
+      `88 36 259:2 /var/tmp/some-other-same-fs-dir ${sameDevSubmountDir} rw,relatime - ext4 /dev/nvme0n1p2 rw`,
+    ].join('\n');
+
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: m1Repo,
+          prepare: false,
+          env: { HOME: isolatedHome },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+          readHostMountInfo: () => mockedHostMountInfo,
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+      '동일 st.dev 비순환 하위 bind mount가 호스트 preflight에서 PREFLIGHT_SUBMOUNT_FORBIDDEN으로 거부되어야 한다',
+    );
+
+    // 호스트 /proc/self/mountinfo 읽기 실패 시에도 Fail-Closed 거부
+    assert.throws(
+      () =>
+        runContainerPreflight({
+          repoDir: m1Repo,
+          prepare: false,
+          env: { HOME: isolatedHome },
+          expectedUid: curUid,
+          expectedGid: curGid,
+          getUid: () => curUid,
+          getGid: () => curGid,
+          readHostMountInfo: () => {
+            throw new Error('EACCES /proc/self/mountinfo');
+          },
+        }),
+      (err: unknown) =>
+        err instanceof ContainerPreflightError && err.code === 'PREFLIGHT_SUBMOUNT_FORBIDDEN',
+    );
+
+    // 컨테이너 측: RO 2개뿐 아니라 RW 3개(ledger, backups, state) 하위 서브마운트도 동일 dev여도 전수 차단!
+    const m1Container = scaffoldContainerTree(join(root, 'major1-container'));
+    const baseSafeInfo = buildSafeMountInfo(m1Container.paths);
+    for (const rwTarget of [
+      m1Container.paths.dataDir,
+      m1Container.paths.backupDir,
+      m1Container.paths.stateDir,
+    ]) {
+      const rwSubmountInfo = `${baseSafeInfo}\n98 40 259:2 /home/gon/docker-apps/gon-stock03/extra ${rwTarget}/sub-bind rw,relatime - ext4 /dev/nvme0n1p2 rw`;
+      assert.throws(
+        () =>
+          bootstrapContainerEnvironment({
+            env: { HOME: m1Container.homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+            containerRootForTest: m1Container.appRoot,
+            expectedUid: m1Container.curUid,
+            expectedGid: m1Container.curGid,
+            getUid: () => m1Container.curUid,
+            getGid: () => m1Container.curGid,
+            readMountInfo: () => rwSubmountInfo,
+            isContainerRuntime: () => true,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'CONTAINER_REQUIRED_MOUNT_MISSING',
+        `컨테이너 RW 필수 타깃(${rwTarget}) 하위 서브마운트도 거부되어야 한다`,
+      );
+    }
+
+    // =========================================================================
+    // [Major 2] 허용 호스트명(localhost, 127.0.0.1, ::1) 조회 시에도 원본 DNS 리졸버 호출 횟수 0건 보장!
+    // =========================================================================
+    {
+      let origDnsSpyCalls = 0;
+      const savedDns = {
+        lookup: dns.lookup,
+        resolve4: dns.resolve4,
+        reverse: dns.reverse,
+        lookupService: dns.lookupService,
+        setServers: dns.setServers,
+        promisesLookup: dnsPromises.lookup,
+        promisesResolve4: dnsPromises.resolve4,
+        promisesReverse: dnsPromises.reverse,
+        promisesLookupService: dnsPromises.lookupService,
+        promisesSetServers: dnsPromises.setServers,
+        resolverResolve4: dns.Resolver.prototype.resolve4,
+        promiseResolverResolve4: dnsPromises.Resolver.prototype.resolve4,
+      };
+
+      const bumpSpy = (): never => {
+        origDnsSpyCalls += 1;
+        throw new Error('ORIGINAL_DNS_RESOLVER_MUST_NEVER_BE_CALLED');
+      };
+
+      const spyPromisesLookup = (async () => bumpSpy()) as unknown as typeof dnsPromises.lookup;
+      const spyPromisesResolve4 = (async () => bumpSpy()) as unknown as typeof dnsPromises.resolve4;
+      dns.lookup = bumpSpy as unknown as typeof dns.lookup;
+      dns.resolve4 = bumpSpy as unknown as typeof dns.resolve4;
+      dns.reverse = bumpSpy as unknown as typeof dns.reverse;
+      dns.lookupService = bumpSpy as unknown as typeof dns.lookupService;
+      dns.setServers = bumpSpy as unknown as typeof dns.setServers;
+      dnsPromises.lookup = spyPromisesLookup;
+      dnsPromises.resolve4 = spyPromisesResolve4;
+      dnsPromises.reverse = (async () => bumpSpy()) as unknown as typeof dnsPromises.reverse;
+      dnsPromises.lookupService = (async () =>
+        bumpSpy()) as unknown as typeof dnsPromises.lookupService;
+      dnsPromises.setServers = bumpSpy as unknown as typeof dnsPromises.setServers;
+      dns.Resolver.prototype.resolve4 =
+        bumpSpy as unknown as typeof dns.Resolver.prototype.resolve4;
+      dnsPromises.Resolver.prototype.resolve4 = (async () =>
+        bumpSpy()) as unknown as typeof dnsPromises.Resolver.prototype.resolve4;
+
+      try {
+        const guard = installDemoOutboundNetworkGuard();
+        try {
+          const cbLocalhost = await new Promise<{ address: string; family: number }>(
+            (resLookup, rejLookup) => {
+              dns.lookup('localhost', (err, address, family) => {
+                if (err) rejLookup(err);
+                else resLookup({ address, family });
+              });
+            },
+          );
+          assert.deepEqual(cbLocalhost, { address: '127.0.0.1', family: 4 });
+
+          const cbAllLocalhost = await new Promise<dns.LookupAddress[]>((resLookup, rejLookup) => {
+            dns.lookup('localhost', { all: true }, (err, addresses) => {
+              if (err) rejLookup(err);
+              else resLookup(addresses);
+            });
+          });
+          assert.deepEqual(cbAllLocalhost, [{ address: '127.0.0.1', family: 4 }]);
+
+          const cbV4 = await new Promise<{ address: string; family: number }>(
+            (resLookup, rejLookup) => {
+              dns.lookup('127.0.0.1', (err, address, family) => {
+                if (err) rejLookup(err);
+                else resLookup({ address, family });
+              });
+            },
+          );
+          assert.deepEqual(cbV4, { address: '127.0.0.1', family: 4 });
+
+          assert.deepEqual(await dnsPromises.lookup('localhost'), {
+            address: '127.0.0.1',
+            family: 4,
+          });
+          assert.deepEqual(await dnsPromises.lookup('127.0.0.1'), {
+            address: '127.0.0.1',
+            family: 4,
+          });
+          assert.deepEqual(await dnsPromises.lookup('::1'), { address: '::1', family: 6 });
+
+          // 허용 호스트명('localhost', '127.0.0.1')이라도 외부 패킷을 송신하는 resolve* / reverse / Resolver는 원본 호출 없이 즉시 차단!
+          for (const allowedHost of ['localhost', '127.0.0.1']) {
+            assert.throws(
+              () => dns.resolve4(allowedHost, () => {}),
+              (err: unknown) =>
+                err instanceof ContainerBootstrapError &&
+                err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            );
+            await assert.rejects(
+              () => dnsPromises.resolve4(allowedHost),
+              (err: unknown) =>
+                err instanceof ContainerBootstrapError &&
+                err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            );
+            assert.throws(
+              () => new dns.Resolver().resolve4(allowedHost, () => {}),
+              (err: unknown) =>
+                err instanceof ContainerBootstrapError &&
+                err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            );
+            await assert.rejects(
+              () => new dnsPromises.Resolver().resolve4(allowedHost),
+              (err: unknown) =>
+                err instanceof ContainerBootstrapError &&
+                err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+            );
+          }
+          assert.throws(
+            () => dns.reverse('127.0.0.1', () => {}),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          await assert.rejects(
+            () => dnsPromises.reverse('127.0.0.1'),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+          assert.throws(
+            () => dns.setServers(['1.1.1.1']),
+            (err: unknown) =>
+              err instanceof ContainerBootstrapError &&
+              err.code === 'DEMO_OUTBOUND_NETWORK_FORBIDDEN',
+          );
+
+          assert.equal(
+            origDnsSpyCalls,
+            0,
+            'DEMO 네트워크 가드 활성 중에는 허용 호스트 조회를 포함해 원본 DNS 리졸버가 단 1회도 호출되면 안 된다',
+          );
+        } finally {
+          guard.restore();
+        }
+        assert.strictEqual(dns.lookup, bumpSpy);
+        assert.strictEqual(dnsPromises.lookup, spyPromisesLookup);
+        assert.strictEqual(dnsPromises.resolve4, spyPromisesResolve4);
+      } finally {
+        dns.lookup = savedDns.lookup;
+        dns.resolve4 = savedDns.resolve4;
+        dns.reverse = savedDns.reverse;
+        dns.lookupService = savedDns.lookupService;
+        dns.setServers = savedDns.setServers;
+        dnsPromises.lookup = savedDns.promisesLookup;
+        dnsPromises.resolve4 = savedDns.promisesResolve4;
+        dnsPromises.reverse = savedDns.promisesReverse;
+        dnsPromises.lookupService = savedDns.promisesLookupService;
+        dnsPromises.setServers = savedDns.promisesSetServers;
+        dns.Resolver.prototype.resolve4 = savedDns.resolverResolve4;
+        dnsPromises.Resolver.prototype.resolve4 = savedDns.promiseResolverResolve4;
+      }
+    }
+
+    // =========================================================================
+    // [Major 3] 프로세스 시작 시점 TMPDIR이 금지 디렉터리의 상위(조상) 경로인 경우 예외 없이 거부!
+    // =========================================================================
+    {
+      const ancestorTmpParent = join(root, 'major3-startup-ancestor-tmp');
+      mkdirSync(ancestorTmpParent, { mode: 0o700 });
+      const m3ChildFixture = scaffoldContainerTree(join(ancestorTmpParent, 'nested-container'));
+      const startContainerModuleUrl = new URL('../scripts/start-container.ts', import.meta.url)
+        .href;
+      const probeScript = `
+        import { bootstrapContainerEnvironment, ContainerBootstrapError } from ${JSON.stringify(startContainerModuleUrl)};
+        try {
+          bootstrapContainerEnvironment({
+            env: {
+              HOME: ${JSON.stringify(m3ChildFixture.homeDir)},
+              HOST: '0.0.0.0',
+              STOCK_CONTAINER_BIND: '1',
+            },
+            containerRootForTest: ${JSON.stringify(m3ChildFixture.appRoot)},
+            expectedUid: ${m3ChildFixture.curUid},
+            expectedGid: ${m3ChildFixture.curGid},
+            getUid: () => ${m3ChildFixture.curUid},
+            getGid: () => ${m3ChildFixture.curGid},
+            readMountInfo: () => ${JSON.stringify(buildSafeMountInfo(m3ChildFixture.paths))},
+            isContainerRuntime: () => true,
+          });
+          process.exit(0);
+        } catch (err) {
+          if (err instanceof ContainerBootstrapError) {
+            console.log('BLOCKED_CODE=' + err.code);
+            process.exit(42);
+          }
+          console.error(err);
+          process.exit(1);
+        }
+      `;
+
+      const child = spawn(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', probeScript],
+        {
+          cwd: REPO_ROOT,
+          env: {
+            PATH: process.env.PATH ?? '',
+            ...(process.env.NODE_OPTIONS ? { NODE_OPTIONS: process.env.NODE_OPTIONS } : {}),
+            HOME: m3ChildFixture.homeDir,
+            TZ: 'Asia/Seoul',
+            // 프로세스 시작 시점부터 os.tmpdir()이 appRoot/dataDir의 상위 디렉터리를 가리키도록 설정!
+            TMPDIR: ancestorTmpParent,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', (c: string) => {
+        stdout += c;
+      });
+      child.stderr.setEncoding('utf8').on('data', (c: string) => {
+        stderr += c;
+      });
+      const exitCode = await new Promise<number | null>((resExit) => {
+        child.once('exit', (code) => resExit(code));
+      });
+      assert.equal(exitCode, 42, `프로세스 시작 TMPDIR 상위 중첩 거부 실패: stderr=${stderr}`);
+      assert.match(stdout, /BLOCKED_CODE=CONTAINER_TMPDIR_OVERLAP_FORBIDDEN/);
+    }
+
+    // =========================================================================
+    // [Major 4] SQLite 검증 사본의 메인 DB + WAL 세대 일치 & 검증↔열기 간 세대 고정·배타 락 검증
+    // =========================================================================
+    {
+      const m4Case = scaffoldContainerTree(join(root, 'major4-generation'));
+      const m4Id = randomUUID().toLowerCase();
+      const m4CreatedAt = '2026-12-24T05:00:00.000Z';
+      writeValidDemoMarkerFile(m4Case.paths.demoMarkerPath, m4Id, m4CreatedAt);
+      const m4WsPath = join(m4Case.paths.dataDir, 'workspace.sqlite');
+      const m4WalPath = `${m4WsPath}-wal`;
+
+      // (4-1) 메인 DB 복사 직후 신규 -wal 파일이 출현하는 동시 작성자 경합 -> SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER
+      createSealedDemoSqliteDb(m4WsPath, m4Id, false, m4CreatedAt);
+      rmSync(m4WalPath, { force: true });
+      assert.throws(
+        () =>
+          bootstrapContainerEnvironment({
+            env: { HOME: m4Case.homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+            containerRootForTest: m4Case.appRoot,
+            expectedUid: m4Case.curUid,
+            expectedGid: m4Case.curGid,
+            getUid: () => m4Case.curUid,
+            getGid: () => m4Case.curGid,
+            readMountInfo: () => buildSafeMountInfo(m4Case.paths),
+            isContainerRuntime: () => true,
+            onAfterMainDbCopyForTest: () => {
+              writeFileSync(m4WalPath, Buffer.from('CONCURRENT_NEW_WAL_FRAMES'), { mode: 0o600 });
+            },
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+      );
+      rmSync(m4WalPath, { force: true });
+
+      // (4-2) 기존 -wal 파일이 존재하는 상태에서 메인 DB 복사 직후 -wal 내용/크기/mtime이 바뀌는 경합 -> SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER
+      {
+        const openDb = createSealedDemoSqliteDb(join(root, 'wal-template.sqlite'), m4Id, true, m4CreatedAt)!;
+        openDb.exec('CREATE TABLE t_gen (x INT); INSERT INTO t_gen VALUES (1);');
+        const mainSnap = readFileSync(join(root, 'wal-template.sqlite'));
+        const walSnap = readFileSync(join(root, 'wal-template.sqlite-wal'));
+        openDb.close();
+        writeFileSync(m4WsPath, mainSnap, { mode: 0o600 });
+        writeFileSync(m4WalPath, walSnap, { mode: 0o600 });
+        chmodSync(m4WsPath, 0o600);
+        chmodSync(m4WalPath, 0o600);
+      }
+
+      assert.throws(
+        () =>
+          bootstrapContainerEnvironment({
+            env: { HOME: m4Case.homeDir, HOST: '0.0.0.0', STOCK_CONTAINER_BIND: '1' },
+            containerRootForTest: m4Case.appRoot,
+            expectedUid: m4Case.curUid,
+            expectedGid: m4Case.curGid,
+            getUid: () => m4Case.curUid,
+            getGid: () => m4Case.curGid,
+            readMountInfo: () => buildSafeMountInfo(m4Case.paths),
+            isContainerRuntime: () => true,
+            onAfterMainDbCopyForTest: () => {
+              const future = new Date(Date.now() + 5_000);
+              utimesSync(m4WalPath, future, future);
+            },
+          }),
+        (err: unknown) =>
+          err instanceof ContainerBootstrapError &&
+          err.code === 'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+      );
+
+      // (4-3) 임시 사본 검증 통과 후 ~ 실제 Store 열기 직전(onBeforeServerStoreOpenForTest) 원본 세대 변이 발생 시 차단 & 부트스트랩 락 정리!
+      await withCleanProcessDemoEnv(async () => {
+        const [p1, p2] = await reserveDistinctPortPair();
+        await assert.rejects(
+          () =>
+            startContainerServerInProcess({
+              env: {
+                HOME: m4Case.homeDir,
+                HOST: '0.0.0.0',
+                STOCK_CONTAINER_BIND: '1',
+                STOCK_PORT: String(p1),
+                STOCK_COMPAT_PORT: String(p2),
+              },
+              containerRootForTest: m4Case.appRoot,
+              expectedUid: m4Case.curUid,
+              expectedGid: m4Case.curGid,
+              getUid: () => m4Case.curUid,
+              getGid: () => m4Case.curGid,
+              readMountInfo: () => buildSafeMountInfo(m4Case.paths),
+              isContainerRuntime: () => true,
+              registerProcessSignals: false,
+              exitOnSignal: false,
+              silent: true,
+              onBeforeServerStoreOpenForTest: () => {
+                const future = new Date(Date.now() + 10_000);
+                utimesSync(m4WsPath, future, future);
+              },
+            }),
+          (err: unknown) =>
+            err instanceof ContainerBootstrapError &&
+            err.code === 'SQLITE_GENERATION_MISMATCH_CONCURRENT_WRITER',
+        );
+        assert.equal(
+          existsSync(join(m4Case.paths.stateDir, 'container-bootstrap.lock')),
+          false,
+          '실패 후에도 container-bootstrap.lock이 정리되어야 한다',
+        );
+      });
+    }
+
+    // =========================================================================
+    // [Major 5] 인라인 volumes: [...], YAML 앵커/별칭/머지(&/*/<<:), 타 서비스 volumes_from, top-level volumes driver_opts.device 4종 전수 차단!
+    // =========================================================================
+    const unsupportedComposeCases: ReadonlyArray<{ name: string; yaml: string }> = [
+      {
+        name: '인라인 배열 volumes: [...]',
+        yaml: compose.replace(
+          / {4}volumes:\r?\n(?: {6}.*\r?\n)+?(?= {4}healthcheck:)/,
+          '    volumes: ["./data/ledger:/app/data/ledger"]\n',
+        ),
+      },
+      {
+        name: 'YAML 앵커(&) 및 별칭(*) / 머지(<<:)',
+        yaml: `x-shared-vol: &shared_vol\n  type: bind\n  source: ./data/ledger\n  target: /app/data/ledger\n${compose.replace(
+          '      - type: bind\n        source: ./data/ledger\n        target: /app/data/ledger',
+          '      - <<: *shared_vol',
+        )}`,
+      },
+      {
+        name: '타 서비스 volumes_from 간접 볼륨 상속',
+        yaml: compose.replace(
+          '\nnetworks:\n',
+          '\n  sneaky-helper:\n    image: busybox:1.36\n    volumes_from:\n      - gon-stock03\n\nnetworks:\n',
+        ),
+      },
+      {
+        name: 'top-level volumes driver_opts.device 호스트 경로 바인드',
+        yaml: `${compose}\nvolumes:\n  sneaky_live_bind:\n    driver: local\n    driver_opts:\n      type: none\n      o: bind\n      device: /home/gon/.local/share/gon-stock03/data\n`,
+      },
+    ];
+
+    for (let idx = 0; idx < unsupportedComposeCases.length; idx += 1) {
+      const c = unsupportedComposeCases[idx]!;
+      const badComposeRepo = join(root, `major5-bad-compose-${idx}`);
+      mkdirSync(badComposeRepo, { mode: 0o700 });
+      writeFileSync(join(badComposeRepo, 'docker-compose.yml'), c.yaml, 'utf8');
+
+      assert.throws(
+        () =>
+          runContainerPreflight({
+            repoDir: badComposeRepo,
+            prepare: true,
+            env: { HOME: isolatedHome },
+            expectedUid: curUid,
+            expectedGid: curGid,
+            getUid: () => curUid,
+            getGid: () => curGid,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerPreflightError &&
+          err.code === 'PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX',
+        `[Major 5] '${c.name}' 케이스가 Phase 1에서 PREFLIGHT_UNSUPPORTED_COMPOSE_SYNTAX로 차단되어야 한다`,
+      );
+      assert.equal(
+        existsSync(join(badComposeRepo, 'data')),
+        false,
+        `[Major 5] '${c.name}' 차단 시 디렉터리가 생성되면 안 된다`,
+      );
+      assert.equal(existsSync(join(badComposeRepo, 'volumes')), false);
+    }
+  } finally {
+    sandbox.cleanup();
   }
 });
