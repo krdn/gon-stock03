@@ -21,6 +21,12 @@ export interface StartConfiguredServerOptions {
   env?: NodeJS.ProcessEnv;
   strictProductionLoopback?: boolean;
   disallowZeroPort?: boolean;
+  /** `true`일 때만 컨테이너 런처(`scripts/start-container.ts`)의 4중 증명 `0.0.0.0` 바인딩을 평가한다. */
+  allowContainerBind?: boolean;
+  /** 단위 테스트용 컨테이너 런타임 마커 탐침 콜백. */
+  isContainerRuntime?: () => boolean;
+  /** `true`이면 외부 네트워크 수집·전송 HTTP 라우트와 장전 스케줄러를 오프라인 차단(503)한다(`DEMO` 컨테이너 전용). */
+  demoOfflineOnly?: boolean;
   /** `true`이면 `workspace.sqlite` 미존재 시 암묵적 빈 DB·디렉터리 생성을 거부한다(`start-prod.ts` 전용). */
   requireExistingPersistentDb?: boolean;
   registerProcessSignals?: boolean;
@@ -54,6 +60,8 @@ export async function startConfiguredServer(
   const listenerConfig = resolveRuntimeListenerConfig(env, {
     strictProductionLoopback: options.strictProductionLoopback,
     disallowZeroPort: options.disallowZeroPort,
+    allowContainerBind: options.allowContainerBind,
+    isContainerRuntime: options.isContainerRuntime,
   });
 
   const db = env.STOCK_DB;
@@ -156,6 +164,16 @@ export async function startConfiguredServer(
     }
   }
 
+  const isolatedResearchOptions =
+    env === process.env
+      ? undefined
+      : {
+          rsiDir: env.GON_ORCA_RSI_DIR,
+          forwardPaperDir: env.GON_ALPHA_FORWARD_PAPER_DIR?.trim() || undefined,
+          aiAlphaDir: env.GON_AI_ALPHA_DIR,
+          nodeEnv: env.NODE_ENV,
+        };
+
   const server = makeServer(
     store,
     kis,
@@ -164,6 +182,11 @@ export async function startConfiguredServer(
     undefined,
     contract,
     prepared?.checkInstrument,
+    isolatedResearchOptions,
+    undefined,
+    undefined,
+    undefined,
+    options.demoOfflineOnly ? { demoOfflineOnly: true } : undefined,
   );
 
   const playback = setInterval(() => {
@@ -199,6 +222,9 @@ export async function startConfiguredServer(
       }
     },
     onReady: () => {
+      if (options.demoOfflineOnly) {
+        return;
+      }
       void evaluateStartupProtectiveResume(server.autopilot).catch((err) => {
         const safeMsg = err instanceof Error ? kis.redactSensitive(err.message) : '알 수 없는 오류';
         console.warn(`[ProtectiveResume] 기동 평가 중 예외 격리: ${safeMsg}`);

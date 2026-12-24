@@ -1,0 +1,108 @@
+# GON Stock03 홈서버(192.168.0.5) 1단계 DEMO Fail-Closed 선배포용 Docker Compose 명세
+# - 호스트 포트는 127.0.0.1 루프백 대칭 포트(4304/4303)에만 정적 바인딩 (0.0.0.0 공개 및 변수 치환 금지)
+# - 바인드 마운트는 롱폼(create_host_path: false)을 사용해 누락 디렉터리의 Docker daemon root 자동 생성을 차단
+#   (배포 직전 'node --import tsx scripts/container-preflight.ts --prepare'로 0700 · 1000:1000 검증·생성 필수)
+# - 네트워크 송신 격리(Docker 29.1.3 실측 기반):
+#   Docker 'internal: true' 브리지는 호스트 게이트웨이·루프백 포트 매핑(-p 127.0.0.1:*) 자체를 비활성화(curl exit 7)하므로,
+#   호스트 루프백 인바운드는 유지하면서 커널 SNAT(enable_ip_masquerade=false)·컨테이너 간 통신(enable_icc=false)·
+#   외부 DNS(127.0.0.1 블랙홀)를 모두 차단하는 전용 격리 브리지(demo_isolated)와 앱 레벨 net.Socket 루프백 가드를 결합한다.
+# - env_file 및 Infisical 인증 파일 마운트 금지 (1단계 DEMO 모드 시크릿 0건 보장)
+# - 호스트 /tmp 마운트 금지 (컨테이너 전용 noexec,nosuid,nodev tmpfs 사용)
+
+services:
+  gon-stock03:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    image: gon-stock03:phase1-demo
+    user: "1000:1000"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 256
+    networks:
+      - demo_isolated
+    dns:
+      - 127.0.0.1
+    ports:
+      - "127.0.0.1:4304:4304"
+      - "127.0.0.1:4303:4303"
+    environment:
+      NODE_ENV: "production"
+      TZ: "Asia/Seoul"
+      TMPDIR: "/tmp"
+      GON_STOCK_CONTAINER_MODE: "demo"
+      STOCK_CONTAINER_BIND: "1"
+      HOST: "0.0.0.0"
+      STOCK_PORT: "4304"
+      STOCK_COMPAT_PORT: "4303"
+      STOCK_DATA_DIR: "/app/data/ledger"
+      STOCK_BACKUP_DIR: "/app/volumes/backups"
+      XDG_STATE_HOME: "/app/volumes/state"
+      STOCK_ACCOUNT_LEASE_DIR: "/app/volumes/state/account-leases"
+      GON_AI_ALPHA_DIR: "/app/data/ai-alpha"
+      GON_ALPHA_WAREHOUSE_DB_PATH: "/app/data/warehouse/alpha-warehouse.sqlite"
+      STOCK_SHUTDOWN_TIMEOUT_MS: "10000"
+      STOCK_FORCE_EXIT_TIMEOUT_MS: "20000"
+    volumes:
+      - type: bind
+        source: ./data/ledger
+        target: /app/data/ledger
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/ai-alpha
+        target: /app/data/ai-alpha
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/warehouse
+        target: /app/data/warehouse
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./volumes/backups
+        target: /app/volumes/backups
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./volumes/state
+        target: /app/volumes/state
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const p=process.env.STOCK_PORT||'4304';fetch('http://127.0.0.1:'+p+'/api/readyz',{headers:{Host:'127.0.0.1:'+p},signal:AbortSignal.timeout(4000)}).then(async r=>{if(r.status!==200)process.exit(1);const b=await r.json();process.exit(b&&b.ok===true&&b.status==='ready'?0:1);}).catch(()=>process.exit(1));",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  demo_isolated:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+      com.docker.network.bridge.enable_icc: "false"
