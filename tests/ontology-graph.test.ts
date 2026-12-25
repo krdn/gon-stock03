@@ -141,6 +141,16 @@ test('computeBlastRadius & computeShortestPath: 파급 확산·게이트 차단 
 
   const missing = computeShortestPath('non-existent', 'risk-guard-latch', ONTOLOGY_NODES, ONTOLOGY_LINKS);
   assert.equal(missing.found, false);
+
+  // maxDepth 비유한 입력(NaN / Infinity) 가드 검증
+  const nanBlast = computeBlastRadius('order-state-machine', ONTOLOGY_NODES, ONTOLOGY_LINKS, Number.NaN);
+  assert.equal(nanBlast.maxDepth, 3);
+  assert.equal(nanBlast.hopByNodeId['order-state-machine'], 0);
+  assert.ok(nanBlast.affectedNodeIds.includes('workspace-sqlite-wal'));
+
+  const infBlast = computeBlastRadius('order-state-machine', ONTOLOGY_NODES, ONTOLOGY_LINKS, Number.POSITIVE_INFINITY);
+  assert.equal(infBlast.maxDepth, 3);
+  assert.ok(infBlast.affectedNodeIds.length >= 2);
 });
 
 test('4종 Kinetic 시나리오 impactedEdgePairs·단계 링크 및 6단계 Day Cycle 링크 100% 실링크 일치', () => {
@@ -284,13 +294,33 @@ test('liveAdapter: 민감 ID 0건 차단, 프레젠테이션 마스킹 및 이�
   assert.equal(liveSats[0].detail.includes('삼성전자'), false);
   assert.equal(liveSats[0].detail.includes('71,500'), false);
 
+  // 프레젠테이션 모드: 전략 위성 이름·ID·시그널 마스킹 및 일반 모드 표기 일관성 검증
+  const easyStrategyNode = ONTOLOGY_NODE_MAP.get('easy-strategies')!;
+  const normalStratSats = buildSatellitesForNode(easyStrategyNode, 'live', normalTelemetry);
+  assert.ok(normalStratSats.length >= 1);
+  assert.equal(normalStratSats[0].label, '추세를 따라가는 5·20');
+  assert.ok(normalStratSats[0].detail.includes('최근 시그널: 관망'));
+
+  const maskedStratSats = buildSatellitesForNode(easyStrategyNode, 'live', maskedTelemetry);
+  assert.ok(maskedStratSats.length >= 1);
+  assert.equal(maskedStratSats[0].label, '전략 #1');
+  assert.equal(maskedStratSats[0].id.includes('ma-01'), false);
+  assert.equal(maskedStratSats[0].label.includes('추세를 따라가는'), false);
+  assert.equal(maskedStratSats[0].detail.includes('hold'), false);
+  assert.ok(maskedStratSats[0].detail.includes('최근 시그널: ••'));
+  assert.ok(maskedStratSats[0].detail.includes('••주'));
+
   const archSats = buildSatellitesForNode(portfolioNode, 'architecture', maskedTelemetry);
   assert.equal(archSats.length, portfolioNode.architectureModules.length);
   assert.equal(archSats[0].mode, 'architecture');
 
-  // sanitizeOntologyText 방어 검증
+  // sanitizeOntologyText 방어 검증 (192.168, 172.16~31, /home/, /Users/ 포함)
   assert.equal(sanitizeOntologyText('호스트 192.168.0.5 경로 /home/tester/app 계좌 50123456-01').includes('192.168'), false);
   assert.equal(sanitizeOntologyText('경로 /home/tester/app').includes('/home/'), false);
+  assert.equal(sanitizeOntologyText('내부망 172.16.0.10 및 172.31.255.1').includes('172.16'), false);
+  assert.equal(sanitizeOntologyText('내부망 172.16.0.10 및 172.31.255.1').includes('172.31'), false);
+  assert.ok(sanitizeOntologyText('공개망 172.32.1.1 유지').includes('172.32.1.1'));
+  assert.equal(sanitizeOntologyText('로컬 경로 /Users/developer/work/app').includes('/Users/'), false);
 });
 
 test('비식별화 스캔: 온톨로지 정적 그래프·명세에 사설 IP·로컬 경로·내부 봇명 0건', () => {

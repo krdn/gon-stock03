@@ -56,6 +56,7 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
   });
 
   const screenNodesRef = useRef<Array<{ id: string; sx: number; sy: number; r: number; depth: number }>>([]);
+  const requestRenderRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     camRef.current.yaw = -0.62;
@@ -64,6 +65,7 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
     camRef.current.targetX = 0;
     camRef.current.targetY = 0;
     camRef.current.targetZ = 0;
+    requestRenderRef.current?.();
   }, [props.resetToken]);
 
   useEffect(() => {
@@ -87,9 +89,6 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
       canvas.style.height = `${height}px`;
     };
     resize();
-
-    const ro = new ResizeObserver(resize);
-    ro.observe(container);
 
     const project = (x: number, y: number, z: number): ProjectedPoint => {
       const cam = camRef.current;
@@ -227,6 +226,7 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
     };
 
     const renderFrame = (nowMs: number) => {
+      rafId = 0;
       const p = propsRef.current;
       const timeSec = p.reducedMotion ? 0 : nowMs * 0.001;
 
@@ -573,22 +573,59 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
       }
     };
 
-    rafId = window.requestAnimationFrame(renderFrame);
+    const scheduleRender = () => {
+      if (document.hidden || rafId !== 0) return;
+      rafId = window.requestAnimationFrame(renderFrame);
+    };
+    requestRenderRef.current = scheduleRender;
+
+    const ro = new ResizeObserver(() => {
+      resize();
+      scheduleRender();
+    });
+    ro.observe(container);
 
     const onVisibility = () => {
       if (!document.hidden) {
-        window.cancelAnimationFrame(rafId);
-        rafId = window.requestAnimationFrame(renderFrame);
+        if (rafId !== 0) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        scheduleRender();
       }
     };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      camRef.current.zoom = Math.max(0.55, Math.min(2.1, camRef.current.zoom - e.deltaY * 0.0008));
+      scheduleRender();
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
     document.addEventListener('visibilitychange', onVisibility);
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('contextmenu', onContextMenu);
+    scheduleRender();
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       ro.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('contextmenu', onContextMenu);
+      requestRenderRef.current = null;
     };
+  }, []);
+
+  useEffect(() => {
+    requestRenderRef.current?.();
   }, [
+    props.nodes,
+    props.links,
     props.selectedNodeId,
     props.hoveredNodeId,
     props.activeNodeIds,
@@ -657,6 +694,7 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
               camRef.current.yaw -= dx * 0.0065;
               camRef.current.pitch = Math.max(-0.2, Math.min(1.25, camRef.current.pitch + dy * 0.0055));
             }
+            requestRenderRef.current?.();
             return;
           }
           const hit = hitTest(e.clientX, e.clientY);
@@ -676,9 +714,6 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
         onPointerLeave={() => {
           camRef.current.dragging = false;
           if (props.hoveredNodeId !== null) props.onHoverNode(null);
-        }}
-        onWheel={e => {
-          camRef.current.zoom = Math.max(0.55, Math.min(2.1, camRef.current.zoom - e.deltaY * 0.0008));
         }}
       />
       <div className="ontology-renderer-pill" aria-hidden="true">

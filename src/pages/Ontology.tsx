@@ -132,33 +132,59 @@ export default function Ontology() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [fullscreen]);
 
-  // 마운트·가시 상태 한정 읽기 전용 보조 조회 (20초 주기, AbortController 정리)
-  const loadAux = useCallback(async (signal?: AbortSignal) => {
+  // 마운트·가시 상태 한정 읽기 전용 보조 조회 (20초 주기, 최신 AbortController 단일화)
+  const mountedRef = useRef(true);
+  const auxAbortRef = useRef<AbortController | null>(null);
+  const auxReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      auxAbortRef.current?.abort();
+      auxAbortRef.current = null;
+    };
+  }, []);
+
+  const loadAux = useCallback(async () => {
+    auxAbortRef.current?.abort();
+    const controller = new AbortController();
+    auxAbortRef.current = controller;
+    const reqId = ++auxReqSeqRef.current;
+
     setAuxRefreshing(true);
     try {
-      const next = await fetchOntologyAuxiliaryData(signal);
-      if (!signal?.aborted) {
+      const next = await fetchOntologyAuxiliaryData(controller.signal);
+      if (mountedRef.current && !controller.signal.aborted && auxReqSeqRef.current === reqId) {
         setAux(next);
       }
     } finally {
-      if (!signal?.aborted) {
+      if (auxAbortRef.current === controller) {
+        auxAbortRef.current = null;
+      }
+      if (mountedRef.current && auxReqSeqRef.current === reqId) {
         setAuxRefreshing(false);
       }
     }
   }, []);
 
   useEffect(() => {
-    if (!visible) return;
-    const controller = new AbortController();
-    void loadAux(controller.signal);
+    if (!visible) {
+      auxAbortRef.current?.abort();
+      auxAbortRef.current = null;
+      setAuxRefreshing(false);
+      return;
+    }
+    void loadAux();
     const timer = window.setInterval(() => {
       if (!document.hidden) {
-        void loadAux(controller.signal);
+        void loadAux();
       }
     }, 20_000);
     return () => {
       window.clearInterval(timer);
-      controller.abort();
+      auxAbortRef.current?.abort();
+      auxAbortRef.current = null;
     };
   }, [visible, loadAux]);
 

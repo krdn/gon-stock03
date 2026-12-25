@@ -13,7 +13,7 @@ import type { OntologyCanvasProps } from './canvasTypes';
 import { Fallback25DOntologyCanvas } from './Fallback25DOntologyCanvas';
 import { ONTOLOGY_DECKS, ONTOLOGY_DECK_MAP, ONTOLOGY_X_AXIS_TICKS } from './graphData';
 import { computeExplodedY, computeLinkVisibilityTier, computeNodePosition } from './graphEngine';
-import type { LiveHealthTone, OntologyNode } from './types';
+import type { LiveHealthTone, OntologyLink, OntologyNode } from './types';
 
 const TONE_HEX: Record<LiveHealthTone, number> = {
   healthy: 0x38bdf8,
@@ -179,6 +179,17 @@ interface DynamicConduit {
   coneMat: THREE.MeshBasicMaterial;
 }
 
+interface LinkRig {
+  link: OntologyLink;
+  colorHex: number;
+  curve: THREE.QuadraticBezierCurve3;
+  midpoint: THREE.Vector3;
+  line: Line2;
+  lineGeo: LineGeometry;
+  lineMat: LineMaterial;
+  conduit: DynamicConduit | null;
+}
+
 const MAX_LINK_BADGES = 7;
 const MAX_CALLOUT_PINS = 6;
 
@@ -189,7 +200,13 @@ function canCreateWebGLContext(): boolean {
     const gl =
       testCanvas.getContext('webgl2', { failIfMajorPerformanceCaveat: false }) ||
       testCanvas.getContext('webgl', { failIfMajorPerformanceCaveat: false });
-    return gl !== null;
+    if (!gl) return false;
+    try {
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    } catch {
+      // 임시 탐색 컨텍스트 해제 예외는 무시한다.
+    }
+    return true;
   } catch {
     return false;
   }
@@ -214,8 +231,11 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
   const badgeRefs = useRef<Array<HTMLDivElement | null>>([]);
   const calloutRefs = useRef<Array<HTMLDivElement | null>>([]);
 
-  // 엔진 내부 mutable refs (효과 분리)
-  const rebuildDynamicRef = useRef<(() => void) | null>(null);
+  // 엔진 내부 mutable refs (토폴로지 지오메트리 재빌드 vs 호버·텔레메트리 머티리얼 갱신 분리)
+  const rebuildTopologyRef = useRef<(() => void) | null>(null);
+  const updateVisualsRef = useRef<(() => void) | null>(null);
+  const syncSatellitesRef = useRef<((force?: boolean) => void) | null>(null);
+  const syncShockwavesRef = useRef<((force?: boolean) => void) | null>(null);
   const updateCameraModeRef = useRef<((mode: 'perspective' | 'orthographic') => void) | null>(null);
   const resetCameraRef = useRef<(() => void) | null>(null);
 
@@ -587,15 +607,15 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       });
     }
 
-    // 3. 정적 Line2(척추·맥락) + 동적 광섬유 튜브(활성) + 3D 위성 + 4D 충격파 그룹
+    // 3. 정적 Line2(척추·맥락) + 지연 생성·재사용 광섬유 튜브(활성) + 3D 위성 + 4D 충격파 그룹
     const backboneGroup = new THREE.Group();
     const activeConduitGroup = new THREE.Group();
     const satelliteGroup = new THREE.Group();
     const shockwaveGroup = new THREE.Group();
     scene.add(backboneGroup, activeConduitGroup, satelliteGroup, shockwaveGroup);
 
-    const dynamicLineItems: Array<{ line: Line2; geo: LineGeometry; mat: LineMaterial }> = [];
-    const dynamicConduits: DynamicConduit[] = [];
+    const posMap = new Map<string, THREE.Vector3>();
+    const linkRigs: LinkRig[] = [];
     const activeLinkMeta: Array<{ relation: string; midpoint: THREE.Vector3 }> = [];
     const satelliteOrbitItems: Array<{
       mesh: THREE.Mesh;
@@ -610,23 +630,31 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
     }> = [];
     const shockwaveItems: Array<{ mesh: THREE.Mesh; mat: THREE.ShaderMaterial }> = [];
 
-    const clearDynamicGroups = () => {
-      for (const item of dynamicLineItems) {
-        backboneGroup.remove(item.line);
-        item.geo.dispose();
-        item.mat.dispose();
-      }
-      dynamicLineItems.length = 0;
+    let topologyBuilt = false;
+    let lastTopologyNodes: readonly OntologyNode[] | null = null;
+    let lastTopologyLinks: readonly OntologyLink[] | null = null;
+    let lastTopologyExplode = Number.NaN;
+    let lastSatelliteSig = '';
+    let lastShockwaveSig = '';
 
-      for (const c of dynamicConduits) {
-        activeConduitGroup.remove(c.tubeMesh, c.coneMesh);
-        c.tubeGeo.dispose();
-        c.tubeMat.dispose();
-        c.coneMat.dispose();
+    const clearLinkRigs = () => {
+      for (const rig of linkRigs) {
+        backboneGroup.remove(rig.line);
+        rig.lineGeo.dispose();
+        rig.lineMat.dispose();
+        if (rig.conduit) {
+          activeConduitGroup.remove(rig.conduit.tubeMesh, rig.conduit.coneMesh);
+          rig.conduit.tubeGeo.dispose();
+          rig.conduit.tubeMat.dispose();
+          rig.conduit.coneMat.dispose();
+          rig.conduit = null;
+        }
       }
-      dynamicConduits.length = 0;
+      linkRigs.length = 0;
       activeLinkMeta.length = 0;
+    };
 
+    const clearSatellites = () => {
       for (const sat of satelliteOrbitItems) {
         satelliteGroup.remove(sat.mesh, sat.line);
         sat.lineGeo.dispose();
@@ -634,46 +662,72 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         sat.lineMat.dispose();
       }
       satelliteOrbitItems.length = 0;
+      lastSatelliteSig = '';
+    };
 
+    const clearShockwaves = () => {
       for (const sw of shockwaveItems) {
         shockwaveGroup.remove(sw.mesh);
         sw.mat.dispose();
       }
       shockwaveItems.length = 0;
+      lastShockwaveSig = '';
     };
 
     const upAxis = new THREE.Vector3(0, 1, 0);
     const tmpTangent = new THREE.Vector3();
 
-    const rebuildDynamicScene = () => {
+    const ensureConduit = (rig: LinkRig): DynamicConduit => {
+      if (rig.conduit) return rig.conduit;
+      const tubeGeo = new THREE.TubeGeometry(rig.curve, 24, 0.085, 8, false);
+      const tubeMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uTime: { value: 0 },
+          uColor: { value: new THREE.Color(rig.colorHex) },
+          uSpeed: { value: 0.72 },
+          uOpacity: { value: 0.95 },
+          uHighlight: { value: 1.0 },
+        },
+        vertexShader: FIBER_TUBE_VERTEX,
+        fragmentShader: FIBER_TUBE_FRAGMENT,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      });
+      const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
+      const coneMat = new THREE.MeshBasicMaterial({ color: rig.colorHex });
+      const coneMesh = new THREE.Mesh(coneArrowGeo, coneMat);
+      const arrowPoint = rig.curve.getPoint(0.76);
+      rig.curve.getTangent(0.76, tmpTangent);
+      coneMesh.position.copy(arrowPoint);
+      coneMesh.quaternion.setFromUnitVectors(upAxis, tmpTangent.normalize());
+
+      activeConduitGroup.add(tubeMesh, coneMesh);
+      rig.conduit = { tubeMesh, tubeGeo, tubeMat, coneMesh, coneMat };
+      return rig.conduit;
+    };
+
+    /**
+     * 호버·선택·4D 활성·텔레메트리 갱신 전용 경량 업데이터.
+     * 기존 링크 Line2·광섬유 튜브 지오메트리를 폐기·재빌드하지 않고 머티리얼/가시성/유니폼만 갱신한다.
+     */
+    const updateVisualStates = () => {
       const p = propsRef.current;
-      clearDynamicGroups();
-
-      // 데크 및 X축 레일 Y 업데이트
-      for (const deck of ONTOLOGY_DECKS) {
-        const grp = deckGroups.get(deck.id);
-        if (grp) grp.position.y = computeExplodedY(deck.id, p.explodeFactor);
-      }
-      railGroup.position.y = computeExplodedY('L1', p.explodeFactor) - 0.14;
-
       const focusExists =
         p.selectedNodeId !== null || p.hoveredNodeId !== null || p.activeNodeIds.size > 0;
 
-      // 노드 위치·테더·상태 색 업데이트
-      const posMap = new Map<string, THREE.Vector3>();
+      // 선택 노드의 1홉 인접 집합을 O(L)로 사전 계산
+      const selectedNeighbors = new Set<string>();
+      if (p.selectedNodeId !== null) {
+        for (const l of p.links) {
+          if (l.source === p.selectedNodeId) selectedNeighbors.add(l.target);
+          else if (l.target === p.selectedNodeId) selectedNeighbors.add(l.source);
+        }
+      }
+
       for (const node of p.nodes) {
-        const [nx, ny, nz] = computeNodePosition(node, p.explodeFactor);
-        const vec = new THREE.Vector3(nx, ny, nz);
-        posMap.set(node.id, vec);
         const rig = nodeRigs.get(node.id);
         if (!rig) continue;
-
-        const deckY = computeExplodedY(node.layer, p.explodeFactor);
-        const lift = Math.max(0.12, ny - deckY);
-        rig.group.position.set(nx, ny, nz);
-        rig.tetherMesh.scale.set(1, lift, 1);
-        rig.tetherMesh.position.set(nx, deckY + lift * 0.5, nz);
-        rig.floorRingMesh.position.set(nx, deckY + 0.03, nz);
 
         const overlay = p.telemetry.nodeOverlays[node.id];
         const toneHex = overlay ? TONE_HEX[overlay.tone] : 0x38bdf8;
@@ -681,13 +735,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         const isHovered = p.hoveredNodeId === node.id;
         const isActive = p.activeNodeIds.has(node.id);
         const isShielded = p.shieldGateIds.has(node.id) || overlay?.shieldFlare === true;
-        const isNeighbor =
-          p.selectedNodeId !== null &&
-          p.links.some(
-            l =>
-              (l.source === p.selectedNodeId && l.target === node.id) ||
-              (l.target === p.selectedNodeId && l.source === node.id),
-          );
+        const isNeighbor = selectedNeighbors.has(node.id);
         const isHighlighted = isSelected || isHovered || isActive || isNeighbor || isShielded;
         const isDimmed = focusExists && !isHighlighted;
 
@@ -705,120 +753,100 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         }
       }
 
-      // 링크 3단계 Focus + Context 구축
-      const resW = Math.max(300, container.clientWidth || 900);
-      const resH = Math.max(340, container.clientHeight || 580);
       const focusCtx = {
         selectedNodeId: p.selectedNodeId,
         hoveredNodeId: p.hoveredNodeId,
         activeLinkIds: p.activeLinkIds,
       };
+      activeLinkMeta.length = 0;
 
-      for (const link of p.links) {
-        const sVec = posMap.get(link.source);
-        const tVec = posMap.get(link.target);
-        if (!sVec || !tVec) continue;
-
-        const tier = computeLinkVisibilityTier(link, focusCtx);
-        const mid = new THREE.Vector3().addVectors(sVec, tVec).multiplyScalar(0.5);
-        mid.y += Math.abs(sVec.y - tVec.y) < 0.5 ? 0.85 : 0.35;
-        const curve = new THREE.QuadraticBezierCurve3(sVec, mid, tVec);
-        const colorHex = RELATION_HEX[link.relation] ?? 0x38bdf8;
-
+      for (const rig of linkRigs) {
+        const tier = computeLinkVisibilityTier(rig.link, focusCtx);
         if (tier === 'active') {
-          const tubeGeo = new THREE.TubeGeometry(curve, 24, 0.085, 8, false);
-          const tubeMat = new THREE.ShaderMaterial({
-            uniforms: {
-              uTime: { value: 0 },
-              uColor: { value: new THREE.Color(colorHex) },
-              uSpeed: { value: 0.72 },
-              uOpacity: { value: 0.95 },
-              uHighlight: { value: 1.0 },
-            },
-            vertexShader: FIBER_TUBE_VERTEX,
-            fragmentShader: FIBER_TUBE_FRAGMENT,
-            transparent: true,
-            depthWrite: false,
-            blending: THREE.AdditiveBlending,
-          });
-          const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
-          const coneMat = new THREE.MeshBasicMaterial({ color: colorHex });
-          const coneMesh = new THREE.Mesh(coneArrowGeo, coneMat);
-          const arrowPoint = curve.getPoint(0.76);
-          curve.getTangent(0.76, tmpTangent);
-          coneMesh.position.copy(arrowPoint);
-          coneMesh.quaternion.setFromUnitVectors(upAxis, tmpTangent.normalize());
-
-          activeConduitGroup.add(tubeMesh, coneMesh);
-          dynamicConduits.push({ tubeMesh, tubeGeo, tubeMat, coneMesh, coneMat });
-          activeLinkMeta.push({ relation: link.relation, midpoint: curve.getPoint(0.5) });
+          rig.line.visible = false;
+          const conduit = ensureConduit(rig);
+          conduit.tubeMesh.visible = true;
+          conduit.coneMesh.visible = true;
+          activeLinkMeta.push({ relation: rig.link.relation, midpoint: rig.midpoint });
         } else {
-          const pts = curve.getPoints(16);
-          const flat: number[] = [];
-          for (const pt of pts) flat.push(pt.x, pt.y, pt.z);
-          const geo = new LineGeometry();
-          geo.setPositions(flat);
-          const mat = new LineMaterial({
-            color: tier === 'backbone' ? colorHex : 0x64748b,
-            linewidth: tier === 'backbone' ? 2.1 : 1.0,
-            transparent: true,
-            opacity: tier === 'backbone' ? 0.54 : 0.06,
-            resolution: new THREE.Vector2(resW, resH),
-          });
-          const line = new Line2(geo, mat);
-          line.computeLineDistances();
-          backboneGroup.add(line);
-          dynamicLineItems.push({ line, geo, mat });
-        }
-      }
-
-      // 3D 궤도 위성 구축
-      if (p.selectedNodeId && p.satellites.length > 0) {
-        const parentVec = posMap.get(p.selectedNodeId);
-        if (parentVec) {
-          for (const sat of p.satellites) {
-            const satHex = TONE_HEX[sat.tone];
-            const mat = new THREE.MeshStandardMaterial({
-              color: satHex,
-              emissive: satHex,
-              emissiveIntensity: 1.25,
-              metalness: 0.3,
-              roughness: 0.25,
-            });
-            const mesh = new THREE.Mesh(satNodeGeo, mat);
-            const sx = parentVec.x + Math.cos(sat.orbitAngle) * sat.orbitRadius;
-            const sy = parentVec.y + sat.orbitHeightOffset;
-            const sz = parentVec.z + Math.sin(sat.orbitAngle) * sat.orbitRadius;
-            mesh.position.set(sx, sy, sz);
-
-            const lineGeo = new THREE.BufferGeometry().setFromPoints([
-              parentVec.clone(),
-              mesh.position.clone(),
-            ]);
-            const lineMat = new THREE.LineBasicMaterial({
-              color: satHex,
-              transparent: true,
-              opacity: 0.55,
-            });
-            const line = new THREE.Line(lineGeo, lineMat);
-            satelliteGroup.add(mesh, line);
-            satelliteOrbitItems.push({
-              mesh,
-              line,
-              lineGeo,
-              mat,
-              lineMat,
-              parentPos: parentVec.clone(),
-              angle: sat.orbitAngle,
-              radius: sat.orbitRadius,
-              heightOffset: sat.orbitHeightOffset,
-            });
+          rig.line.visible = true;
+          rig.lineMat.color.setHex(tier === 'backbone' ? rig.colorHex : 0x64748b);
+          rig.lineMat.linewidth = tier === 'backbone' ? 2.1 : 1.0;
+          rig.lineMat.opacity = tier === 'backbone' ? 0.54 : 0.06;
+          if (rig.conduit) {
+            rig.conduit.tubeMesh.visible = false;
+            rig.conduit.coneMesh.visible = false;
           }
         }
       }
+    };
 
-      // 4D GLSL 충격파 링 구축
-      for (const wfId of p.wavefrontNodeIds) {
+    const syncSatellites = (force = false) => {
+      const p = propsRef.current;
+      const sig =
+        p.selectedNodeId && p.satellites.length > 0
+          ? `${p.selectedNodeId}@${p.explodeFactor}|${p.satellites
+              .map(s => `${s.id}:${s.tone}:${s.orbitAngle}:${s.orbitRadius}:${s.orbitHeightOffset}`)
+              .join(',')}`
+          : '';
+      if (!force && sig === lastSatelliteSig) return;
+
+      clearSatellites();
+      lastSatelliteSig = sig;
+      if (!p.selectedNodeId || p.satellites.length === 0) return;
+
+      const parentVec = posMap.get(p.selectedNodeId);
+      if (!parentVec) return;
+
+      for (const sat of p.satellites) {
+        const satHex = TONE_HEX[sat.tone];
+        const mat = new THREE.MeshStandardMaterial({
+          color: satHex,
+          emissive: satHex,
+          emissiveIntensity: 1.25,
+          metalness: 0.3,
+          roughness: 0.25,
+        });
+        const mesh = new THREE.Mesh(satNodeGeo, mat);
+        const sx = parentVec.x + Math.cos(sat.orbitAngle) * sat.orbitRadius;
+        const sy = parentVec.y + sat.orbitHeightOffset;
+        const sz = parentVec.z + Math.sin(sat.orbitAngle) * sat.orbitRadius;
+        mesh.position.set(sx, sy, sz);
+
+        const lineGeo = new THREE.BufferGeometry().setFromPoints([
+          parentVec.clone(),
+          mesh.position.clone(),
+        ]);
+        const lineMat = new THREE.LineBasicMaterial({
+          color: satHex,
+          transparent: true,
+          opacity: 0.55,
+        });
+        const line = new THREE.Line(lineGeo, lineMat);
+        satelliteGroup.add(mesh, line);
+        satelliteOrbitItems.push({
+          mesh,
+          line,
+          lineGeo,
+          mat,
+          lineMat,
+          parentPos: parentVec.clone(),
+          angle: sat.orbitAngle,
+          radius: sat.orbitRadius,
+          heightOffset: sat.orbitHeightOffset,
+        });
+      }
+    };
+
+    const syncShockwaves = (force = false) => {
+      const p = propsRef.current;
+      const sortedIds = [...p.wavefrontNodeIds].sort();
+      const sig = sortedIds.length > 0 ? `${p.explodeFactor}|${sortedIds.join(',')}` : '';
+      if (!force && sig === lastShockwaveSig) return;
+
+      clearShockwaves();
+      lastShockwaveSig = sig;
+      for (const wfId of sortedIds) {
         const vec = posMap.get(wfId);
         if (!vec) continue;
         const mat = new THREE.ShaderMaterial({
@@ -841,8 +869,101 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       }
     };
 
-    rebuildDynamicRef.current = rebuildDynamicScene;
-    rebuildDynamicScene();
+    /**
+     * 그래프 토폴로지(노드·링크 집합) 또는 층간 분해 배수 변경 시에만 호출되어
+     * 데크·노드 배치 및 링크 곡선 지오메트리를 재구성한다.
+     */
+    const rebuildTopologyAndLayout = () => {
+      const p = propsRef.current;
+      if (
+        topologyBuilt &&
+        lastTopologyNodes === p.nodes &&
+        lastTopologyLinks === p.links &&
+        lastTopologyExplode === p.explodeFactor
+      ) {
+        return;
+      }
+      topologyBuilt = true;
+      lastTopologyNodes = p.nodes;
+      lastTopologyLinks = p.links;
+      lastTopologyExplode = p.explodeFactor;
+
+      // 데크 및 X축 레일 Y 업데이트
+      for (const deck of ONTOLOGY_DECKS) {
+        const grp = deckGroups.get(deck.id);
+        if (grp) grp.position.y = computeExplodedY(deck.id, p.explodeFactor);
+      }
+      railGroup.position.y = computeExplodedY('L1', p.explodeFactor) - 0.14;
+
+      // 노드 3D 좌표·수직 테더·바닥 링 갱신
+      posMap.clear();
+      for (const node of p.nodes) {
+        const [nx, ny, nz] = computeNodePosition(node, p.explodeFactor);
+        posMap.set(node.id, new THREE.Vector3(nx, ny, nz));
+        const rig = nodeRigs.get(node.id);
+        if (!rig) continue;
+
+        const deckY = computeExplodedY(node.layer, p.explodeFactor);
+        const lift = Math.max(0.12, ny - deckY);
+        rig.group.position.set(nx, ny, nz);
+        rig.tetherMesh.scale.set(1, lift, 1);
+        rig.tetherMesh.position.set(nx, deckY + lift * 0.5, nz);
+        rig.floorRingMesh.position.set(nx, deckY + 0.03, nz);
+      }
+
+      // 링크 정적 Line2 지오메트리 재구성(활성 광섬유 튜브는 첫 활성 시 지연 생성·재사용)
+      clearLinkRigs();
+      const resW = Math.max(300, container.clientWidth || 900);
+      const resH = Math.max(340, container.clientHeight || 580);
+
+      for (const link of p.links) {
+        const sVec = posMap.get(link.source);
+        const tVec = posMap.get(link.target);
+        if (!sVec || !tVec) continue;
+
+        const mid = new THREE.Vector3().addVectors(sVec, tVec).multiplyScalar(0.5);
+        mid.y += Math.abs(sVec.y - tVec.y) < 0.5 ? 0.85 : 0.35;
+        const curve = new THREE.QuadraticBezierCurve3(sVec.clone(), mid, tVec.clone());
+        const colorHex = RELATION_HEX[link.relation] ?? 0x38bdf8;
+        const pts = curve.getPoints(16);
+        const flat: number[] = [];
+        for (const pt of pts) flat.push(pt.x, pt.y, pt.z);
+
+        const lineGeo = new LineGeometry();
+        lineGeo.setPositions(flat);
+        const lineMat = new LineMaterial({
+          color: link.isBackbone ? colorHex : 0x64748b,
+          linewidth: link.isBackbone ? 2.1 : 1.0,
+          transparent: true,
+          opacity: link.isBackbone ? 0.54 : 0.06,
+          resolution: new THREE.Vector2(resW, resH),
+        });
+        const line = new Line2(lineGeo, lineMat);
+        line.computeLineDistances();
+        backboneGroup.add(line);
+
+        linkRigs.push({
+          link,
+          colorHex,
+          curve,
+          midpoint: curve.getPoint(0.5),
+          line,
+          lineGeo,
+          lineMat,
+          conduit: null,
+        });
+      }
+
+      updateVisualStates();
+      syncSatellites(true);
+      syncShockwaves(true);
+    };
+
+    rebuildTopologyRef.current = rebuildTopologyAndLayout;
+    updateVisualsRef.current = updateVisualStates;
+    syncSatellitesRef.current = syncSatellites;
+    syncShockwavesRef.current = syncShockwaves;
+    rebuildTopologyAndLayout();
 
     // 카메라 원근 ↔ 직교 CAD 전환 (타깃·거리 보존)
     updateCameraModeRef.current = mode => {
@@ -944,8 +1065,8 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       renderer.setSize(curW, curH);
       composer.setSize(curW, curH);
       bloomPass.resolution.set(curW, curH);
-      for (const item of dynamicLineItems) {
-        item.mat.resolution.set(curW, curH);
+      for (const rig of linkRigs) {
+        rig.lineMat.resolution.set(curW, curH);
       }
     };
     const ro = new ResizeObserver(onResize);
@@ -992,8 +1113,10 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
           if (rig.haloMesh) rig.haloMesh.rotation.z += dt * 0.45;
           if (rig.shieldMat) rig.shieldMat.uniforms.uTime.value = elapsed;
         }
-        for (const c of dynamicConduits) {
-          c.tubeMat.uniforms.uTime.value = elapsed;
+        for (const rig of linkRigs) {
+          if (rig.conduit && rig.conduit.tubeMesh.visible) {
+            rig.conduit.tubeMat.uniforms.uTime.value = elapsed;
+          }
         }
         for (const sat of satelliteOrbitItems) {
           const a = sat.angle + elapsed * 0.32;
@@ -1128,7 +1251,9 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
 
-      clearDynamicGroups();
+      clearLinkRigs();
+      clearSatellites();
+      clearShockwaves();
       for (const geo of deckEdgeGeos) geo.dispose();
       for (const geo of sharedGeometries) geo.dispose();
       for (const mat of trackedMaterials) mat.dispose();
@@ -1139,28 +1264,48 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       envTarget.dispose();
       pmrem.dispose();
       renderer.dispose();
+      try {
+        const gl = renderer.getContext();
+        if (gl && !gl.isContextLost()) {
+          renderer.forceContextLoss();
+        }
+      } catch {
+        // 중복 호출 또는 컨텍스트 미지원 환경 예외 무시
+      }
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
-      rebuildDynamicRef.current = null;
+      rebuildTopologyRef.current = null;
+      updateVisualsRef.current = null;
+      syncSatellitesRef.current = null;
+      syncShockwavesRef.current = null;
       updateCameraModeRef.current = null;
       resetCameraRef.current = null;
     };
   }, [webglFailed]);
 
   useEffect(() => {
-    rebuildDynamicRef.current?.();
+    rebuildTopologyRef.current?.();
+  }, [props.nodes, props.links, props.explodeFactor]);
+
+  useEffect(() => {
+    updateVisualsRef.current?.();
   }, [
     props.selectedNodeId,
     props.hoveredNodeId,
     props.activeNodeIds,
     props.activeLinkIds,
-    props.wavefrontNodeIds,
     props.shieldGateIds,
-    props.satellites,
-    props.explodeFactor,
     props.telemetry,
   ]);
+
+  useEffect(() => {
+    syncSatellitesRef.current?.(false);
+  }, [props.selectedNodeId, props.satellites, props.explodeFactor]);
+
+  useEffect(() => {
+    syncShockwavesRef.current?.(false);
+  }, [props.wavefrontNodeIds, props.explodeFactor]);
 
   useEffect(() => {
     updateCameraModeRef.current?.(props.cameraMode);

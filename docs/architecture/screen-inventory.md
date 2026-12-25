@@ -1,6 +1,6 @@
 # 전체 20개 화면 기준표 (Screen Inventory)
 
-- **기준일 · 커밋**: `2026-12-25` · `origin/main` 기준 `/strategies-easy`·`/ontology` 포함 실측 동기화
+- **기준일 · 커밋**: `2026-12-25` · `origin/main` `8b75dc58` 기준 `/strategies-easy`·`/ontology` 포함 실측 동기화
 - **라우트 구성**: 총 **20개 라우트** (`/` → `/dashboard` 리다이렉트, [`src/App.tsx`](../../src/App.tsx))
   - **업무·프로젝트 화면 19개**: 기본 메뉴 15개([`src/specs.ts:15-31`](../../src/specs.ts)) + 쉬운 전략 `/strategies-easy/*` 1개 + 온톨로지 3D/4D `/ontology/*` 1개(프로젝트 그룹, 100% 읽기 전용) + 윌리엄스 돌파 리서치 `/backtest/williams/*` 1개 + 매매 설정 `/settings/trading/*` 1개
   - **상단바 읽기 전용 화면 1개**: 우측 상단바 `사용 가이드` `/guide`([`src/App.tsx`](../../src/App.tsx), PR `#338`)
