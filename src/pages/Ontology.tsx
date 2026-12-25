@@ -1,0 +1,1006 @@
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import {
+  ArrowRight,
+  Box,
+  Compass,
+  Eye,
+  EyeOff,
+  Layers,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Radar,
+  RefreshCw,
+  RotateCcw,
+  Route as RouteIcon,
+  Shield,
+  Sparkles,
+  Zap,
+} from 'lucide-react';
+import { useWorkbench } from '../context';
+import { usePageVisibility } from '../lib/usePageVisibility';
+import { Fallback25DOntologyCanvas } from '../ontology/Fallback25DOntologyCanvas';
+import {
+  DAY_CYCLE_PHASES,
+  KINETIC_SCENARIOS,
+  ONTOLOGY_DECKS,
+  ONTOLOGY_DECK_MAP,
+  ONTOLOGY_LINKS,
+  ONTOLOGY_NODES,
+  ONTOLOGY_NODE_MAP,
+} from '../ontology/graphData';
+import {
+  EXPLODE_MAX,
+  EXPLODE_MIN,
+  buildSatellitesForNode,
+  computeBlastRadius,
+  computeShortestPath,
+  resolveDayCycleState,
+  resolveKineticState,
+} from '../ontology/graphEngine';
+import {
+  createEmptyAuxiliaryData,
+  deriveLiveTelemetry,
+  fetchOntologyAuxiliaryData,
+} from '../ontology/liveAdapter';
+import type {
+  CameraMode,
+  FourDCalloutPin,
+  FourDMode,
+  KineticScenarioId,
+  LiveAuxiliaryData,
+  OntologyLayerId,
+  RenderQuality,
+  SatelliteMode,
+} from '../ontology/types';
+import './Ontology.css';
+
+// Three.js WebGL 캔버스는 지연 로딩해 메인 번들 및 초기 페이지 청크의 three 포함량을 0바이트로 유지한다.
+const ThreeOntologyCanvas = lazy(() => import('../ontology/ThreeOntologyCanvas'));
+
+function detectReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function detectInitialQuality(): RenderQuality {
+  if (typeof window === 'undefined') return 'standard';
+  if (detectReducedMotion()) return 'standard';
+  return window.innerWidth >= 768 ? 'high' : 'standard';
+}
+
+export default function Ontology() {
+  const workbench = useWorkbench();
+  const visible = usePageVisibility();
+  const navigate = useNavigate();
+
+  const [aux, setAux] = useState<LiveAuxiliaryData>(() => createEmptyAuxiliaryData());
+  const [auxRefreshing, setAuxRefreshing] = useState(false);
+
+  // HUD 제어 상태
+  const [presentationMode, setPresentationMode] = useState(false);
+  const [cameraMode, setCameraMode] = useState<CameraMode>('perspective');
+  const [explodeFactor, setExplodeFactor] = useState(1.0);
+  const [quality, setQuality] = useState<RenderQuality>(() => detectInitialQuality());
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() => detectReducedMotion());
+  const [resetToken, setResetToken] = useState(0);
+  const [fullscreen, setFullscreen] = useState(false);
+  const fullscreenBtnRef = useRef<HTMLButtonElement>(null);
+
+  // 선택·탐색·위성 상태
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [layerFilter, setLayerFilter] = useState<'ALL' | OntologyLayerId>('ALL');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [satelliteMode, setSatelliteMode] = useState<SatelliteMode>('live');
+
+  // 4D 모드 상태 (실시간 3D / 하루 장 타임라인 / 장애 파급 / 자유 Blast / 최단 경로)
+  const [fourDMode, setFourDMode] = useState<FourDMode>('off');
+  const [playing, setPlaying] = useState(false);
+  const [dayProgress, setDayProgress] = useState(45);
+  const [kineticScenarioId, setKineticScenarioId] = useState<KineticScenarioId>('unknown-order-halt');
+  const [kineticProgress, setKineticProgress] = useState(55);
+  const [blastOriginId, setBlastOriginId] = useState<string>('order-state-machine');
+  const [blastDepth, setBlastDepth] = useState<number>(3);
+  const [pathFromId, setPathFromId] = useState<string>('easy-strategies');
+  const [pathToId, setPathToId] = useState<string>('gate-plane-l-lock');
+
+  // 시스템 reduced-motion 변경 구독
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = () => {
+      setReducedMotion(mq.matches);
+      if (mq.matches) setQuality('standard');
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  // 전체화면 브리핑 Escape 키 종료 + 포커스 복귀
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setFullscreen(false);
+        window.requestAnimationFrame(() => fullscreenBtnRef.current?.focus());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fullscreen]);
+
+  // 마운트·가시 상태 한정 읽기 전용 보조 조회 (20초 주기, AbortController 정리)
+  const loadAux = useCallback(async (signal?: AbortSignal) => {
+    setAuxRefreshing(true);
+    try {
+      const next = await fetchOntologyAuxiliaryData(signal);
+      if (!signal?.aborted) {
+        setAux(next);
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setAuxRefreshing(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!visible) return;
+    const controller = new AbortController();
+    void loadAux(controller.signal);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void loadAux(controller.signal);
+      }
+    }, 20_000);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [visible, loadAux]);
+
+  // 4D 재생 루프 (day-cycle / kinetic)
+  useEffect(() => {
+    if (!playing || (fourDMode !== 'day-cycle' && fourDMode !== 'kinetic')) return;
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      if (fourDMode === 'day-cycle') {
+        setDayProgress(prev => (prev >= 100 ? 0 : Number((prev + 2.5).toFixed(1))));
+      } else {
+        setKineticProgress(prev => (prev >= 100 ? 0 : Number((prev + 3.5).toFixed(1))));
+      }
+    }, 280);
+    return () => window.clearInterval(id);
+  }, [playing, fourDMode]);
+
+  // 라이브 텔레메트리 파생 (WorkbenchContext 재사용 · 민감 ID 0건 · 프레젠테이션 마스킹)
+  const telemetry = useMemo(
+    () =>
+      deriveLiveTelemetry(
+        {
+          state: workbench.state,
+          status: workbench.status,
+          connection: workbench.connection,
+          paperRisk: workbench.paperRisk,
+          realtime: workbench.realtime,
+          autopilot: workbench.autopilot,
+          performanceSummary: workbench.performanceSummary,
+          available: workbench.available,
+        },
+        aux,
+        presentationMode,
+      ),
+    [
+      workbench.state,
+      workbench.status,
+      workbench.connection,
+      workbench.paperRisk,
+      workbench.realtime,
+      workbench.autopilot,
+      workbench.performanceSummary,
+      workbench.available,
+      aux,
+      presentationMode,
+    ],
+  );
+
+  // 4D 파생 상태 계산
+  const dayCycleState = useMemo(() => resolveDayCycleState(dayProgress), [dayProgress]);
+  const kineticState = useMemo(
+    () => resolveKineticState(kineticScenarioId, kineticProgress),
+    [kineticScenarioId, kineticProgress],
+  );
+  const blastResult = useMemo(
+    () => computeBlastRadius(blastOriginId, ONTOLOGY_NODES, ONTOLOGY_LINKS, blastDepth),
+    [blastOriginId, blastDepth],
+  );
+  const pathResult = useMemo(
+    () => computeShortestPath(pathFromId, pathToId, ONTOLOGY_NODES, ONTOLOGY_LINKS),
+    [pathFromId, pathToId],
+  );
+
+  // 캔버스에 전달할 활성 노드·링크·충격파·게이트 쉴드·콜아웃 집합
+  const { activeNodeIds, activeLinkIds, wavefrontNodeIds, shieldGateIds, callouts } = useMemo(() => {
+    const nodesSet = new Set<string>();
+    const linksSet = new Set<string>();
+    const waveSet = new Set<string>();
+    const shieldSet = new Set<string>();
+    let pins: FourDCalloutPin[] = [];
+
+    if (fourDMode === 'day-cycle') {
+      for (const id of dayCycleState.phase.activeNodeIds) nodesSet.add(id);
+      for (const id of dayCycleState.activeLinkIds) linksSet.add(id);
+      for (const id of dayCycleState.phase.shieldGateIds) shieldSet.add(id);
+      pins = [...dayCycleState.phase.callouts];
+    } else if (fourDMode === 'kinetic') {
+      for (const id of kineticState.stage.activeNodeIds) nodesSet.add(id);
+      for (const id of kineticState.activeLinkIds) linksSet.add(id);
+      for (const id of kineticState.stage.wavefrontNodeIds) waveSet.add(id);
+      for (const id of kineticState.stage.shieldGateIds) shieldSet.add(id);
+      pins = [...kineticState.stage.callouts];
+    } else if (fourDMode === 'blast') {
+      for (const id of blastResult.affectedNodeIds) nodesSet.add(id);
+      for (const id of blastResult.activeLinkIds) linksSet.add(id);
+      for (const id of blastResult.interceptedGateIds) shieldSet.add(id);
+      waveSet.add(blastResult.originId);
+      pins = [...blastResult.callouts];
+    } else if (fourDMode === 'path' && pathResult.found) {
+      for (const id of pathResult.nodeIds) nodesSet.add(id);
+      for (const id of pathResult.linkIds) linksSet.add(id);
+      const fromNode = ONTOLOGY_NODE_MAP.get(pathResult.fromId);
+      const toNode = ONTOLOGY_NODE_MAP.get(pathResult.toId);
+      if (fromNode) {
+        pins.push({ id: 'path-from', nodeId: fromNode.id, badge: '출발', title: fromNode.shortLabel, tone: 'info' });
+      }
+      if (toNode) {
+        pins.push({ id: 'path-to', nodeId: toNode.id, badge: `도착 (${pathResult.hops}홉)`, title: toNode.shortLabel, tone: 'recovery' });
+      }
+    }
+
+    return {
+      activeNodeIds: nodesSet,
+      activeLinkIds: linksSet,
+      wavefrontNodeIds: waveSet,
+      shieldGateIds: shieldSet,
+      callouts: pins,
+    };
+  }, [fourDMode, dayCycleState, kineticState, blastResult, pathResult]);
+
+  const selectedNode = useMemo(
+    () => (selectedNodeId ? ONTOLOGY_NODE_MAP.get(selectedNodeId) ?? null : null),
+    [selectedNodeId],
+  );
+  const selectedOverlay = selectedNode ? telemetry.nodeOverlays[selectedNode.id] : null;
+  const satellites = useMemo(
+    () => buildSatellitesForNode(selectedNode, satelliteMode, telemetry),
+    [selectedNode, satelliteMode, telemetry],
+  );
+
+  const selectedNeighbors = useMemo(() => {
+    if (!selectedNode) return [];
+    return ONTOLOGY_LINKS.filter(
+      l => l.source === selectedNode.id || l.target === selectedNode.id,
+    ).map(link => {
+      const outgoing = link.source === selectedNode.id;
+      const peerId = outgoing ? link.target : link.source;
+      const peer = ONTOLOGY_NODE_MAP.get(peerId);
+      return { link, outgoing, peer };
+    });
+  }, [selectedNode]);
+
+  const filteredDirectory = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return ONTOLOGY_NODES.filter(node => {
+      if (layerFilter !== 'ALL' && node.layer !== layerFilter) return false;
+      if (!q) return true;
+      return (
+        node.label.toLowerCase().includes(q) ||
+        node.shortLabel.toLowerCase().includes(q) ||
+        node.summary.toLowerCase().includes(q)
+      );
+    });
+  }, [layerFilter, searchQuery]);
+
+  const handleModeChange = (next: FourDMode) => {
+    setFourDMode(next);
+    if (next === 'off' || next === 'blast' || next === 'path') {
+      setPlaying(false);
+    }
+  };
+
+  return (
+    <div
+      className={`ontology-page${fullscreen ? ' is-fullscreen' : ''}`}
+      data-testid="ontology-page"
+    >
+      {/* 상단 라이브 텔레메트리 + 브리핑 제어 HUD */}
+      <section className="ontology-hud-bar" aria-label="온톨로지 3D/4D 라이브 제어 바">
+        <div className="ontology-hud-status">
+          <span className={`ontology-pill plane ${telemetry.activePlaneId === 'plane-p-paper' ? 'is-live' : ''}`}>
+            <Layers size={13} aria-hidden="true" />
+            {telemetry.activePlaneLabel}
+          </span>
+          <span className={`ontology-pill ${telemetry.armed ? 'is-active' : ''}`}>
+            <Zap size={13} aria-hidden="true" />
+            {telemetry.armed ? '자율 무장(ARMED)' : '비무장'}
+          </span>
+          <span className={`ontology-pill ${telemetry.halted || telemetry.unresolvedCount > 0 ? 'is-alert' : 'is-safe'}`}>
+            <Shield size={13} aria-hidden="true" />
+            {telemetry.halted
+              ? '긴급정지 ON'
+              : telemetry.unresolvedCount > 0
+                ? `미해소 ${telemetry.unresolvedCount}건`
+                : '4대 Hard Gate 정상'}
+          </span>
+          <span className="ontology-pill metric" data-testid="ontology-live-equity">
+            자산 <strong>{telemetry.equityDisplay}</strong> · 예수금 <strong>{telemetry.cashDisplay}</strong>
+          </span>
+        </div>
+
+        <div className="ontology-hud-controls">
+          <button
+            type="button"
+            className={`ontology-btn${presentationMode ? ' active-mask' : ''}`}
+            aria-pressed={presentationMode}
+            data-testid="ontology-presentation-toggle"
+            onClick={() => setPresentationMode(v => !v)}
+          >
+            {presentationMode ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+            <span>{presentationMode ? '프레젠테이션 마스킹 ON' : '프레젠테이션 모드'}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`ontology-btn${cameraMode === 'orthographic' ? ' active' : ''}`}
+            aria-pressed={cameraMode === 'orthographic'}
+            data-testid="ontology-camera-toggle"
+            onClick={() => setCameraMode(m => (m === 'perspective' ? 'orthographic' : 'perspective'))}
+          >
+            <Compass size={14} aria-hidden="true" />
+            <span>{cameraMode === 'perspective' ? '원근 3D' : '직교 CAD'}</span>
+          </button>
+
+          <label className="ontology-slider-control">
+            <span>층간 분해</span>
+            <input
+              type="range"
+              min={EXPLODE_MIN}
+              max={EXPLODE_MAX}
+              step={0.1}
+              value={explodeFactor}
+              data-testid="ontology-explode-slider"
+              aria-label="층간 분해 배수"
+              onChange={e => setExplodeFactor(Number(e.target.value))}
+            />
+            <span className="ontology-slider-val" data-testid="ontology-explode-value">
+              {explodeFactor.toFixed(1)}x
+            </span>
+          </label>
+
+          <button
+            type="button"
+            className={`ontology-btn${quality === 'high' ? ' active' : ''}`}
+            aria-pressed={quality === 'high'}
+            data-testid="ontology-quality-toggle"
+            onClick={() => setQuality(q => (q === 'high' ? 'standard' : 'high'))}
+          >
+            <Sparkles size={14} aria-hidden="true" />
+            <span>{quality === 'high' ? '고화질' : '표준'}</span>
+          </button>
+
+          <button
+            type="button"
+            className="ontology-btn"
+            aria-label="카메라 초기화"
+            onClick={() => setResetToken(n => n + 1)}
+          >
+            <RotateCcw size={14} aria-hidden="true" />
+            <span>초기화</span>
+          </button>
+
+          <button
+            type="button"
+            className="ontology-btn"
+            aria-label="보조 원장 요약 새로고침"
+            disabled={auxRefreshing}
+            onClick={() => void loadAux()}
+          >
+            <RefreshCw size={14} className={auxRefreshing ? 'spin' : undefined} aria-hidden="true" />
+            <span>새로고침</span>
+          </button>
+
+          <button
+            ref={fullscreenBtnRef}
+            type="button"
+            className={`ontology-btn${fullscreen ? ' active' : ''}`}
+            aria-pressed={fullscreen}
+            data-testid="ontology-fullscreen-toggle"
+            onClick={() => setFullscreen(f => !f)}
+          >
+            {fullscreen ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
+            <span>{fullscreen ? '브리핑 종료 (Esc)' : '전체화면 브리핑'}</span>
+          </button>
+        </div>
+      </section>
+
+      {/* 4D 타임라인 · 장애 파급 · Blast · 최단 경로 제어 덱 */}
+      <section className="ontology-4d-deck" aria-label="4D 시뮬레이션 및 분석 제어">
+        <div className="ontology-mode-tabs" role="tablist" aria-label="4D 시각화 모드">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={fourDMode === 'off'}
+            className={fourDMode === 'off' ? 'active' : undefined}
+            data-testid="ontology-mode-off"
+            onClick={() => handleModeChange('off')}
+          >
+            <Box size={14} aria-hidden="true" />
+            <span>실시간 3D</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={fourDMode === 'day-cycle'}
+            className={fourDMode === 'day-cycle' ? 'active' : undefined}
+            data-testid="ontology-mode-day-cycle"
+            onClick={() => handleModeChange('day-cycle')}
+          >
+            <Play size={14} aria-hidden="true" />
+            <span>하루 장 타임라인</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={fourDMode === 'kinetic'}
+            className={fourDMode === 'kinetic' ? 'active' : undefined}
+            data-testid="ontology-mode-kinetic"
+            onClick={() => handleModeChange('kinetic')}
+          >
+            <Shield size={14} aria-hidden="true" />
+            <span>장애 파급 시뮬레이션</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={fourDMode === 'blast'}
+            className={fourDMode === 'blast' ? 'active' : undefined}
+            data-testid="ontology-mode-blast"
+            onClick={() => handleModeChange('blast')}
+          >
+            <Radar size={14} aria-hidden="true" />
+            <span>자유 영향 반경 (Blast)</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={fourDMode === 'path'}
+            className={fourDMode === 'path' ? 'active' : undefined}
+            data-testid="ontology-mode-path"
+            onClick={() => handleModeChange('path')}
+          >
+            <RouteIcon size={14} aria-hidden="true" />
+            <span>최단 경로</span>
+          </button>
+        </div>
+
+        {fourDMode === 'day-cycle' && (
+          <div className="ontology-4d-panel" data-testid="ontology-day-cycle-panel">
+            <div className="ontology-4d-row">
+              <button
+                type="button"
+                className="ontology-btn active"
+                onClick={() => setPlaying(p => !p)}
+              >
+                {playing ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
+                <span>{playing ? '일시정지' : '타임라인 재생'}</span>
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={Math.round(dayProgress)}
+                aria-label="하루 장 타임라인 진행률"
+                onChange={e => {
+                  setPlaying(false);
+                  setDayProgress(Number(e.target.value));
+                }}
+              />
+              <span className="ontology-phase-badge">{dayCycleState.phase.timeLabel} KST</span>
+            </div>
+            <div className="ontology-step-chips">
+              {DAY_CYCLE_PHASES.map((phase, idx) => (
+                <button
+                  key={phase.id}
+                  type="button"
+                  className={idx === dayCycleState.phaseIndex ? 'active' : undefined}
+                  onClick={() => {
+                    setPlaying(false);
+                    setDayProgress(phase.startPct + 2);
+                  }}
+                >
+                  <strong>{phase.timeLabel}</strong>
+                  <span>{phase.title.split('·')[0].trim()}</span>
+                </button>
+              ))}
+            </div>
+            <p className="ontology-4d-summary" aria-live={playing ? 'off' : 'polite'}>
+              <strong>{dayCycleState.phase.title}</strong> — {dayCycleState.phase.summary}
+            </p>
+          </div>
+        )}
+
+        {fourDMode === 'kinetic' && (
+          <div className="ontology-4d-panel" data-testid="ontology-kinetic-panel">
+            <div className="ontology-scenario-chips">
+              {KINETIC_SCENARIOS.map(sc => (
+                <button
+                  key={sc.id}
+                  type="button"
+                  className={sc.id === kineticScenarioId ? 'active' : undefined}
+                  data-testid={`ontology-scenario-${sc.id}`}
+                  onClick={() => {
+                    setKineticScenarioId(sc.id);
+                    setKineticProgress(58);
+                    setPlaying(false);
+                  }}
+                >
+                  {sc.shortTitle}
+                </button>
+              ))}
+            </div>
+            <div className="ontology-4d-row">
+              <button
+                type="button"
+                className="ontology-btn active"
+                onClick={() => setPlaying(p => !p)}
+              >
+                {playing ? <Pause size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
+                <span>{playing ? '일시정지' : '파급 재생'}</span>
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={Math.round(kineticProgress)}
+                aria-label="장애 파급 시뮬레이션 진행률"
+                onChange={e => {
+                  setPlaying(false);
+                  setKineticProgress(Number(e.target.value));
+                }}
+              />
+              <span className="ontology-phase-badge danger">{kineticState.stage.stepLabel}</span>
+            </div>
+            <div className="ontology-step-chips four">
+              {kineticState.scenario.stages.map(st => (
+                <button
+                  key={st.stepLabel}
+                  type="button"
+                  className={st.stageIndex === kineticState.stageIndex ? 'active' : undefined}
+                  onClick={() => {
+                    setPlaying(false);
+                    setKineticProgress(st.stageIndex * 25 + 12);
+                  }}
+                >
+                  <strong>{st.stepLabel}</strong>
+                  <span>{st.title}</span>
+                </button>
+              ))}
+            </div>
+            <p className="ontology-4d-summary" aria-live={playing ? 'off' : 'polite'}>
+              <strong>{kineticState.stage.title}</strong> — {kineticState.stage.summary}
+            </p>
+          </div>
+        )}
+
+        {fourDMode === 'blast' && (
+          <div className="ontology-4d-panel" data-testid="ontology-blast-panel">
+            <div className="ontology-4d-row wrap">
+              <label className="ontology-inline-field">
+                <span>진원지 노드</span>
+                <select
+                  value={blastOriginId}
+                  data-testid="ontology-blast-origin"
+                  onChange={e => setBlastOriginId(e.target.value)}
+                >
+                  {ONTOLOGY_NODES.map(n => (
+                    <option key={n.id} value={n.id}>
+                      [{n.layer}] {n.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="ontology-inline-field">
+                <span>탐색 홉</span>
+                <select
+                  value={blastDepth}
+                  onChange={e => setBlastDepth(Number(e.target.value))}
+                >
+                  {[1, 2, 3, 4].map(d => (
+                    <option key={d} value={d}>
+                      최대 {d}홉
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="ontology-phase-badge" data-testid="ontology-blast-summary">
+                영향 노드 {blastResult.affectedNodeIds.length}개 · 차단 게이트 {blastResult.interceptedGateIds.length}개
+              </span>
+            </div>
+            <p className="ontology-4d-summary" aria-live="polite">
+              진원지 <strong>{ONTOLOGY_NODE_MAP.get(blastResult.originId)?.label}</strong>에서 출발한 파급이{' '}
+              {blastResult.interceptedGateIds.length > 0
+                ? `${blastResult.interceptedGateIds.map(id => ONTOLOGY_NODE_MAP.get(id)?.shortLabel).join(', ')} 방어막에서 차단됩니다.`
+                : '하류 연결 경로를 따라 확산합니다.'}
+            </p>
+          </div>
+        )}
+
+        {fourDMode === 'path' && (
+          <div className="ontology-4d-panel" data-testid="ontology-path-panel">
+            <div className="ontology-4d-row wrap">
+              <label className="ontology-inline-field">
+                <span>출발 노드</span>
+                <select
+                  value={pathFromId}
+                  data-testid="ontology-path-from"
+                  onChange={e => setPathFromId(e.target.value)}
+                >
+                  {ONTOLOGY_NODES.map(n => (
+                    <option key={n.id} value={n.id}>
+                      [{n.layer}] {n.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="ontology-inline-field">
+                <span>도착 노드</span>
+                <select
+                  value={pathToId}
+                  data-testid="ontology-path-to"
+                  onChange={e => setPathToId(e.target.value)}
+                >
+                  {ONTOLOGY_NODES.map(n => (
+                    <option key={n.id} value={n.id}>
+                      [{n.layer}] {n.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="ontology-phase-badge" data-testid="ontology-path-hops">
+                {pathResult.found ? `최단 ${pathResult.hops}홉` : '연결 경로 없음'}
+              </span>
+            </div>
+            {pathResult.found && (
+              <div className="ontology-path-trail" aria-live="polite">
+                {pathResult.nodeIds.map((id, idx) => (
+                  <span key={id} className="ontology-path-step">
+                    <button type="button" onClick={() => setSelectedNodeId(id)}>
+                      {ONTOLOGY_NODE_MAP.get(id)?.shortLabel ?? id}
+                    </button>
+                    {idx < pathResult.nodeIds.length - 1 && <ArrowRight size={12} aria-hidden="true" />}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 메인 3단 공간 워크스페이스 (좌: 키보드 객체 목록 · 중: 3D/4D 캔버스 · 우: Object Explorer) */}
+      <div className="ontology-workspace-grid">
+        <aside className="ontology-directory" aria-label="온톨로지 객체 디렉터리">
+          <div className="ontology-panel-head">
+            <h2>객체 목록 ({filteredDirectory.length})</h2>
+            {selectedNodeId && (
+              <button
+                type="button"
+                className="ontology-clear-btn"
+                onClick={() => setSelectedNodeId(null)}
+              >
+                선택 해제
+              </button>
+            )}
+          </div>
+          <input
+            type="search"
+            className="ontology-search"
+            placeholder="노드·게이트·평면 검색..."
+            aria-label="온톨로지 객체 검색"
+            value={searchQuery}
+            onChange={e => setSearchQuery(e.target.value)}
+          />
+          <div className="ontology-layer-filters" role="group" aria-label="계층 필터">
+            <button
+              type="button"
+              className={layerFilter === 'ALL' ? 'active' : undefined}
+              onClick={() => setLayerFilter('ALL')}
+            >
+              전체
+            </button>
+            {ONTOLOGY_DECKS.map(deck => (
+              <button
+                key={deck.id}
+                type="button"
+                className={layerFilter === deck.id ? 'active' : undefined}
+                onClick={() => setLayerFilter(deck.id)}
+              >
+                {deck.id}
+              </button>
+            ))}
+          </div>
+          <ul className="ontology-node-list">
+            {filteredDirectory.map(node => {
+              const overlay = telemetry.nodeOverlays[node.id];
+              const isSelected = selectedNodeId === node.id;
+              return (
+                <li key={node.id}>
+                  <button
+                    type="button"
+                    className={`ontology-node-item${isSelected ? ' selected' : ''}`}
+                    data-testid={`ontology-node-btn-${node.id}`}
+                    aria-pressed={isSelected}
+                    onClick={() => setSelectedNodeId(isSelected ? null : node.id)}
+                    onMouseEnter={() => setHoveredNodeId(node.id)}
+                    onMouseLeave={() => setHoveredNodeId(prev => (prev === node.id ? null : prev))}
+                  >
+                    <span
+                      className="ontology-layer-dot"
+                      style={{ background: ONTOLOGY_DECK_MAP.get(node.layer)?.accent }}
+                    />
+                    <span className="ontology-node-item-body">
+                      <strong>{node.label}</strong>
+                      <small>{overlay?.statusBadge ?? node.layer}</small>
+                    </span>
+                    <span className="ontology-node-layer-code">{node.layer}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </aside>
+
+        {/* 중앙 3D/4D 캔버스 무대 */}
+        <section className="ontology-stage-card" aria-label="5층 3D/4D 아키텍처 캔버스">
+          <Suspense
+            fallback={
+              <Fallback25DOntologyCanvas
+                nodes={ONTOLOGY_NODES}
+                links={ONTOLOGY_LINKS}
+                telemetry={telemetry}
+                selectedNodeId={selectedNodeId}
+                hoveredNodeId={hoveredNodeId}
+                activeNodeIds={activeNodeIds}
+                activeLinkIds={activeLinkIds}
+                wavefrontNodeIds={wavefrontNodeIds}
+                shieldGateIds={shieldGateIds}
+                satellites={satellites}
+                callouts={callouts}
+                cameraMode={cameraMode}
+                explodeFactor={explodeFactor}
+                quality={quality}
+                reducedMotion={reducedMotion}
+                resetToken={resetToken}
+                onSelectNode={setSelectedNodeId}
+                onHoverNode={setHoveredNodeId}
+              />
+            }
+          >
+            <ThreeOntologyCanvas
+              nodes={ONTOLOGY_NODES}
+              links={ONTOLOGY_LINKS}
+              telemetry={telemetry}
+              selectedNodeId={selectedNodeId}
+              hoveredNodeId={hoveredNodeId}
+              activeNodeIds={activeNodeIds}
+              activeLinkIds={activeLinkIds}
+              wavefrontNodeIds={wavefrontNodeIds}
+              shieldGateIds={shieldGateIds}
+              satellites={satellites}
+              callouts={callouts}
+              cameraMode={cameraMode}
+              explodeFactor={explodeFactor}
+              quality={quality}
+              reducedMotion={reducedMotion}
+              resetToken={resetToken}
+              onSelectNode={setSelectedNodeId}
+              onHoverNode={setHoveredNodeId}
+            />
+          </Suspense>
+
+          <div className="ontology-stage-legend">
+            <span>드래그 회전 · Shift+드래그 이동 · 휠 확대 · 노드 클릭 시 1홉 인과 경로·3D 위성 전개</span>
+            <span>읽기 전용 · 주문/변경 API 호출 0건 · 실거래(Plane L) 영구 잠금</span>
+          </div>
+        </section>
+
+        {/* 우측 Object Explorer 인스펙터 */}
+        <aside className="ontology-inspector" aria-label="객체 상세 인스펙터" data-testid="ontology-inspector">
+          {selectedNode ? (
+            <>
+              <div className="ontology-inspector-head">
+                <div>
+                  <span
+                    className="ontology-inspector-layer"
+                    style={{ color: ONTOLOGY_DECK_MAP.get(selectedNode.layer)?.accent }}
+                  >
+                    {ONTOLOGY_DECK_MAP.get(selectedNode.layer)?.label}
+                  </span>
+                  <h2>{selectedNode.label}</h2>
+                </div>
+                <span className={`ontology-status-chip tone-${selectedOverlay?.tone ?? 'healthy'}`}>
+                  {selectedOverlay?.statusBadge ?? '정상'}
+                </span>
+              </div>
+
+              <p className="ontology-inspector-summary">{selectedNode.summary}</p>
+
+              <div className="ontology-inspector-actions">
+                <button
+                  type="button"
+                  className="ontology-primary-btn"
+                  data-testid="ontology-jump-route"
+                  onClick={() => navigate(selectedNode.route)}
+                >
+                  <span>{selectedNode.routeLabel}</span>
+                  <ArrowRight size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="ontology-btn"
+                  onClick={() => {
+                    setBlastOriginId(selectedNode.id);
+                    handleModeChange('blast');
+                  }}
+                >
+                  <Radar size={13} aria-hidden="true" />
+                  <span>영향 반경</span>
+                </button>
+                <button
+                  type="button"
+                  className="ontology-btn"
+                  onClick={() => {
+                    setPathFromId(selectedNode.id);
+                    handleModeChange('path');
+                  }}
+                >
+                  <RouteIcon size={13} aria-hidden="true" />
+                  <span>경로 출발지</span>
+                </button>
+              </div>
+
+              {/* 실시간 메트릭 (프레젠테이션 마스킹 적용) */}
+              <div className="ontology-metrics-box">
+                <h3>실시간 관측 지표</h3>
+                <dl className="ontology-metrics-grid">
+                  {(selectedOverlay?.metrics ?? []).map(m => (
+                    <div key={m.label}>
+                      <dt>{m.label}</dt>
+                      <dd className={m.tone ? `tone-${m.tone}` : undefined}>{m.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+
+              {/* 이중 3D 위성 확장 탭 (실시간 개체 위성 ↔ 아키텍처 모듈 위성) */}
+              <div className="ontology-sat-section">
+                <div className="ontology-sat-tabs" role="tablist" aria-label="3D 위성 전개 모드">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={satelliteMode === 'live'}
+                    className={satelliteMode === 'live' ? 'active' : undefined}
+                    data-testid="ontology-sat-tab-live"
+                    onClick={() => setSatelliteMode('live')}
+                  >
+                    실시간 개체 위성
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={satelliteMode === 'architecture'}
+                    className={satelliteMode === 'architecture' ? 'active' : undefined}
+                    data-testid="ontology-sat-tab-arch"
+                    onClick={() => setSatelliteMode('architecture')}
+                  >
+                    아키텍처 모듈 위성
+                  </button>
+                </div>
+                <ul className="ontology-sat-list" data-testid="ontology-sat-list">
+                  {satellites.map(sat => (
+                    <li key={sat.id} className={`ontology-sat-card tone-${sat.tone}`}>
+                      <div className="ontology-sat-title">
+                        <strong>{sat.label}</strong>
+                        <span>{sat.sublabel}</span>
+                      </div>
+                      <p>{sat.detail}</p>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              {/* 1홉 인과 관계 링크 목록 */}
+              <div className="ontology-relations-box">
+                <h3>1홉 연결 관계 ({selectedNeighbors.length})</h3>
+                <ul>
+                  {selectedNeighbors.map(({ link, outgoing, peer }) => (
+                    <li key={link.id}>
+                      <button
+                        type="button"
+                        onClick={() => peer && setSelectedNodeId(peer.id)}
+                      >
+                        <span className="ontology-rel-chip">{link.relation}</span>
+                        <span className="ontology-rel-dir">{outgoing ? '→' : '←'}</span>
+                        <strong>{peer?.shortLabel ?? (outgoing ? link.target : link.source)}</strong>
+                      </button>
+                      <small>{link.summary}</small>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </>
+          ) : (
+            <div className="ontology-inspector-empty">
+              <h2>Object Explorer</h2>
+              <p>
+                좌측 목록이나 3D 캔버스에서 노드를 선택하면 실시간 상태, 1홉 인과 경로, 이중 3D 위성(실시간 개체 · 아키텍처 모듈) 및 해당 화면 바로가기가 표시됩니다.
+              </p>
+              <div className="ontology-metrics-box">
+                <h3>시스템 라이브 요약</h3>
+                <dl className="ontology-metrics-grid">
+                  <div>
+                    <dt>활성 평면</dt>
+                    <dd>{telemetry.activePlaneLabel}</dd>
+                  </div>
+                  <div>
+                    <dt>활성 전략</dt>
+                    <dd>{telemetry.activeStrategyCount} / {telemetry.totalStrategyCount}개</dd>
+                  </div>
+                  <div>
+                    <dt>보유 종목</dt>
+                    <dd>{telemetry.holdingCount}종목</dd>
+                  </div>
+                  <div>
+                    <dt>총 평가자산</dt>
+                    <dd>{telemetry.equityDisplay}</dd>
+                  </div>
+                  <div>
+                    <dt>예수금</dt>
+                    <dd>{telemetry.cashDisplay}</dd>
+                  </div>
+                  <div>
+                    <dt>평가손익</dt>
+                    <dd>{telemetry.pnlDisplay}</dd>
+                  </div>
+                  <div>
+                    <dt>AI 알파(Shadow)</dt>
+                    <dd>{telemetry.aux.aiAlpha.available ? `${telemetry.aux.aiAlpha.scoreCount}종목` : '대기'}</dd>
+                  </div>
+                  <div>
+                    <dt>전진검증 원장</dt>
+                    <dd>{telemetry.aux.forwardPaper.initialized ? `${telemetry.aux.forwardPaper.observedDays}일` : '미초기화'}</dd>
+                  </div>
+                </dl>
+              </div>
+              <div className="ontology-quick-jumps">
+                <button type="button" className="ontology-btn" onClick={() => setSelectedNodeId('risk-guard-latch')}>
+                  리스크 한도·손실래치 보기
+                </button>
+                <button type="button" className="ontology-btn" onClick={() => setSelectedNodeId('gate-plane-l-lock')}>
+                  Plane L 영구 잠금 게이트
+                </button>
+                <button type="button" className="ontology-btn" onClick={() => setSelectedNodeId('portfolio-account')}>
+                  포트폴리오 실시간 위성
+                </button>
+              </div>
+            </div>
+          )}
+        </aside>
+      </div>
+    </div>
+  );
+}

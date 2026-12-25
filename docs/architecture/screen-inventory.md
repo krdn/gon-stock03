@@ -1,12 +1,12 @@
-# 전체 18개 화면 기준표 (Screen Inventory)
+# 전체 20개 화면 기준표 (Screen Inventory)
 
-- **기준일 · 커밋**: `2026-12-21` · `origin/main` `592daac` (PR `#522` 병합 완료)
-- **라우트 구성**: 총 **18개 라우트** (`/` → `/dashboard` 리다이렉트, [`src/App.tsx:488`](../../src/App.tsx), `routes` [`src/App.tsx:429`](../../src/App.tsx))
-  - **업무 화면 17개**: 기본 메뉴 15개([`src/specs.ts:15-31`](../../src/specs.ts)) + 윌리엄스 돌파 리서치 `/backtest/williams/*` 1개([`src/App.tsx:121,126-127,479,481,488`](../../src/App.tsx)) + 매매 설정 `/settings/trading/*` 1개([`src/App.tsx:120,128-129,479,481,488`](../../src/App.tsx))
-  - **상단바 읽기 전용 화면 1개**: 우측 상단바 `사용 가이드` `/guide`([`src/App.tsx:119,124-125,480,488`](../../src/App.tsx), PR `#338`)
+- **기준일 · 커밋**: `2026-12-25` · `origin/main` 기준 `/strategies-easy`·`/ontology` 포함 실측 동기화
+- **라우트 구성**: 총 **20개 라우트** (`/` → `/dashboard` 리다이렉트, [`src/App.tsx`](../../src/App.tsx))
+  - **업무·프로젝트 화면 19개**: 기본 메뉴 15개([`src/specs.ts:15-31`](../../src/specs.ts)) + 쉬운 전략 `/strategies-easy/*` 1개 + 온톨로지 3D/4D `/ontology/*` 1개(프로젝트 그룹, 100% 읽기 전용) + 윌리엄스 돌파 리서치 `/backtest/williams/*` 1개 + 매매 설정 `/settings/trading/*` 1개
+  - **상단바 읽기 전용 화면 1개**: 우측 상단바 `사용 가이드` `/guide`([`src/App.tsx`](../../src/App.tsx), PR `#338`)
 - **관련 기준 문서**: [작업 인수인계](../STATE.md) · [사용 가이드(Archify)](../v1-guide.archify.md) · [프로젝트 구조도](../../gon-stock03-structure.html) · [프로젝트 지도](../../.project-map/index.html) · [시스템 설계](workbench.md) · [전략 기준표](../plans/strategy-rules.md) · [애널리스트 차트 설계](../plans/analyst-chart-visualization.md)
 
-## 18개 화면 정적 실측 기준표 (`592daac`)
+## 20개 화면 정적 실측 기준표
 
 | # | 라우트 · 화면명 | 진입 경로 | 엔트리 · 주요 하위 모듈 (실측 줄 범위/줄 수) | UI/UX v2 기준선 · 후속 반영 (`#304`~`#522`) 및 핵심 동작 |
 | --- | --- | --- | --- | --- |
@@ -27,7 +27,9 @@
 | 15 | `/settings/trading/*` 매매 설정 | `/settings` 헤더 버튼 · `/paper` 정책 링크 | `src/pages/TradingSettings.tsx:1655-2335` (2,335줄; `AutopilotLimitsSummaryCard` L507-568), `trading-settings-v2.css` (1,303줄), `PaperQuantitySetting.tsx:10-59` (59줄), `RiskLimitSettings.tsx` (137줄), `TradingPolicyFields.tsx` (351줄) | `#277`·`#282`·`#436`. 일반 한도와 3단계 한정 실행(`once`)·전략 계약(`strategy`) 편집·사전 점검·고정, 자율매매 한도 요약 카드(`AutopilotLimitsSummaryCard`) 및 `/paper#paper-autopilot-policy` 직행 링크. |
 | 16 | `/paper` KIS 모의 매매 | 좌측 메뉴 · 종목/트레이딩 링크 | `src/pages/Paper.tsx`, `paper-helpers.ts`, `paper.css`, `PaperAutopilotCockpit.tsx`, `PaperAutopilotCockpit.css`, `paper-autopilot-helpers.ts` (`resolveSignalBookAllocationBadge` L286-340), `PaperAnalystChartSection.tsx`, `PaperCancellation.tsx`, `RealtimeStatus.tsx` | `#280`~`#331`·`#436`·`#445`·`#450`·`#452`·`#454`(자율 관제판 `Shadow 관찰` ↔ `KIS 모의 자동발주`, 상시 일봉·분봉 차트, 보유·당일 체결 요약 스트립, WS 정상/REST 지연 분리, D+2 가용현금) · `#482`(체결가·추정비용 관측 필드) · `#488`(SignalBook `장중 진입 완료` vs `예산 미배정` 구분 표시) · `#490`·`#491`·`#494`(WS 지터·`managedQty` 복구). |
 | 17 | `/design` 설계실 | 좌측 메뉴 · 전 화면 `화면 설계` 버튼 | `src/pages/Design.tsx:101-818` (818줄; 6탭 L54-56), `design-helpers.ts` (1,325줄) | `#300`·`#304`·6탭 구성으로 업무화면 HUD·통합 검색·안전 경계 매트릭스·로컬 백업·접근성 제공. |
-| 18 | `/guide` 사용 가이드 | 우측 상단바 `사용 가이드` (`App.tsx:119,124-125,480`) | `src/pages/Guide.tsx:62-785`, `guide-helpers.ts` (6단계, 트러블슈팅, `GUIDE_SCREEN_CARDS` L438, 실시간 요약) | `#338`·100% 읽기 전용(추가 fetch·POST 0건), 5개 섹션 시각화 안내(`GUIDE_SCREEN_CARDS`는 16개 기본·설정 화면 카드 유지). |
+| 18 | `/guide` 사용 가이드 | 우측 상단바 `사용 가이드` (`App.tsx`) | `src/pages/Guide.tsx:62-785`, `guide-helpers.ts` (6단계, 트러블슈팅, `GUIDE_SCREEN_CARDS` L438, 실시간 요약) | `#338`·100% 읽기 전용(추가 fetch·POST 0건), 5개 섹션 시각화 안내(`GUIDE_SCREEN_CARDS`는 16개 기본·설정 화면 카드 유지). |
+| 19 | `/strategies-easy/*` 쉬운 전략 | 좌측 메뉴 (`전략 연구` 그룹 1순위) | `src/pages/EasyStrategies.tsx`, `easy-strategies-helpers.ts`, `src/specs.ts` (`easyStrategiesScreenSpec`) | 초보자용 신호등 계기판·원금 시뮬레이터·2단계 확인 기반 DEMO/KIS 모의 등록(`strategies`보다 먼저 1순위 배치 불변). |
+| 20 | `/ontology/*` 온톨로지 3D/4D | 좌측 메뉴 (`프로젝트` 그룹 `/design` 바로 아래) | `src/pages/Ontology.tsx`, `Ontology.css`, `src/ontology/` (`types.ts`, `graphData.ts`, `graphEngine.ts`, `liveAdapter.ts`, `ThreeOntologyCanvas.tsx`, `Fallback25DOntologyCanvas.tsx`) | `#547`·100% 프론트엔드 읽기 전용 5층 3D/4D 라이브 디지털 트윈(지연 로딩 `three` 청크·2.5D 폴백·이중 3D 위성·4D 타임라인/장애 파급/Blast/최단경로·프레젠테이션 마스킹·민감 ID 0건 차단). |
 
 ## 하위 모듈 및 공통 경계 요약
 

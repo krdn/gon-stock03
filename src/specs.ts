@@ -74,3 +74,47 @@ export const easyStrategiesScreenSpec: ScreenSpec = {
     evidence: 'src/pages/EasyStrategies.tsx',
   },
 };
+
+/** 팔란티어 3D/4D 라이브 디지털 트윈(`/ontology`) 독립 화면 명세(기존 `screens` 15개 불변 유지). */
+export const ontologyScreenSpec: ScreenSpec = {
+  id: 'ontology',
+  title: '온톨로지 3D/4D',
+  group: '프로젝트',
+  subtitle: '5층 아키텍처·실시간 텔레메트리·4D 장애 파급과 안전 게이트를 한눈에 탐색하는 라이브 디지털 트윈',
+  purpose: '전략·리스크·주문 상태머신·KIS 4레인 IPC·원장 DB·4대 Hard Gate·4평면의 인과 구조와 실시간 상태를 3D/4D로 시각화하고, 각 노드의 실제 운영 화면으로 즉시 이동한다.',
+  actions: [
+    '5층 유리 데크 3D/2.5D 탐색, 원근 3D ↔ 직교 CAD 전환, 층간 분해(1.0x~2.2x)',
+    '원클릭 프레젠테이션 모드(금액·수량·보유 종목명 즉시 마스킹)',
+    '4D 하루 장 운영 타임라인(6단계)·실전 장애 파급 시뮬레이션(4종)·자유 영향 반경(Blast)·최단 경로',
+    '이중 3D 위성 전개(실시간 개체 위성 ↔ 아키텍처 모듈 위성) 및 실제 운영 화면 원클릭 이동',
+    '전체화면 브리핑 모드(Escape 종료·포커스 복귀)',
+  ],
+  data: [
+    'WorkbenchContext 실시간 상태 재사용(중복 /api/state 폴링 0건)',
+    '마운트 한정 읽기 전용 GET 보조 요약(/api/kis/ledger 상태 건수·/api/research/ai-alpha/latest-scores·/api/research/alpha-forward-paper)',
+  ],
+  failure: [
+    'WebGL 미지원·컨텍스트 유실 시 무의존성 2.5D Canvas 폴백 자동 전환(콘솔 오류 0건)',
+    '계좌 식별값·주문 식별자·토큰 등 민감 정보 노출 0건 화이트리스트 필터링',
+    '100% 읽기 전용(POST/PUT/DELETE 호출 0건 · 실거래 Plane L 영구 잠금 유지)',
+  ],
+  acceptance: [
+    'server/ 무변경(0바이트) 및 screens(15개)·GUIDE_SCREEN_CARDS(16개)·/strategies-easy 1순위 순서 불변',
+    '메인 번들 index-*.js에 three 0바이트 지연 분리 및 devDependencies 배치로 Docker 런타임 무비대화',
+    '1440px 데스크톱·390px 모바일 가로 넘침 0px, 프레젠테이션 마스킹, 4D 시뮬레이션·위성·화면 이동 검증',
+  ],
+  api: [
+    'GET /api/state (WorkbenchContext 재사용)',
+    'GET /api/kis/ledger (상태 건수 집계 전용)',
+    'GET /api/research/ai-alpha/latest-scores',
+    'GET /api/research/alpha-forward-paper',
+  ],
+  phase: '3D/4D 라이브 디지털 트윈',
+  work: {
+    issue: 547,
+    stage: '05 자동매매',
+    current: '5층 3D/4D 라이브 디지털 트윈·이중 3D 위성·4종 장애 파급·프레젠테이션 마스킹·2.5D 폴백을 제공한다.',
+    boundary: '100% 프론트엔드 읽기 전용 화면이며 백엔드·주문·KIS 실행 경로 변경이 없다.',
+    evidence: 'src/pages/Ontology.tsx',
+  },
+};
