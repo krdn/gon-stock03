@@ -18,6 +18,7 @@ import type {
   LiveNodeOverlay,
   LiveSatelliteItem,
   LiveTelemetrySummary,
+  TradingSettingsSummary,
 } from './types';
 
 /** WorkbenchContext에서 읽기 전용으로 소비하는 최소 슬라이스(중복 /api/state 폴링 금지). */
@@ -132,6 +133,16 @@ export function createEmptyAuxiliaryData(): LiveAuxiliaryData {
       hashChainValid: null,
       corpActionPendingCount: 0,
       observedDays: 0,
+    },
+    tradingSettings: {
+      available: false,
+      hasActiveStrategyContract: false,
+      activeStrategyId: null,
+      activeMaxOrderAmount: null,
+      activeSellPolicy: null,
+      hasDraftStrategyPlan: false,
+      usageAttempts: null,
+      usageAmount: null,
     },
   };
 }
@@ -256,6 +267,79 @@ export function parseForwardPaperSummarySafely(payload: unknown): ForwardPaperSu
   };
 }
 
+/**
+ * `/api/trading-settings` 응답에서 `strategy_contract` 연결 여부·한도 요약만 화이트리스트 추출한다.
+ * 경로·계좌 지문 등 민감 식별자는 읽지 않는다.
+ */
+export function parseTradingSettingsSafely(payload: unknown): TradingSettingsSummary {
+  const base: TradingSettingsSummary = {
+    available: false,
+    hasActiveStrategyContract: false,
+    activeStrategyId: null,
+    activeMaxOrderAmount: null,
+    activeSellPolicy: null,
+    hasDraftStrategyPlan: false,
+    usageAttempts: null,
+    usageAmount: null,
+  };
+  if (!payload || typeof payload !== 'object') return base;
+  const obj = payload as Record<string, unknown>;
+  const active =
+    obj.active && typeof obj.active === 'object'
+      ? (obj.active as Record<string, unknown>)
+      : null;
+  const plans =
+    obj.plans && typeof obj.plans === 'object'
+      ? (obj.plans as Record<string, unknown>)
+      : null;
+  const usage =
+    obj.usage && typeof obj.usage === 'object'
+      ? (obj.usage as Record<string, unknown>)
+      : null;
+
+  const isStrategyActive = active?.kind === 'strategy';
+  const activeStrategyId =
+    isStrategyActive && typeof active.strategyId === 'string'
+      ? sanitizeOntologyText(active.strategyId)
+      : null;
+  const activeMaxOrderAmount =
+    isStrategyActive &&
+    typeof active.maxOrderAmount === 'number' &&
+    Number.isFinite(active.maxOrderAmount)
+      ? active.maxOrderAmount
+      : null;
+  const activeSellPolicy =
+    isStrategyActive && typeof active.sellPolicy === 'string'
+      ? sanitizeOntologyText(active.sellPolicy)
+      : null;
+
+  const strategyPlan =
+    plans?.strategy && typeof plans.strategy === 'object'
+      ? (plans.strategy as Record<string, unknown>)
+      : null;
+  const hasDraftStrategyPlan = Boolean(strategyPlan?.draft);
+
+  const usageAttempts =
+    typeof usage?.attempts === 'number' && Number.isFinite(usage.attempts)
+      ? usage.attempts
+      : null;
+  const usageAmount =
+    typeof usage?.amount === 'number' && Number.isFinite(usage.amount)
+      ? usage.amount
+      : null;
+
+  return {
+    available: true,
+    hasActiveStrategyContract: isStrategyActive,
+    activeStrategyId,
+    activeMaxOrderAmount,
+    activeSellPolicy,
+    hasDraftStrategyPlan,
+    usageAttempts,
+    usageAmount,
+  };
+}
+
 async function fetchJsonSafely(url: string, signal?: AbortSignal): Promise<unknown | null> {
   try {
     const response = await fetch(url, { method: 'GET', signal });
@@ -269,12 +353,14 @@ async function fetchJsonSafely(url: string, signal?: AbortSignal): Promise<unkno
 /**
  * `/ontology` 화면 마운트·가시 상태 한정 읽기 전용 보조 조회(100% GET 전용).
  * 404·미초기화·DEMO 환경에서도 예외를 던지거나 콘솔 오류를 발생시키지 않고 graceful 요약 반환.
+ * 주의: `/api/research/genomes`·`/candidates`는 `ensureService()` 부작용으로 호출하지 않는다.
  */
 export async function fetchOntologyAuxiliaryData(signal?: AbortSignal): Promise<LiveAuxiliaryData> {
-  const [ledgerRaw, aiAlphaRaw, forwardPaperRaw] = await Promise.all([
+  const [ledgerRaw, aiAlphaRaw, forwardPaperRaw, tradingSettingsRaw] = await Promise.all([
     fetchJsonSafely('/api/kis/ledger', signal),
     fetchJsonSafely('/api/research/ai-alpha/latest-scores', signal),
     fetchJsonSafely('/api/research/alpha-forward-paper', signal),
+    fetchJsonSafely('/api/trading-settings', signal),
   ]);
 
   return {
@@ -282,6 +368,7 @@ export async function fetchOntologyAuxiliaryData(signal?: AbortSignal): Promise<
     ledger: parseLedgerCountsSafely(ledgerRaw),
     aiAlpha: parseAiAlphaSummarySafely(aiAlphaRaw),
     forwardPaper: parseForwardPaperSummarySafely(forwardPaperRaw),
+    tradingSettings: parseTradingSettingsSafely(tradingSettingsRaw),
   };
 }
 
@@ -552,8 +639,8 @@ export function deriveLiveTelemetry(
     };
   }
 
-  // 이중 3D 위성 중 '실시간 개체 위성' 데이터 구성 (프레젠테이션 모드 마스킹 자동 적용)
-  const strategySatellites: LiveSatelliteItem[] = state.strategies.slice(0, 8).map((strat, idx) => ({
+  // 이중 3D 위성 중 '실시간 개체 위성' 데이터 구성 (최대 30개 저장 전략 표시 · 프레젠테이션 모드 마스킹 자동 적용)
+  const strategySatellites: LiveSatelliteItem[] = state.strategies.slice(0, 30).map((strat, idx) => ({
     id: presentationMode ? `strat-${idx}-masked` : strat.id,
     label: formatOntologyStrategyLabel(strat.name, idx, presentationMode),
     sublabel: `${strat.environment === 'kis-paper' ? 'KIS 모의' : 'DEMO'} · ${strat.active ? '활성' : '대기'}`,
