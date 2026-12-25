@@ -775,10 +775,12 @@ export function Design() {
           </div>
         )}
         <p className="muted prose top-gap">
-          현행 18개 라우트 중 추가 하위 경로인{' '}
+          현행 20개 라우트 중 추가 하위 경로인{' '}
           <Link className="text-link" to="/settings/trading">매매 설정(/settings/trading)</Link>은 연결·설정 하위
           경로로 <code>GET /api/state</code> · <code>POST /api/risk</code> · <code>GET/POST /api/trading/settings</code>를 사용합니다
           (이외 확장 라우트:{' '}
+          <Link className="text-link" to="/strategies-easy">쉬운 전략(/strategies-easy)</Link> ·{' '}
+          <Link className="text-link" to="/ontology">온톨로지 3D/4D(/ontology)</Link> ·{' '}
           <Link className="text-link" to="/backtest/williams">윌리엄스 돌파 리서치(/backtest/williams)</Link> ·{' '}
           <Link className="text-link" to="/guide">사용 가이드(/guide)</Link>).
         </p>
