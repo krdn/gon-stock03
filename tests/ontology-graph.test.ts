@@ -278,13 +278,32 @@ test('liveAdapter: 민감 ID 0건 차단, 프레젠테이션 마스킹 및 이�
   }
   assert.notEqual(normalTelemetry.cashDisplay, '••••');
 
-  // 프레젠테이션 모드: 금액·수량·개별 보유 종목명 완전 마스킹
+  // 프레젠테이션 모드: 금액·수량·개별 보유 종목명·집계 건수·환경 표시 완전 마스킹 (M2)
   const maskedTelemetry = deriveLiveTelemetry(baseSlice, aux, true);
   assert.equal(maskedTelemetry.cashDisplay, '••••');
   assert.equal(maskedTelemetry.equityDisplay, '••••');
   assert.equal(maskedTelemetry.settlementCashDisplay, '••••');
   assert.equal(maskedTelemetry.nextDayCashDisplay, '••••');
   assert.equal(maskedTelemetry.pnlDisplay, '••••');
+  assert.equal(maskedTelemetry.activePlaneLabel, '활성 평면 비공개');
+  assert.equal(maskedTelemetry.nodeOverlays['portfolio-account'].statusBadge, '보유 ••종목');
+  assert.equal(maskedTelemetry.nodeOverlays['easy-strategies'].statusBadge, '활성 ••/••');
+  assert.equal(maskedTelemetry.nodeOverlays['autopilot-engine'].statusBadge, '자율 상태 비공개');
+  assert.equal(
+    maskedTelemetry.nodeOverlays['autopilot-engine'].metrics.find(m => m.label === '구독 종목')?.value,
+    '•• / ••',
+  );
+  assert.equal(maskedTelemetry.nodeOverlays['order-state-machine'].statusBadge, '불명/전송 ••건');
+  assert.equal(
+    maskedTelemetry.nodeOverlays['order-state-machine'].metrics.find(m => m.label === 'DEMO 주문')?.value,
+    '••건',
+  );
+  assert.equal(
+    maskedTelemetry.nodeOverlays['order-state-machine'].metrics.find(m => m.label === 'KIS 체결/접수')?.value,
+    '•• / ••건',
+  );
+  assert.equal(maskedTelemetry.nodeOverlays['kis-4lane-ipc'].statusBadge, '환경 비공개');
+  assert.equal(maskedTelemetry.liveSatellitesByNodeId['order-state-machine'][0].sublabel, '••건');
 
   const portfolioNode = ONTOLOGY_NODE_MAP.get('portfolio-account')!;
   const liveSats = buildSatellitesForNode(portfolioNode, 'live', maskedTelemetry);
@@ -294,7 +313,7 @@ test('liveAdapter: 민감 ID 0건 차단, 프레젠테이션 마스킹 및 이�
   assert.equal(liveSats[0].detail.includes('삼성전자'), false);
   assert.equal(liveSats[0].detail.includes('71,500'), false);
 
-  // 프레젠테이션 모드: 전략 위성 이름·ID·시그널 마스킹 및 일반 모드 표기 일관성 검증
+  // 프레젠테이션 모드: 전략 위성 이름·ID·환경·시그널 마스킹 및 일반 모드 표기 일관성 검증
   const easyStrategyNode = ONTOLOGY_NODE_MAP.get('easy-strategies')!;
   const normalStratSats = buildSatellitesForNode(easyStrategyNode, 'live', normalTelemetry);
   assert.ok(normalStratSats.length >= 1);
@@ -306,6 +325,9 @@ test('liveAdapter: 민감 ID 0건 차단, 프레젠테이션 마스킹 및 이�
   assert.equal(maskedStratSats[0].label, '전략 #1');
   assert.equal(maskedStratSats[0].id.includes('ma-01'), false);
   assert.equal(maskedStratSats[0].label.includes('추세를 따라가는'), false);
+  assert.ok(maskedStratSats[0].sublabel.includes('환경 비공개'));
+  assert.equal(maskedStratSats[0].sublabel.includes('DEMO'), false);
+  assert.equal(maskedStratSats[0].sublabel.includes('KIS 모의'), false);
   assert.equal(maskedStratSats[0].detail.includes('hold'), false);
   assert.ok(maskedStratSats[0].detail.includes('최근 시그널: ••'));
   assert.ok(maskedStratSats[0].detail.includes('••주'));

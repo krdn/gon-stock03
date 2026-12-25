@@ -18,6 +18,7 @@ import {
   STRATEGY_LENS_DECKS,
   STRATEGY_UNAVAILABLE_BADGES,
   buildStrategyLensGraph,
+  buildStrategyLensGraphIfActive,
   computeRecentFiveTradingDays,
 } from '../src/ontology/strategyLensData.ts';
 import type { StrategyClusterId } from '../src/ontology/types.ts';
@@ -381,11 +382,40 @@ test('4D 최근 5거래일 신호 타임라인: KRX 거래일 산출·빈 구간
   assert.equal(serialized.includes('SECRET-EVAL-BRK-888'), false);
 });
 
-test('프레젠테이션 모드 전수 마스킹(전략명·ID·파라미터·종목·금액·유니버스) 및 비식별화 검증', () => {
+test('M1: 전략 렌즈 비활성(system) 시 strategyGraph 빌드를 조기 반환(null)하고 활성(strategy) 시에만 생성한다', () => {
+  const slice = createBaseSlice();
+  const aux = createEmptyAuxiliaryData();
+  const opts = {
+    expandedClusters: new Set<StrategyClusterId>(),
+    selectedNodeId: null,
+    presentationMode: false,
+    anchorDate: '2026-12-24',
+  };
+  assert.equal(buildStrategyLensGraphIfActive('system', slice, aux, opts), null);
+  const activeGraph = buildStrategyLensGraphIfActive('strategy', slice, aux, opts);
+  assert.notEqual(activeGraph, null);
+  assert.equal(activeGraph?.nodes.length, 27);
+});
+
+test('프레젠테이션 모드 전수 마스킹(전략명·ID·파라미터·종목·금액·유니버스·집계 건수·계약 배지·환경) 및 비식별화 검증', () => {
   const base = initialState();
   const slice = createBaseSlice({
     state: {
       ...base,
+      orders: [
+        {
+          id: 'ord-1',
+          code: '005930',
+          side: 'buy',
+          qty: 2,
+          price: 72000,
+          status: 'filled',
+          createdAt: '2026-12-24T01:00:00.000Z',
+          source: 'demo',
+          fee: 100,
+          requestId: 'req-demo-1',
+        },
+      ],
       strategies: [
         {
           id: 'my-secret-alpha-77',
@@ -415,6 +445,17 @@ test('프레젠테이션 모드 전수 마스킹(전략명·ID·파라미터·�
   });
   const aux = {
     ...createEmptyAuxiliaryData(),
+    ledger: {
+      available: true,
+      total: 17,
+      sending: 0,
+      accepted: 1,
+      unknown: 0,
+      rejected: 0,
+      partial: 0,
+      filled: 16,
+      cancelled: 0,
+    },
     tradingSettings: parseTradingSettingsSafely({
       active: {
         kind: 'strategy',
@@ -445,6 +486,62 @@ test('프레젠테이션 모드 전수 마스킹(전략명·ID·파라미터·�
   const userNode = maskedGraph.nodes.find(n => n.id === 'sl-user-0')!;
   assert.match(userNode.label, /^전략 #\d+$/);
   assert.match(userNode.strategyDetail?.displayId ?? '', /^strat-masked-\d+$/);
+
+  // M2: 집계 건수(등록 종목 수, 구독 N/18, DEMO 주문·KIS 원장 건수), 계약 연결 배지, 환경(demo/kis-paper) 마스킹 단언
+  assert.equal(maskedGraph.nodeOverlays['sl-l1-single-code'].statusBadge, '등록 ••종목');
+  assert.equal(maskedGraph.nodeOverlays['sl-l1-signalbook-pool'].statusBadge, '구독 ••/••');
+  assert.equal(maskedGraph.nodeOverlays['sl-l5-demo-sim'].statusBadge, 'DEMO 주문 ••건 · 표시만');
+  assert.equal(
+    maskedGraph.nodeOverlays['sl-l5-demo-sim'].metrics.find(m => m.label === 'DEMO 누적 주문')?.value,
+    '••건',
+  );
+  assert.equal(maskedGraph.nodeOverlays['sl-l5-signalbook-autopilot'].statusBadge, '자율 상태 비공개 · 표시만');
+  assert.equal(
+    maskedGraph.nodeOverlays['sl-l5-signalbook-autopilot'].metrics.find(m => m.label === 'SignalBook 후보')?.value,
+    '••종목',
+  );
+  assert.equal(
+    maskedGraph.nodeOverlays['sl-l5-signalbook-autopilot'].metrics.find(m => m.label === 'KIS 원장 건수')?.value,
+    '••건',
+  );
+  assert.equal(maskedGraph.nodeOverlays['sl-l5-strategy-contract'].statusBadge, '계약 상태 비공개 · Plane L 잠금');
+  assert.equal(
+    maskedGraph.nodeOverlays['sl-l5-strategy-contract'].metrics.find(m => m.label === '활성 전략 계약')?.value,
+    '계약 상태 비공개',
+  );
+  assert.equal(
+    maskedGraph.nodeOverlays['sl-l5-strategy-contract'].metrics.find(m => m.label === '계약 주문 상한')?.value,
+    '••••',
+  );
+  assert.equal(maskedGraph.nodes.find(n => n.id === 'sl-cluster-user')?.label, '저장 사용자 전략 (••/••)');
+  assert.equal(maskedGraph.nodeOverlays['sl-cluster-user'].statusBadge, '펼침 · ••종');
+
+  // 저장 전략 배지·라우트·오버레이에 환경(demo/kis-paper) 및 계약 연결 여부 비노출 검증
+  const userBadges = (userNode.strategyDetail?.liveBadges ?? []).map(b => b.label);
+  assert.ok(userBadges.includes('환경 비공개'));
+  assert.ok(userBadges.includes('계약 상태 비공개'));
+  assert.equal(userBadges.includes('strategy_contract 연결'), false);
+  assert.equal(userBadges.some(b => /demo|kis-paper/i.test(b)), false);
+  assert.equal(userNode.strategyDetail?.studioRoute, '/strategies?tab=operations');
+  assert.equal(userNode.strategyDetail?.easyRoute, '/strategies-easy');
+  assert.equal(maskedGraph.nodeOverlays['sl-user-0'].metrics.find(m => m.label === '환경')?.value, '환경 비공개');
+  assert.equal(maskedGraph.nodeOverlays['sl-user-0'].metrics.find(m => m.label === '평가 기록')?.value, '••건');
+
+  // 계약 미연결 상태에서도 프레젠테이션 모드 배지가 동일(계약 여부 1비트 누출 차단)
+  const unboundMaskedGraph = buildStrategyLensGraph(slice, createEmptyAuxiliaryData(), {
+    expandedClusters: new Set<StrategyClusterId>(['user']),
+    selectedNodeId: 'sl-user-0',
+    presentationMode: true,
+    anchorDate: '2026-12-24',
+  });
+  assert.equal(
+    unboundMaskedGraph.nodeOverlays['sl-l5-strategy-contract'].statusBadge,
+    maskedGraph.nodeOverlays['sl-l5-strategy-contract'].statusBadge,
+  );
+  assert.deepEqual(
+    unboundMaskedGraph.nodes.find(n => n.id === 'sl-user-0')?.strategyDetail?.liveBadges.map(b => b.label),
+    userBadges,
+  );
 
   // 모든 전략 멤버의 이름·displayId·파라미터 값 마스킹 검증
   for (const node of maskedGraph.nodes.filter(n => n.isInstancedMember)) {
@@ -484,6 +581,15 @@ test('프레젠테이션 모드 전수 마스킹(전략명·ID·파라미터·�
     '삼성전자',
     'SK하이닉스',
     'KODEX 200',
+    '등록 1종목',
+    '구독 2/18',
+    'DEMO 주문 1건',
+    '17건',
+    'strategy_contract 연결',
+    '계약 활성',
+    '계약 대기',
+    '환경 kis-paper',
+    '환경 demo',
     '/home/',
   ]) {
     assert.equal(visiblePayload.includes(forbidden), false, `프레젠테이션 마스킹 누출 금지: ${forbidden}`);

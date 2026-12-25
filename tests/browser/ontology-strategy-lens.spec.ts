@@ -87,11 +87,20 @@ test('전략 렌즈(/ontology): 5층 기본·클러스터 펼침·관통 경로�
   await expect(page.getByTestId('ontology-unavailable-badges')).toContainText('미제공');
   await maybeCapture(page, 'strategy-lens-focus-path.png');
 
-  // 프레젠테이션 모드 ON: 전략명·ID·파라미터·유니버스·금액 전수 마스킹
+  // 프레젠테이션 모드 ON: 전략명·ID·파라미터·유니버스·금액·집계 건수·계약 배지·환경 전수 마스킹 (M2)
   await page.getByTestId('ontology-presentation-toggle').click();
   await expect(inspector).toContainText('전략 #');
   await expect(inspector).not.toContainText('추세를 따라가는');
   await expect(inspector).not.toContainText('ma-01');
+  await expect(page.getByTestId('ontology-strategy-user-count-pill')).toContainText('저장 전략 ••/•• (실가동 ••)');
+  await expect(page.getByTestId('ontology-strategy-live-badges')).toContainText('환경 비공개');
+  await expect(page.getByTestId('ontology-strategy-live-badges')).toContainText('계약 상태 비공개');
+  await expect(page.getByTestId('ontology-strategy-live-badges')).not.toContainText('환경 demo');
+  await expect(page.getByTestId('ontology-strategy-live-badges')).not.toContainText('환경 kis-paper');
+  await expect(page.getByTestId('ontology-node-btn-sl-l1-single-code')).toContainText('등록 ••종목');
+  await expect(page.getByTestId('ontology-node-btn-sl-l1-signalbook-pool')).toContainText('구독 ••/••');
+  await expect(page.getByTestId('ontology-node-btn-sl-l5-demo-sim')).toContainText('DEMO 주문 ••건');
+  await expect(page.getByTestId('ontology-node-btn-sl-l5-strategy-contract')).toContainText('계약 상태 비공개');
   await expect(page.getByTestId('ontology-strategy-params')).toContainText('•••');
   await expect(page.getByTestId('ontology-strategy-universe')).not.toContainText('069500');
   await expect(page.getByTestId('ontology-live-equity')).toContainText('••••');

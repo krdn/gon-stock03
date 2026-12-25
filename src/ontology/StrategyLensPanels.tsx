@@ -15,6 +15,7 @@ interface StrategyLensFourDDeckProps {
   playing: boolean;
   timelineIndex: number;
   expandedClusters: ReadonlySet<StrategyClusterId>;
+  presentationMode: boolean;
   onModeChange: (mode: StrategyFourDMode) => void;
   onTogglePlaying: () => void;
   onTimelineIndexChange: (idx: number) => void;
@@ -30,6 +31,7 @@ export function StrategyLensFourDDeck(props: StrategyLensFourDDeckProps) {
     playing,
     timelineIndex,
     expandedClusters,
+    presentationMode,
     onModeChange,
     onTogglePlaying,
     onTimelineIndexChange,
@@ -128,7 +130,7 @@ export function StrategyLensFourDDeck(props: StrategyLensFourDDeckProps) {
                 onClick={() => onTimelineIndexChange(idx)}
               >
                 <strong>{day.shortLabel}</strong>
-                <span>{day.isEmpty ? '빈 칸' : `신호 ${day.signals.length}건`}</span>
+                <span>{day.isEmpty ? '빈 칸' : presentationMode ? '신호 ••건' : `신호 ${day.signals.length}건`}</span>
               </button>
             ))}
           </div>
@@ -227,11 +229,19 @@ export function StrategyLensInspector(props: StrategyLensInspectorProps) {
             </div>
             <div>
               <dt>저장 사용자 전략</dt>
-              <dd>{graph.counts.savedUserShown} / 30 (실가동 {graph.counts.savedUserActive})</dd>
+              <dd>
+                {presentationMode
+                  ? '•• / •• (실가동 ••)'
+                  : `${graph.counts.savedUserShown} / 30 (실가동 ${graph.counts.savedUserActive})`}
+              </dd>
             </div>
             <div>
               <dt>SignalBook 4계통</dt>
-              <dd>활성 {graph.counts.signalBookActiveFamilies} / {graph.counts.signalBookFamilies}계통</dd>
+              <dd>
+                {presentationMode
+                  ? `활성 •• / ${graph.counts.signalBookFamilies}계통`
+                  : `활성 ${graph.counts.signalBookActiveFamilies} / ${graph.counts.signalBookFamilies}계통`}
+              </dd>
             </div>
           </dl>
         </div>

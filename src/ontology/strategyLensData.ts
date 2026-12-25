@@ -33,7 +33,10 @@ import {
   translateRuleOrSignalToThreeLines,
 } from '../components/research/easy-strategy-translator';
 import {
+  formatOntologyCount,
+  formatOntologyEnvironment,
   formatOntologyQty,
+  formatOntologyRatio,
   formatOntologySignal,
   formatOntologyWon,
   sanitizeOntologyText,
@@ -45,6 +48,7 @@ import type {
   LiveHealthTone,
   LiveNodeOverlay,
   OntologyDeck,
+  OntologyLens,
   OntologyLink,
   OntologyNode,
   OntologyXAxisTick,
@@ -740,6 +744,20 @@ export interface BuildStrategyLensOptions {
 }
 
 /**
+ * 전략 렌즈가 활성(`lens === 'strategy'`)일 때만 그래프를 빌드하고,
+ * 비활성(`lens !== 'strategy'`)일 때는 즉시 `null`을 반환해 시스템 렌즈 폴링 재계산을 방지한다(M1).
+ */
+export function buildStrategyLensGraphIfActive(
+  lens: OntologyLens,
+  slice: OntologyWorkbenchSlice,
+  aux: LiveAuxiliaryData,
+  options: BuildStrategyLensOptions,
+): StrategyLensGraph | null {
+  if (lens !== 'strategy') return null;
+  return buildStrategyLensGraph(slice, aux, options);
+}
+
+/**
  * 전략 렌즈 5층 그래프·오버레이·관통 경로·최근 5거래일 신호 타임라인을 빌드한다.
  */
 export function buildStrategyLensGraph(
@@ -837,7 +855,7 @@ export function buildStrategyLensGraph(
       summary: '저장 전략 및 단일 규칙이 참조하는 종목 코드(`code`) 기반 DEMO 120봉·KIS 확정 일봉·실시간 체결가 입력.',
       universe: userCodes.length > 0 ? userCodes : state.watchlist.slice(0, 4),
       fields: ['code', 'close', 'open/high/low/volume'],
-      badge: `등록 ${userCodes.length}종목`,
+      badge: `등록 ${formatOntologyCount(userCodes.length, '종목', presentationMode)}`,
       tone: userCodes.length > 0 ? 'active' : 'healthy',
     },
     {
@@ -873,7 +891,7 @@ export function buildStrategyLensGraph(
       summary: '보유·장전 스캔·관심·유동성 후보에서 선정한 Autopilot 감시 종목 풀(최대 18종목 WS 구독).',
       universe: subscribedCodes.length > 0 ? subscribedCodes : ['최대 18종목 구독 풀'],
       fields: ['subscribedCodes', 'heldQty', 'lastClose'],
-      badge: `구독 ${subscribedCodes.length}/18`,
+      badge: `구독 ${formatOntologyRatio(subscribedCodes.length, 18, presentationMode)}`,
       tone: subscribedCodes.length > 0 ? 'active' : 'healthy',
     },
     {
@@ -1274,8 +1292,18 @@ export function buildStrategyLensGraph(
       summary: '저장 일봉 백테스트·AI Alpha Shadow 스코어·무주문 전진검증 경로(실주문 경로와 완전 격리, 표시 전용).',
       metrics: [
         { label: '실행 경계', value: '표시 전용 (실주문 0건)', tone: 'locked' },
-        { label: 'AI 알파 스코어', value: aux.aiAlpha.available ? `${aux.aiAlpha.scoreCount}종목` : '관측 대기' },
-        { label: '전진검증 원장', value: aux.forwardPaper.initialized ? `${aux.forwardPaper.observedDays}일` : '미초기화' },
+        {
+          label: 'AI 알파 스코어',
+          value: aux.aiAlpha.available
+            ? formatOntologyCount(aux.aiAlpha.scoreCount, '종목', presentationMode)
+            : '관측 대기',
+        },
+        {
+          label: '전진검증 원장',
+          value: aux.forwardPaper.initialized
+            ? formatOntologyCount(aux.forwardPaper.observedDays, '일', presentationMode)
+            : '미초기화',
+        },
       ],
     },
     {
@@ -1285,14 +1313,21 @@ export function buildStrategyLensGraph(
       x: -2.4,
       z: -1.4,
       tone: !connection.connected && state.orders.length > 0 ? 'active' : 'healthy',
-      badge: `DEMO 주문 ${state.orders.length}건 · 표시만`,
+      badge: `DEMO 주문 ${formatOntologyCount(state.orders.length, '건', presentationMode)} · 표시만`,
       route: '/orders',
       routeLabel: '주문 내역 열기',
       summary: '합성 시세 기반 DEMO 전략 평가·가상 체결 원장 경로(온톨로지에서는 읽기·표시 전용).',
       metrics: [
         { label: '실행 경계', value: '표시 전용 (변경 호출 0건)', tone: 'locked' },
-        { label: 'DEMO 누적 주문', value: `${state.orders.length}건` },
-        { label: 'DEMO 활성 전략', value: `${activeSavedStrategies.filter(s => (s.environment ?? 'demo') === 'demo').length}개` },
+        { label: 'DEMO 누적 주문', value: formatOntologyCount(state.orders.length, '건', presentationMode) },
+        {
+          label: 'DEMO 활성 전략',
+          value: formatOntologyCount(
+            activeSavedStrategies.filter(s => (s.environment ?? 'demo') === 'demo').length,
+            '개',
+            presentationMode,
+          ),
+        },
       ],
     },
     {
@@ -1302,14 +1337,33 @@ export function buildStrategyLensGraph(
       x: 2.4,
       z: 1.4,
       tone: autopilotArmed ? 'active' : 'healthy',
-      badge: autopilotArmed ? `${autopilotModeLabel} 무장 · 표시만` : '비무장 · 표시 전용',
+      badge: presentationMode
+        ? '자율 상태 비공개 · 표시만'
+        : autopilotArmed
+          ? `${autopilotModeLabel} 무장 · 표시만`
+          : '비무장 · 표시 전용',
       route: '/paper',
       routeLabel: '모의매매 콘솔 열기',
       summary: 'Autopilot SignalBook 4계통 합산 투표가 KIS VTS 4레인 큐로 전달되는 모의 실행 경로(표시 전용).',
       metrics: [
-        { label: '자율 상태', value: autopilotArmed ? `무장 (${autopilotModeLabel})` : '비무장' },
-        { label: 'SignalBook 후보', value: `${signalBook?.candidates.length ?? 0}종목` },
-        { label: 'KIS 원장 건수', value: aux.ledger.available ? `${aux.ledger.total}건` : '관측 대기' },
+        {
+          label: '자율 상태',
+          value: presentationMode
+            ? '비공개'
+            : autopilotArmed
+              ? `무장 (${autopilotModeLabel})`
+              : '비무장',
+        },
+        {
+          label: 'SignalBook 후보',
+          value: formatOntologyCount(signalBook?.candidates.length ?? 0, '종목', presentationMode),
+        },
+        {
+          label: 'KIS 원장 건수',
+          value: aux.ledger.available
+            ? formatOntologyCount(aux.ledger.total, '건', presentationMode)
+            : '관측 대기',
+        },
       ],
     },
     {
@@ -1320,16 +1374,30 @@ export function buildStrategyLensGraph(
       z: -1.4,
       isHardGate: true,
       tone: contractBound ? 'active' : 'locked',
-      badge: contractBound ? '계약 활성 · Plane L 잠금' : '계약 대기 · Plane L 잠금',
+      badge: presentationMode
+        ? '계약 상태 비공개 · Plane L 잠금'
+        : contractBound
+          ? '계약 활성 · Plane L 잠금'
+          : '계약 대기 · Plane L 잠금',
       route: '/settings/trading',
       routeLabel: '매매 설정 열기',
       summary: '고정된 전략 매매 계약(`strategy_contract`)과 전용 원장 바인딩 상태 표시(표시 전용 · 실거래 Plane L 영구 잠금).',
       metrics: [
-        { label: '활성 전략 계약', value: contractBound ? (presentationMode ? '활성 (전략 마스킹)' : '활성') : '없음' },
-        { label: '초안 저장 여부', value: tradingSettings.hasDraftStrategyPlan ? '초안 있음' : '없음' },
+        {
+          label: '활성 전략 계약',
+          value: presentationMode ? '계약 상태 비공개' : contractBound ? '활성' : '없음',
+        },
+        {
+          label: '초안 저장 여부',
+          value: presentationMode ? '비공개' : tradingSettings.hasDraftStrategyPlan ? '초안 있음' : '없음',
+        },
         {
           label: '계약 주문 상한',
-          value: contractBound ? formatOntologyWon(tradingSettings.activeMaxOrderAmount, presentationMode) : '미설정',
+          value: presentationMode
+            ? '••••'
+            : contractBound
+              ? formatOntologyWon(tradingSettings.activeMaxOrderAmount, false)
+              : '미설정',
         },
         { label: '실거래(Plane L)', value: '영구 잠금 (코드 경로 부재)', tone: 'locked' },
       ],
@@ -1424,11 +1492,13 @@ export function buildStrategyLensGraph(
     {
       id: 'user',
       hubNodeId: CLUSTER_HUB_COORDS.user.hubId,
-      label: `저장 사용자 전략 (${savedStrategies.length}/${MAX_SAVED_USER_STRATEGIES})`,
-      shortLabel: `저장 전략 ${savedStrategies.length}`,
+      label: presentationMode
+        ? '저장 사용자 전략 (••/••)'
+        : `저장 사용자 전략 (${savedStrategies.length}/${MAX_SAVED_USER_STRATEGIES})`,
+      shortLabel: presentationMode ? '저장 전략 ••' : `저장 전략 ${savedStrategies.length}`,
       memberCount: savedStrategies.length,
       activeCount: activeSavedStrategies.length,
-      description: 'state.strategies 저장 전략 최대 30개 (실가동 active·DEMO/KIS 모의 환경·평가 이력 연동)',
+      description: 'state.strategies 저장 전략 최대 30개 (실가동 active·환경·평가 이력 연동)',
     },
     {
       id: 'signalbook',
@@ -1451,7 +1521,12 @@ export function buildStrategyLensGraph(
         : cluster.id === 'signalbook' && (autopilotArmed || activeSbFamiliesCount > 0)
           ? 'active'
           : 'healthy';
-    const statusBadge = `${expanded ? '펼침' : '접힘'} · ${cluster.memberCount}종`;
+    const isLiveCountCluster = cluster.id === 'user' || cluster.id === 'signalbook';
+    const memberCountDisplay =
+      presentationMode && cluster.id === 'user' ? '••종' : `${cluster.memberCount}종`;
+    const activeCountDisplay =
+      presentationMode && isLiveCountCluster ? '••건' : `${cluster.activeCount}건`;
+    const statusBadge = `${expanded ? '펼침' : '접힘'} · ${memberCountDisplay}`;
 
     nodes.push({
       id: cluster.hubNodeId,
@@ -1478,14 +1553,28 @@ export function buildStrategyLensGraph(
         liveBadges: [
           { label: statusBadge, tone: hubTone },
           ...(cluster.id === 'user'
-            ? [{ label: `실가동 ${activeSavedStrategies.length}/${savedStrategies.length}`, tone: (activeSavedStrategies.length > 0 ? 'active' : 'healthy') as LiveHealthTone }]
+            ? [
+                {
+                  label: `실가동 ${formatOntologyRatio(activeSavedStrategies.length, savedStrategies.length, presentationMode)}`,
+                  tone: (activeSavedStrategies.length > 0 ? 'active' : 'healthy') as LiveHealthTone,
+                },
+              ]
             : []),
           ...(cluster.id === 'signalbook'
-            ? [{ label: autopilotArmed ? 'SignalBook 무장' : 'SignalBook 대기', tone: (autopilotArmed ? 'active' : 'healthy') as LiveHealthTone }]
+            ? [
+                {
+                  label: presentationMode
+                    ? 'SignalBook 상태 비공개'
+                    : autopilotArmed
+                      ? 'SignalBook 무장'
+                      : 'SignalBook 대기',
+                  tone: (autopilotArmed ? 'active' : 'healthy') as LiveHealthTone,
+                },
+              ]
             : []),
         ],
         parameters: [
-          { label: '계통 소속 수', value: `${cluster.memberCount}종` },
+          { label: '계통 소속 수', value: memberCountDisplay },
           { label: '펼침 상태', value: expanded ? '펼침 (InstancedMesh)' : '접힘 (클릭 시 펼침)' },
         ],
         requiredFields: [],
@@ -1508,8 +1597,8 @@ export function buildStrategyLensGraph(
       hubTone,
       statusBadge,
       [
-        { label: '포함 전략', value: `${cluster.memberCount}종` },
-        { label: '실가동/활성', value: `${cluster.activeCount}건` },
+        { label: '포함 전략', value: memberCountDisplay },
+        { label: '실가동/활성', value: activeCountDisplay },
         { label: '표시 상태', value: expanded ? '펼침' : '접힘 (클릭 시 펼침)' },
       ],
       hubTone === 'active' ? 0.72 : 0.35,
@@ -1975,11 +2064,20 @@ export function buildStrategyLensGraph(
       savedStrategies.length,
     );
 
+    const envCodeDisplay = formatOntologyEnvironment(env, presentationMode, 'code');
+    const envKoreanDisplay = formatOntologyEnvironment(env, presentationMode, 'korean');
     const liveBadges: StrategyLiveBadge[] = [
       { label: strat.active ? '실가동 ON' : '대기 OFF', tone: strat.active ? 'active' : 'healthy' },
-      { label: env === 'kis-paper' ? '환경 kis-paper' : '환경 demo', tone: env === 'kis-paper' ? 'active' : 'healthy' },
+      {
+        label: presentationMode ? '환경 비공개' : `환경 ${envCodeDisplay}`,
+        tone: !presentationMode && env === 'kis-paper' ? 'active' : 'healthy',
+      },
       ...(sbFamily ? [{ label: 'SignalBook 규칙 계열', tone: 'healthy' as LiveHealthTone }] : []),
-      ...(isContractBound ? [{ label: 'strategy_contract 연결', tone: 'active' as LiveHealthTone }] : []),
+      ...(presentationMode
+        ? [{ label: '계약 상태 비공개', tone: 'locked' as LiveHealthTone }]
+        : isContractBound
+          ? [{ label: 'strategy_contract 연결', tone: 'active' as LiveHealthTone }]
+          : []),
     ];
 
     const params: StrategyParamItem[] = [
@@ -1989,18 +2087,18 @@ export function buildStrategyLensGraph(
     ];
 
     const studioRoute = presentationMode
-      ? `/strategies?tab=operations&environment=${envLabel}`
+      ? '/strategies?tab=operations'
       : `/strategies?tab=operations&environment=${envLabel}#strategy-${encodeURIComponent(strat.id)}`;
-    const easyRoute = `/strategies-easy?environment=${envLabel}`;
+    const easyRoute = presentationMode ? '/strategies-easy' : `/strategies-easy?environment=${envLabel}`;
 
     const detail: StrategyNodeDetail = {
       entityKind: 'user',
       displayId: presentationMode ? masked.displayId : sanitizeOntologyText(strat.id),
-      familyLabel: `저장 사용자 전략 · ${env === 'kis-paper' ? 'KIS 모의' : 'DEMO'}`,
+      familyLabel: `저장 사용자 전략 · ${envKoreanDisplay}`,
       clusterId: 'user',
       ruleKind,
       isLiveActive: strat.active,
-      environmentBadge: `${strat.active ? '실가동 ON' : '대기 OFF'} · ${envLabel}`,
+      environmentBadge: `${strat.active ? '실가동 ON' : '대기 OFF'} · ${envCodeDisplay}`,
       includedInSignalBook: Boolean(sbFamily),
       liveBadges,
       parameters: params,
@@ -2036,7 +2134,7 @@ export function buildStrategyLensGraph(
       routeLabel: detail.studioLabel,
       summary: presentationMode
         ? '프레젠테이션 모드 — 저장 전략 세부 정보 비공개'
-        : `${env === 'kis-paper' ? 'KIS 모의' : 'DEMO'} 환경 저장 전략 (${strat.active ? '실가동 ON' : '대기 OFF'}, 최근 시그널: ${formatOntologySignal(strat.lastSignal, false)})`,
+        : `${envKoreanDisplay} 환경 저장 전략 (${strat.active ? '실가동 ON' : '대기 OFF'}, 최근 시그널: ${formatOntologySignal(strat.lastSignal, false)})`,
       strategyDetail: detail,
       architectureModules: [
         { id: `${nodeId}-m`, label, modulePath: 'shared/model.ts', invariant: '저장 사용자 전략 읽기 전용 투영', tone },
@@ -2045,12 +2143,12 @@ export function buildStrategyLensGraph(
     registerOverlay(
       nodeId,
       tone,
-      `${strat.active ? '실가동' : '대기'} · ${envLabel}`,
+      `${strat.active ? '실가동' : '대기'} · ${envCodeDisplay}`,
       [
         { label: '실가동 상태', value: strat.active ? 'ON' : 'OFF', tone: strat.active ? 'active' : 'healthy' },
-        { label: '환경', value: envLabel },
+        { label: '환경', value: envCodeDisplay },
         { label: '최근 시그널', value: formatOntologySignal(strat.lastSignal, presentationMode) },
-        { label: '평가 기록', value: `${strat.evaluations?.length ?? 0}건` },
+        { label: '평가 기록', value: formatOntologyCount(strat.evaluations?.length ?? 0, '건', presentationMode) },
       ],
       hasLiveSignal ? 0.92 : strat.active ? 0.72 : 0.3,
     );
@@ -2089,8 +2187,22 @@ export function buildStrategyLensGraph(
     const ruleTitles = fam.memberKinds.map(k => STRATEGY_CATALOG[k].title);
     const liveBadges: StrategyLiveBadge[] = [
       { label: 'SignalBook 포함', tone: 'active' },
-      { label: autopilotArmed ? `자율 무장 (${autopilotModeLabel})` : '자율 비무장', tone: autopilotArmed ? 'active' : 'healthy' },
-      { label: totalVotes > 0 ? `투표 +${stats.positive}/-${stats.negative}` : '투표 관망', tone: totalVotes > 0 ? 'active' : 'healthy' },
+      {
+        label: presentationMode
+          ? '자율 상태 비공개'
+          : autopilotArmed
+            ? `자율 무장 (${autopilotModeLabel})`
+            : '자율 비무장',
+        tone: !presentationMode && autopilotArmed ? 'active' : 'healthy',
+      },
+      {
+        label: presentationMode
+          ? '투표 비공개'
+          : totalVotes > 0
+            ? `투표 +${stats.positive}/-${stats.negative}`
+            : '투표 관망',
+        tone: !presentationMode && totalVotes > 0 ? 'active' : 'healthy',
+      },
     ];
     const detail: StrategyNodeDetail = {
       entityKind: 'signalbook',
@@ -2099,7 +2211,9 @@ export function buildStrategyLensGraph(
       clusterId: 'signalbook',
       ruleKind: fam.id,
       isLiveActive: isActive,
-      environmentBadge: `SignalBook 포함 · ${autopilotArmed ? autopilotModeLabel : '대기'}`,
+      environmentBadge: presentationMode
+        ? 'SignalBook · 환경 비공개'
+        : `SignalBook 포함 · ${autopilotArmed ? autopilotModeLabel : '대기'}`,
       includedInSignalBook: true,
       liveBadges,
       parameters: formatParamEntries(
@@ -2120,7 +2234,7 @@ export function buildStrategyLensGraph(
       compatibility: {
         daily: '지원 (확정 일봉 장전·장중 평가)',
         demo: '미지원 (KIS 모의/Shadow 자율 전용)',
-        kisPaper: `지원 (${autopilotModeLabel})`,
+        kisPaper: presentationMode ? '지원 (모드 비공개)' : `지원 (${autopilotModeLabel})`,
         closeOnlyOk: false,
         realtimeOk: true,
       },
@@ -2168,7 +2282,7 @@ export function buildStrategyLensGraph(
       [
         { label: '구성 규칙 수', value: `${fam.memberKinds.length}종` },
         { label: '매수/매도 표', value: presentationMode ? '•• / ••' : `+${stats.positive} / -${stats.negative}` },
-        { label: '자율 모드', value: autopilotModeLabel },
+        { label: '자율 모드', value: presentationMode ? '비공개' : autopilotModeLabel },
       ],
       totalVotes > 0 ? 0.88 : 0.35,
     );

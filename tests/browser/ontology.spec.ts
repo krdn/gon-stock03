@@ -81,14 +81,20 @@ test('온톨로지 3D/4D(/ontology): 5층 데크·사이드바 불변·프레젠
   await expect(equityPill).not.toContainText('••••');
   await page.getByTestId('ontology-presentation-toggle').click();
   await expect(page.getByTestId('ontology-presentation-toggle')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('ontology-live-plane')).toContainText('활성 평면 비공개');
   await expect(equityPill).toContainText('••••');
   await expect(inspector).toContainText('••••');
+  await expect(inspector).toContainText('보유 ••종목');
   await expect(page.getByTestId('ontology-sat-list')).toContainText('보유 종목 #1');
 
-  // 프레젠테이션 모드 유지 상태에서 전략 위성 이름·시그널·수량 마스킹 회귀 검증
+  // 프레젠테이션 모드 유지 상태에서 전략 위성 이름·환경·집계 건수·시그널·수량 마스킹 회귀 검증 (M2)
   await page.getByTestId('ontology-node-btn-easy-strategies').click();
   const satList = page.getByTestId('ontology-sat-list');
+  await expect(inspector).toContainText('활성 ••/••');
   await expect(satList).toContainText('전략 #1');
+  await expect(satList).toContainText('환경 비공개');
+  await expect(satList).not.toContainText('DEMO');
+  await expect(satList).not.toContainText('KIS 모의');
   await expect(satList).toContainText('최근 시그널: ••');
   await expect(satList).toContainText('••주');
   await expect(satList).not.toContainText('추세를 따라가는');
