@@ -111,7 +111,8 @@ export function computeBlastRadius(
   links: readonly OntologyLink[] = ONTOLOGY_LINKS,
   maxDepth = 3,
 ): BlastRadiusResult {
-  const depthLimit = Math.max(1, Math.min(5, Math.floor(maxDepth)));
+  const safeDepth = Number.isFinite(maxDepth) ? Math.floor(maxDepth) : 3;
+  const depthLimit = Math.max(1, Math.min(5, safeDepth));
   const nodeMap = new Map(nodes.map(n => [n.id, n]));
   if (!nodeMap.has(originId)) {
     return {

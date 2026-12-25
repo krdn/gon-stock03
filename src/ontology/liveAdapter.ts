@@ -40,7 +40,9 @@ export interface OntologyWorkbenchSlice {
 const FORBIDDEN_PATTERNS: readonly RegExp[] = [
   /\b192\.168\.\d{1,3}\.\d{1,3}\b/g,
   /\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g,
+  /\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b/g,
   /\/home\/[^\s"'`]+/g,
+  /\/Users\/[^\s"'`]+/g,
   /\b[a-f0-9]{64}\b/gi,
   /\bBearer\s+[A-Za-z0-9._-]+/gi,
   /\b\d{8}-\d{2}\b/g,
@@ -78,6 +80,28 @@ export function formatOntologyHoldingLabel(
 ): string {
   if (presentationMode) return `보유 종목 #${index + 1}`;
   return sanitizeOntologyText(name, `종목 #${index + 1}`);
+}
+
+/** 프레젠테이션 모드 전략명 마스킹(`전략 #1`). */
+export function formatOntologyStrategyLabel(
+  name: string,
+  index: number,
+  presentationMode: boolean,
+): string {
+  if (presentationMode) return `전략 #${index + 1}`;
+  return sanitizeOntologyText(name, `전략 #${index + 1}`);
+}
+
+/** 전략 최근 시그널 표기를 일관된 한글 라벨로 정규화한다(프레젠테이션 모드 시 '••' 마스킹). */
+export function formatOntologySignal(
+  signal: string | null | undefined,
+  presentationMode: boolean,
+): string {
+  if (presentationMode) return '••';
+  if (signal === 'buy') return '매수';
+  if (signal === 'sell') return '매도';
+  if (signal === 'hold') return '관망';
+  return '대기';
 }
 
 export function createEmptyAuxiliaryData(): LiveAuxiliaryData {
@@ -529,11 +553,11 @@ export function deriveLiveTelemetry(
   }
 
   // 이중 3D 위성 중 '실시간 개체 위성' 데이터 구성 (프레젠테이션 모드 마스킹 자동 적용)
-  const strategySatellites: LiveSatelliteItem[] = state.strategies.slice(0, 8).map(strat => ({
-    id: strat.id,
-    label: sanitizeOntologyText(strat.name, '전략'),
+  const strategySatellites: LiveSatelliteItem[] = state.strategies.slice(0, 8).map((strat, idx) => ({
+    id: presentationMode ? `strat-${idx}-masked` : strat.id,
+    label: formatOntologyStrategyLabel(strat.name, idx, presentationMode),
     sublabel: `${strat.environment === 'kis-paper' ? 'KIS 모의' : 'DEMO'} · ${strat.active ? '활성' : '대기'}`,
-    detail: `최근 시그널: ${strat.lastSignal} · 기준 수량 ${formatOntologyQty(strat.qty, presentationMode)}`,
+    detail: `최근 시그널: ${formatOntologySignal(strat.lastSignal, presentationMode)} · 기준 수량 ${formatOntologyQty(strat.qty, presentationMode)}`,
     tone: strat.active ? 'active' : 'healthy',
   }));
 
