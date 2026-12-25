@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
   Box,
@@ -30,6 +30,7 @@ import {
   ONTOLOGY_LINKS,
   ONTOLOGY_NODES,
   ONTOLOGY_NODE_MAP,
+  ONTOLOGY_X_AXIS_TICKS,
 } from '../ontology/graphData';
 import {
   EXPLODE_MAX,
@@ -44,7 +45,11 @@ import {
   createEmptyAuxiliaryData,
   deriveLiveTelemetry,
   fetchOntologyAuxiliaryData,
+  formatOntologyCount,
+  formatOntologyRatio,
 } from '../ontology/liveAdapter';
+import { STRATEGY_LENS_DECKS, buildStrategyLensGraphIfActive } from '../ontology/strategyLensData';
+import { StrategyLensFourDDeck, StrategyLensInspector } from '../ontology/StrategyLensPanels';
 import type {
   CameraMode,
   FourDCalloutPin,
@@ -52,8 +57,11 @@ import type {
   KineticScenarioId,
   LiveAuxiliaryData,
   OntologyLayerId,
+  OntologyLens,
   RenderQuality,
   SatelliteMode,
+  StrategyClusterId,
+  StrategyFourDMode,
 } from '../ontology/types';
 import './Ontology.css';
 
@@ -75,9 +83,18 @@ export default function Ontology() {
   const workbench = useWorkbench();
   const visible = usePageVisibility();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
   const [aux, setAux] = useState<LiveAuxiliaryData>(() => createEmptyAuxiliaryData());
   const [auxRefreshing, setAuxRefreshing] = useState(false);
+
+  // 렌즈 상태 ('system' 기본값 유지 · ?lens=strategy 초기 진입 지원, URL 역동기화 없음)
+  const [lens, setLens] = useState<OntologyLens>(() =>
+    searchParams.get('lens') === 'strategy' ? 'strategy' : 'system',
+  );
+  const [expandedClusters, setExpandedClusters] = useState<Set<StrategyClusterId>>(() => new Set());
+  const [strategyFourDMode, setStrategyFourDMode] = useState<StrategyFourDMode>('live');
+  const [strategyTimelineIdx, setStrategyTimelineIdx] = useState<number>(4);
 
   // HUD 제어 상태
   const [presentationMode, setPresentationMode] = useState(false);
@@ -188,9 +205,18 @@ export default function Ontology() {
     };
   }, [visible, loadAux]);
 
-  // 4D 재생 루프 (day-cycle / kinetic)
+  // 4D 재생 루프 (시스템: day-cycle/kinetic · 전략: 최근 5거래일 타임라인)
   useEffect(() => {
-    if (!playing || (fourDMode !== 'day-cycle' && fourDMode !== 'kinetic')) return;
+    if (!playing) return;
+    if (lens === 'strategy') {
+      if (strategyFourDMode !== 'timeline') return;
+      const id = window.setInterval(() => {
+        if (document.hidden) return;
+        setStrategyTimelineIdx(prev => (prev >= 4 ? 0 : prev + 1));
+      }, 950);
+      return () => window.clearInterval(id);
+    }
+    if (fourDMode !== 'day-cycle' && fourDMode !== 'kinetic') return;
     const id = window.setInterval(() => {
       if (document.hidden) return;
       if (fourDMode === 'day-cycle') {
@@ -200,25 +226,19 @@ export default function Ontology() {
       }
     }, 280);
     return () => window.clearInterval(id);
-  }, [playing, fourDMode]);
+  }, [playing, lens, fourDMode, strategyFourDMode]);
 
-  // 라이브 텔레메트리 파생 (WorkbenchContext 재사용 · 민감 ID 0건 · 프레젠테이션 마스킹)
-  const telemetry = useMemo(
-    () =>
-      deriveLiveTelemetry(
-        {
-          state: workbench.state,
-          status: workbench.status,
-          connection: workbench.connection,
-          paperRisk: workbench.paperRisk,
-          realtime: workbench.realtime,
-          autopilot: workbench.autopilot,
-          performanceSummary: workbench.performanceSummary,
-          available: workbench.available,
-        },
-        aux,
-        presentationMode,
-      ),
+  const workbenchSlice = useMemo(
+    () => ({
+      state: workbench.state,
+      status: workbench.status,
+      connection: workbench.connection,
+      paperRisk: workbench.paperRisk,
+      realtime: workbench.realtime,
+      autopilot: workbench.autopilot,
+      performanceSummary: workbench.performanceSummary,
+      available: workbench.available,
+    }),
     [
       workbench.state,
       workbench.status,
@@ -228,9 +248,34 @@ export default function Ontology() {
       workbench.autopilot,
       workbench.performanceSummary,
       workbench.available,
-      aux,
-      presentationMode,
     ],
+  );
+
+  // 라이브 텔레메트리 파생 (WorkbenchContext 재사용 · 민감 ID 0건 · 프레젠테이션 마스킹)
+  const telemetry = useMemo(
+    () => deriveLiveTelemetry(workbenchSlice, aux, presentationMode),
+    [workbenchSlice, aux, presentationMode],
+  );
+
+  // 전략 렌즈 5층 그래프·오버레이·선택 관통 경로·최근 5거래일 신호 타임라인 파생
+  // M1: 시스템 렌즈 활성 시 조기 반환(null)해 매 폴링 전략 그래프 재계산을 제거한다.
+  const strategyGraph = useMemo(
+    () =>
+      buildStrategyLensGraphIfActive(lens, workbenchSlice, aux, {
+        expandedClusters,
+        selectedNodeId: lens === 'strategy' ? selectedNodeId : null,
+        presentationMode,
+      }),
+    [lens, workbenchSlice, aux, expandedClusters, selectedNodeId, presentationMode],
+  );
+
+  const strategyDeckMap = useMemo(
+    () => new Map(STRATEGY_LENS_DECKS.map(d => [d.id, d])),
+    [],
+  );
+  const strategyNodeMap = useMemo(
+    () => new Map((strategyGraph?.nodes ?? []).map(n => [n.id, n])),
+    [strategyGraph],
   );
 
   // 4D 파생 상태 계산
@@ -295,18 +340,96 @@ export default function Ontology() {
     };
   }, [fourDMode, dayCycleState, kineticState, blastResult, pathResult]);
 
-  const selectedNode = useMemo(
-    () => (selectedNodeId ? ONTOLOGY_NODE_MAP.get(selectedNodeId) ?? null : null),
-    [selectedNodeId],
+  // 전략 렌즈 캔버스 활성 집합 + 4D 타임라인/펄스 병합
+  const strategyCanvasState = useMemo(() => {
+    const nodesSet = new Set<string>();
+    const linksSet = new Set<string>();
+    const waveSet = new Set<string>();
+    const shieldSet = new Set<string>();
+    const pins: FourDCalloutPin[] = [];
+
+    if (!strategyGraph) {
+      return {
+        activeNodeIds: nodesSet,
+        activeLinkIds: linksSet,
+        wavefrontNodeIds: waveSet,
+        shieldGateIds: shieldSet,
+        callouts: pins,
+      };
+    }
+
+    for (const id of strategyGraph.selectedThroughPath.nodeIds) nodesSet.add(id);
+    for (const id of strategyGraph.selectedThroughPath.linkIds) linksSet.add(id);
+    shieldSet.add('sl-l5-strategy-contract');
+    for (const pin of strategyGraph.selectedThroughPath.callouts) pins.push(pin);
+
+    if (telemetry.halted || telemetry.lossLatchLocked || telemetry.executionBuyHaltLocked) {
+      shieldSet.add('sl-l4-effective-limits');
+    }
+
+    if (strategyFourDMode === 'timeline') {
+      const safeIdx = Math.max(0, Math.min(strategyGraph.timelineDays.length - 1, strategyTimelineIdx));
+      const day = strategyGraph.timelineDays[safeIdx];
+      if (day) {
+        for (const id of day.activeNodeIds) {
+          nodesSet.add(id);
+          waveSet.add(id);
+        }
+        if (pins.length === 0) {
+          for (const sig of day.signals.slice(0, 3)) {
+            pins.push({
+              id: `sl-tl-pin-${sig.id}`,
+              nodeId: sig.nodeId,
+              badge: day.shortLabel,
+              title: `${sig.strategyLabel} (${sig.signalLabel})`,
+              tone: sig.tone === 'warning' ? 'warning' : 'info',
+            });
+          }
+        }
+      }
+    } else {
+      for (const id of strategyGraph.livePulseNodeIds) {
+        waveSet.add(id);
+      }
+    }
+
+    return {
+      activeNodeIds: nodesSet,
+      activeLinkIds: linksSet,
+      wavefrontNodeIds: waveSet,
+      shieldGateIds: shieldSet,
+      callouts: pins,
+    };
+  }, [strategyGraph, strategyFourDMode, strategyTimelineIdx, telemetry.halted, telemetry.lossLatchLocked, telemetry.executionBuyHaltLocked]);
+
+  const isStrategyView = lens === 'strategy' && strategyGraph !== null;
+  const activeDecks = isStrategyView ? strategyGraph.decks : ONTOLOGY_DECKS;
+  const activeDeckMap = isStrategyView ? strategyDeckMap : ONTOLOGY_DECK_MAP;
+  const activeNodes = isStrategyView ? strategyGraph.nodes : ONTOLOGY_NODES;
+  const activeLinks = isStrategyView ? strategyGraph.links : ONTOLOGY_LINKS;
+  const activeNodeMap = isStrategyView ? strategyNodeMap : ONTOLOGY_NODE_MAP;
+  const activeTicks = isStrategyView ? strategyGraph.xAxisTicks : ONTOLOGY_X_AXIS_TICKS;
+
+  const canvasTelemetry = useMemo(
+    () =>
+      isStrategyView
+        ? { ...telemetry, nodeOverlays: strategyGraph.nodeOverlays }
+        : telemetry,
+    [isStrategyView, telemetry, strategyGraph],
   );
-  const selectedOverlay = selectedNode ? telemetry.nodeOverlays[selectedNode.id] : null;
+
+  const selectedNode = useMemo(
+    () => (selectedNodeId ? activeNodeMap.get(selectedNodeId) ?? null : null),
+    [selectedNodeId, activeNodeMap],
+  );
+  const selectedOverlay = selectedNode ? canvasTelemetry.nodeOverlays[selectedNode.id] : null;
   const satellites = useMemo(
-    () => buildSatellitesForNode(selectedNode, satelliteMode, telemetry),
-    [selectedNode, satelliteMode, telemetry],
+    () => (lens === 'system' ? buildSatellitesForNode(selectedNode, satelliteMode, telemetry) : []),
+    [lens, selectedNode, satelliteMode, telemetry],
   );
 
   const selectedNeighbors = useMemo(() => {
-    if (!selectedNode) return [];
+    if (!selectedNode || lens !== 'system') return [];
     return ONTOLOGY_LINKS.filter(
       l => l.source === selectedNode.id || l.target === selectedNode.id,
     ).map(link => {
@@ -315,11 +438,11 @@ export default function Ontology() {
       const peer = ONTOLOGY_NODE_MAP.get(peerId);
       return { link, outgoing, peer };
     });
-  }, [selectedNode]);
+  }, [selectedNode, lens]);
 
   const filteredDirectory = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return ONTOLOGY_NODES.filter(node => {
+    return activeNodes.filter(node => {
       if (layerFilter !== 'ALL' && node.layer !== layerFilter) return false;
       if (!q) return true;
       return (
@@ -328,11 +451,63 @@ export default function Ontology() {
         node.summary.toLowerCase().includes(q)
       );
     });
-  }, [layerFilter, searchQuery]);
+  }, [activeNodes, layerFilter, searchQuery]);
+
+  const handleLensChange = (nextLens: OntologyLens) => {
+    if (nextLens === lens) return;
+    setLens(nextLens);
+    setSelectedNodeId(null);
+    setHoveredNodeId(null);
+    setLayerFilter('ALL');
+    setSearchQuery('');
+    setPlaying(false);
+  };
+
+  const handleToggleCluster = useCallback((clusterId: StrategyClusterId) => {
+    setExpandedClusters(prev => {
+      const next = new Set(prev);
+      if (next.has(clusterId)) next.delete(clusterId);
+      else next.add(clusterId);
+      return next;
+    });
+  }, []);
+
+  const handleSelectCanvasNode = useCallback(
+    (nodeId: string | null) => {
+      if (lens === 'strategy' && nodeId) {
+        const hitNode = strategyNodeMap.get(nodeId);
+        if (hitNode?.isClusterHub && hitNode.clusterId) {
+          handleToggleCluster(hitNode.clusterId);
+        }
+      }
+      setSelectedNodeId(nodeId);
+    },
+    [lens, strategyNodeMap, handleToggleCluster],
+  );
+
+  const handleSelectSignalNode = useCallback(
+    (nodeId: string, clusterId: StrategyClusterId) => {
+      setExpandedClusters(prev => {
+        if (prev.has(clusterId)) return prev;
+        const next = new Set(prev);
+        next.add(clusterId);
+        return next;
+      });
+      setSelectedNodeId(nodeId);
+    },
+    [],
+  );
 
   const handleModeChange = (next: FourDMode) => {
     setFourDMode(next);
     if (next === 'off' || next === 'blast' || next === 'path') {
+      setPlaying(false);
+    }
+  };
+
+  const handleStrategyModeChange = (next: StrategyFourDMode) => {
+    setStrategyFourDMode(next);
+    if (next === 'live') {
       setPlaying(false);
     }
   };
@@ -342,28 +517,80 @@ export default function Ontology() {
       className={`ontology-page${fullscreen ? ' is-fullscreen' : ''}`}
       data-testid="ontology-page"
     >
-      {/* 상단 라이브 텔레메트리 + 브리핑 제어 HUD */}
+      {/* 상단 라이브 텔레메트리 + 렌즈 전환 + 브리핑 제어 HUD */}
       <section className="ontology-hud-bar" aria-label="온톨로지 3D/4D 라이브 제어 바">
         <div className="ontology-hud-status">
-          <span className={`ontology-pill plane ${telemetry.activePlaneId === 'plane-p-paper' ? 'is-live' : ''}`}>
-            <Layers size={13} aria-hidden="true" />
-            {telemetry.activePlaneLabel}
-          </span>
-          <span className={`ontology-pill ${telemetry.armed ? 'is-active' : ''}`}>
-            <Zap size={13} aria-hidden="true" />
-            {telemetry.armed ? '자율 무장(ARMED)' : '비무장'}
-          </span>
-          <span className={`ontology-pill ${telemetry.halted || telemetry.unresolvedCount > 0 ? 'is-alert' : 'is-safe'}`}>
-            <Shield size={13} aria-hidden="true" />
-            {telemetry.halted
-              ? '긴급정지 ON'
-              : telemetry.unresolvedCount > 0
-                ? `미해소 ${telemetry.unresolvedCount}건`
-                : '4대 Hard Gate 정상'}
-          </span>
-          <span className="ontology-pill metric" data-testid="ontology-live-equity">
-            자산 <strong>{telemetry.equityDisplay}</strong> · 예수금 <strong>{telemetry.cashDisplay}</strong>
-          </span>
+          <div className="ontology-lens-switch" role="tablist" aria-label="온톨로지 렌즈 전환">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={lens === 'system'}
+              className={lens === 'system' ? 'active' : undefined}
+              data-testid="ontology-lens-system"
+              onClick={() => handleLensChange('system')}
+            >
+              <span>시스템 렌즈</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={lens === 'strategy'}
+              className={lens === 'strategy' ? 'active' : undefined}
+              data-testid="ontology-lens-strategy"
+              onClick={() => handleLensChange('strategy')}
+            >
+              <span>전략 렌즈</span>
+            </button>
+          </div>
+          {!isStrategyView ? (
+            <>
+              <span
+                className={`ontology-pill plane ${!presentationMode && telemetry.activePlaneId === 'plane-p-paper' ? 'is-live' : ''}`}
+                data-testid="ontology-live-plane"
+              >
+                <Layers size={13} aria-hidden="true" />
+                {telemetry.activePlaneLabel}
+              </span>
+              <span className={`ontology-pill ${!presentationMode && telemetry.armed ? 'is-active' : ''}`}>
+                <Zap size={13} aria-hidden="true" />
+                {presentationMode ? '자율 상태 비공개' : telemetry.armed ? '자율 무장(ARMED)' : '비무장'}
+              </span>
+              <span className={`ontology-pill ${telemetry.halted || telemetry.unresolvedCount > 0 ? 'is-alert' : 'is-safe'}`}>
+                <Shield size={13} aria-hidden="true" />
+                {telemetry.halted
+                  ? '긴급정지 ON'
+                  : telemetry.unresolvedCount > 0
+                    ? `미해소 ${formatOntologyCount(telemetry.unresolvedCount, '건', presentationMode)}`
+                    : '4대 Hard Gate 정상'}
+              </span>
+              <span className="ontology-pill metric" data-testid="ontology-live-equity">
+                자산 <strong>{telemetry.equityDisplay}</strong> · 예수금 <strong>{telemetry.cashDisplay}</strong>
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="ontology-pill is-safe" data-testid="ontology-strategy-catalog-pill">
+                <Layers size={13} aria-hidden="true" />
+                카탈로그 {strategyGraph.counts.staticTotal}종 · 프리셋 {strategyGraph.counts.beginnerPresets}종
+              </span>
+              <span
+                className={`ontology-pill ${!presentationMode && strategyGraph.counts.savedUserActive > 0 ? 'is-active' : ''}`}
+                data-testid="ontology-strategy-user-count-pill"
+              >
+                <Zap size={13} aria-hidden="true" />
+                {presentationMode
+                  ? '저장 전략 ••/•• (실가동 ••)'
+                  : `저장 전략 ${strategyGraph.counts.savedUserShown}/30 (실가동 ${strategyGraph.counts.savedUserActive})`}
+              </span>
+              <span className="ontology-pill">
+                <Shield size={13} aria-hidden="true" />
+                SignalBook {strategyGraph.counts.signalBookFamilies}계통 · 표시 전용
+              </span>
+              <span className="ontology-pill metric" data-testid="ontology-live-equity">
+                자산 <strong>{telemetry.equityDisplay}</strong> · 예수금 <strong>{telemetry.cashDisplay}</strong>
+              </span>
+            </>
+          )}
         </div>
 
         <div className="ontology-hud-controls">
@@ -452,7 +679,25 @@ export default function Ontology() {
         </div>
       </section>
 
-      {/* 4D 타임라인 · 장애 파급 · Blast · 최단 경로 제어 덱 */}
+      {/* 4D 타임라인 · 장애 파급 · Blast · 최단 경로(시스템) 또는 5거래일 신호 타임라인·클러스터(전략) 제어 덱 */}
+      {isStrategyView ? (
+        <StrategyLensFourDDeck
+          graph={strategyGraph}
+          mode={strategyFourDMode}
+          playing={playing}
+          timelineIndex={strategyTimelineIdx}
+          expandedClusters={expandedClusters}
+          presentationMode={presentationMode}
+          onModeChange={handleStrategyModeChange}
+          onTogglePlaying={() => setPlaying(p => !p)}
+          onTimelineIndexChange={idx => {
+            setPlaying(false);
+            setStrategyTimelineIdx(idx);
+          }}
+          onToggleCluster={handleToggleCluster}
+          onSelectSignalNode={handleSelectSignalNode}
+        />
+      ) : (
       <section className="ontology-4d-deck" aria-label="4D 시뮬레이션 및 분석 제어">
         <div className="ontology-mode-tabs" role="tablist" aria-label="4D 시각화 모드">
           <button
@@ -716,12 +961,17 @@ export default function Ontology() {
           </div>
         )}
       </section>
+      )}
 
       {/* 메인 3단 공간 워크스페이스 (좌: 키보드 객체 목록 · 중: 3D/4D 캔버스 · 우: Object Explorer) */}
       <div className="ontology-workspace-grid">
         <aside className="ontology-directory" aria-label="온톨로지 객체 디렉터리">
           <div className="ontology-panel-head">
-            <h2>객체 목록 ({filteredDirectory.length})</h2>
+            <h2>
+              {isStrategyView
+                ? `전략·계층 목록 (${presentationMode ? '••' : filteredDirectory.length})`
+                : `객체 목록 (${filteredDirectory.length})`}
+            </h2>
             {selectedNodeId && (
               <button
                 type="button"
@@ -735,7 +985,7 @@ export default function Ontology() {
           <input
             type="search"
             className="ontology-search"
-            placeholder="노드·게이트·평면 검색..."
+            placeholder={lens === 'strategy' ? '전략·지표·가드레일 검색...' : '노드·게이트·평면 검색...'}
             aria-label="온톨로지 객체 검색"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
@@ -748,7 +998,7 @@ export default function Ontology() {
             >
               전체
             </button>
-            {ONTOLOGY_DECKS.map(deck => (
+            {activeDecks.map(deck => (
               <button
                 key={deck.id}
                 type="button"
@@ -761,22 +1011,29 @@ export default function Ontology() {
           </div>
           <ul className="ontology-node-list">
             {filteredDirectory.map(node => {
-              const overlay = telemetry.nodeOverlays[node.id];
+              const overlay = canvasTelemetry.nodeOverlays[node.id];
               const isSelected = selectedNodeId === node.id;
               return (
                 <li key={node.id}>
                   <button
                     type="button"
-                    className={`ontology-node-item${isSelected ? ' selected' : ''}`}
+                    className={`ontology-node-item${isSelected ? ' selected' : ''}${node.isInstancedMember ? ' is-member' : ''}`}
                     data-testid={`ontology-node-btn-${node.id}`}
                     aria-pressed={isSelected}
-                    onClick={() => setSelectedNodeId(isSelected ? null : node.id)}
+                    onClick={() => {
+                      if (lens === 'strategy' && node.isClusterHub && node.clusterId) {
+                        handleToggleCluster(node.clusterId);
+                        setSelectedNodeId(node.id);
+                      } else {
+                        setSelectedNodeId(isSelected ? null : node.id);
+                      }
+                    }}
                     onMouseEnter={() => setHoveredNodeId(node.id)}
                     onMouseLeave={() => setHoveredNodeId(prev => (prev === node.id ? null : prev))}
                   >
                     <span
                       className="ontology-layer-dot"
-                      style={{ background: ONTOLOGY_DECK_MAP.get(node.layer)?.accent }}
+                      style={{ background: activeDeckMap.get(node.layer)?.accent }}
                     />
                     <span className="ontology-node-item-body">
                       <strong>{node.label}</strong>
@@ -795,58 +1052,78 @@ export default function Ontology() {
           <Suspense
             fallback={
               <Fallback25DOntologyCanvas
-                nodes={ONTOLOGY_NODES}
-                links={ONTOLOGY_LINKS}
-                telemetry={telemetry}
+                nodes={activeNodes}
+                links={activeLinks}
+                decks={activeDecks}
+                xAxisTicks={activeTicks}
+                telemetry={canvasTelemetry}
                 selectedNodeId={selectedNodeId}
                 hoveredNodeId={hoveredNodeId}
-                activeNodeIds={activeNodeIds}
-                activeLinkIds={activeLinkIds}
-                wavefrontNodeIds={wavefrontNodeIds}
-                shieldGateIds={shieldGateIds}
+                activeNodeIds={lens === 'strategy' ? strategyCanvasState.activeNodeIds : activeNodeIds}
+                activeLinkIds={lens === 'strategy' ? strategyCanvasState.activeLinkIds : activeLinkIds}
+                wavefrontNodeIds={lens === 'strategy' ? strategyCanvasState.wavefrontNodeIds : wavefrontNodeIds}
+                shieldGateIds={lens === 'strategy' ? strategyCanvasState.shieldGateIds : shieldGateIds}
                 satellites={satellites}
-                callouts={callouts}
+                callouts={lens === 'strategy' ? strategyCanvasState.callouts : callouts}
                 cameraMode={cameraMode}
                 explodeFactor={explodeFactor}
                 quality={quality}
                 reducedMotion={reducedMotion}
                 resetToken={resetToken}
-                onSelectNode={setSelectedNodeId}
+                onSelectNode={handleSelectCanvasNode}
                 onHoverNode={setHoveredNodeId}
               />
             }
           >
             <ThreeOntologyCanvas
-              nodes={ONTOLOGY_NODES}
-              links={ONTOLOGY_LINKS}
-              telemetry={telemetry}
+              nodes={activeNodes}
+              links={activeLinks}
+              decks={activeDecks}
+              xAxisTicks={activeTicks}
+              telemetry={canvasTelemetry}
               selectedNodeId={selectedNodeId}
               hoveredNodeId={hoveredNodeId}
-              activeNodeIds={activeNodeIds}
-              activeLinkIds={activeLinkIds}
-              wavefrontNodeIds={wavefrontNodeIds}
-              shieldGateIds={shieldGateIds}
+              activeNodeIds={lens === 'strategy' ? strategyCanvasState.activeNodeIds : activeNodeIds}
+              activeLinkIds={lens === 'strategy' ? strategyCanvasState.activeLinkIds : activeLinkIds}
+              wavefrontNodeIds={lens === 'strategy' ? strategyCanvasState.wavefrontNodeIds : wavefrontNodeIds}
+              shieldGateIds={lens === 'strategy' ? strategyCanvasState.shieldGateIds : shieldGateIds}
               satellites={satellites}
-              callouts={callouts}
+              callouts={lens === 'strategy' ? strategyCanvasState.callouts : callouts}
               cameraMode={cameraMode}
               explodeFactor={explodeFactor}
               quality={quality}
               reducedMotion={reducedMotion}
               resetToken={resetToken}
-              onSelectNode={setSelectedNodeId}
+              onSelectNode={handleSelectCanvasNode}
               onHoverNode={setHoveredNodeId}
             />
           </Suspense>
 
           <div className="ontology-stage-legend">
-            <span>드래그 회전 · Shift+드래그 이동 · 휠 확대 · 노드 클릭 시 1홉 인과 경로·3D 위성 전개</span>
+            <span>
+              {lens === 'strategy'
+                ? '클러스터 클릭 시 InstancedMesh 펼침 · 전략 클릭 시 L1~L5 관통 경로 강조 · 드래그 회전 · 휠 확대'
+                : '드래그 회전 · Shift+드래그 이동 · 휠 확대 · 노드 클릭 시 1홉 인과 경로·3D 위성 전개'}
+            </span>
             <span>읽기 전용 · 주문/변경 API 호출 0건 · 실거래(Plane L) 영구 잠금</span>
           </div>
         </section>
 
         {/* 우측 Object Explorer 인스펙터 */}
         <aside className="ontology-inspector" aria-label="객체 상세 인스펙터" data-testid="ontology-inspector">
-          {selectedNode ? (
+          {isStrategyView ? (
+            <StrategyLensInspector
+              graph={strategyGraph}
+              selectedNode={selectedNode}
+              selectedOverlay={selectedOverlay}
+              deckMap={strategyDeckMap}
+              expandedClusters={expandedClusters}
+              presentationMode={presentationMode}
+              onNavigate={navigate}
+              onToggleCluster={handleToggleCluster}
+              onSelectNode={setSelectedNodeId}
+            />
+          ) : selectedNode ? (
             <>
               <div className="ontology-inspector-head">
                 <div>
@@ -984,11 +1261,11 @@ export default function Ontology() {
                   </div>
                   <div>
                     <dt>활성 전략</dt>
-                    <dd>{telemetry.activeStrategyCount} / {telemetry.totalStrategyCount}개</dd>
+                    <dd>{formatOntologyRatio(telemetry.activeStrategyCount, telemetry.totalStrategyCount, presentationMode, '개')}</dd>
                   </div>
                   <div>
                     <dt>보유 종목</dt>
-                    <dd>{telemetry.holdingCount}종목</dd>
+                    <dd>{formatOntologyCount(telemetry.holdingCount, '종목', presentationMode)}</dd>
                   </div>
                   <div>
                     <dt>총 평가자산</dt>
@@ -1004,11 +1281,19 @@ export default function Ontology() {
                   </div>
                   <div>
                     <dt>AI 알파(Shadow)</dt>
-                    <dd>{telemetry.aux.aiAlpha.available ? `${telemetry.aux.aiAlpha.scoreCount}종목` : '대기'}</dd>
+                    <dd>
+                      {telemetry.aux.aiAlpha.available
+                        ? formatOntologyCount(telemetry.aux.aiAlpha.scoreCount, '종목', presentationMode)
+                        : '대기'}
+                    </dd>
                   </div>
                   <div>
                     <dt>전진검증 원장</dt>
-                    <dd>{telemetry.aux.forwardPaper.initialized ? `${telemetry.aux.forwardPaper.observedDays}일` : '미초기화'}</dd>
+                    <dd>
+                      {telemetry.aux.forwardPaper.initialized
+                        ? formatOntologyCount(telemetry.aux.forwardPaper.observedDays, '일', presentationMode)
+                        : '미초기화'}
+                    </dd>
                   </div>
                 </dl>
               </div>

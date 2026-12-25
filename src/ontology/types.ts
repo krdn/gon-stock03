@@ -5,6 +5,21 @@
 
 export type OntologyLayerId = 'L5' | 'L4' | 'L3' | 'L2' | 'L1';
 
+/** `/ontology` 시각화 렌즈 모드 (`system`: 시스템 아키텍처, `strategy`: 전략 데이터 흐름). */
+export type OntologyLens = 'system' | 'strategy';
+
+/** 전략 렌즈 L3 계통 클러스터 6종 식별자. */
+export type StrategyClusterId =
+  | 'single'
+  | 'portfolio'
+  | 'p1'
+  | 'preset'
+  | 'user'
+  | 'signalbook';
+
+/** 전략 렌즈 4D 모드 (`live`: 실시간 신호·포지션 펄스, `timeline`: 최근 5거래일 신호 타임라인). */
+export type StrategyFourDMode = 'live' | 'timeline';
+
 export type OntologyNodeRole =
   | 'ai-quant'
   | 'frontend'
@@ -21,7 +36,12 @@ export type OntologyRelationKind =
   | '원장 기록'
   | '게이트 차단'
   | '격리'
-  | '복구·대사';
+  | '복구·대사'
+  | '데이터 공급'
+  | '지표 산출'
+  | '전략 소속'
+  | '환경·한도 검증'
+  | '실행 경로(표시)';
 
 export type SatelliteMode = 'live' | 'architecture';
 
@@ -64,6 +84,66 @@ export interface ArchitectureModuleSpec {
   tone: LiveHealthTone;
 }
 
+export interface StrategyLiveBadge {
+  label: string;
+  tone: LiveHealthTone;
+}
+
+export interface StrategyParamItem {
+  label: string;
+  value: string;
+}
+
+export interface StrategyCompatibilityInfo {
+  daily: string;
+  demo: string;
+  kisPaper: string;
+  closeOnlyOk: boolean;
+  realtimeOk: boolean;
+}
+
+export interface StrategyUnavailableBadge {
+  id:
+    | 'per-strategy-pnl'
+    | 'per-strategy-risk-limit'
+    | 'cold-start-unified-api'
+    | 'saved-strategy-genome-link';
+  label: string;
+  badge: '미제공';
+  reason: string;
+}
+
+export interface StrategyThreeLineSummary {
+  coreIdea: string;
+  buyCondition: string;
+  sellAndSafety: string;
+  caution: string;
+}
+
+export interface StrategyNodeDetail {
+  entityKind: 'catalog-single' | 'catalog-portfolio' | 'catalog-p1' | 'preset' | 'user' | 'signalbook' | 'cluster' | 'layer-node';
+  displayId: string;
+  familyLabel: string;
+  clusterId?: StrategyClusterId;
+  ruleKind?: string;
+  isLiveActive: boolean;
+  environmentBadge: string;
+  includedInSignalBook: boolean;
+  liveBadges: StrategyLiveBadge[];
+  parameters: StrategyParamItem[];
+  requiredFields: string[];
+  indicators: string[];
+  universeItems: string[];
+  compatibility: StrategyCompatibilityInfo | null;
+  threeLines: StrategyThreeLineSummary | null;
+  studioRoute: string;
+  studioLabel: string;
+  easyRoute?: string;
+  easyLabel?: string;
+  guardrailNotes?: string[];
+  unavailableCapabilities: readonly StrategyUnavailableBadge[];
+}
+
 export interface OntologyNode {
   id: string;
   label: string;
@@ -78,6 +158,11 @@ export interface OntologyNode {
   planeTag?: 'R' | 'A' | 'P' | 'L';
   isHardGate?: boolean;
   isLockedPlane?: boolean;
+  clusterId?: StrategyClusterId;
+  isClusterHub?: boolean;
+  isInstancedMember?: boolean;
+  clusterMemberCount?: number;
+  strategyDetail?: StrategyNodeDetail;
   architectureModules: ArchitectureModuleSpec[];
 }
 
@@ -210,11 +295,84 @@ export interface ForwardPaperSummary {
   observedDays: number;
 }
 
+export interface TradingSettingsSummary {
+  available: boolean;
+  hasActiveStrategyContract: boolean;
+  activeStrategyId: string | null;
+  activeMaxOrderAmount: number | null;
+  activeSellPolicy: string | null;
+  hasDraftStrategyPlan: boolean;
+  usageAttempts: number | null;
+  usageAmount: number | null;
+}
+
 export interface LiveAuxiliaryData {
   fetchedAt: string | null;
   ledger: LedgerStatusCounts;
   aiAlpha: AiAlphaSummary;
   forwardPaper: ForwardPaperSummary;
+  tradingSettings: TradingSettingsSummary;
+}
+
+export interface StrategyTimelineSignal {
+  id: string;
+  day: string;
+  source: 'user_strategy' | 'signalbook' | 'autopilot_event';
+  nodeId: string;
+  clusterId: StrategyClusterId;
+  strategyLabel: string;
+  signalLabel: string;
+  statusLabel: string;
+  tone: LiveHealthTone;
+  detail: string;
+}
+
+export interface StrategyTimelineDay {
+  day: string;
+  shortLabel: string;
+  isEmpty: boolean;
+  signals: StrategyTimelineSignal[];
+  activeNodeIds: string[];
+}
+
+export interface StrategyClusterMeta {
+  id: StrategyClusterId;
+  hubNodeId: string;
+  label: string;
+  shortLabel: string;
+  memberCount: number;
+  activeCount: number;
+  description: string;
+}
+
+export interface StrategyThroughPath {
+  nodeIds: string[];
+  linkIds: string[];
+  callouts: FourDCalloutPin[];
+}
+
+export interface StrategyLensGraph {
+  decks: readonly OntologyDeck[];
+  xAxisTicks: readonly OntologyXAxisTick[];
+  nodes: OntologyNode[];
+  links: OntologyLink[];
+  nodeOverlays: Record<string, LiveNodeOverlay>;
+  clusters: StrategyClusterMeta[];
+  selectedThroughPath: StrategyThroughPath;
+  timelineDays: StrategyTimelineDay[];
+  livePulseNodeIds: string[];
+  counts: {
+    staticSingle: number;
+    staticPortfolio: number;
+    staticP1Ensemble: number;
+    staticTotal: number;
+    beginnerPresets: number;
+    savedUserTotal: number;
+    savedUserShown: number;
+    savedUserActive: number;
+    signalBookFamilies: number;
+    signalBookActiveFamilies: number;
+  };
 }
 
 export interface LiveSatelliteItem {

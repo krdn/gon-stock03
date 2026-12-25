@@ -18,6 +18,7 @@ import type {
   LiveNodeOverlay,
   LiveSatelliteItem,
   LiveTelemetrySummary,
+  TradingSettingsSummary,
 } from './types';
 
 /** WorkbenchContext에서 읽기 전용으로 소비하는 최소 슬라이스(중복 /api/state 폴링 금지). */
@@ -92,6 +93,40 @@ export function formatOntologyStrategyLabel(
   return sanitizeOntologyText(name, `전략 #${index + 1}`);
 }
 
+/** 프레젠테이션 모드 집계 건수 포맷터(활성 시 '••<단위>' 치환). */
+export function formatOntologyCount(
+  value: number | null | undefined,
+  unit: string,
+  presentationMode: boolean,
+): string {
+  if (presentationMode) return `••${unit}`;
+  if (value === null || value === undefined || !Number.isFinite(value)) return '미확인';
+  return `${Math.round(value).toLocaleString('ko-KR')}${unit}`;
+}
+
+/** 프레젠테이션 모드 비율/슬롯 집계 포맷터(활성 시 '••/••' 치환). */
+export function formatOntologyRatio(
+  numerator: number,
+  denominator: number,
+  presentationMode: boolean,
+  suffix = '',
+): string {
+  if (presentationMode) return `••/••${suffix}`;
+  return `${numerator}/${denominator}${suffix}`;
+}
+
+/** 프레젠테이션 모드 실행 환경 라벨 포맷터(활성 시 '환경 비공개' 치환). */
+export function formatOntologyEnvironment(
+  env: 'demo' | 'kis-paper' | string | null | undefined,
+  presentationMode: boolean,
+  style: 'code' | 'korean' = 'korean',
+): string {
+  if (presentationMode) return '환경 비공개';
+  const isKis = env === 'kis-paper';
+  if (style === 'code') return isKis ? 'kis-paper' : 'demo';
+  return isKis ? 'KIS 모의' : 'DEMO';
+}
+
 /** 전략 최근 시그널 표기를 일관된 한글 라벨로 정규화한다(프레젠테이션 모드 시 '••' 마스킹). */
 export function formatOntologySignal(
   signal: string | null | undefined,
@@ -132,6 +167,16 @@ export function createEmptyAuxiliaryData(): LiveAuxiliaryData {
       hashChainValid: null,
       corpActionPendingCount: 0,
       observedDays: 0,
+    },
+    tradingSettings: {
+      available: false,
+      hasActiveStrategyContract: false,
+      activeStrategyId: null,
+      activeMaxOrderAmount: null,
+      activeSellPolicy: null,
+      hasDraftStrategyPlan: false,
+      usageAttempts: null,
+      usageAmount: null,
     },
   };
 }
@@ -256,6 +301,79 @@ export function parseForwardPaperSummarySafely(payload: unknown): ForwardPaperSu
   };
 }
 
+/**
+ * `/api/trading-settings` 응답에서 `strategy_contract` 연결 여부·한도 요약만 화이트리스트 추출한다.
+ * 경로·계좌 지문 등 민감 식별자는 읽지 않는다.
+ */
+export function parseTradingSettingsSafely(payload: unknown): TradingSettingsSummary {
+  const base: TradingSettingsSummary = {
+    available: false,
+    hasActiveStrategyContract: false,
+    activeStrategyId: null,
+    activeMaxOrderAmount: null,
+    activeSellPolicy: null,
+    hasDraftStrategyPlan: false,
+    usageAttempts: null,
+    usageAmount: null,
+  };
+  if (!payload || typeof payload !== 'object') return base;
+  const obj = payload as Record<string, unknown>;
+  const active =
+    obj.active && typeof obj.active === 'object'
+      ? (obj.active as Record<string, unknown>)
+      : null;
+  const plans =
+    obj.plans && typeof obj.plans === 'object'
+      ? (obj.plans as Record<string, unknown>)
+      : null;
+  const usage =
+    obj.usage && typeof obj.usage === 'object'
+      ? (obj.usage as Record<string, unknown>)
+      : null;
+
+  const isStrategyActive = active?.kind === 'strategy';
+  const activeStrategyId =
+    isStrategyActive && typeof active.strategyId === 'string'
+      ? sanitizeOntologyText(active.strategyId)
+      : null;
+  const activeMaxOrderAmount =
+    isStrategyActive &&
+    typeof active.maxOrderAmount === 'number' &&
+    Number.isFinite(active.maxOrderAmount)
+      ? active.maxOrderAmount
+      : null;
+  const activeSellPolicy =
+    isStrategyActive && typeof active.sellPolicy === 'string'
+      ? sanitizeOntologyText(active.sellPolicy)
+      : null;
+
+  const strategyPlan =
+    plans?.strategy && typeof plans.strategy === 'object'
+      ? (plans.strategy as Record<string, unknown>)
+      : null;
+  const hasDraftStrategyPlan = Boolean(strategyPlan?.draft);
+
+  const usageAttempts =
+    typeof usage?.attempts === 'number' && Number.isFinite(usage.attempts)
+      ? usage.attempts
+      : null;
+  const usageAmount =
+    typeof usage?.amount === 'number' && Number.isFinite(usage.amount)
+      ? usage.amount
+      : null;
+
+  return {
+    available: true,
+    hasActiveStrategyContract: isStrategyActive,
+    activeStrategyId,
+    activeMaxOrderAmount,
+    activeSellPolicy,
+    hasDraftStrategyPlan,
+    usageAttempts,
+    usageAmount,
+  };
+}
+
 async function fetchJsonSafely(url: string, signal?: AbortSignal): Promise<unknown | null> {
   try {
     const response = await fetch(url, { method: 'GET', signal });
@@ -269,12 +387,14 @@ async function fetchJsonSafely(url: string, signal?: AbortSignal): Promise<unkno
 /**
  * `/ontology` 화면 마운트·가시 상태 한정 읽기 전용 보조 조회(100% GET 전용).
  * 404·미초기화·DEMO 환경에서도 예외를 던지거나 콘솔 오류를 발생시키지 않고 graceful 요약 반환.
+ * 주의: `/api/research/genomes`·`/candidates`는 `ensureService()` 부작용으로 호출하지 않는다.
  */
 export async function fetchOntologyAuxiliaryData(signal?: AbortSignal): Promise<LiveAuxiliaryData> {
-  const [ledgerRaw, aiAlphaRaw, forwardPaperRaw] = await Promise.all([
+  const [ledgerRaw, aiAlphaRaw, forwardPaperRaw, tradingSettingsRaw] = await Promise.all([
     fetchJsonSafely('/api/kis/ledger', signal),
     fetchJsonSafely('/api/research/ai-alpha/latest-scores', signal),
     fetchJsonSafely('/api/research/alpha-forward-paper', signal),
+    fetchJsonSafely('/api/trading-settings', signal),
   ]);
 
   return {
@@ -282,6 +402,7 @@ export async function fetchOntologyAuxiliaryData(signal?: AbortSignal): Promise<
     ledger: parseLedgerCountsSafely(ledgerRaw),
     aiAlpha: parseAiAlphaSummarySafely(aiAlphaRaw),
     forwardPaper: parseForwardPaperSummarySafely(forwardPaperRaw),
+    tradingSettings: parseTradingSettingsSafely(tradingSettingsRaw),
   };
 }
 
@@ -300,7 +421,11 @@ export function deriveLiveTelemetry(
 
   const isLivePaper = connection.connected || autopilot?.armed === true;
   const activePlaneId: 'plane-a-demo' | 'plane-p-paper' = isLivePaper ? 'plane-p-paper' : 'plane-a-demo';
-  const activePlaneLabel = isLivePaper ? 'Plane P · KIS 모의 운영' : 'Plane A · DEMO 합성';
+  const activePlaneLabel = presentationMode
+    ? '활성 평면 비공개'
+    : isLivePaper
+      ? 'Plane P · KIS 모의 운영'
+      : 'Plane A · DEMO 합성';
 
   const armed = autopilot?.armed === true;
   const halted = state.risk.halted === true;
@@ -360,43 +485,61 @@ export function deriveLiveTelemetry(
       case 'easy-strategies':
       case 'strategy-studio': {
         tone = activeStrategies.length > 0 ? 'active' : 'healthy';
-        statusBadge = `활성 ${activeStrategies.length}/${state.strategies.length}`;
+        statusBadge = `활성 ${formatOntologyRatio(activeStrategies.length, state.strategies.length, presentationMode)}`;
         pulseIntensity = activeStrategies.length > 0 ? 0.65 : 0.25;
         metrics.push(
-          { label: '등록 전략', value: `${state.strategies.length}개` },
-          { label: '활성 전략', value: `${activeStrategies.length}개`, tone: activeStrategies.length > 0 ? 'active' : 'healthy' },
+          { label: '등록 전략', value: formatOntologyCount(state.strategies.length, '개', presentationMode) },
+          { label: '활성 전략', value: formatOntologyCount(activeStrategies.length, '개', presentationMode), tone: activeStrategies.length > 0 ? 'active' : 'healthy' },
           { label: '실거래 승격', value: '영구 잠금 (Plane L)', tone: 'locked' },
         );
         break;
       }
       case 'ai-alpha-scores': {
         tone = aux.aiAlpha.available ? 'active' : 'healthy';
-        statusBadge = aux.aiAlpha.available ? `Shadow · ${aux.aiAlpha.scoreCount}종목` : 'Shadow 대기';
+        statusBadge = aux.aiAlpha.available
+          ? `Shadow · ${formatOntologyCount(aux.aiAlpha.scoreCount, '종목', presentationMode)}`
+          : 'Shadow 대기';
         metrics.push(
           { label: '실행 경계', value: aux.aiAlpha.shadowOnly ? 'Shadow 전용 (주문 0건)' : 'Shadow', tone: 'locked' },
           { label: 'Holdout 상태', value: aux.aiAlpha.holdoutSealed ? '봉인 유지' : '미확인', tone: 'locked' },
-          { label: '최신 스코어', value: aux.aiAlpha.asOfDate ? `${aux.aiAlpha.asOfDate} (${aux.aiAlpha.scoreCount}건)` : '미생성' },
-          ...(aux.aiAlpha.regimeLabel ? [{ label: '우세 레짐', value: aux.aiAlpha.regimeLabel }] : []),
+          {
+            label: '최신 스코어',
+            value: aux.aiAlpha.asOfDate
+              ? presentationMode
+                ? '비공개 (••건)'
+                : `${aux.aiAlpha.asOfDate} (${aux.aiAlpha.scoreCount}건)`
+              : '미생성',
+          },
+          ...(aux.aiAlpha.regimeLabel ? [{ label: '우세 레짐', value: presentationMode ? '비공개' : aux.aiAlpha.regimeLabel }] : []),
         );
         break;
       }
       case 'alpha-forward-paper': {
         tone = aux.forwardPaper.corpActionPendingCount > 0 ? 'warning' : aux.forwardPaper.initialized ? 'active' : 'healthy';
         statusBadge = aux.forwardPaper.corpActionPendingCount > 0
-          ? `기업행위 보류 ${aux.forwardPaper.corpActionPendingCount}건`
+          ? `기업행위 보류 ${formatOntologyCount(aux.forwardPaper.corpActionPendingCount, '건', presentationMode)}`
           : aux.forwardPaper.initialized
             ? '해시체인 정상'
             : '미초기화';
         metrics.push(
-          { label: '원장 상태', value: aux.forwardPaper.initialized ? `가동 (${aux.forwardPaper.observedDays}일)` : '미초기화 (읽기 0쓰기)' },
+          {
+            label: '원장 상태',
+            value: aux.forwardPaper.initialized
+              ? `가동 (${formatOntologyCount(aux.forwardPaper.observedDays, '일', presentationMode)})`
+              : '미초기화 (읽기 0쓰기)',
+          },
           { label: '해시체인', value: aux.forwardPaper.hashChainValid === false ? '검증 실패' : aux.forwardPaper.hashChainValid === true ? '무결성 정상' : '관측 대기' },
-          { label: '기업행위 보류', value: `${aux.forwardPaper.corpActionPendingCount}건`, tone: aux.forwardPaper.corpActionPendingCount > 0 ? 'warning' : 'healthy' },
+          {
+            label: '기업행위 보류',
+            value: formatOntologyCount(aux.forwardPaper.corpActionPendingCount, '건', presentationMode),
+            tone: aux.forwardPaper.corpActionPendingCount > 0 ? 'warning' : 'healthy',
+          },
         );
         break;
       }
       case 'portfolio-account': {
         tone = holdings.length > 0 ? 'active' : 'healthy';
-        statusBadge = `보유 ${holdings.length}종목`;
+        statusBadge = `보유 ${formatOntologyCount(holdings.length, '종목', presentationMode)}`;
         metrics.push(
           { label: '총 평가자산', value: equityDisplay },
           { label: '예수금', value: cashDisplay },
@@ -415,7 +558,7 @@ export function deriveLiveTelemetry(
             : executionBuyHaltLocked
               ? '매수정지 잠금'
               : unresolvedCount > 0
-                ? `불명 ${unresolvedCount}건`
+                ? `불명 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}`
                 : '안전 가동';
         pulseIntensity = anyRiskAlert ? 1.0 : 0.35;
         shieldFlare = anyRiskAlert;
@@ -433,79 +576,147 @@ export function deriveLiveTelemetry(
         statusBadge = protectiveOnlyLatch ? '보호매도 전용' : 'P0 대기';
         metrics.push(
           { label: '보호매도 전용 래치', value: protectiveOnlyLatch ? '활성' : '비활성', tone: protectiveOnlyLatch ? 'warning' : 'healthy' },
-          { label: '예비 슬롯 잔여', value: `${autopilot?.effectiveLimits.ledgerProtectiveExitSlotsRemaining ?? 50}건` },
+          {
+            label: '예비 슬롯 잔여',
+            value: formatOntologyCount(
+              autopilot?.effectiveLimits.ledgerProtectiveExitSlotsRemaining ?? 50,
+              '건',
+              presentationMode,
+            ),
+          },
           { label: '우선 레인', value: 'P0 최우선 보호청산', tone: 'locked' },
         );
         break;
       }
       case 'autopilot-engine': {
         tone = halted ? 'alert' : armed ? 'active' : 'healthy';
-        statusBadge = halted ? '긴급정지 차단' : armed ? '자율 무장(ARMED)' : '비무장(DISARMED)';
+        statusBadge = presentationMode
+          ? '자율 상태 비공개'
+          : halted
+            ? '긴급정지 차단'
+            : armed
+              ? '자율 무장(ARMED)'
+              : '비무장(DISARMED)';
         pulseIntensity = armed ? 0.85 : 0.25;
         metrics.push(
-          { label: '무장 상태', value: armed ? '무장(ARMED)' : '비무장(DISARMED)', tone: armed ? 'active' : 'healthy' },
-          { label: '실행 단계', value: sanitizeOntologyText(autopilot?.phase ?? 'disarmed') },
-          { label: '구독 종목', value: `${autopilot?.session.subscribedCodes.length ?? 0} / 18` },
+          {
+            label: '무장 상태',
+            value: presentationMode ? '비공개' : armed ? '무장(ARMED)' : '비무장(DISARMED)',
+            tone: armed ? 'active' : 'healthy',
+          },
+          { label: '실행 단계', value: presentationMode ? '비공개' : sanitizeOntologyText(autopilot?.phase ?? 'disarmed') },
+          {
+            label: '구독 종목',
+            value: presentationMode
+              ? '•• / ••'
+              : `${autopilot?.session.subscribedCodes.length ?? 0} / 18`,
+          },
         );
         break;
       }
       case 'order-state-machine': {
         tone = unresolvedCount > 0 || aux.ledger.unknown > 0 ? 'alert' : aux.ledger.sending > 0 ? 'warning' : 'healthy';
-        statusBadge = unresolvedCount > 0 ? `불명/전송 ${unresolvedCount}건` : `원장 ${aux.ledger.total || state.orders.length}건`;
+        statusBadge = unresolvedCount > 0
+          ? `불명/전송 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}`
+          : `원장 ${formatOntologyCount(aux.ledger.total || state.orders.length, '건', presentationMode)}`;
         pulseIntensity = unresolvedCount > 0 ? 1.0 : 0.35;
         metrics.push(
-          { label: '미해소(unknown+sending)', value: `${unresolvedCount}건`, tone: unresolvedCount > 0 ? 'alert' : 'healthy' },
-          { label: 'KIS 체결/접수', value: aux.ledger.available ? `${aux.ledger.filled} / ${aux.ledger.accepted}건` : '관측 대기' },
-          { label: 'KIS 거부/취소', value: aux.ledger.available ? `${aux.ledger.rejected} / ${aux.ledger.cancelled}건` : '관측 대기' },
-          { label: 'DEMO 주문', value: `${state.orders.length}건` },
+          {
+            label: '미해소(unknown+sending)',
+            value: formatOntologyCount(unresolvedCount, '건', presentationMode),
+            tone: unresolvedCount > 0 ? 'alert' : 'healthy',
+          },
+          {
+            label: 'KIS 체결/접수',
+            value: aux.ledger.available
+              ? presentationMode
+                ? '•• / ••건'
+                : `${aux.ledger.filled} / ${aux.ledger.accepted}건`
+              : '관측 대기',
+          },
+          {
+            label: 'KIS 거부/취소',
+            value: aux.ledger.available
+              ? presentationMode
+                ? '•• / ••건'
+                : `${aux.ledger.rejected} / ${aux.ledger.cancelled}건`
+              : '관측 대기',
+          },
+          { label: 'DEMO 주문', value: formatOntologyCount(state.orders.length, '건', presentationMode) },
         );
         break;
       }
       case 'realtime-ws-quote': {
         tone = realtimePhase === 'error' ? 'alert' : realtimePhase === 'disconnected' ? 'warning' : realtimePhase === 'ready' ? 'active' : 'healthy';
-        statusBadge = `WS ${realtimePhase}`;
+        statusBadge = presentationMode ? 'WS 상태 비공개' : `WS ${realtimePhase}`;
         pulseIntensity = realtimePhase === 'error' ? 1.0 : realtimePhase === 'ready' ? 0.7 : 0.25;
         metrics.push(
-          { label: '실시간 단계', value: realtimePhase, tone },
-          { label: '주문 허용', value: realtime?.ordersAllowed ? '허용' : '보류/미연결' },
-          { label: '신선도', value: realtime?.fresh ? '신선' : '대기/지연' },
+          { label: '실시간 단계', value: presentationMode ? '비공개' : realtimePhase, tone },
+          { label: '주문 허용', value: presentationMode ? '비공개' : realtime?.ordersAllowed ? '허용' : '보류/미연결' },
+          { label: '신선도', value: presentationMode ? '비공개' : realtime?.fresh ? '신선' : '대기/지연' },
         );
         break;
       }
       case 'kis-4lane-ipc': {
         tone = connection.status.phase === 'error' ? 'alert' : connection.connected ? 'active' : 'healthy';
-        statusBadge = connection.connected ? 'KIS 모의 연결' : '모의 대기';
+        statusBadge = presentationMode
+          ? '환경 비공개'
+          : connection.connected
+            ? 'KIS 모의 연결'
+            : '모의 대기';
         metrics.push(
           { label: '우선순위 큐', value: 'P0 > P1 > P2 > P3 (1.1초 펌프)' },
-          { label: 'KIS 연결', value: connection.connected ? '연결됨 (VTS)' : '미연결 / DEMO' },
-          { label: '토큰 상태', value: connection.authentication.phase },
+          {
+            label: 'KIS 연결',
+            value: presentationMode
+              ? '환경 비공개'
+              : connection.connected
+                ? '연결됨 (VTS)'
+                : '미연결 / DEMO',
+          },
+          { label: '토큰 상태', value: presentationMode ? '비공개' : connection.authentication.phase },
         );
         break;
       }
       case 'alerts-journal': {
         const unread = state.events.filter(e => !e.read).length;
         tone = unread > 0 ? 'warning' : 'healthy';
-        statusBadge = unread > 0 ? `미읽음 ${unread}건` : `기록 ${state.events.length}건`;
+        statusBadge = unread > 0
+          ? `미읽음 ${formatOntologyCount(unread, '건', presentationMode)}`
+          : `기록 ${formatOntologyCount(state.events.length, '건', presentationMode)}`;
         metrics.push(
-          { label: '운영 이벤트', value: `${state.events.length}건 (미읽음 ${unread}건)` },
-          { label: '매매일지', value: `${state.journal.length}건` },
+          {
+            label: '운영 이벤트',
+            value: presentationMode
+              ? '••건 (미읽음 ••건)'
+              : `${state.events.length}건 (미읽음 ${unread}건)`,
+          },
+          { label: '매매일지', value: formatOntologyCount(state.journal.length, '건', presentationMode) },
         );
         break;
       }
       case 'plane-a-demo': {
         tone = activePlaneId === 'plane-a-demo' ? 'active' : 'healthy';
-        statusBadge = activePlaneId === 'plane-a-demo' ? '현재 활성 평면' : '격리 대기';
+        statusBadge = presentationMode
+          ? '환경 비공개'
+          : activePlaneId === 'plane-a-demo'
+            ? '현재 활성 평면'
+            : '격리 대기';
         pulseIntensity = activePlaneId === 'plane-a-demo' ? 0.8 : 0.2;
-        metrics.push({ label: '평면 역할', value: '합성 시세 · 로컬 DEMO 연습' });
+        metrics.push({ label: '평면 역할', value: presentationMode ? '합성 연습 평면 (비공개)' : '합성 시세 · 로컬 DEMO 연습' });
         break;
       }
       case 'plane-p-paper': {
         tone = activePlaneId === 'plane-p-paper' ? 'active' : 'healthy';
-        statusBadge = activePlaneId === 'plane-p-paper' ? '현재 활성 평면' : '모의 대기';
+        statusBadge = presentationMode
+          ? '환경 비공개'
+          : activePlaneId === 'plane-p-paper'
+            ? '현재 활성 평면'
+            : '모의 대기';
         pulseIntensity = activePlaneId === 'plane-p-paper' ? 0.85 : 0.25;
         metrics.push(
-          { label: '평면 역할', value: 'KIS VTS 모의 운영 평면' },
-          { label: '무장 상태', value: armed ? 'ARMED' : 'DISARMED' },
+          { label: '평면 역할', value: presentationMode ? '모의 운영 평면 (비공개)' : 'KIS VTS 모의 운영 평면' },
+          { label: '무장 상태', value: presentationMode ? '비공개' : armed ? 'ARMED' : 'DISARMED' },
         );
         break;
       }
@@ -552,11 +763,11 @@ export function deriveLiveTelemetry(
     };
   }
 
-  // 이중 3D 위성 중 '실시간 개체 위성' 데이터 구성 (프레젠테이션 모드 마스킹 자동 적용)
-  const strategySatellites: LiveSatelliteItem[] = state.strategies.slice(0, 8).map((strat, idx) => ({
+  // 이중 3D 위성 중 '실시간 개체 위성' 데이터 구성 (최대 30개 저장 전략 표시 · 프레젠테이션 모드 마스킹 자동 적용)
+  const strategySatellites: LiveSatelliteItem[] = state.strategies.slice(0, 30).map((strat, idx) => ({
     id: presentationMode ? `strat-${idx}-masked` : strat.id,
     label: formatOntologyStrategyLabel(strat.name, idx, presentationMode),
-    sublabel: `${strat.environment === 'kis-paper' ? 'KIS 모의' : 'DEMO'} · ${strat.active ? '활성' : '대기'}`,
+    sublabel: `${formatOntologyEnvironment(strat.environment, presentationMode, 'korean')} · ${strat.active ? '활성' : '대기'}`,
     detail: `최근 시그널: ${formatOntologySignal(strat.lastSignal, presentationMode)} · 기준 수량 ${formatOntologyQty(strat.qty, presentationMode)}`,
     tone: strat.active ? 'active' : 'healthy',
   }));
@@ -574,16 +785,16 @@ export function deriveLiveTelemetry(
   });
 
   const orderBucketSatellites: LiveSatelliteItem[] = [
-    { id: 'ord-sending', label: '전송 중 (sending)', sublabel: `${aux.ledger.sending}건`, detail: '응답 대기 주문', tone: aux.ledger.sending > 0 ? 'warning' : 'healthy' },
-    { id: 'ord-unknown', label: '응답 불명 (unknown)', sublabel: `${aux.ledger.unknown}건`, detail: '미해소 시 매수 Fail-Closed', tone: aux.ledger.unknown > 0 ? 'alert' : 'healthy' },
-    { id: 'ord-accepted', label: '접수 (accepted)', sublabel: `${aux.ledger.accepted}건`, detail: '미체결 접수 상태', tone: aux.ledger.accepted > 0 ? 'active' : 'healthy' },
-    { id: 'ord-filled', label: '체결 (filled)', sublabel: `${aux.ledger.filled}건`, detail: '체결 확정 원장', tone: 'healthy' },
-    { id: 'ord-rejected', label: '거부 (rejected)', sublabel: `${aux.ledger.rejected}건`, detail: '브로커·가드 거부', tone: aux.ledger.rejected > 0 ? 'warning' : 'healthy' },
-    { id: 'ord-cancelled', label: '취소 (cancelled)', sublabel: `${aux.ledger.cancelled}건`, detail: '취소 완료 주문', tone: 'healthy' },
+    { id: 'ord-sending', label: '전송 중 (sending)', sublabel: formatOntologyCount(aux.ledger.sending, '건', presentationMode), detail: '응답 대기 주문', tone: aux.ledger.sending > 0 ? 'warning' : 'healthy' },
+    { id: 'ord-unknown', label: '응답 불명 (unknown)', sublabel: formatOntologyCount(aux.ledger.unknown, '건', presentationMode), detail: '미해소 시 매수 Fail-Closed', tone: aux.ledger.unknown > 0 ? 'alert' : 'healthy' },
+    { id: 'ord-accepted', label: '접수 (accepted)', sublabel: formatOntologyCount(aux.ledger.accepted, '건', presentationMode), detail: '미체결 접수 상태', tone: aux.ledger.accepted > 0 ? 'active' : 'healthy' },
+    { id: 'ord-filled', label: '체결 (filled)', sublabel: formatOntologyCount(aux.ledger.filled, '건', presentationMode), detail: '체결 확정 원장', tone: 'healthy' },
+    { id: 'ord-rejected', label: '거부 (rejected)', sublabel: formatOntologyCount(aux.ledger.rejected, '건', presentationMode), detail: '브로커·가드 거부', tone: aux.ledger.rejected > 0 ? 'warning' : 'healthy' },
+    { id: 'ord-cancelled', label: '취소 (cancelled)', sublabel: formatOntologyCount(aux.ledger.cancelled, '건', presentationMode), detail: '취소 완료 주문', tone: 'healthy' },
   ];
 
   const riskGuardSatellites: LiveSatelliteItem[] = [
-    { id: 'rg-daily', label: '일일 손실 한도', sublabel: formatOntologyWon(state.risk.dailyLoss, presentationMode), detail: 'DEMO·KIS 공통 기준', tone: 'healthy' },
+    { id: 'rg-daily', label: '일일 손실 한도', sublabel: formatOntologyWon(state.risk.dailyLoss, presentationMode), detail: '공통 기준', tone: 'healthy' },
     { id: 'rg-loss', label: '손실래치(lossLatch)', sublabel: lossLatchLocked ? '잠금' : '정상', detail: '한도 도달 시 매수 차단', tone: lossLatchLocked ? 'alert' : 'healthy' },
     { id: 'rg-buyhalt', label: '매수정지(buyHalt)', sublabel: executionBuyHaltLocked ? '잠금' : '정상', detail: '체결 이상 감지 시 매수 잠금', tone: executionBuyHaltLocked ? 'alert' : 'healthy' },
     { id: 'rg-foreign', label: '외부 주문 차단', sublabel: foreignOrderBuyBlocked ? '차단 중' : '정상', detail: '미확인 외부 주문 시 매수 봉쇄', tone: foreignOrderBuyBlocked ? 'warning' : 'healthy' },
@@ -598,19 +809,19 @@ export function deriveLiveTelemetry(
     'risk-guard-latch': riskGuardSatellites,
     'protective-sell-watch': riskGuardSatellites.slice(1),
     'autopilot-engine': [
-      { id: 'ap-armed', label: armed ? '자율 무장' : '비무장', sublabel: sanitizeOntologyText(autopilot?.phase ?? 'disarmed'), detail: '자율 실행 상태', tone: armed ? 'active' : 'healthy' },
-      { id: 'ap-ws', label: 'WS 구독', sublabel: `${autopilot?.session.subscribedCodes.length ?? 0}종목`, detail: '최대 18종목 구독', tone: 'healthy' },
-      { id: 'ap-slots', label: '보호매도 슬롯', sublabel: `${autopilot?.effectiveLimits.ledgerProtectiveExitSlotsRemaining ?? 50}건`, detail: '950건 상한 이후 P0 예비', tone: 'locked' },
+      { id: 'ap-armed', label: presentationMode ? '자율 상태' : armed ? '자율 무장' : '비무장', sublabel: presentationMode ? '비공개' : sanitizeOntologyText(autopilot?.phase ?? 'disarmed'), detail: '자율 실행 상태', tone: armed ? 'active' : 'healthy' },
+      { id: 'ap-ws', label: 'WS 구독', sublabel: formatOntologyCount(autopilot?.session.subscribedCodes.length ?? 0, '종목', presentationMode), detail: '최대 18종목 구독', tone: 'healthy' },
+      { id: 'ap-slots', label: '보호매도 슬롯', sublabel: formatOntologyCount(autopilot?.effectiveLimits.ledgerProtectiveExitSlotsRemaining ?? 50, '건', presentationMode), detail: '950건 상한 이후 P0 예비', tone: 'locked' },
     ],
     'ai-alpha-scores': [
       { id: 'ai-shadow', label: 'Shadow 전용', sublabel: '주문 0건', detail: '연구 관측 전용 스코어', tone: 'locked' },
       { id: 'ai-holdout', label: 'Holdout 봉인', sublabel: aux.aiAlpha.holdoutSealed ? '봉인' : '확인', detail: '미래 누수 차단', tone: 'locked' },
-      { id: 'ai-count', label: '일일 스코어', sublabel: `${aux.aiAlpha.scoreCount}종목`, detail: aux.aiAlpha.asOfDate ?? '생성 대기', tone: aux.aiAlpha.available ? 'active' : 'healthy' },
+      { id: 'ai-count', label: '일일 스코어', sublabel: formatOntologyCount(aux.aiAlpha.scoreCount, '종목', presentationMode), detail: presentationMode ? '생성일 비공개' : aux.aiAlpha.asOfDate ?? '생성 대기', tone: aux.aiAlpha.available ? 'active' : 'healthy' },
     ],
     'alpha-forward-paper': [
-      { id: 'fp-init', label: '그림자 원장', sublabel: aux.forwardPaper.initialized ? `${aux.forwardPaper.observedDays}일` : '미초기화', detail: '실주문 0건 전진 기록', tone: aux.forwardPaper.initialized ? 'active' : 'healthy' },
+      { id: 'fp-init', label: '그림자 원장', sublabel: aux.forwardPaper.initialized ? formatOntologyCount(aux.forwardPaper.observedDays, '일', presentationMode) : '미초기화', detail: '실주문 0건 전진 기록', tone: aux.forwardPaper.initialized ? 'active' : 'healthy' },
       { id: 'fp-chain', label: '해시체인', sublabel: aux.forwardPaper.hashChainValid === false ? '경보' : '무결성', detail: '위변조 감지 체인', tone: aux.forwardPaper.hashChainValid === false ? 'alert' : 'healthy' },
-      { id: 'fp-corp', label: '기업행위 보류', sublabel: `${aux.forwardPaper.corpActionPendingCount}건`, detail: '권리락·분할 자동 보류', tone: aux.forwardPaper.corpActionPendingCount > 0 ? 'warning' : 'healthy' },
+      { id: 'fp-corp', label: '기업행위 보류', sublabel: formatOntologyCount(aux.forwardPaper.corpActionPendingCount, '건', presentationMode), detail: '권리락·분할 자동 보류', tone: aux.forwardPaper.corpActionPendingCount > 0 ? 'warning' : 'healthy' },
     ],
   };
 

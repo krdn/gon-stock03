@@ -31,6 +31,11 @@ const RELATION_HEX: Record<string, number> = {
   '게이트 차단': 0xfb7185,
   격리: 0x94a3b8,
   '복구·대사': 0x2dd4bf,
+  '데이터 공급': 0x38bdf8,
+  '지표 산출': 0x34d399,
+  '전략 소속': 0xc084fc,
+  '환경·한도 검증': 0xf59e0b,
+  '실행 경로(표시)': 0xfb7185,
 };
 
 // ── Custom GLSL Shaders (GLSL ES 안전: 음수 기저 pow 금지, atan 극점 방어) ──
@@ -162,6 +167,7 @@ interface NodeRig {
   group: THREE.Group;
   coreMesh: THREE.Mesh;
   coreMat: THREE.MeshStandardMaterial;
+  padMat?: THREE.MeshStandardMaterial;
   haloMesh?: THREE.Mesh;
   shieldMat?: THREE.ShaderMaterial;
   tetherMesh: THREE.Mesh;
@@ -170,6 +176,8 @@ interface NodeRig {
   floorRingMat: THREE.MeshBasicMaterial;
   pickMesh: THREE.Mesh;
 }
+
+const MAX_INSTANCED_MEMBERS = 96;
 
 interface DynamicConduit {
   tubeMesh: THREE.Mesh;
@@ -259,7 +267,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       return;
     }
 
-    const width0 = Math.max(300, container.clientWidth || 900);
+    const width0 = Math.max(200, container.clientWidth || 900);
     const height0 = Math.max(340, container.clientHeight || 580);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width0, height0);
@@ -357,6 +365,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
     const pickSphereGeo = trackShared(new THREE.SphereGeometry(0.92, 10, 10));
     const coneArrowGeo = trackShared(new THREE.ConeGeometry(0.16, 0.42, 10));
     const satNodeGeo = trackShared(new THREE.OctahedronGeometry(0.22, 0));
+    const instancedMemberGeo = trackShared(new THREE.OctahedronGeometry(0.31, 1));
     const shockPlaneGeo = trackShared(new THREE.PlaneGeometry(3.6, 3.6));
 
     const trackedMaterials = new Set<THREE.Material>();
@@ -365,10 +374,14 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       return m;
     };
 
-    // 1. 5층 유리 데크 + X축 운영 흐름 레일
-    const deckGroups = new Map<string, THREE.Group>();
+    // 1. 5층 유리 데크 + X축 운영 흐름 레일 (렌즈별 동적 데크·눈금 동기화 지원)
+    const initialDecks = propsRef.current.decks ?? ONTOLOGY_DECKS;
+    const deckGroups = new Map<
+      string,
+      { group: THREE.Group; deckMat: THREE.ShaderMaterial; trimMat: THREE.LineBasicMaterial }
+    >();
     const deckEdgeGeos: THREE.BufferGeometry[] = [];
-    for (const deck of ONTOLOGY_DECKS) {
+    for (const deck of initialDecks) {
       const grp = new THREE.Group();
       grp.position.y = computeExplodedY(deck.id, propsRef.current.explodeFactor);
 
@@ -399,10 +412,10 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       grp.add(new THREE.LineSegments(edgesGeo, trimMat));
 
       scene.add(grp);
-      deckGroups.set(deck.id, grp);
+      deckGroups.set(deck.id, { group: grp, deckMat, trimMat });
     }
 
-    // X축 운영 흐름 레일 (L1 전면)
+    // X축 흐름 레일 (L1 전면, 최대 8개 눈금 풀 재사용)
     const railGroup = new THREE.Group();
     const railBarGeo = trackShared(new THREE.CylinderGeometry(0.04, 0.04, 21.4, 10));
     const railBarMat = trackMat(
@@ -415,15 +428,17 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
 
     const tickGeo = trackShared(new THREE.BoxGeometry(0.08, 0.24, 0.28));
     const tickMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x7dd3fc }));
-    for (const tick of ONTOLOGY_X_AXIS_TICKS) {
+    const railTickMeshes: THREE.Mesh[] = [];
+    for (let i = 0; i < 8; i += 1) {
       const tm = new THREE.Mesh(tickGeo, tickMat);
-      tm.position.set(tick.x, 0.05, 5.0);
+      tm.visible = false;
       railGroup.add(tm);
+      railTickMeshes.push(tm);
     }
     railGroup.position.y = computeExplodedY('L1', propsRef.current.explodeFactor) - 0.14;
     scene.add(railGroup);
 
-    // 2. 복합 아키텍처 3D 노드 조형 구축 (단일 구슬 금지!)
+    // 2. 복합 아키텍처 3D 노드 조형(구조/허브) + 동형 전략 멤버 전용 InstancedMesh 구축
     const nodeRigs = new Map<string, NodeRig>();
     const pickMeshes: THREE.Object3D[] = [];
     const pickMat = trackMat(new THREE.MeshBasicMaterial({ visible: false }));
@@ -444,20 +459,80 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       }),
     );
 
-    for (const node of propsRef.current.nodes) {
+    // 동형 전략 멤버 노드용 InstancedMesh (호버/폴링 시 지오메트리 재빌드 0건)
+    const instancedCoreMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        emissive: 0x1e3a5f,
+        emissiveIntensity: 0.48,
+        metalness: 0.35,
+        roughness: 0.24,
+      }),
+    );
+    const instancedFloorMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.52,
+        side: THREE.DoubleSide,
+      }),
+    );
+    const instancedTetherMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.38,
+      }),
+    );
+    const instancedCoreMesh = new THREE.InstancedMesh(
+      instancedMemberGeo,
+      instancedCoreMat,
+      MAX_INSTANCED_MEMBERS,
+    );
+    const instancedFloorMesh = new THREE.InstancedMesh(
+      floorRingGeo,
+      instancedFloorMat,
+      MAX_INSTANCED_MEMBERS,
+    );
+    const instancedTetherMesh = new THREE.InstancedMesh(
+      tetherGeo,
+      instancedTetherMat,
+      MAX_INSTANCED_MEMBERS,
+    );
+    instancedCoreMesh.count = 0;
+    instancedFloorMesh.count = 0;
+    instancedTetherMesh.count = 0;
+    instancedCoreMesh.frustumCulled = false;
+    instancedFloorMesh.frustumCulled = false;
+    instancedTetherMesh.frustumCulled = false;
+    instancedCoreMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    scene.add(instancedCoreMesh, instancedFloorMesh, instancedTetherMesh);
+
+    const instancedNodes: OntologyNode[] = [];
+    const instancedMatrix = new THREE.Matrix4();
+    const instancedPos = new THREE.Vector3();
+    const instancedQuat = new THREE.Quaternion();
+    const instancedFloorQuat = new THREE.Quaternion().setFromAxisAngle(
+      new THREE.Vector3(1, 0, 0),
+      -Math.PI / 2,
+    );
+    const instancedScale = new THREE.Vector3(1, 1, 1);
+    const instancedColor = new THREE.Color();
+    const whiteColor = new THREE.Color(0xffffff);
+
+    const createStructuralNodeRig = (node: OntologyNode, accentHex: string): NodeRig => {
       const grp = new THREE.Group();
-      const deckColor = new THREE.Color(ONTOLOGY_DECK_MAP.get(node.layer)?.accent ?? '#38bdf8');
-      const coreMat = trackMat(
-        new THREE.MeshStandardMaterial({
-          color: deckColor,
-          emissive: deckColor,
-          emissiveIntensity: 0.9,
-          metalness: 0.4,
-          roughness: 0.25,
-        }),
-      );
+      const deckColor = new THREE.Color(accentHex);
+      const coreMat = new THREE.MeshStandardMaterial({
+        color: deckColor,
+        emissive: deckColor,
+        emissiveIntensity: 0.9,
+        metalness: 0.4,
+        roughness: 0.25,
+      });
 
       let coreMesh: THREE.Mesh;
+      let padMat: THREE.MeshStandardMaterial | undefined;
       let haloMesh: THREE.Mesh | undefined;
       let shieldMat: THREE.ShaderMaterial | undefined;
 
@@ -476,35 +551,31 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         grp.add(r1, r2);
         haloMesh = r1;
 
-        shieldMat = trackMat(
-          new THREE.ShaderMaterial({
-            uniforms: {
-              uTime: { value: 0 },
-              uFlare: { value: 0.25 },
-              uColor: { value: new THREE.Color(0xfb7185) },
-            },
-            vertexShader: HEX_SHIELD_VERTEX,
-            fragmentShader: HEX_SHIELD_FRAGMENT,
-            transparent: true,
-            depthWrite: false,
-            blending: THREE.AdditiveBlending,
-            side: THREE.DoubleSide,
-          }),
-        );
+        shieldMat = new THREE.ShaderMaterial({
+          uniforms: {
+            uTime: { value: 0 },
+            uFlare: { value: 0.25 },
+            uColor: { value: new THREE.Color(0xfb7185) },
+          },
+          vertexShader: HEX_SHIELD_VERTEX,
+          fragmentShader: HEX_SHIELD_FRAGMENT,
+          transparent: true,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide,
+        });
         const shieldDome = new THREE.Mesh(shieldDomeGeo, shieldMat);
         grp.add(shieldDome);
       } else if (node.role === 'plane') {
-        const padMat = trackMat(
-          new THREE.MeshStandardMaterial({
-            color: node.isLockedPlane ? 0x4c0519 : 0x0f1f38,
-            emissive: node.isLockedPlane ? 0xe11d48 : deckColor,
-            emissiveIntensity: node.isLockedPlane ? 0.55 : 0.2,
-            metalness: 0.5,
-            roughness: 0.3,
-            transparent: true,
-            opacity: 0.85,
-          }),
-        );
+        padMat = new THREE.MeshStandardMaterial({
+          color: node.isLockedPlane ? 0x4c0519 : 0x0f1f38,
+          emissive: node.isLockedPlane ? 0xe11d48 : deckColor,
+          emissiveIntensity: node.isLockedPlane ? 0.55 : 0.2,
+          metalness: 0.5,
+          roughness: 0.3,
+          transparent: true,
+          opacity: 0.85,
+        });
         coreMesh = new THREE.Mesh(planePadGeo, padMat);
         grp.add(coreMesh);
         const corners: [number, number][] = [
@@ -559,7 +630,6 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         coreMesh.scale.setScalar(0.62);
         grp.add(gantry, coreMesh);
       } else {
-        // backend multi-blade server stack
         const b1 = new THREE.Mesh(serverBladeGeo, darkSlateMat);
         b1.position.y = -0.24;
         const b2 = new THREE.Mesh(serverBladeGeo, glassMat);
@@ -574,29 +644,25 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       const pickMesh = new THREE.Mesh(pickSphereGeo, pickMat);
       pickMesh.userData.nodeId = node.id;
       grp.add(pickMesh);
-      pickMeshes.push(pickMesh);
 
-      const tetherMat = trackMat(
-        new THREE.MeshBasicMaterial({ color: deckColor, transparent: true, opacity: 0.48 }),
-      );
+      const tetherMat = new THREE.MeshBasicMaterial({ color: deckColor, transparent: true, opacity: 0.48 });
       const tetherMesh = new THREE.Mesh(tetherGeo, tetherMat);
-      const floorRingMat = trackMat(
-        new THREE.MeshBasicMaterial({
-          color: deckColor,
-          transparent: true,
-          opacity: 0.55,
-          side: THREE.DoubleSide,
-        }),
-      );
+      const floorRingMat = new THREE.MeshBasicMaterial({
+        color: deckColor,
+        transparent: true,
+        opacity: 0.55,
+        side: THREE.DoubleSide,
+      });
       const floorRingMesh = new THREE.Mesh(floorRingGeo, floorRingMat);
       floorRingMesh.rotation.x = -Math.PI / 2;
 
       scene.add(grp, tetherMesh, floorRingMesh);
-      nodeRigs.set(node.id, {
+      return {
         node,
         group: grp,
         coreMesh,
         coreMat,
+        padMat,
         haloMesh,
         shieldMat,
         tetherMesh,
@@ -604,8 +670,17 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         floorRingMesh,
         floorRingMat,
         pickMesh,
-      });
-    }
+      };
+    };
+
+    const disposeStructuralNodeRig = (rig: NodeRig) => {
+      scene.remove(rig.group, rig.tetherMesh, rig.floorRingMesh);
+      rig.coreMat.dispose();
+      rig.padMat?.dispose();
+      rig.shieldMat?.dispose();
+      rig.tetherMat.dispose();
+      rig.floorRingMat.dispose();
+    };
 
     // 3. 정적 Line2(척추·맥락) + 지연 생성·재사용 광섬유 튜브(활성) + 3D 위성 + 4D 충격파 그룹
     const backboneGroup = new THREE.Group();
@@ -634,6 +709,8 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
     let lastTopologyNodes: readonly OntologyNode[] | null = null;
     let lastTopologyLinks: readonly OntologyLink[] | null = null;
     let lastTopologyExplode = Number.NaN;
+    let lastTopologyDecks: OntologyCanvasProps['decks'] = undefined;
+    let lastTopologyTicks: OntologyCanvasProps['xAxisTicks'] = undefined;
     let lastSatelliteSig = '';
     let lastShockwaveSig = '';
 
@@ -751,6 +828,43 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         if (rig.shieldMat) {
           rig.shieldMat.uniforms.uFlare.value = isShielded ? 1.25 : 0.22;
         }
+      }
+
+      // 동형 InstancedMesh 전략 멤버 상태 갱신 (행렬 스케일 + 인스턴스 색상만 갱신, 지오메트리 재빌드 0건)
+      for (let i = 0; i < instancedNodes.length; i += 1) {
+        const node = instancedNodes[i];
+        const vec = posMap.get(node.id);
+        if (!vec) continue;
+        const overlay = p.telemetry.nodeOverlays[node.id];
+        const toneHex = overlay ? TONE_HEX[overlay.tone] : 0xa78bfa;
+        const isSelected = p.selectedNodeId === node.id;
+        const isHovered = p.hoveredNodeId === node.id;
+        const isActive = p.activeNodeIds.has(node.id);
+        const isNeighbor = selectedNeighbors.has(node.id);
+        const isHighlighted = isSelected || isHovered || isActive || isNeighbor;
+        const isDimmed = focusExists && !isHighlighted;
+
+        const scaleScalar = isSelected ? 1.32 : isHovered ? 1.18 : isActive ? 1.14 : isDimmed ? 0.82 : 1.0;
+        instancedPos.copy(vec);
+        instancedScale.set(scaleScalar, scaleScalar, scaleScalar);
+        instancedMatrix.compose(instancedPos, instancedQuat, instancedScale);
+        instancedCoreMesh.setMatrixAt(i, instancedMatrix);
+
+        instancedColor.setHex(toneHex);
+        if (isDimmed) {
+          instancedColor.multiplyScalar(0.32);
+        } else if (isSelected || isActive) {
+          instancedColor.lerp(whiteColor, 0.28);
+        }
+        instancedCoreMesh.setColorAt(i, instancedColor);
+        instancedFloorMesh.setColorAt(i, instancedColor);
+        instancedTetherMesh.setColorAt(i, instancedColor);
+      }
+      if (instancedNodes.length > 0) {
+        instancedCoreMesh.instanceMatrix.needsUpdate = true;
+        if (instancedCoreMesh.instanceColor) instancedCoreMesh.instanceColor.needsUpdate = true;
+        if (instancedFloorMesh.instanceColor) instancedFloorMesh.instanceColor.needsUpdate = true;
+        if (instancedTetherMesh.instanceColor) instancedTetherMesh.instanceColor.needsUpdate = true;
       }
 
       const focusCtx = {
@@ -879,7 +993,9 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         topologyBuilt &&
         lastTopologyNodes === p.nodes &&
         lastTopologyLinks === p.links &&
-        lastTopologyExplode === p.explodeFactor
+        lastTopologyExplode === p.explodeFactor &&
+        lastTopologyDecks === p.decks &&
+        lastTopologyTicks === p.xAxisTicks
       ) {
         return;
       }
@@ -887,17 +1003,73 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       lastTopologyNodes = p.nodes;
       lastTopologyLinks = p.links;
       lastTopologyExplode = p.explodeFactor;
+      lastTopologyDecks = p.decks;
+      lastTopologyTicks = p.xAxisTicks;
 
-      // 데크 및 X축 레일 Y 업데이트
-      for (const deck of ONTOLOGY_DECKS) {
-        const grp = deckGroups.get(deck.id);
-        if (grp) grp.position.y = computeExplodedY(deck.id, p.explodeFactor);
+      const activeDecks = p.decks ?? ONTOLOGY_DECKS;
+      const activeDeckMap = new Map(activeDecks.map(d => [d.id, d]));
+      const activeTicks = p.xAxisTicks ?? ONTOLOGY_X_AXIS_TICKS;
+
+      // 데크 Y·악센트 및 X축 레일 눈금 동기화
+      for (const deck of activeDecks) {
+        const entry = deckGroups.get(deck.id);
+        if (!entry) continue;
+        entry.group.position.y = computeExplodedY(deck.id, p.explodeFactor);
+        entry.deckMat.uniforms.uAccent.value.set(deck.accent);
+        entry.trimMat.color.set(deck.accent);
       }
       railGroup.position.y = computeExplodedY('L1', p.explodeFactor) - 0.14;
+      for (let i = 0; i < railTickMeshes.length; i += 1) {
+        const tm = railTickMeshes[i];
+        const tick = activeTicks[i];
+        if (tick) {
+          tm.visible = true;
+          tm.position.set(tick.x, 0.05, 5.0);
+        } else {
+          tm.visible = false;
+        }
+      }
 
-      // 노드 3D 좌표·수직 테더·바닥 링 갱신
-      posMap.clear();
+      // 구조/허브 노드 리컨실리에이션 (렌즈 전환·클러스터 펼침 시에만 갱신, 공유 지오메트리 보존)
+      const structuralNodes: OntologyNode[] = [];
+      instancedNodes.length = 0;
       for (const node of p.nodes) {
+        if (node.isInstancedMember) {
+          if (instancedNodes.length < MAX_INSTANCED_MEMBERS) {
+            instancedNodes.push(node);
+          }
+        } else {
+          structuralNodes.push(node);
+        }
+      }
+
+      const nextStructuralIds = new Set(structuralNodes.map(n => n.id));
+      for (const [id, rig] of [...nodeRigs.entries()]) {
+        if (!nextStructuralIds.has(id)) {
+          disposeStructuralNodeRig(rig);
+          nodeRigs.delete(id);
+        }
+      }
+      pickMeshes.length = 0;
+      for (const node of structuralNodes) {
+        let rig = nodeRigs.get(node.id);
+        const accent = activeDeckMap.get(node.layer)?.accent ?? ONTOLOGY_DECK_MAP.get(node.layer)?.accent ?? '#38bdf8';
+        if (!rig || rig.node.role !== node.role || rig.node.isHardGate !== node.isHardGate || rig.node.isLockedPlane !== node.isLockedPlane) {
+          if (rig) {
+            disposeStructuralNodeRig(rig);
+            nodeRigs.delete(node.id);
+          }
+          rig = createStructuralNodeRig(node, accent);
+          nodeRigs.set(node.id, rig);
+        } else {
+          rig.node = node;
+        }
+        pickMeshes.push(rig.pickMesh);
+      }
+
+      // 노드 3D 좌표·수직 테더·바닥 링 갱신 (구조 노드 + InstancedMesh 전략 멤버)
+      posMap.clear();
+      for (const node of structuralNodes) {
         const [nx, ny, nz] = computeNodePosition(node, p.explodeFactor);
         posMap.set(node.id, new THREE.Vector3(nx, ny, nz));
         const rig = nodeRigs.get(node.id);
@@ -911,9 +1083,41 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         rig.floorRingMesh.position.set(nx, deckY + 0.03, nz);
       }
 
+      instancedCoreMesh.count = instancedNodes.length;
+      instancedFloorMesh.count = instancedNodes.length;
+      instancedTetherMesh.count = instancedNodes.length;
+      for (let i = 0; i < instancedNodes.length; i += 1) {
+        const node = instancedNodes[i];
+        const [nx, ny, nz] = computeNodePosition(node, p.explodeFactor);
+        posMap.set(node.id, new THREE.Vector3(nx, ny, nz));
+        const deckY = computeExplodedY(node.layer, p.explodeFactor);
+        const lift = Math.max(0.12, ny - deckY);
+
+        instancedPos.set(nx, ny, nz);
+        instancedScale.set(1, 1, 1);
+        instancedMatrix.compose(instancedPos, instancedQuat, instancedScale);
+        instancedCoreMesh.setMatrixAt(i, instancedMatrix);
+
+        instancedPos.set(nx, deckY + 0.03, nz);
+        instancedScale.set(0.74, 0.74, 0.74);
+        instancedMatrix.compose(instancedPos, instancedFloorQuat, instancedScale);
+        instancedFloorMesh.setMatrixAt(i, instancedMatrix);
+
+        instancedPos.set(nx, deckY + lift * 0.5, nz);
+        instancedScale.set(0.8, lift, 0.8);
+        instancedMatrix.compose(instancedPos, instancedQuat, instancedScale);
+        instancedTetherMesh.setMatrixAt(i, instancedMatrix);
+      }
+      if (instancedNodes.length > 0) {
+        instancedCoreMesh.instanceMatrix.needsUpdate = true;
+        instancedFloorMesh.instanceMatrix.needsUpdate = true;
+        instancedTetherMesh.instanceMatrix.needsUpdate = true;
+        instancedCoreMesh.computeBoundingSphere();
+      }
+
       // 링크 정적 Line2 지오메트리 재구성(활성 광섬유 튜브는 첫 활성 시 지연 생성·재사용)
       clearLinkRigs();
-      const resW = Math.max(300, container.clientWidth || 900);
+      const resW = Math.max(200, container.clientWidth || 900);
       const resH = Math.max(340, container.clientHeight || 580);
 
       for (const link of p.links) {
@@ -965,25 +1169,31 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
     syncShockwavesRef.current = syncShockwaves;
     rebuildTopologyAndLayout();
 
+    const syncOrthoFrustum = (explodeFactor: number, w: number, h: number) => {
+      const asp = w / h;
+      const dist = activeCamera.position.distanceTo(controls.target);
+      const explodeScale = 0.72 + 0.28 * Math.max(1.0, explodeFactor);
+      const halfH = Math.max(11, dist * Math.tan(THREE.MathUtils.degToRad(24)) * explodeScale);
+      orthoCam.left = -halfH * asp;
+      orthoCam.right = halfH * asp;
+      orthoCam.top = halfH;
+      orthoCam.bottom = -halfH;
+      orthoCam.updateProjectionMatrix();
+    };
+
     // 카메라 원근 ↔ 직교 CAD 전환 (타깃·거리 보존)
     updateCameraModeRef.current = mode => {
       const target = controls.target.clone();
       const pos = activeCamera.position.clone();
-      const dist = pos.distanceTo(target);
-      const w = Math.max(300, container.clientWidth || 900);
+      const w = Math.max(200, container.clientWidth || 900);
       const h = Math.max(340, container.clientHeight || 580);
       const asp = w / h;
 
       if (mode === 'orthographic') {
-        const halfH = Math.max(11, dist * Math.tan(THREE.MathUtils.degToRad(24)));
-        orthoCam.left = -halfH * asp;
-        orthoCam.right = halfH * asp;
-        orthoCam.top = halfH;
-        orthoCam.bottom = -halfH;
         orthoCam.position.copy(pos);
         orthoCam.lookAt(target);
-        orthoCam.updateProjectionMatrix();
         activeCamera = orthoCam;
+        syncOrthoFrustum(propsRef.current.explodeFactor, w, h);
       } else {
         perspCam.aspect = asp;
         perspCam.position.copy(pos);
@@ -1022,9 +1232,15 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
       pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointerNdc, activeCamera);
-      const hits = raycaster.intersectObjects(pickMeshes, false);
+      const targets: THREE.Object3D[] =
+        instancedCoreMesh.count > 0 ? [...pickMeshes, instancedCoreMesh] : pickMeshes;
+      const hits = raycaster.intersectObjects(targets, false);
       if (hits.length === 0) return null;
-      return (hits[0].object.userData.nodeId as string | undefined) ?? null;
+      const first = hits[0];
+      if (first.object === instancedCoreMesh && typeof first.instanceId === 'number') {
+        return instancedNodes[first.instanceId]?.id ?? null;
+      }
+      return (first.object.userData.nodeId as string | undefined) ?? null;
     };
 
     const onPointerDown = (e: PointerEvent) => {
@@ -1053,7 +1269,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
     let curW = width0;
     let curH = height0;
     const onResize = () => {
-      curW = Math.max(280, container.clientWidth || 800);
+      curW = Math.max(200, container.clientWidth || 800);
       curH = Math.max(320, container.clientHeight || 540);
       const asp = curW / curH;
       perspCam.aspect = asp;
@@ -1088,6 +1304,8 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
     };
 
     const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const placedNodeBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const prioritizedNodes: Array<{ node: OntologyNode; priority: number }> = [];
 
     const animate = () => {
       rafId = window.requestAnimationFrame(animate);
@@ -1144,22 +1362,29 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       // DOM ref 직접 투영 (Zero setState!)
       const focusExists =
         p.selectedNodeId !== null || p.hoveredNodeId !== null || p.activeNodeIds.size > 0;
+      const activeDecks = p.decks ?? ONTOLOGY_DECKS;
+      const activeTicks = p.xAxisTicks ?? ONTOLOGY_X_AXIS_TICKS;
 
-      for (const deck of ONTOLOGY_DECKS) {
+      // 데크 라벨 영역을 노드 라벨 충돌 집합에 선등록해 데크-노드 겹침 원천 차단
+      placedNodeBoxes.length = 0;
+      for (const deck of activeDecks) {
         const el = deckLabelRefs.current[deck.id];
         if (!el) continue;
         const y = computeExplodedY(deck.id, p.explodeFactor);
-        const sp = projectToScreen(projVec.set(-11.4, y, 4.4));
+        const sp = projectToScreen(projVec.set(-11.8, y, 4.5));
         if (!sp.visible || sp.x < -60 || sp.x > curW + 60) {
           el.style.opacity = '0';
         } else {
+          const dx = Math.round(Math.max(8, sp.x));
+          const dy = Math.round(sp.y);
           el.style.opacity = '0.92';
-          el.style.transform = `translate3d(${Math.round(Math.max(8, sp.x))}px, ${Math.round(sp.y)}px, 0)`;
+          el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+          placedNodeBoxes.push({ x: dx + 44, y: dy, w: 94, h: 22 });
         }
       }
 
       const railY = computeExplodedY('L1', p.explodeFactor) - 0.14;
-      for (const tick of ONTOLOGY_X_AXIS_TICKS) {
+      for (const tick of activeTicks) {
         const el = axisLabelRefs.current[tick.label];
         if (!el) continue;
         const sp = projectToScreen(projVec.set(tick.x, railY, 5.4));
@@ -1171,19 +1396,38 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         }
       }
 
+      // 노드 DOM 라벨 우선순위 정렬 + 2D 바운딩박스 충돌 방지(겹침 0건)
+      prioritizedNodes.length = 0;
       for (const node of p.nodes) {
+        const priority =
+          p.selectedNodeId === node.id || p.hoveredNodeId === node.id
+            ? 3
+            : p.activeNodeIds.has(node.id) || p.shieldGateIds.has(node.id) || node.isHardGate
+              ? 2
+              : node.isInstancedMember
+                ? 0
+                : 1;
+        prioritizedNodes.push({ node, priority });
+      }
+      prioritizedNodes.sort((a, b) => b.priority - a.priority);
+
+      for (const { node, priority } of prioritizedNodes) {
         const el = nodeLabelRefs.current[node.id];
-        const rig = nodeRigs.get(node.id);
-        if (!el || !rig) continue;
-        const sp = projectToScreen(projVec.set(rig.group.position.x, rig.group.position.y - 0.72, rig.group.position.z));
-        const isPrimary =
-          p.selectedNodeId === node.id ||
-          p.hoveredNodeId === node.id ||
-          p.activeNodeIds.has(node.id) ||
-          p.shieldGateIds.has(node.id);
+        const worldVec = posMap.get(node.id);
+        if (!el || !worldVec) continue;
+        const sp = projectToScreen(projVec.set(worldVec.x, worldVec.y - 0.72, worldVec.z));
+        const isPrimary = priority >= 2;
         if (!sp.visible || sp.x < -30 || sp.x > curW + 30 || sp.y < -20 || sp.y > curH + 20) {
           el.style.opacity = '0';
+          continue;
+        }
+        const collides =
+          priority < 3 &&
+          placedNodeBoxes.some(b => Math.abs(b.x - sp.x) < 76 && Math.abs(b.y - sp.y) < 19);
+        if (collides) {
+          el.style.opacity = '0';
         } else {
+          placedNodeBoxes.push({ x: sp.x, y: sp.y, w: 76, h: 19 });
           el.style.opacity = focusExists && !isPrimary ? '0.28' : '0.96';
           el.style.transform = `translate3d(${Math.round(sp.x)}px, ${Math.round(sp.y)}px, 0)`;
         }
@@ -1222,13 +1466,13 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
           el.style.opacity = '0';
           continue;
         }
-        const rig = nodeRigs.get(pin.nodeId);
-        if (!rig) {
+        const worldVec = posMap.get(pin.nodeId);
+        if (!worldVec) {
           el.style.opacity = '0';
           continue;
         }
         const sp = projectToScreen(
-          projVec.set(rig.group.position.x, rig.group.position.y + 1.35, rig.group.position.z),
+          projVec.set(worldVec.x, worldVec.y + 1.35, worldVec.z),
         );
         if (!sp.visible) {
           el.style.opacity = '0';
@@ -1254,6 +1498,11 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       clearLinkRigs();
       clearSatellites();
       clearShockwaves();
+      for (const rig of nodeRigs.values()) disposeStructuralNodeRig(rig);
+      nodeRigs.clear();
+      instancedCoreMesh.dispose();
+      instancedFloorMesh.dispose();
+      instancedTetherMesh.dispose();
       for (const geo of deckEdgeGeos) geo.dispose();
       for (const geo of sharedGeometries) geo.dispose();
       for (const mat of trackedMaterials) mat.dispose();
@@ -1286,7 +1535,10 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
 
   useEffect(() => {
     rebuildTopologyRef.current?.();
-  }, [props.nodes, props.links, props.explodeFactor]);
+    if (props.cameraMode === 'orthographic') {
+      updateCameraModeRef.current?.('orthographic');
+    }
+  }, [props.nodes, props.links, props.explodeFactor, props.decks, props.xAxisTicks, props.cameraMode]);
 
   useEffect(() => {
     updateVisualsRef.current?.();
@@ -1321,10 +1573,13 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
     return <Fallback25DOntologyCanvas {...props} />;
   }
 
+  const renderDecks = props.decks ?? ONTOLOGY_DECKS;
+  const renderTicks = props.xAxisTicks ?? ONTOLOGY_X_AXIS_TICKS;
+
   return (
     <div ref={containerRef} className="ontology-canvas-stage" data-renderer="three-webgl">
       <div className="ontology-overlay-layer" aria-hidden="true">
-        {ONTOLOGY_DECKS.map(deck => (
+        {renderDecks.map(deck => (
           <div
             key={deck.id}
             ref={el => {
@@ -1336,7 +1591,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
             {deck.shortLabel}
           </div>
         ))}
-        {ONTOLOGY_X_AXIS_TICKS.map(tick => (
+        {renderTicks.map(tick => (
           <div
             key={tick.label}
             ref={el => {

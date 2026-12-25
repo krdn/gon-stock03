@@ -2,15 +2,19 @@ import type {
   CameraMode,
   FourDCalloutPin,
   LiveTelemetrySummary,
+  OntologyDeck,
   OntologyLink,
   OntologyNode,
   OntologySatelliteNode,
+  OntologyXAxisTick,
   RenderQuality,
 } from './types';
 
 export interface OntologyCanvasProps {
   nodes: readonly OntologyNode[];
   links: readonly OntologyLink[];
+  decks?: readonly OntologyDeck[];
+  xAxisTicks?: readonly OntologyXAxisTick[];
   telemetry: LiveTelemetrySummary;
   selectedNodeId: string | null;
   hoveredNodeId: string | null;

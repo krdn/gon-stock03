@@ -27,6 +27,11 @@ const RELATION_HEX: Record<string, string> = {
   '게이트 차단': '#fb7185',
   격리: '#94a3b8',
   '복구·대사': '#2dd4bf',
+  '데이터 공급': '#38bdf8',
+  '지표 산출': '#34d399',
+  '전략 소속': '#c084fc',
+  '환경·한도 검증': '#f59e0b',
+  '실행 경로(표시)': '#fb7185',
 };
 
 /**
@@ -81,7 +86,7 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     const resize = () => {
-      width = Math.max(280, container.clientWidth || 800);
+      width = Math.max(200, container.clientWidth || 800);
       height = Math.max(320, container.clientHeight || 560);
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
@@ -146,7 +151,10 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
       shieldActive: boolean,
       timeSec: number,
     ) => {
-      const r = Math.max(7, (node.isHardGate ? 14 : node.role === 'plane' ? 13 : 11) * p.scale);
+      const r = Math.max(
+        node.isInstancedMember ? 5.5 : 7,
+        (node.isHardGate ? 14 : node.isInstancedMember ? 7.5 : node.role === 'plane' ? 13 : 11) * p.scale,
+      );
       ctx.save();
       ctx.globalAlpha = isDimmed ? 0.28 : 1;
 
@@ -242,7 +250,10 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
       ctx.fillRect(0, 0, width, height);
 
       // 1. 5층 유리 데크 + 격자선 (하층 L1 → 상층 L5)
-      const deckOrder = [...ONTOLOGY_DECKS].reverse();
+      const activeDecks = p.decks ?? ONTOLOGY_DECKS;
+      const activeDeckMap = new Map(activeDecks.map(d => [d.id, d]));
+      const activeTicks = p.xAxisTicks ?? ONTOLOGY_X_AXIS_TICKS;
+      const deckOrder = [...activeDecks].reverse();
       for (const deck of deckOrder) {
         const y = computeExplodedY(deck.id, p.explodeFactor);
         const c1 = project(-11.4, y, -4.4);
@@ -303,7 +314,7 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
 
       ctx.font = '500 9.5px "Noto Sans KR", sans-serif';
       ctx.textAlign = 'center';
-      for (const tick of ONTOLOGY_X_AXIS_TICKS) {
+      for (const tick of activeTicks) {
         const tp = project(tick.x, railY, 5.1);
         ctx.fillStyle = '#38bdf8';
         ctx.beginPath();
@@ -435,13 +446,14 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
         (a, b) => (nodeProjMap.get(a.id)?.depth ?? 0) - (nodeProjMap.get(b.id)?.depth ?? 0),
       );
       const hitList: Array<{ id: string; sx: number; sy: number; r: number; depth: number }> = [];
+      const drawnNodeLabels: Array<{ x: number; y: number }> = [];
 
       for (const node of sortedNodes) {
         const pos = nodePosMap.get(node.id)!;
         const np = nodeProjMap.get(node.id)!;
         const deckY = computeExplodedY(node.layer, p.explodeFactor);
         const floorPt = project(pos[0], deckY, pos[2]);
-        const deck = ONTOLOGY_DECK_MAP.get(node.layer);
+        const deck = activeDeckMap.get(node.layer) ?? ONTOLOGY_DECK_MAP.get(node.layer);
         const overlay = p.telemetry.nodeOverlays[node.id];
         const color = overlay ? TONE_HEX[overlay.tone] : deck?.accent ?? '#38bdf8';
 
@@ -475,16 +487,30 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
         ctx.restore();
 
         drawNodeShape(node, np, color, isHighlighted, isDimmed, shieldActive, timeSec);
-        hitList.push({ id: node.id, sx: np.sx, sy: np.sy, r: Math.max(16, 15 * np.scale), depth: np.depth });
+        hitList.push({
+          id: node.id,
+          sx: np.sx,
+          sy: np.sy,
+          r: Math.max(node.isInstancedMember ? 12 : 16, (node.isInstancedMember ? 11 : 15) * np.scale),
+          depth: np.depth,
+        });
 
-        // 노드 라벨
-        ctx.save();
-        ctx.globalAlpha = isDimmed ? 0.32 : 0.96;
-        ctx.font = `${isSelected || isActive ? '700' : '500'} 10.5px "Noto Sans KR", sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.fillStyle = isSelected || isActive ? '#ffffff' : '#dbeafe';
-        ctx.fillText(node.shortLabel, np.sx, np.sy + Math.max(18, 17 * np.scale));
-        ctx.restore();
+        // 노드 라벨 (2D 충돌 회피 — 선택·호버·활성은 최우선 유지)
+        const ly = np.sy + Math.max(18, 17 * np.scale);
+        const mustShow = isSelected || isHovered;
+        const collides =
+          !mustShow &&
+          drawnNodeLabels.some(lb => Math.abs(lb.x - np.sx) < 74 && Math.abs(lb.y - ly) < 17);
+        if (!collides) {
+          drawnNodeLabels.push({ x: np.sx, y: ly });
+          ctx.save();
+          ctx.globalAlpha = isDimmed ? 0.32 : 0.96;
+          ctx.font = `${isSelected || isActive ? '700' : '500'} 10.5px "Noto Sans KR", sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.fillStyle = isSelected || isActive ? '#ffffff' : '#dbeafe';
+          ctx.fillText(node.shortLabel, np.sx, ly);
+          ctx.restore();
+        }
       }
       screenNodesRef.current = hitList;
 
@@ -626,6 +652,8 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
   }, [
     props.nodes,
     props.links,
+    props.decks,
+    props.xAxisTicks,
     props.selectedNodeId,
     props.hoveredNodeId,
     props.activeNodeIds,
