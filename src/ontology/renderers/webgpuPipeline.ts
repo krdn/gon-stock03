@@ -145,10 +145,11 @@ export async function initWebGPUPipeline(params: {
     return null;
   }
 
+  const preSoftwareCheck = detectSoftwareWebGL();
   let renderer: WebGPURenderer;
   try {
     renderer = new WebGPURenderer({
-      antialias: true,
+      antialias: !preSoftwareCheck,
       powerPreference: 'high-performance',
       alpha: false,
     });
@@ -198,7 +199,7 @@ export async function initWebGPUPipeline(params: {
     });
   }
 
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(isSoftwareGpu ? 1 : Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(width, height);
   renderer.toneMapping = ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.12;
@@ -216,17 +217,20 @@ export async function initWebGPUPipeline(params: {
   };
   renderer.domElement.addEventListener('webglcontextlost', onContextLost, false);
 
-  // 스튜디오 IBL 반사 환경(PMREM RoomEnvironment)
+  // 스튜디오 IBL 반사 환경(PMREM RoomEnvironment): 하드웨어 GPU에서만 생성하고 소프트웨어 WebGL(SwiftShader)에서는
+  // 3점 조명 직결 렌더로 전환해 CI/저사양 셰이더 컴파일 및 픽셀당 PBR 비용을 대폭 절감한다.
   let pmrem: PMREMGenerator | null = null;
   let envTarget: RenderTarget | null = null;
-  try {
-    pmrem = new PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    envTarget = pmrem.fromScene(roomEnv, 0.04);
-    scene.environment = envTarget.texture;
-    roomEnv.dispose();
-  } catch {
-    // IBL 생성 불가 환경에서는 기본 3점 조명으로 안전 계속
+  if (!isSoftwareGpu) {
+    try {
+      pmrem = new PMREMGenerator(renderer);
+      const roomEnv = new RoomEnvironment();
+      envTarget = pmrem.fromScene(roomEnv, 0.04);
+      scene.environment = envTarget.texture;
+      roomEnv.dispose();
+    } catch {
+      // IBL 생성 불가 환경에서는 기본 3점 조명으로 안전 계속
+    }
   }
 
   // 통합 TSL RenderPipeline (GTAO + Normal/Depth CAD Sobel 외곽선 + 선택적 Bloom)

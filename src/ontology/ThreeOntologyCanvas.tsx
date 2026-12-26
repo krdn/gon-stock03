@@ -54,7 +54,6 @@ import {
   createShockwaveMaterial,
   type DeckGridMaterialHandle,
   type LayerCodeSpriteHandle,
-  type ShockwaveMaterialHandle,
 } from './renderers/tslMaterials';
 import {
   canCreateWebGLContext,
@@ -325,22 +324,25 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         radius: number;
         heightOffset: number;
       }> = [];
-      const shockwaveItems: Array<{ mesh: Mesh; handle: ShockwaveMaterialHandle }> = [];
+      const shockwaveHandle = createShockwaveMaterial(0xf87171);
+      const shockwaveItems: Array<{ mesh: Mesh }> = [];
 
       let lastTopologyKey: string | null = null;
       let lastSatelliteSig = '';
       let lastShockwaveSig = '';
+      let frameDirty = true;
+      let lastSoftwareRenderMs = -1000;
+      const markFrameDirty = () => {
+        frameDirty = true;
+      };
 
       const clearLinkRigs = () => {
         for (const rig of linkRigs) {
           backboneGroup.remove(rig.line);
           rig.lineGeo.dispose();
-          rig.lineMat.dispose();
           if (rig.conduit) {
             activeConduitGroup.remove(rig.conduit.tubeMesh, rig.conduit.coneMesh);
             rig.conduit.tubeGeo.dispose();
-            rig.conduit.tubeHandle.dispose();
-            rig.conduit.coneMat.dispose();
             rig.conduit = null;
           }
         }
@@ -362,7 +364,6 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       const clearShockwaves = () => {
         for (const sw of shockwaveItems) {
           shockwaveGroup.remove(sw.mesh);
-          sw.handle.dispose();
         }
         shockwaveItems.length = 0;
         lastShockwaveSig = '';
@@ -408,8 +409,10 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
           rig.floorRingMat.opacity = isDimmed ? 0.14 : 0.65;
           rig.group.scale.setScalar(isSelected ? 1.16 : isHovered ? 1.09 : 1.0);
 
-          if (rig.shieldHandle) {
-            rig.shieldHandle.setFlare(isShielded ? 1.25 : 0.22);
+          if (rig.shieldMesh) {
+            rig.shieldMesh.material = isShielded
+              ? sharedRes.shieldFlaredHandle.material
+              : sharedRes.shieldIdleHandle.material;
           }
         }
 
@@ -471,25 +474,25 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
           if (tier === 'active') {
             rig.line.visible = false;
             const conduit = ensureActiveConduit(
+              sharedRes,
               rig,
               activeConduitGroup,
-              sharedRes.coneArrowGeo,
-              curve => new TubeGeometry(curve, 24, 0.085, 8, false),
+              curve => new TubeGeometry(curve, 18, 0.085, 7, false),
             );
             conduit.tubeMesh.visible = true;
             conduit.coneMesh.visible = true;
             activeLinkMeta.push({ relation: rig.link.relation, midpoint: rig.midpoint });
           } else {
             rig.line.visible = true;
-            rig.lineMat.color.setHex(tier === 'backbone' ? rig.colorHex : 0x64748b);
-            rig.lineMat.linewidth = tier === 'backbone' ? 2.1 : 1.0;
-            rig.lineMat.opacity = tier === 'backbone' ? 0.54 : 0.06;
+            rig.line.material =
+              tier === 'backbone' ? rig.backboneMat : sharedRes.contextLineMat;
             if (rig.conduit) {
               rig.conduit.tubeMesh.visible = false;
               rig.conduit.coneMesh.visible = false;
             }
           }
         }
+        markFrameDirty();
       };
 
       const syncSatellites = (force = false) => {
@@ -562,13 +565,13 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         for (const wfId of sortedIds) {
           const vec = posMap.get(wfId);
           if (!vec) continue;
-          const handle = createShockwaveMaterial(0xf87171);
-          const mesh = new Mesh(sharedRes.shockPlaneGeo, handle.material);
+          const mesh = new Mesh(sharedRes.shockPlaneGeo, shockwaveHandle.material);
           mesh.rotation.x = -Math.PI / 2;
           mesh.position.set(vec.x, vec.y - 0.1, vec.z);
           shockwaveGroup.add(mesh);
-          shockwaveItems.push({ mesh, handle });
+          shockwaveItems.push({ mesh });
         }
+        markFrameDirty();
       };
 
       /**
@@ -709,7 +712,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
           const sVec = posMap.get(link.source);
           const tVec = posMap.get(link.target);
           if (!sVec || !tVec) continue;
-          const rig = createLinkRig(link, sVec, tVec);
+          const rig = createLinkRig(sharedRes, link, sVec, tVec);
           backboneGroup.add(rig.line);
           linkRigs.push(rig);
         }
@@ -717,6 +720,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         updateVisualStates();
         syncSatellites(true);
         syncShockwaves(true);
+        markFrameDirty();
       };
 
       rebuildTopologyRef.current = rebuildTopologyAndLayout;
@@ -759,6 +763,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         controls.object = activeCamera;
         pipeline.setCamera(activeCamera);
         controls.update();
+        markFrameDirty();
       };
 
       let cameraLerpTarget: { pos: Vector3; target: Vector3 } | null = null;
@@ -772,7 +777,13 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         } else {
           cameraLerpTarget = { pos: destPos, target: destTarget };
         }
+        markFrameDirty();
       };
+
+      const onControlsChange = () => {
+        markFrameDirty();
+      };
+      controls.addEventListener('change', onControlsChange);
 
       // 포인터 Raycasting
       const raycaster = new Raycaster();
@@ -832,6 +843,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         orthoCam.right = curHalfH * asp;
         orthoCam.updateProjectionMatrix();
         pipeline.resize(curW, curH);
+        markFrameDirty();
       };
       const ro = new ResizeObserver(onResize);
       ro.observe(container);
@@ -855,10 +867,18 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       const placedNodeBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
       const prioritizedNodes: Array<{ node: OntologyNode; priority: number }> = [];
 
-      const animate = () => {
+      const animate = (nowMs: number) => {
         if (disposed) return;
         rafId = window.requestAnimationFrame(animate);
         if (document.hidden) return;
+
+        // 소프트웨어 WebGL(SwiftShader 등)에서는 상태/조작 변경 시 즉시 1프레임 갱신하고
+        // 유휴 애니메이션은 150ms 주기로 페이싱해 메인 스레드 클릭·DOM 응답성을 보장한다.
+        if (pipeline.isSoftwareGpu && !frameDirty && nowMs - lastSoftwareRenderMs < 150) {
+          return;
+        }
+        frameDirty = false;
+        lastSoftwareRenderMs = nowMs;
 
         const p = propsRef.current;
         const dt = Math.min(0.05, clock.getDelta());
@@ -871,18 +891,14 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
           if (activeCamera.position.distanceTo(cameraLerpTarget.pos) < 0.08) {
             cameraLerpTarget = null;
           }
+          frameDirty = true;
         }
         controls.update();
 
         if (!p.reducedMotion) {
+          sharedRes.updatePooledUniforms(elapsed);
           for (const rig of nodeRigs.values()) {
             if (rig.haloMesh) rig.haloMesh.rotation.z += dt * 0.45;
-            if (rig.shieldHandle) rig.shieldHandle.setTime(elapsed);
-          }
-          for (const rig of linkRigs) {
-            if (rig.conduit && rig.conduit.tubeMesh.visible) {
-              rig.conduit.tubeHandle.setTime(elapsed);
-            }
           }
           for (const sat of satelliteOrbitItems) {
             const a = sat.angle + elapsed * 0.32;
@@ -895,8 +911,8 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
             posAttr.setXYZ(1, sat.mesh.position.x, sat.mesh.position.y, sat.mesh.position.z);
             posAttr.needsUpdate = true;
           }
-          for (let i = 0; i < shockwaveItems.length; i += 1) {
-            shockwaveItems[i].handle.setPhase((elapsed * 0.65 + i * 0.25) % 1);
+          if (shockwaveItems.length > 0) {
+            shockwaveHandle.setPhase((elapsed * 0.65) % 1);
           }
         }
 
@@ -1035,6 +1051,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
       cleanupEngine = () => {
         window.cancelAnimationFrame(rafId);
         ro.disconnect();
+        controls.removeEventListener('change', onControlsChange);
         renderer.domElement.removeEventListener('pointerdown', onPointerDown);
         renderer.domElement.removeEventListener('pointermove', onPointerMove);
         renderer.domElement.removeEventListener('pointerup', onPointerUp);
@@ -1042,6 +1059,7 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         clearLinkRigs();
         clearSatellites();
         clearShockwaves();
+        shockwaveHandle.dispose();
         for (const rig of nodeRigs.values()) disposeStructuralNodeRig(scene, rig);
         nodeRigs.clear();
         for (const entry of deckGroups.values()) {

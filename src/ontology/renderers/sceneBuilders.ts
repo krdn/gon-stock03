@@ -94,6 +94,13 @@ export interface SharedSceneResources {
   pickMat: MeshBasicNodeMaterial;
   darkSlateMat: MeshStandardNodeMaterial;
   glassMat: MeshStandardNodeMaterial;
+  contextLineMat: Line2NodeMaterial;
+  shieldIdleHandle: HexShieldMaterialHandle;
+  shieldFlaredHandle: HexShieldMaterialHandle;
+  getBackboneLineMat: (colorHex: number) => Line2NodeMaterial;
+  getFiberTubeHandle: (colorHex: number) => FiberTubeMaterialHandle;
+  getConeMat: (colorHex: number) => MeshBasicNodeMaterial;
+  updatePooledUniforms: (elapsedSec: number) => void;
   disposeAll: () => void;
 }
 
@@ -154,6 +161,66 @@ export function createSharedSceneResources(): SharedSceneResources {
     }),
   );
 
+  // 색상별 공유 NodeMaterial 풀 (클릭·렌즈 전환 시 TSL 셰이더 재컴파일 0건 보장)
+  const contextLineMat = trackMat(
+    new Line2NodeMaterial({
+      color: 0x64748b,
+      linewidth: 1.0,
+      transparent: true,
+      opacity: 0.06,
+    }),
+  );
+  const backboneLineMats = new Map<number, Line2NodeMaterial>();
+  const fiberTubeHandles = new Map<number, FiberTubeMaterialHandle>();
+  const coneMats = new Map<number, MeshBasicNodeMaterial>();
+
+  const shieldIdleHandle = createHexShieldMaterial(0xfb7185);
+  shieldIdleHandle.setFlare(0.22);
+  const shieldFlaredHandle = createHexShieldMaterial(0xfb7185);
+  shieldFlaredHandle.setFlare(1.25);
+
+  const getBackboneLineMat = (colorHex: number): Line2NodeMaterial => {
+    let mat = backboneLineMats.get(colorHex);
+    if (!mat) {
+      mat = trackMat(
+        new Line2NodeMaterial({
+          color: colorHex,
+          linewidth: 2.1,
+          transparent: true,
+          opacity: 0.54,
+        }),
+      );
+      backboneLineMats.set(colorHex, mat);
+    }
+    return mat;
+  };
+
+  const getFiberTubeHandle = (colorHex: number): FiberTubeMaterialHandle => {
+    let handle = fiberTubeHandles.get(colorHex);
+    if (!handle) {
+      handle = createFiberTubeMaterial(colorHex);
+      fiberTubeHandles.set(colorHex, handle);
+    }
+    return handle;
+  };
+
+  const getConeMat = (colorHex: number): MeshBasicNodeMaterial => {
+    let mat = coneMats.get(colorHex);
+    if (!mat) {
+      mat = trackMat(new MeshBasicNodeMaterial({ color: colorHex }));
+      coneMats.set(colorHex, mat);
+    }
+    return mat;
+  };
+
+  const updatePooledUniforms = (elapsedSec: number) => {
+    shieldIdleHandle.setTime(elapsedSec);
+    shieldFlaredHandle.setTime(elapsedSec);
+    for (const handle of fiberTubeHandles.values()) {
+      handle.setTime(elapsedSec);
+    }
+  };
+
   return {
     sharedGeometries,
     trackedMaterials,
@@ -183,7 +250,20 @@ export function createSharedSceneResources(): SharedSceneResources {
     pickMat,
     darkSlateMat,
     glassMat,
+    contextLineMat,
+    shieldIdleHandle,
+    shieldFlaredHandle,
+    getBackboneLineMat,
+    getFiberTubeHandle,
+    getConeMat,
+    updatePooledUniforms,
     disposeAll: () => {
+      shieldIdleHandle.dispose();
+      shieldFlaredHandle.dispose();
+      for (const handle of fiberTubeHandles.values()) handle.dispose();
+      fiberTubeHandles.clear();
+      backboneLineMats.clear();
+      coneMats.clear();
       for (const geo of sharedGeometries) geo.dispose();
       for (const mat of trackedMaterials) mat.dispose();
       sharedGeometries.clear();
@@ -199,7 +279,7 @@ export interface NodeRig {
   coreMat: MeshStandardNodeMaterial;
   padMat?: MeshStandardNodeMaterial;
   haloMesh?: Mesh;
-  shieldHandle?: HexShieldMaterialHandle;
+  shieldMesh?: Mesh;
   tetherMesh: Mesh;
   tetherMat: MeshBasicNodeMaterial;
   floorRingMesh: Mesh;
@@ -227,7 +307,7 @@ export function createStructuralNodeRig(
   let coreMesh: Mesh;
   let padMat: MeshStandardNodeMaterial | undefined;
   let haloMesh: Mesh | undefined;
-  let shieldHandle: HexShieldMaterialHandle | undefined;
+  let shieldMesh: Mesh | undefined;
 
   if (node.isHardGate) {
     const monolith = new Mesh(res.hexMonolithGeo, res.darkSlateMat);
@@ -244,9 +324,8 @@ export function createStructuralNodeRig(
     grp.add(r1, r2);
     haloMesh = r1;
 
-    shieldHandle = createHexShieldMaterial(0xfb7185);
-    const shieldDome = new Mesh(res.shieldDomeGeo, shieldHandle.material);
-    grp.add(shieldDome);
+    shieldMesh = new Mesh(res.shieldDomeGeo, res.shieldIdleHandle.material);
+    grp.add(shieldMesh);
   } else if (node.role === 'plane') {
     padMat = new MeshStandardNodeMaterial({
       color: node.isLockedPlane ? 0x4c0519 : 0x0f1f38,
@@ -349,7 +428,7 @@ export function createStructuralNodeRig(
     coreMat,
     padMat,
     haloMesh,
-    shieldHandle,
+    shieldMesh,
     tetherMesh,
     tetherMat,
     floorRingMesh,
@@ -358,12 +437,11 @@ export function createStructuralNodeRig(
   };
 }
 
-/** 구조 노드 리그의 개별 재질을 해제하고 씬에서 제거한다(공유 지오메트리는 보존). */
+/** 구조 노드 리그의 개별 재질을 해제하고 씬에서 제거한다(공유 지오메트리·공유 쉴드 재질은 보존). */
 export function disposeStructuralNodeRig(scene: Scene, rig: NodeRig): void {
   scene.remove(rig.group, rig.tetherMesh, rig.floorRingMesh);
   rig.coreMat.dispose();
   rig.padMat?.dispose();
-  rig.shieldHandle?.dispose();
   rig.tetherMat.dispose();
   rig.floorRingMat.dispose();
 }
@@ -371,9 +449,7 @@ export function disposeStructuralNodeRig(scene: Scene, rig: NodeRig): void {
 export interface DynamicConduit {
   tubeMesh: Mesh;
   tubeGeo: BufferGeometry;
-  tubeHandle: FiberTubeMaterialHandle;
   coneMesh: Mesh;
-  coneMat: MeshBasicNodeMaterial;
 }
 
 export interface LinkRig {
@@ -383,7 +459,7 @@ export interface LinkRig {
   midpoint: Vector3;
   line: Line2;
   lineGeo: LineGeometry;
-  lineMat: Line2NodeMaterial;
+  backboneMat: Line2NodeMaterial;
   conduit: DynamicConduit | null;
 }
 
@@ -405,8 +481,9 @@ export function createDeckTrimSegments(accentHex: string): {
   return { edgesGeo, trimMat, segments };
 }
 
-/** 정적 척추/맥락 링크용 WebGPU 호환 Line2 리그를 생성한다. */
+/** 정적 척추/맥락 링크용 WebGPU 호환 Line2 리그를 생성한다(공유 Line2NodeMaterial 풀 재사용). */
 export function createLinkRig(
+  res: SharedSceneResources,
   link: OntologyLink,
   sVec: Vector3,
   tVec: Vector3,
@@ -421,13 +498,8 @@ export function createLinkRig(
 
   const lineGeo = new LineGeometry();
   lineGeo.setPositions(flat);
-  const lineMat = new Line2NodeMaterial({
-    color: link.isBackbone ? colorHex : 0x64748b,
-    linewidth: link.isBackbone ? 2.1 : 1.0,
-    transparent: true,
-    opacity: link.isBackbone ? 0.54 : 0.06,
-  });
-  const line = new Line2(lineGeo, lineMat);
+  const backboneMat = res.getBackboneLineMat(colorHex);
+  const line = new Line2(lineGeo, link.isBackbone ? backboneMat : res.contextLineMat);
   line.computeLineDistances();
 
   return {
@@ -437,7 +509,7 @@ export function createLinkRig(
     midpoint: curve.getPoint(0.5),
     line,
     lineGeo,
-    lineMat,
+    backboneMat,
     conduit: null,
   };
 }
@@ -445,26 +517,26 @@ export function createLinkRig(
 const UP_AXIS = new Vector3(0, 1, 0);
 const TMP_TANGENT = new Vector3();
 
-/** 활성 링크용 TSL 광섬유 튜브 + 3D 방향 원뿔 화살촉을 지연 생성·재사용한다. */
+/** 활성 링크용 TSL 광섬유 튜브 + 3D 방향 원뿔 화살촉을 지연 생성·재사용한다(공유 TSL 재질 풀 사용). */
 export function ensureActiveConduit(
+  res: SharedSceneResources,
   rig: LinkRig,
   activeConduitGroup: Group,
-  coneArrowGeo: ConeGeometry,
   createTubeGeometry: (curve: QuadraticBezierCurve3) => BufferGeometry,
 ): DynamicConduit {
   if (rig.conduit) return rig.conduit;
   const tubeGeo = createTubeGeometry(rig.curve);
-  const tubeHandle = createFiberTubeMaterial(rig.colorHex);
+  const tubeHandle = res.getFiberTubeHandle(rig.colorHex);
   const tubeMesh = new Mesh(tubeGeo, tubeHandle.material);
 
-  const coneMat = new MeshBasicNodeMaterial({ color: rig.colorHex });
-  const coneMesh = new Mesh(coneArrowGeo, coneMat);
+  const coneMat = res.getConeMat(rig.colorHex);
+  const coneMesh = new Mesh(res.coneArrowGeo, coneMat);
   const arrowPoint = rig.curve.getPoint(0.76);
   rig.curve.getTangent(0.76, TMP_TANGENT);
   coneMesh.position.copy(arrowPoint);
   coneMesh.quaternion.setFromUnitVectors(UP_AXIS, TMP_TANGENT.normalize());
 
   activeConduitGroup.add(tubeMesh, coneMesh);
-  rig.conduit = { tubeMesh, tubeGeo, tubeHandle, coneMesh, coneMat };
+  rig.conduit = { tubeMesh, tubeGeo, coneMesh };
   return rig.conduit;
 }
