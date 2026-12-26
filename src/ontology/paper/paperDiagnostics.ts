@@ -6,9 +6,14 @@
  *   `AUTOPILOT_EXECUTION_MODE_LABELS`, `summarizeAutopilotLimits`, `readAutopilotSnapshot`을 직접 재사용한다.
  * - `src/pages/paper-helpers.ts`의 `describeBlockingGates`, `describeAccountBalanceFreshness`,
  *   `summarizePaperRiskTodayOrders`, `buildSymbolNameMap`을 직접 재사용한다.
- * - PM-04 준수: 프레젠테이션 모드 활성화 시 보유 종목명/코드·금액·손익·전략명·집계 건수를 100% 마스킹한다.
+ * - Major 1: KIS 계좌 미조회/실패 상태에서 DEMO 자산·보유 종목을 절대 혼입하지 않는다.
+ * - Major 2: `autopilot` 스냅샷 부재 시 `'미연결 · 확인 대기'`로 정직하게 표기하고 모든 `armBlocks` 사유를 일관 반영한다.
+ * - Major 3: `socketOwner === 'morning'`과 `'manual'`을 엄격히 분리해 장전 보호 소켓에 수동 중지를 지시하지 않는다.
+ * - Major 4: `DEFAULT_PAPER_MAX_QTY(5)`와 `minimumRun.maxQty` 최소값, `realtime.required` 차단을 `/paper`와 일치시킨다.
+ * - PM-04 / Minor 5: 발표 모드에서 0건·보유 수·게이트 수까지 전수 마스킹한다.
  */
-import type { State } from '../../../shared/model';
+import { DEFAULT_PAPER_MAX_QTY } from '../../../shared/contracts';
+import type { KisQuote, State } from '../../../shared/model';
 import {
   AUTOPILOT_EXECUTION_MODE_LABELS,
   AUTOPILOT_HALT_GUIDANCE,
@@ -45,6 +50,24 @@ import type {
   PaperTripleSafetyLimits,
 } from '../types';
 
+/** 서버 독립 게이트만 `describeBlockingGates` SSOT로 추출하기 위한 중립 플레이스홀더 시세(실제 주문 폼 시세 대체 아님). */
+const SERVER_GATE_PLACEHOLDER_QUOTE: KisQuote = {
+  code: '005930',
+  price: 1,
+  change: 0,
+  upper: 2,
+  lower: 1,
+  tickSize: 1,
+  stopped: false,
+  liquidation: false,
+  volume: 0,
+  sector: '',
+  receivedAt: '',
+};
+
+const MANUAL_FORM_CHECK_NOTE =
+  '시세·일봉 조회, 호가단위·입력 수량 한도는 /paper 주문 폼에서 입력 시 최종 확인됩니다.';
+
 function mapCockpitTone(tone: CockpitTone): LiveHealthTone {
   if (tone === 'ok') return 'active';
   if (tone === 'warn') return 'warning';
@@ -66,13 +89,19 @@ export function derivePaperLiveDiagnosis(
 ): PaperLiveDiagnosis {
   const { state, connection, paperRisk, realtime, available } = slice;
   const autopilot = slice.autopilot ?? readAutopilotSnapshot(state);
+  const hasAutopilotSnapshot = Boolean(autopilot);
   const stateExt = state as State & {
     executionBuyHalt?: { locked?: boolean };
     foreignOrderBuyBlocked?: boolean;
     protectiveOnlyLatch?: boolean;
   };
 
-  const unresolvedCount = paperRisk?.unresolvedCount ?? (aux.ledger.sending + aux.ledger.unknown);
+  const ledgerStatus: 'idle' | 'ready' | 'error' =
+    aux.ledger.status ?? (aux.ledger.available ? 'ready' : aux.fetchedAt ? 'error' : 'idle');
+
+  const unresolvedCount =
+    paperRisk?.unresolvedCount ??
+    (ledgerStatus === 'ready' ? aux.ledger.sending + aux.ledger.unknown : 0);
   const executionBuyHaltLocked =
     slice.executionBuyHaltLocked ?? stateExt.executionBuyHalt?.locked === true;
   const foreignOrderBuyBlocked =
@@ -81,50 +110,99 @@ export function derivePaperLiveDiagnosis(
     slice.protectiveOnlyLatch ?? (stateExt.protectiveOnlyLatch === true || autopilot?.protectiveOnlyLatch === true);
   const lossLatchLocked = autopilot?.lossLatch.locked === true;
   const halted = state.risk.halted === true;
+  const newBuyBlocked = halted || unresolvedCount > 0 || executionBuyHaltLocked || lossLatchLocked || foreignOrderBuyBlocked;
 
-  // ── 1단계 SSOT: 잔고 신선도 & 미조회 정직 표기 ──
+  // ── 1단계 SSOT: KIS 전용 잔고 상태 (DEMO 자산·보유 혼입 0건) ──
   const accountFreshness = describeAccountBalanceFreshness(available, connection, autopilot);
-  const accountBalanceUnqueried = available && !connection.balance;
+  const accountState: PaperLiveDiagnosis['accountState'] = !available
+    ? 'offline'
+    : connection.balance
+      ? 'queried'
+      : connection.failure || connection.status.phase === 'error'
+        ? 'failed'
+        : 'unqueried';
+  const accountBalanceUnqueried = accountState === 'unqueried';
   const paperOrdersUnqueried = !paperRisk || paperRisk.orders == null;
   const hasKisCredentials = autopilot ? autopilot.session.hasKisCredentials : connection.configured;
-  const accountFreshnessTone = mapCockpitTone(accountFreshness.hudTone);
-  const accountFreshnessLabel = accountBalanceUnqueried
-    ? '수동 조회 전'
-    : sanitizeOntologyText(accountFreshness.hudFreshLabel, '미확인');
+  const accountFreshnessTone: LiveHealthTone =
+    accountState === 'failed'
+      ? 'alert'
+      : accountState === 'offline'
+        ? 'warning'
+        : mapCockpitTone(accountFreshness.hudTone);
+  const accountFreshnessLabel =
+    accountState === 'offline'
+      ? '서버 확인 대기'
+      : accountState === 'failed'
+        ? '조회 실패'
+        : accountState === 'unqueried'
+          ? '수동 조회 전'
+          : sanitizeOntologyText(accountFreshness.hudFreshLabel, '전체 성공값');
 
-  // ── 2단계 SSOT: 전역 · 자율 실효 · 수동 수량 3중 안전 한도 ──
+  const hudEquityDisplay = presentationMode
+    ? '••••'
+    : accountState === 'queried'
+      ? formatOntologyWon(connection.balance?.totalEquity, false)
+      : accountState === 'failed'
+        ? '조회 실패'
+        : accountState === 'offline'
+          ? '확인 대기'
+          : '수동 조회 전';
+  const hudCashDisplay = presentationMode
+    ? '••••'
+    : accountState === 'queried'
+      ? formatOntologyWon(connection.balance?.cash, false)
+      : accountState === 'failed'
+        ? '조회 실패'
+        : accountState === 'offline'
+          ? '확인 대기'
+          : '수동 조회 전';
+
+  // ── 2단계 SSOT: 전역 · 자율 실효(스냅샷 없으면 미연결·확인 대기) · 수동 수량 한도(Paper.tsx 동일 식) ──
   const apLimits = summarizeAutopilotLimits(autopilot);
-  const manualMaxQtyRaw = state.paperManualMaxQty ?? 1;
+  const manualLimit = state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY;
+  const effectiveManualLimit =
+    aux.ledger.hasMinimumRun && aux.ledger.minimumRunMaxQty != null
+      ? Math.min(manualLimit, aux.ledger.minimumRunMaxQty)
+      : manualLimit;
   const executionModeLabel = autopilot
     ? AUTOPILOT_EXECUTION_MODE_LABELS[autopilot.policy.executionMode]
-    : 'Shadow 관찰 (기본)';
+    : '미연결 · 확인 대기';
 
   const tripleLimits: PaperTripleSafetyLimits = {
     globalMaxOrder: formatOntologyWon(state.risk.maxOrder, presentationMode),
     globalMaxPosition: formatOntologyWon(state.risk.maxPosition, presentationMode),
     globalDailyLoss: formatOntologyWon(state.risk.dailyLoss, presentationMode),
-    autopilotMaxOrder: apLimits
-      ? formatOntologyWon(apLimits.effectiveMaxOrderAmount, presentationMode)
-      : formatOntologyWon(state.risk.maxOrder, presentationMode),
-    autopilotMaxPosition: apLimits
-      ? formatOntologyWon(apLimits.effectiveMaxPositionAmount, presentationMode)
-      : formatOntologyWon(state.risk.maxPosition, presentationMode),
-    autopilotDailyLoss: apLimits
-      ? formatOntologyWon(apLimits.effectiveDailyLossLimit, presentationMode)
-      : formatOntologyWon(state.risk.dailyLoss, presentationMode),
+    autopilotMaxOrder: presentationMode
+      ? '••••'
+      : apLimits
+        ? formatOntologyWon(apLimits.effectiveMaxOrderAmount, false)
+        : '미연결 · 확인 대기',
+    autopilotMaxPosition: presentationMode
+      ? '••••'
+      : apLimits
+        ? formatOntologyWon(apLimits.effectiveMaxPositionAmount, false)
+        : '미연결 · 확인 대기',
+    autopilotDailyLoss: presentationMode
+      ? '••••'
+      : apLimits
+        ? formatOntologyWon(apLimits.effectiveDailyLossLimit, false)
+        : '미연결 · 확인 대기',
     autopilotExecutionModeLabel: presentationMode ? '운용 모드 비공개' : executionModeLabel,
-    manualMaxQty: formatOntologyQty(manualMaxQtyRaw, presentationMode),
+    manualMaxQty: formatOntologyQty(effectiveManualLimit, presentationMode),
+    manualMaxQtyRaw: effectiveManualLimit,
     hasMinimumRun: Boolean(aux.ledger.hasMinimumRun || aux.tradingSettings.hasActiveOnceContract),
     cancelProbeEnabled: Boolean(aux.tradingSettings.cancelProbeEnabled),
+    hasCancelCandidate: Boolean(aux.ledger.hasCancelCandidate),
   };
 
-  // ── 3단계 SSOT: 자율 가동 차단 사유(evaluateArmBlocks) + 소켓 충돌 + 수동 11게이트(describeBlockingGates) ──
+  // ── 3단계 SSOT: 자율 가동 차단 사유(evaluateArmBlocks) + 소켓 충돌 + 수동 서버 독립 게이트 ──
   const phaseMeta = autopilot
     ? AUTOPILOT_PHASE_META[autopilot.phase]
-    : { label: '대기 (스냅샷 없음)', tone: 'neutral' as CockpitTone };
+    : { label: '미연결 · 확인 대기', tone: 'neutral' as CockpitTone };
   const wsModeMeta = autopilot
     ? AUTOPILOT_WS_MODE_META[autopilot.wsMode]
-    : { label: '대기 (미연결)', tone: 'neutral' as CockpitTone };
+    : { label: '미연결 · 확인 대기', tone: 'neutral' as CockpitTone };
 
   const rawArmBlocks = autopilot
     ? evaluateArmBlocks({
@@ -132,9 +210,15 @@ export function derivePaperLiveDiagnosis(
         state,
         autopilot,
         paperRisk,
-        localUnresolvedCount: aux.ledger.sending + aux.ledger.unknown,
+        localUnresolvedCount: ledgerStatus === 'ready' ? aux.ledger.sending + aux.ledger.unknown : 0,
       })
     : [
+        {
+          id: 'autopilot-unavailable',
+          reason: '자율 모의매매 스냅샷이 수신되지 않아(미연결 · 확인 대기) 가동 가능 여부를 확인할 수 없습니다.',
+          actionLabel: '자율 모의매매(#paper-autopilot) 확인',
+          actionHref: '/paper#paper-autopilot',
+        },
         ...(!available
           ? [{ id: 'offline', reason: '로컬 서버 최신 상태가 확인되지 않아 가동할 수 없습니다.' }]
           : []),
@@ -152,8 +236,8 @@ export function derivePaperLiveDiagnosis(
           ? [
               {
                 id: 'unresolved-orders',
-                reason: `미확정(응답 불명·전송 중) 주문 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}이 남아 있어 가동할 수 없습니다.`,
-                actionLabel: '불명 주문 복구로 이동',
+                reason: `미확정(응답 불명·전송 중) 주문 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}이 남아 있어 가동할 수 없습니다. 재주문하지 말고 원장에서 행 상태별 복구를 확인하세요.`,
+                actionLabel: '앱 주문 원장(#paper-ledger) 확인',
                 actionHref: '/paper#paper-ledger',
               },
             ]
@@ -173,25 +257,28 @@ export function derivePaperLiveDiagnosis(
   const armBlocks = rawArmBlocks.map(block => ({
     id: block.id,
     reason:
-      block.id === 'unresolved-orders' && presentationMode
-        ? '미확정(응답 불명·전송 중) 주문 ••건이 남아 있어 가동할 수 없습니다. 원장에서 먼저 복구·대조하세요.'
+      block.id === 'unresolved-orders'
+        ? presentationMode
+          ? '미확정(응답 불명·전송 중) 주문 ••건이 남아 있어 가동할 수 없습니다. 재주문하지 말고 원장에서 행 상태별 복구를 확인하세요.'
+          : `미확정(응답 불명·전송 중) 주문 ${unresolvedCount}건이 남아 있어 가동할 수 없습니다. 재주문하지 말고 #paper-ledger에서 행 상태별 복구(전송 중 대기 / 불명 복구 조회 / 수동 종결 복구)를 확인하세요.`
         : sanitizeOntologyText(block.reason, '가동 조건 확인 필요'),
-    actionLabel: block.actionLabel,
+    actionLabel: block.id === 'unresolved-orders' ? '행 상태별 복구(#paper-ledger) 확인' : block.actionLabel,
     actionHref: normalizeAnchorHref(block.actionHref),
   }));
 
-  // 수동 단건 실시간(#paper-realtime) ↔ 자동 자율매매(#paper-autopilot) 소켓 충돌 감지
+  // 수동 단건 실시간(#paper-realtime) vs 장전·이월 보호(morning) vs 자율매매(autopilot) 소켓 분리
+  const morningOccupied = autopilot?.session.socketOwner === 'morning' || armBlocks.some(b => b.id === 'socket-morning');
   const realtimeManualOccupied =
-    autopilot?.session.socketOwner === 'manual' ||
-    armBlocks.some(b => b.id === 'socket-manual') ||
-    (realtime?.phase !== undefined &&
-      realtime.phase !== 'stopped' &&
-      !autopilot?.session.wsOwned &&
-      autopilot?.session.socketOwner !== 'morning');
-  const socketOwner: PaperSocketConflictView['owner'] = realtimeManualOccupied
-    ? 'manual'
-    : autopilot?.session.socketOwner === 'morning'
-      ? 'morning'
+    !morningOccupied &&
+    (autopilot?.session.socketOwner === 'manual' ||
+      armBlocks.some(b => b.id === 'socket-manual') ||
+      (realtime?.phase !== undefined &&
+        realtime.phase !== 'stopped' &&
+        !autopilot?.session.wsOwned));
+  const socketOwner: PaperSocketConflictView['owner'] = morningOccupied
+    ? 'morning'
+    : realtimeManualOccupied
+      ? 'manual'
       : autopilot?.session.socketOwner === 'autopilot'
         ? 'autopilot'
         : 'none';
@@ -200,67 +287,74 @@ export function derivePaperLiveDiagnosis(
       ? '비어 있음 (충돌 없음)'
       : AUTOPILOT_SOCKET_OWNER_LABELS[socketOwner];
 
-  const socketConflict: PaperSocketConflictView = realtimeManualOccupied
-    ? {
-        conflictActive: true,
-        owner: 'manual',
-        ownerLabel,
-        badgeText: '충돌 감지! 수동 실시간 점유 중 (socket-manual)',
-        explanation:
-          '지금 #paper-realtime 수동 실시간이 소켓을 점유하고 있어 자동 자율매매 가동이 차단(socket-manual)됩니다. 수동 실시간 수신을 중지한 뒤 자율매매를 가동하세요.',
-        actionLabel: '실시간 대조(#paper-realtime)에서 중지',
-        actionHref: '/paper#paper-realtime',
-      }
-    : socketOwner === 'morning'
+  const socketConflict: PaperSocketConflictView =
+    socketOwner === 'manual'
       ? {
           conflictActive: true,
-          owner: 'morning',
+          owner: 'manual',
           ownerLabel,
-          badgeText: '주의 · 장전 포트폴리오 소켓 점유 중 (socket-morning)',
+          hudPillText: '소켓 충돌(socket-manual)',
+          badgeText: '충돌 감지! 수동 실시간 점유 중 (socket-manual)',
           explanation:
-            '장전·이월 운용이 실시간 소켓을 사용 중입니다. 승인된 장전 계획이 있으면 장 마감 이후에 자율매매를 가동하세요.',
-          actionLabel: '장전 운용 계획 확인',
-          actionHref: '/portfolio?environment=kis-paper',
-        }
-      : {
-          conflictActive: false,
-          owner: socketOwner,
-          ownerLabel,
-          badgeText:
-            socketOwner === 'autopilot'
-              ? '자율매매 실시간 점유 중 · 수동 실시간 동시 사용 금지'
-              : '충돌 주의 규칙 · 수동 실시간 ON 시 자동매매 차단(socket-manual)',
-          explanation:
-            'KIS 모의 실시간 소켓은 한 번에 한 곳만 사용합니다. #paper-realtime 수동 실시간을 켜 두면 #paper-autopilot 자동 가동이 socket-manual로 막히니, 자동매매 전엔 수동 실시간을 꼭 꺼 두세요.',
-          actionLabel: '실시간 대조(#paper-realtime) 확인',
+            '지금 #paper-realtime 수동 실시간이 소켓을 점유하고 있어 자동 자율매매 가동이 차단(socket-manual)됩니다. 수동 실시간 수신을 중지한 뒤 자율매매를 가동하세요.',
+          actionLabel: '실시간 대조(#paper-realtime)에서 중지',
           actionHref: '/paper#paper-realtime',
-        };
+        }
+      : socketOwner === 'morning'
+        ? {
+            conflictActive: true,
+            owner: 'morning',
+            ownerLabel,
+            hudPillText: '장전 보호 소켓 점유(socket-morning)',
+            badgeText: '주의 · 장전·이월 보호 감시 소켓 점유 중 (socket-morning)',
+            explanation:
+              '장전·이월 운용이 실시간 소켓을 사용 중입니다. 당일 승인된 장전 계획이 있으면 기존 보호 감시를 임의로 중지하지 말고 유지한 채 장 마감(폐장 + 10분) 이후에 자율매매를 가동하세요.',
+            actionLabel: '장전 운용 계획 확인',
+            actionHref: '/portfolio?environment=kis-paper',
+          }
+        : {
+            conflictActive: false,
+            owner: socketOwner,
+            ownerLabel,
+            hudPillText: `소켓: ${ownerLabel}`,
+            badgeText:
+              socketOwner === 'autopilot'
+                ? '자율매매 실시간 점유 중 · 수동 실시간 동시 사용 금지'
+                : '충돌 주의 규칙 · 수동 실시간 ON 시 자동매매 차단(socket-manual)',
+            explanation:
+              'KIS 모의 실시간 소켓은 한 번에 한 곳만 사용합니다. #paper-realtime 수동 실시간을 켜 두면 #paper-autopilot 자동 가동이 socket-manual로 막히니, 자동매매 전엔 수동 실시간을 꼭 꺼 두세요.',
+            actionLabel:
+              socketOwner === 'autopilot'
+                ? '자율 관제판(#paper-autopilot) 보기'
+                : '실시간 대조(#paper-realtime) 확인',
+            actionHref: socketOwner === 'autopilot' ? '/paper#paper-autopilot' : '/paper#paper-realtime',
+          };
 
-  // 수동 모의주문 11개 게이트 실시간 프리뷰 (SSOT describeBlockingGates 직접 호출)
+  // 수동 모의주문 서버 독립 차단 게이트 (Paper.tsx:377-378 및 describeBlockingGates SSOT 정합)
   const manualRealtimeBlocked = Boolean(
-    realtime && realtime.phase !== 'stopped' && (!realtime.fresh || !realtime.ordersAllowed),
+    realtime?.required && (!realtime.ordersAllowed || !realtime.fresh),
   );
+  const ledgerGateState: 'loading' | 'ready' | 'error' =
+    ledgerStatus === 'error' ? 'error' : ledgerStatus === 'idle' ? 'loading' : 'ready';
   const manualBlockingGates = describeBlockingGates({
     available,
     storageError: false,
-    ledger: 'ready',
+    ledger: ledgerGateState,
     halted,
-    hasPending: aux.ledger.sending > 0,
+    hasPending: ledgerStatus === 'ready' && aux.ledger.sending > 0,
     unknown: unresolvedCount > 0,
     realtimeBlocked: manualRealtimeBlocked,
     realtimeMismatch: false,
     realtimeCode: presentationMode ? null : (realtime?.code ?? null),
     checkedCode: presentationMode ? '005930' : (realtime?.code ?? '005930'),
     overLimit: false,
-    effectiveLimit: manualMaxQtyRaw,
-    // 읽기 전용 온톨로지에서는 수동 시세 POST 조회를 수행하지 않으므로,
-    // `/paper` 최초 진입 시 왜 주문 확인 버튼이 잠겨 있는지(현재가 선행 조회 필수)를 SSOT로 그대로 보여준다.
-    quote: null,
-    code: '005930',
+    effectiveLimit: effectiveManualLimit,
+    quote: SERVER_GATE_PLACEHOLDER_QUOTE,
+    code: SERVER_GATE_PLACEHOLDER_QUOTE.code,
     busy: false,
   });
 
-  // ── 4단계 SSOT: 당일 브로커 주문 · 앱 원장 · 보유 잔고 요약 ──
+  // ── 4단계 SSOT: KIS 전용 당일 주문 · 앱 원장(조회 실패/대기 구분) · KIS 전용 보유 잔고 ──
   const symbolNameByCode = buildSymbolNameMap({
     positions: autopilot?.positions,
     balancePositions: connection.balance?.positions,
@@ -270,47 +364,66 @@ export function derivePaperLiveDiagnosis(
   const todayOrders = summarizePaperRiskTodayOrders(paperRisk, symbolNameByCode);
   const todayOrdersSummaryLabel = paperOrdersUnqueried
     ? '수동 조회 전 (계좌·주문 조회 필요)'
-    : todayOrders.hasOrders
-      ? presentationMode
-        ? '당일 주문 ••건 (발표 마스킹)'
-        : todayOrders.summaryLabel
-      : '당일 브로커 주문 0건';
+    : presentationMode
+      ? '당일 브로커 주문 ••건 (발표 마스킹)'
+      : todayOrders.hasOrders
+        ? todayOrders.summaryLabel
+        : '당일 브로커 주문 0건';
 
-  const ledgerSummaryLabel = aux.ledger.available
-    ? presentationMode
-      ? '앱 원장 ••건 (체결 •• · 미확정 ••)'
-      : `앱 원장 총 ${aux.ledger.total}건 (체결 ${aux.ledger.filled} · 접수 ${aux.ledger.accepted} · 미확정 ${aux.ledger.sending + aux.ledger.unknown})`
-    : '원장 요약 대기';
+  const ledgerSummaryLabel =
+    ledgerStatus === 'error'
+      ? '앱 원장 조회 실패 (확인 필요)'
+      : ledgerStatus === 'idle'
+        ? '앱 원장 확인 대기'
+        : presentationMode
+          ? '앱 원장 ••건 (체결 •• · 미확정 ••)'
+          : `앱 원장 총 ${aux.ledger.total}건 (체결 ${aux.ledger.filled} · 접수 ${aux.ledger.accepted} · 미확정 ${aux.ledger.sending + aux.ledger.unknown})`;
 
+  // Major 1: KIS 모의계좌 보유만 사용(미조회 시 DEMO state.positions 절대 혼입 금지)
   const kisPositions = connection.balance?.positions ?? [];
-  const demoPositions = state.positions.map(p => {
-    const inst = state.instruments.find(i => i.code === p.code);
-    return { code: p.code, name: inst?.name ?? p.code, qty: p.qty };
-  });
-  const effectiveHoldings = connection.balance ? kisPositions : demoPositions;
-  const holdingPreviews = effectiveHoldings.slice(0, 4).map((pos, idx) => ({
-    label: formatOntologyHoldingLabel(pos.name, idx, presentationMode),
-    qtyText: formatOntologyQty(pos.qty, presentationMode),
-  }));
-  const holdingsSummaryLabel = accountBalanceUnqueried
-    ? `KIS 계좌 수동 조회 전 (DEMO 참고 ${formatOntologyCount(demoPositions.length, '종목', presentationMode)})`
-    : `보유 ${formatOntologyCount(effectiveHoldings.length, '종목', presentationMode)} · 예수금 ${formatOntologyWon(connection.balance?.cash, presentationMode)}`;
+  const holdingPreviews =
+    accountState !== 'queried'
+      ? []
+      : presentationMode
+        ? kisPositions.length > 0
+          ? [{ label: '보유 종목 #1', qtyText: '••주' }]
+          : []
+        : kisPositions.slice(0, 4).map((pos, idx) => ({
+            label: formatOntologyHoldingLabel(pos.name, idx, false),
+            qtyText: formatOntologyQty(pos.qty, false),
+          }));
+
+  const holdingsSummaryLabel =
+    accountState === 'offline'
+      ? 'KIS 계좌 확인 대기 (서버 미연결)'
+      : accountState === 'failed'
+        ? 'KIS 계좌 조회 실패 (/paper에서 계좌·주문 조회 재시도)'
+        : accountState === 'unqueried'
+          ? 'KIS 계좌 수동 조회 전 (DEMO 자산과 분리됨)'
+          : presentationMode
+            ? 'KIS 보유 ••종목 · 예수금 ••••'
+            : `KIS 보유 ${kisPositions.length}종목 · 예수금 ${formatOntologyWon(connection.balance?.cash, false)}`;
 
   const activeStrategyCount = state.strategies.filter(s => s.active).length;
-  const strategyPreviewLabel =
-    state.strategies.length > 0
-      ? `${formatOntologyRatio(activeStrategyCount, state.strategies.length, presentationMode, '개')} · ${formatOntologyStrategyLabel(state.strategies[0].name, 0, presentationMode)}`
+  const strategyPreviewLabel = presentationMode
+    ? state.strategies.length > 0
+      ? `••/••개 · ${formatOntologyStrategyLabel(state.strategies[0].name, 0, true)}`
+      : '등록 전략 ••개'
+    : state.strategies.length > 0
+      ? `${formatOntologyRatio(activeStrategyCount, state.strategies.length, false, '개')} · ${formatOntologyStrategyLabel(state.strategies[0].name, 0, false)}`
       : '등록 전략 0개';
 
-  // ── 5단계 SSOT: 5종 자동 정지 사유 + 매수 차단 래치 ──
-  const activeHaltReason = autopilot?.haltReason ?? null;
+  // ── 5단계 SSOT: 5종 정지 사유(현재 활성 차단 vs 과거 해소된 직전 정지 이력 분리) + 매수 차단 래치 ──
+  const lastHaltReason = autopilot?.haltReason ?? null;
+  const isPhaseHalted = autopilot?.phase === 'halted';
   const haltGuidanceItems: PaperLiveDiagnosis['haltGuidanceItems'] = [
     {
       id: 'daily_loss_limit',
       title: '일일 손실 한도 도달 (lossLatch)',
       description:
-        '당일 평가손실이 실효 일일 손실 한도에 도달하면 추가 손실을 막기 위해 신규 매수가 자동 잠깁니다.',
+        '당일 평가손실이 실효 일일 손실 한도에 도달하면 추가 신규 매수가 자동 잠깁니다(기존 보유분 가격 변동은 별도 관리).',
       active: lossLatchLocked,
+      isLastHistory: false,
       actionLabel: '자율 관제판(#paper-autopilot) 확인',
       actionHref: '/paper#paper-autopilot',
     },
@@ -318,17 +431,20 @@ export function derivePaperLiveDiagnosis(
       ['unknown_order', 'calendar_stale', 'reconcile_failed', 'auth_failed', 'risk_halted'] as const
     ).map(reasonKey => {
       const meta = AUTOPILOT_HALT_GUIDANCE[reasonKey];
-      const isActive =
-        activeHaltReason === reasonKey ||
+      const active =
         (reasonKey === 'risk_halted' && halted) ||
         (reasonKey === 'unknown_order' && unresolvedCount > 0) ||
-        (reasonKey === 'calendar_stale' && autopilot?.calendarFresh === false);
+        (reasonKey === 'calendar_stale' && autopilot?.calendarFresh === false) ||
+        (reasonKey === 'reconcile_failed' && isPhaseHalted && lastHaltReason === 'reconcile_failed') ||
+        (reasonKey === 'auth_failed' && isPhaseHalted && lastHaltReason === 'auth_failed');
+      const isLastHistory = !active && lastHaltReason === reasonKey;
       return {
         id: reasonKey,
         title: meta.title,
         description: meta.description,
-        active: isActive,
-        actionLabel: meta.actionLabel,
+        active,
+        isLastHistory,
+        actionLabel: reasonKey === 'unknown_order' ? '행 상태별 복구(#paper-ledger) 확인' : meta.actionLabel,
         actionHref: normalizeAnchorHref(meta.actionHref) ?? '/paper#paper-autopilot',
       };
     }),
@@ -338,7 +454,7 @@ export function derivePaperLiveDiagnosis(
   if (halted) activeLatchBadges.push({ label: '전역 긴급정지 ON', tone: 'alert' });
   if (unresolvedCount > 0) {
     activeLatchBadges.push({
-      label: `응답 불명·전송 중 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}`,
+      label: `미확정 주문 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}`,
       tone: 'alert',
     });
   }
@@ -349,17 +465,48 @@ export function derivePaperLiveDiagnosis(
   if (foreignOrderBuyBlocked) {
     activeLatchBadges.push({ label: '외부 주문 감지 매수 차단 (foreignOrderBuyBlocked)', tone: 'warning' });
   }
+  if (autopilot?.calendarFresh === false) {
+    activeLatchBadges.push({ label: 'KRX 거래일 달력 만료 (가동 차단)', tone: 'alert' });
+  }
   if (protectiveOnlyLatch) {
     activeLatchBadges.push({ label: '보호 매도 전용 모드 (protectiveOnlyLatch)', tone: 'warning' });
   }
   if (activeLatchBadges.length === 0) {
-    activeLatchBadges.push({ label: '비상 정지·매수 차단 래치 없음 (정상)', tone: 'active' });
+    if (lastHaltReason) {
+      activeLatchBadges.push({
+        label: `현재 활성 차단 없음 (직전 정지 이력: ${AUTOPILOT_HALT_GUIDANCE[lastHaltReason].title})`,
+        tone: 'healthy',
+      });
+    } else {
+      activeLatchBadges.push({ label: '현재 활성 정지·매수 차단 없음', tone: 'active' });
+    }
   }
 
-  // ── 최상단 실시간 막힘 진단 헤드라인 ("지금 내 화면 상태 → 다음에 누를 곳") ──
+  // ── 가동 가능 여부와 신규 매수 허용 여부 분리 표기 (Major 2) ──
+  const armStatusLabel = !hasAutopilotSnapshot
+    ? '가동 확인 대기 (스냅샷 미연결)'
+    : autopilot?.armed
+      ? presentationMode
+        ? '자율 가동 중 (비공개)'
+        : `자율 가동 중 (${phaseMeta.label})`
+      : armBlocks.length > 0
+        ? `가동 차단 (${formatOntologyCount(armBlocks.length, '건', presentationMode)})`
+        : '가동 가능 (차단 0건)';
+
+  const newBuyStatusLabel = !available
+    ? '신규 매수 확인 대기'
+    : newBuyBlocked
+      ? '신규 매수 차단 중'
+      : protectiveOnlyLatch
+        ? '보호 매도 전용 (신규 매수 제한)'
+        : '신규 매수 허용 (한도 내)';
+
+  // ── 최상단 실시간 막힘 진단 헤드라인 (모든 armBlocks 사유 일관 반영 · Major 2/3) ──
+  const primaryArmBlock = armBlocks[0] ?? null;
   let headlineTone: LiveHealthTone = 'active';
-  let headlineBadge = '준비 양호';
-  let headlineNow = '모의매매 안전 가드가 정상 작동 중입니다. 아래 1~5단계 흐름을 따라 시작해 보세요.';
+  let headlineBadge = '가동 준비 가능';
+  let headlineNow =
+    '서버 기준 가동 차단 사유가 없고 안전 가드가 정상 대기 중입니다. 아래 1~5단계 순서대로 시작하거나 4D 가상 상황으로 연습해 보세요.';
   let headlineNextLabel = '자율 모의매매(#paper-autopilot) 열기';
   let headlineNextHref = '/paper#paper-autopilot';
 
@@ -372,35 +519,94 @@ export function derivePaperLiveDiagnosis(
   } else if (unresolvedCount > 0) {
     headlineTone = 'alert';
     headlineBadge = '미확정 주문 복구 우선';
-    headlineNow = `응답 불명·전송 중 주문 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}이 남아 신규 주문과 자동 가동이 잠겨 있습니다.`;
-    headlineNextLabel = '불명 복구 조회(#paper-ledger) 이동';
+    headlineNow = `미확정(전송 중·응답 불명) 주문 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}이 남아 신규 주문과 자동 가동이 잠겨 있습니다. 재주문하지 말고 #paper-ledger에서 행 상태별 복구(전송 중 대기 / 불명 복구 조회 / 수동 종결 복구)를 확인하세요.`;
+    headlineNextLabel = '행 상태별 복구(#paper-ledger) 이동';
     headlineNextHref = '/paper#paper-ledger';
   } else if (halted || executionBuyHaltLocked || lossLatchLocked) {
     headlineTone = 'alert';
-    headlineBadge = '안전 정지·래치 작동 중';
+    headlineBadge = halted ? '전역 긴급정지 작동 중' : '신규 매수 차단 래치 작동 중';
     headlineNow = halted
-      ? '전역 긴급정지가 켜져 있어 모든 신규 모의 주문이 차단된 상태입니다.'
+      ? '전역 긴급정지가 켜져 있어 자동 가동과 신규 모의 주문이 모두 차단되었습니다.'
       : executionBuyHaltLocked
-        ? '체결 이상 감지(executionBuyHalt)로 신규 매수가 자동 잠겨 있습니다.'
-        : '당일 손실 한도 도달(lossLatch)로 신규 매수가 자동 차단되었습니다.';
+        ? '체결 이상 감지(executionBuyHalt)로 신규 매수가 자동 잠겨 있습니다(기존 보유분 관리는 별도 확인).'
+        : '당일 손실 한도 도달(lossLatch)로 신규 매수가 자동 차단되었습니다(기존 보유분 가격 변동은 별도 관리).';
     headlineNextLabel = halted ? '위험 관리(/risk) 확인' : '정지 안내(#paper-autopilot) 확인';
     headlineNextHref = halted ? '/risk' : '/paper#paper-autopilot';
-  } else if (socketConflict.conflictActive && socketConflict.owner === 'manual') {
+  } else if (!hasAutopilotSnapshot) {
     headlineTone = 'warning';
-    headlineBadge = '소켓 충돌 감지 (socket-manual)';
-    headlineNow = '수동 실시간(#paper-realtime)이 켜져 있어 자동 자율매매 가동이 차단됩니다. 먼저 수동 실시간을 중지하세요.';
-    headlineNextLabel = '실시간 대조(#paper-realtime) 이동';
-    headlineNextHref = '/paper#paper-realtime';
-  } else if (!hasKisCredentials) {
+    headlineBadge = '자율 스냅샷 미연결 · 확인 대기';
+    headlineNow =
+      '자율 모의매매 스냅샷을 아직 수신하지 못해(미연결 · 확인 대기) 가동 가능 여부와 자율 실효 한도를 확정할 수 없습니다. /paper에서 서버 상태를 확인하세요.';
+    headlineNextLabel = '자율 모의매매(#paper-autopilot) 확인';
+    headlineNextHref = '/paper#paper-autopilot';
+  } else if (primaryArmBlock) {
+    const blockById = new Map(armBlocks.map(b => [b.id, b]));
+    if (blockById.has('socket-manual')) {
+      headlineTone = 'warning';
+      headlineBadge = '소켓 충돌 감지 (socket-manual)';
+      headlineNow = socketConflict.explanation;
+      headlineNextLabel = socketConflict.actionLabel;
+      headlineNextHref = socketConflict.actionHref;
+    } else if (blockById.has('socket-morning')) {
+      headlineTone = 'warning';
+      headlineBadge = '장전 보호 소켓 점유 중 (socket-morning)';
+      headlineNow = socketConflict.explanation;
+      headlineNextLabel = socketConflict.actionLabel;
+      headlineNextHref = socketConflict.actionHref;
+    } else if (blockById.has('calendar-stale')) {
+      const cal = blockById.get('calendar-stale')!;
+      headlineTone = 'alert';
+      headlineBadge = '거래일 달력 만료 (가동 차단)';
+      headlineNow = cal.reason;
+      headlineNextLabel = cal.actionLabel ?? '데이터 상태(/data) 확인';
+      headlineNextHref = cal.actionHref ?? '/data';
+    } else if (blockById.has('restricted')) {
+      const res = blockById.get('restricted')!;
+      headlineTone = 'warning';
+      headlineBadge = '전용 실행 모드 (자율 비활성)';
+      headlineNow = res.reason;
+      headlineNextLabel = res.actionLabel ?? '매매 설정(/settings/trading) 보기';
+      headlineNextHref = res.actionHref ?? '/settings/trading';
+    } else if (blockById.has('active-kis-strategy')) {
+      const act = blockById.get('active-kis-strategy')!;
+      headlineTone = 'warning';
+      headlineBadge = '개별 KIS 전략 실행 중 (가동 차단)';
+      headlineNow = act.reason;
+      headlineNextLabel = act.actionLabel ?? '전략 화면(/strategies)으로 이동';
+      headlineNextHref = act.actionHref ?? '/strategies';
+    } else if (blockById.has('no-credentials')) {
+      headlineTone = 'warning';
+      headlineBadge = 'KIS 모의 키 미등록';
+      headlineNow =
+        'KIS 모의투자 자격증명이 아직 등록되지 않아 자동 가동이 차단된 상태입니다. /settings에서 모의 앱키를 연결하거나 4D 가상 상황 재생으로 먼저 연습해 보세요.';
+      headlineNextLabel = '연결·설정(/settings) 이동';
+      headlineNextHref = '/settings';
+    } else {
+      headlineTone = 'warning';
+      headlineBadge = `가동 차단 ${formatOntologyCount(armBlocks.length, '건', presentationMode)}`;
+      headlineNow = primaryArmBlock.reason;
+      headlineNextLabel = primaryArmBlock.actionLabel ?? '자율 모의매매(#paper-autopilot) 확인';
+      headlineNextHref = primaryArmBlock.actionHref ?? '/paper#paper-autopilot';
+    }
+  } else if (foreignOrderBuyBlocked || protectiveOnlyLatch) {
     headlineTone = 'warning';
-    headlineBadge = 'KIS 모의 키 미등록';
-    headlineNow = 'KIS 모의투자 자격증명이 아직 등록되지 않아 연결 전 상태입니다. /settings에서 모의 앱키를 연결하거나 4D 가상 상황 재생으로 먼저 연습해 보세요.';
-    headlineNextLabel = '연결·설정(/settings) 이동';
-    headlineNextHref = '/settings';
+    headlineBadge = foreignOrderBuyBlocked ? '외부 주문 감지 · 신규 매수 차단' : '보호 매도 전용 모드';
+    headlineNow = foreignOrderBuyBlocked
+      ? '외부 주문이 감지되어(foreignOrderBuyBlocked) 신규 매수가 차단된 상태입니다. 원장과 당일 주문을 대조하세요.'
+      : '보호 매도 전용 모드(protectiveOnlyLatch)가 적용되어 신규 매수가 제한됩니다.';
+    headlineNextLabel = '자율 관제판(#paper-autopilot) 확인';
+    headlineNextHref = '/paper#paper-autopilot';
+  } else if (accountState === 'failed') {
+    headlineTone = 'alert';
+    headlineBadge = 'KIS 계좌 조회 실패';
+    headlineNow = 'KIS 모의 계좌 조회가 실패했습니다. /paper에서 "계좌·주문 조회"를 다시 실행하거나 /settings 연결 상태를 점검하세요.';
+    headlineNextLabel = '계좌·주문 조회(#paper-broker) 이동';
+    headlineNextHref = '/paper#paper-broker';
   } else if (accountBalanceUnqueried) {
     headlineTone = 'healthy';
     headlineBadge = '계좌 수동 조회 전';
-    headlineNow = '처음 열면 잔고가 "수동 조회 전"으로 보이는 것이 정상입니다. /paper에서 "계좌·주문 조회"를 누르면 모의 예수금과 보유 종목이 바로 표시됩니다.';
+    headlineNow =
+      '처음 열면 KIS 잔고가 "수동 조회 전"으로 보이는 것이 정상입니다(DEMO 자산은 섞어 보여주지 않습니다). /paper에서 "계좌·주문 조회"를 누르면 실제 모의 예수금과 보유 종목이 표시됩니다.';
     headlineNextLabel = '계좌·주문 조회(#paper-broker) 이동';
     headlineNextHref = '/paper#paper-broker';
   } else if (autopilot?.armed) {
@@ -414,32 +620,56 @@ export function derivePaperLiveDiagnosis(
   }
 
   // ── 5단계 카드용 실시간 진단 배열 (L1~L5 1:1) ──
+  const l3ActionLabel = socketConflict.conflictActive
+    ? socketConflict.actionLabel
+    : primaryArmBlock?.actionLabel ?? '자율 가동(#paper-autopilot)';
+  const l3ActionHref = socketConflict.conflictActive
+    ? socketConflict.actionHref
+    : primaryArmBlock?.actionHref ?? '/paper#paper-autopilot';
+
+  const manualGateCountDisplay = presentationMode
+    ? '••건'
+    : `${manualBlockingGates.length}건`;
+
   const steps: PaperStepDiagnosis[] = [
     {
       layer: 'L1',
       stepNumber: 1,
       title: '연결·계좌 준비 확인',
       subtitle: 'KIS 모의 신호등 & "조회 전" 이유 이해',
-      primaryNodeId: accountBalanceUnqueried ? 'pl-account-freshness' : 'pl-kis-credentials',
+      primaryNodeId: accountBalanceUnqueried || accountState === 'failed' ? 'pl-account-freshness' : 'pl-kis-credentials',
       uiTerm: '/settings 자격증명 등록 vs /paper "계좌·주문 조회"',
       plainTranslation:
-        '처음 화면이 빈 칸("수동 조회 전")이어도 오류가 아닙니다. /settings는 열쇠 등록, /paper의 "계좌·주문 조회"는 모의 잔고를 새로 불러오는 버튼입니다.',
-      tone: !hasKisCredentials ? 'warning' : accountBalanceUnqueried ? 'healthy' : accountFreshnessTone,
-      statusBadge: !hasKisCredentials
-        ? '모의 키 미등록'
-        : accountBalanceUnqueried
-          ? '수동 조회 전'
-          : accountFreshnessLabel,
-      nowSummary: !hasKisCredentials
-        ? '지금 상태: KIS 모의 자격증명 미설정 → /settings에서 모의 키를 연결하세요.'
-        : accountBalanceUnqueried
-          ? '지금 상태: 모의 계좌가 아직 조회 전 상태입니다 → /paper에서 "계좌·주문 조회"를 누르세요.'
-          : `지금 상태: 계좌 ${accountFreshnessLabel} · ${holdingsSummaryLabel}`,
+        '처음 화면이 빈 칸("수동 조회 전")이어도 오류가 아닙니다. /settings는 열쇠 등록, /paper의 "계좌·주문 조회"는 KIS 모의 잔고를 새로 불러오는 버튼입니다.',
+      tone:
+        accountState === 'failed'
+          ? 'alert'
+          : !hasKisCredentials
+            ? 'warning'
+            : accountBalanceUnqueried
+              ? 'healthy'
+              : accountFreshnessTone,
+      statusBadge:
+        accountState === 'failed'
+          ? '조회 실패'
+          : !hasKisCredentials
+            ? '모의 키 미등록'
+            : accountBalanceUnqueried
+              ? '수동 조회 전'
+              : accountFreshnessLabel,
+      nowSummary:
+        accountState === 'failed'
+          ? '지금 상태: KIS 모의 계좌 조회가 실패했습니다 → /paper에서 "계좌·주문 조회"를 다시 시도하세요.'
+          : !hasKisCredentials
+            ? '지금 상태: KIS 모의 자격증명 미설정 → /settings에서 모의 키를 연결하세요.'
+            : accountBalanceUnqueried
+              ? '지금 상태: KIS 모의 계좌가 아직 조회 전 상태입니다 → /paper에서 "계좌·주문 조회"를 누르세요.'
+              : `지금 상태: 계좌 ${accountFreshnessLabel} · ${holdingsSummaryLabel}`,
       nextActionLabel: !hasKisCredentials ? '연결·설정(/settings) 열기' : '계좌·주문 조회(#paper-broker)',
       nextActionHref: !hasKisCredentials ? '/settings' : '/paper#paper-broker',
       highlights: [
         { label: 'KIS 자격증명', value: hasKisCredentials ? '등록됨' : '미등록', tone: hasKisCredentials ? 'active' : 'warning' },
-        { label: '모의 계좌 잔고', value: accountFreshnessLabel, tone: accountBalanceUnqueried ? 'healthy' : accountFreshnessTone },
+        { label: 'KIS 모의 계좌', value: accountFreshnessLabel, tone: accountBalanceUnqueried ? 'healthy' : accountFreshnessTone },
       ],
     },
     {
@@ -451,15 +681,15 @@ export function derivePaperLiveDiagnosis(
       uiTerm: '전역 한도(/risk) · min(전역, 자율정책) · paperManualMaxQty',
       plainTranslation:
         '가장 바깥 전역 한도, 그 안의 자율 실효 한도(작은 값 자동 적용), 수동 최대 주수 상한까지 3겹 안전망이 과다 주문을 막습니다.',
-      tone: halted ? 'alert' : 'healthy',
-      statusBadge: halted ? '긴급정지 잠금' : '3중 한도 활성',
-      nowSummary: `전역 1회 ${tripleLimits.globalMaxOrder} · 자율 실효 ${tripleLimits.autopilotMaxOrder} · 수동 최대 ${tripleLimits.manualMaxQty}`,
+      tone: halted ? 'alert' : !hasAutopilotSnapshot ? 'warning' : 'healthy',
+      statusBadge: halted ? '긴급정지 잠금' : !hasAutopilotSnapshot ? '자율 한도 확인 대기' : '3중 한도 활성',
+      nowSummary: `전역 1회 ${tripleLimits.globalMaxOrder} · 자율 실효 ${tripleLimits.autopilotMaxOrder} · 수동 적용 한도 ${tripleLimits.manualMaxQty}`,
       nextActionLabel: '자율 한도·후보(#paper-autopilot)',
       nextActionHref: '/paper#paper-autopilot',
       highlights: [
         { label: '전역 1회 / 일손실', value: `${tripleLimits.globalMaxOrder} / ${tripleLimits.globalDailyLoss}` },
-        { label: '자율 실효 1회', value: tripleLimits.autopilotMaxOrder, tone: 'active' },
-        { label: '수동 수량 한도', value: tripleLimits.manualMaxQty },
+        { label: '자율 실효 1회', value: tripleLimits.autopilotMaxOrder, tone: hasAutopilotSnapshot ? 'active' : 'warning' },
+        { label: '수동 적용 한도', value: tripleLimits.manualMaxQty },
       ],
     },
     {
@@ -470,36 +700,49 @@ export function derivePaperLiveDiagnosis(
       primaryNodeId: socketConflict.conflictActive ? 'pl-realtime-socket' : 'pl-track-a-autopilot',
       uiTerm: 'Shadow 관찰 vs KIS 모의 자동발주 · 수동 11게이트 · socket-manual',
       plainTranslation:
-        '평소엔 길 A(Shadow 관전→자동발주)를 권장합니다. 수동 체험(길 B)은 시세 조회를 해야 버튼이 열리며, 수동 실시간을 켜면 자동매매 소켓이 차단됩니다.',
-      tone: socketConflict.conflictActive
-        ? 'alert'
-        : armBlocks.length > 0
-          ? 'warning'
-          : autopilot?.armed
-            ? 'active'
-            : 'healthy',
-      statusBadge: socketConflict.conflictActive
-        ? '소켓 충돌!'
-        : autopilot?.armed
-          ? presentationMode
-            ? '가동 중 (비공개)'
-            : phaseMeta.label
-          : armBlocks.length > 0
-            ? `가동 차단 ${formatOntologyCount(armBlocks.length, '건', presentationMode)}`
-            : '가동 준비 가능',
+        '평소엔 길 A(Shadow 관전→자동발주)를 권장합니다. 수동 체험(길 B)은 서버 게이트와 시세 조회를 모두 통과해야 버튼이 열리며, 수동 실시간을 켜면 자동매매 소켓이 차단됩니다.',
+      tone:
+        socketConflict.owner === 'manual'
+          ? 'alert'
+          : !hasAutopilotSnapshot || socketConflict.conflictActive || armBlocks.length > 0
+            ? 'warning'
+            : autopilot?.armed
+              ? 'active'
+              : 'healthy',
+      statusBadge:
+        socketConflict.owner === 'manual'
+          ? '소켓 충돌(수동)'
+          : socketConflict.owner === 'morning'
+            ? '장전 보호 점유'
+            : !hasAutopilotSnapshot
+              ? '미연결 · 확인 대기'
+              : autopilot?.armed
+                ? presentationMode
+                  ? '가동 중 (비공개)'
+                  : phaseMeta.label
+                : armBlocks.length > 0
+                  ? `가동 차단 ${formatOntologyCount(armBlocks.length, '건', presentationMode)}`
+                  : '가동 준비 가능',
       nowSummary: socketConflict.conflictActive
         ? socketConflict.explanation
-        : armBlocks.length > 0
-          ? `자동 가동 차단 ${formatOntologyCount(armBlocks.length, '건', presentationMode)}: ${armBlocks[0].reason}`
-          : `운용 모드: ${tripleLimits.autopilotExecutionModeLabel} · 수동 버튼은 /paper에서 시세 조회 후 해제`,
-      nextActionLabel: socketConflict.conflictActive
-        ? '실시간 중지(#paper-realtime)'
-        : '자율 가동(#paper-autopilot)',
-      nextActionHref: socketConflict.conflictActive ? '/paper#paper-realtime' : '/paper#paper-autopilot',
+        : !hasAutopilotSnapshot
+          ? '자율 모의매매 스냅샷 미연결 · 확인 대기 상태입니다. /paper에서 최신 상태를 확인하세요.'
+          : armBlocks.length > 0
+            ? `자동 가동 차단 ${formatOntologyCount(armBlocks.length, '건', presentationMode)}: ${armBlocks[0].reason}`
+            : `${armStatusLabel} · ${newBuyStatusLabel} · 모드: ${tripleLimits.autopilotExecutionModeLabel}`,
+      nextActionLabel: l3ActionLabel,
+      nextActionHref: l3ActionHref,
       highlights: [
-        { label: '길 A 모드', value: tripleLimits.autopilotExecutionModeLabel, tone: autopilot?.armed ? 'active' : 'healthy' },
+        { label: '가동 / 매수 상태', value: `${armStatusLabel} · ${newBuyStatusLabel}`, tone: newBuyBlocked ? 'alert' : autopilot?.armed ? 'active' : 'healthy' },
         { label: '실시간 소켓', value: socketConflict.ownerLabel, tone: socketConflict.conflictActive ? 'alert' : 'healthy' },
-        { label: '길 B 잠금 프리뷰', value: `${manualBlockingGates.length}개 관문(시세 조회 선행)`, tone: 'warning' },
+        {
+          label: '길 B 서버 게이트',
+          value:
+            manualBlockingGates.length > 0
+              ? `서버 차단 ${manualGateCountDisplay} + 폼 입력 확인`
+              : `서버 차단 ${manualGateCountDisplay} · 폼 입력 시 최종 확인`,
+          tone: manualBlockingGates.length > 0 ? 'alert' : 'healthy',
+        },
       ],
     },
     {
@@ -511,17 +754,33 @@ export function derivePaperLiveDiagnosis(
       uiTerm: '접수(accepted) ≠ 체결(filled) · 앱 원장 vs KIS 당일 · VTS 409',
       plainTranslation:
         '주문이 접수되었다고 바로 산 게 아닙니다. 앱 원장과 KIS 당일 주문을 나란히 대조하고, 일반 모의(VTS)에서는 잔량 취소가 409 미지원이라 KIS 앱에서 취소합니다.',
-      tone: unresolvedCount > 0 ? 'alert' : paperOrdersUnqueried ? 'healthy' : 'active',
-      statusBadge: paperOrdersUnqueried ? '당일 주문 수동 조회 전' : '원장 대조 가능',
+      tone:
+        unresolvedCount > 0 || ledgerStatus === 'error'
+          ? 'alert'
+          : paperOrdersUnqueried || ledgerStatus === 'idle'
+            ? 'healthy'
+            : 'active',
+      statusBadge:
+        ledgerStatus === 'error'
+          ? '원장 조회 실패'
+          : ledgerStatus === 'idle'
+            ? '원장 확인 대기'
+            : paperOrdersUnqueried
+              ? '당일 주문 수동 조회 전'
+              : '원장 대조 가능',
       nowSummary: `${todayOrdersSummaryLabel} · ${ledgerSummaryLabel}`,
       nextActionLabel: '앱 주문 원장(#paper-ledger)',
       nextActionHref: '/paper#paper-ledger',
       highlights: [
         { label: 'KIS 당일 주문', value: todayOrdersSummaryLabel },
-        { label: '앱 주문 원장', value: ledgerSummaryLabel },
+        { label: '앱 주문 원장', value: ledgerSummaryLabel, tone: ledgerStatus === 'error' ? 'alert' : undefined },
         {
           label: '잔량 취소 경계',
-          value: tripleLimits.cancelProbeEnabled ? '1회 승인 cancelProbe 활성' : '일반 VTS 409 미지원 (KIS 앱 취소)',
+          value: tripleLimits.cancelProbeEnabled
+            ? tripleLimits.hasCancelCandidate
+              ? '검증 승인·대상 감지 · #paper-cancel에서 유효시간 확인'
+              : '검증 승인 있음 · 취소 대상·유효시간은 #paper-cancel 확인'
+            : '일반 VTS 409 미지원 (KIS 앱 수동 취소)',
           tone: 'locked',
         },
       ],
@@ -530,29 +789,31 @@ export function derivePaperLiveDiagnosis(
       layer: 'L5',
       stepNumber: 5,
       title: '안전 정지·비상 복구 대처',
-      subtitle: '언제든 즉시 해제 · 5종 자동 정지 · 불명 복구 2단계',
+      subtitle: '언제든 즉시 해제 · 5종 자동 정지 · 행 상태별 복구',
       primaryNodeId: unresolvedCount > 0 ? 'pl-unknown-recovery' : 'pl-auto-halt-5',
-      uiTerm: '즉시 해제 · 5종 자동 정지 · executionBuyHalt · 불명 복구 조회',
+      uiTerm: '즉시 해제 · 5종 자동 정지 · executionBuyHalt · 행 상태별 복구',
       plainTranslation:
-        '불안하면 언제든 "즉시 해제"를 누르세요. 손실 한도·응답 불명·달력 노후·대조 불일치·인증 만료 시 자동 잠기며, 응답 불명은 2단계 복구 조회로 안전하게 풉니다.',
+        '불안하면 언제든 "즉시 해제"를 누르세요. 손실 한도·응답 불명·달력 노후·대조 불일치·인증 만료 시 신규 매수가 자동 잠기며, 미확정 주문은 행 상태별 복구로 안전하게 풉니다.',
       tone:
-        halted || unresolvedCount > 0 || lossLatchLocked || executionBuyHaltLocked
+        halted || unresolvedCount > 0 || lossLatchLocked || executionBuyHaltLocked || autopilot?.calendarFresh === false
           ? 'alert'
           : foreignOrderBuyBlocked || protectiveOnlyLatch
             ? 'warning'
             : 'active',
       statusBadge:
         unresolvedCount > 0
-          ? `불명 복구 필요 (${formatOntologyCount(unresolvedCount, '건', presentationMode)})`
-          : halted || lossLatchLocked || executionBuyHaltLocked
-            ? '자동·긴급 정지 활성'
-            : '비상 방어 대기 정상',
+          ? `복구 확인 필요 (${formatOntologyCount(unresolvedCount, '건', presentationMode)})`
+          : halted || lossLatchLocked || executionBuyHaltLocked || autopilot?.calendarFresh === false
+            ? '안전 정지·차단 활성'
+            : foreignOrderBuyBlocked || protectiveOnlyLatch
+              ? '매수 제한 활성'
+              : '활성 정지 없음',
       nowSummary:
         unresolvedCount > 0
-          ? '미확정 주문이 감지되었습니다. 절대 재주문하지 말고 #paper-ledger에서 "불명 복구 조회"를 먼저 누르세요.'
+          ? '미확정 주문이 감지되었습니다. 재주문 금지 · #paper-ledger에서 행 상태별 복구(전송 중 대기 / 불명 복구 조회 / 수동 종결 복구)를 확인하세요.'
           : activeLatchBadges[0].label,
       nextActionLabel:
-        unresolvedCount > 0 ? '불명 복구 조회(#paper-ledger)' : '즉시 해제·상태(#paper-autopilot)',
+        unresolvedCount > 0 ? '행 상태별 복구(#paper-ledger)' : '즉시 해제·상태(#paper-autopilot)',
       nextActionHref: unresolvedCount > 0 ? '/paper#paper-ledger' : '/paper#paper-autopilot',
       highlights: [
         { label: '비상 래치 상태', value: activeLatchBadges[0].label, tone: activeLatchBadges[0].tone },
@@ -567,8 +828,15 @@ export function derivePaperLiveDiagnosis(
     headlineNow,
     headlineNextLabel,
     headlineNextHref,
+    hasAutopilotSnapshot,
+    armStatusLabel,
+    newBuyStatusLabel,
+    accountState,
     accountBalanceUnqueried,
     paperOrdersUnqueried,
+    ledgerStatus,
+    hudEquityDisplay,
+    hudCashDisplay,
     accountFreshnessLabel,
     accountFreshnessTone,
     phaseLabel: presentationMode ? '운용 단계 비공개' : phaseMeta.label,
@@ -579,6 +847,7 @@ export function derivePaperLiveDiagnosis(
     socketConflict,
     armBlocks,
     manualBlockingGates,
+    manualFormCheckNote: MANUAL_FORM_CHECK_NOTE,
     tripleLimits,
     haltGuidanceItems,
     activeLatchBadges,

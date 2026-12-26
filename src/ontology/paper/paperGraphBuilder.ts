@@ -5,6 +5,7 @@
  *   `system`·`strategy` 렌즈의 성능과 `computeTopologyKey` 안정성에 0 영향을 보장한다.
  * - PM-03 불변식: `PAPER_LENS_NODES`·`PAPER_LENS_LINKS`는 정적 불변 참조를 유지하고
  *   `topologyKey`가 3초 폴링에서 변하지 않도록 보장해 불필요한 3D 지오메트리 재빌드를 차단한다.
+ * - Major 1: KIS 계좌 미조회/실패 시 DEMO 보유/잔고를 절대 혼입하지 않고 원장 대기·실패를 0건과 구분한다.
  */
 import { readAutopilotSnapshot } from '../../components/paper-autopilot-helpers';
 import { resolveEdgePairIds } from '../graphEngine';
@@ -102,30 +103,62 @@ export function buildPaperLensGraph(
   const diagnosis = derivePaperLiveDiagnosis(slice, aux, presentationMode);
 
   const hasKisCredentials = autopilot ? autopilot.session.hasKisCredentials : connection.configured;
-  const unresolvedCount = paperRisk?.unresolvedCount ?? (aux.ledger.sending + aux.ledger.unknown);
+  const ledgerStatus = diagnosis.ledgerStatus;
+  const unresolvedCount =
+    paperRisk?.unresolvedCount ??
+    (ledgerStatus === 'ready' ? aux.ledger.sending + aux.ledger.unknown : 0);
   const halted = state.risk.halted === true;
   const lossLatchLocked = autopilot?.lossLatch.locked === true;
+  const stateExt = state as typeof state & {
+    executionBuyHalt?: { locked?: boolean };
+    foreignOrderBuyBlocked?: boolean;
+    protectiveOnlyLatch?: boolean;
+  };
+  const executionBuyHaltLocked =
+    slice.executionBuyHaltLocked ?? stateExt.executionBuyHalt?.locked === true;
+  const foreignOrderBuyBlocked =
+    slice.foreignOrderBuyBlocked ?? stateExt.foreignOrderBuyBlocked === true;
+  const protectiveOnlyLatch =
+    slice.protectiveOnlyLatch ?? (stateExt.protectiveOnlyLatch === true || autopilot?.protectiveOnlyLatch === true);
+  const calendarStale = autopilot?.calendarFresh === false;
+  const anyHardHalt = halted || unresolvedCount > 0 || lossLatchLocked || executionBuyHaltLocked || calendarStale;
+
   const activeStrategies = state.strategies.filter(s => s.active);
   const leadStrategyName =
     state.strategies.length > 0
       ? formatOntologyStrategyLabel(state.strategies[0].name, 0, presentationMode)
-      : '등록 전략 없음';
+      : presentationMode
+        ? '전략 비공개'
+        : '등록 전략 없음';
 
+  // Major 1: KIS 계좌 보유만 사용(DEMO state.positions 절대 혼입 금지)
   const kisPositions = connection.balance?.positions ?? [];
-  const demoPositions = state.positions.map(p => {
-    const inst = state.instruments.find(i => i.code === p.code);
-    return { code: p.code, name: inst?.name ?? p.code, qty: p.qty };
-  });
-  const effectiveHoldings = connection.balance ? kisPositions : demoPositions;
   const leadHoldingName =
-    effectiveHoldings.length > 0
-      ? formatOntologyHoldingLabel(effectiveHoldings[0].name, 0, presentationMode)
-      : '보유 종목 없음';
+    diagnosis.accountState !== 'queried'
+      ? diagnosis.accountFreshnessLabel
+      : kisPositions.length > 0
+        ? formatOntologyHoldingLabel(kisPositions[0].name, 0, presentationMode)
+        : presentationMode
+          ? '보유 종목 비공개'
+          : '보유 종목 없음 (실제 0종목)';
 
   const pnlRaw =
-    connection.balance && performanceSummary?.totalPnlWon !== null && performanceSummary?.totalPnlWon !== undefined
+    diagnosis.accountState === 'queried' &&
+    performanceSummary?.totalPnlWon !== null &&
+    performanceSummary?.totalPnlWon !== undefined
       ? performanceSummary.totalPnlWon
       : null;
+
+  const cancelBoundaryBadge = diagnosis.tripleLimits.cancelProbeEnabled
+    ? diagnosis.tripleLimits.hasCancelCandidate
+      ? '검증·취소 대상 감지'
+      : '검증 승인 있음'
+    : 'VTS 409 미지원';
+  const cancelBoundaryMetric = diagnosis.tripleLimits.cancelProbeEnabled
+    ? diagnosis.tripleLimits.hasCancelCandidate
+      ? '검증 승인·취소 가능 대상 감지 · 유효시간은 취소 구역(#paper-cancel)에서 확인'
+      : '검증 승인 있음 · 취소 가능 대상·유효시간은 취소 구역(#paper-cancel)에서 확인'
+    : '미활성 (일반 모의 모드)';
 
   const nodeOverlays: Record<string, LiveNodeOverlay> = {
     'pl-kis-credentials': {
@@ -141,35 +174,25 @@ export function buildPaperLensGraph(
     },
     'pl-account-freshness': {
       nodeId: 'pl-account-freshness',
-      tone: diagnosis.accountBalanceUnqueried ? 'healthy' : diagnosis.accountFreshnessTone,
+      tone: diagnosis.accountState === 'unqueried' ? 'healthy' : diagnosis.accountFreshnessTone,
       statusBadge: diagnosis.accountFreshnessLabel,
-      pulseIntensity: diagnosis.accountBalanceUnqueried ? 0.45 : 0.6,
-      shieldFlare: false,
+      pulseIntensity: diagnosis.accountState === 'failed' ? 0.85 : diagnosis.accountState === 'unqueried' ? 0.45 : 0.6,
+      shieldFlare: diagnosis.accountState === 'failed',
       metrics: [
-        { label: '잔고 상태', value: diagnosis.accountFreshnessLabel, tone: diagnosis.accountFreshnessTone },
-        {
-          label: '모의 예수금',
-          value: diagnosis.accountBalanceUnqueried
-            ? '수동 조회 전'
-            : formatOntologyWon(connection.balance?.cash, presentationMode),
-        },
-        {
-          label: '총 평가자산',
-          value: diagnosis.accountBalanceUnqueried
-            ? '수동 조회 전'
-            : formatOntologyWon(connection.balance?.totalEquity, presentationMode),
-        },
+        { label: 'KIS 잔고 상태', value: diagnosis.accountFreshnessLabel, tone: diagnosis.accountFreshnessTone },
+        { label: 'KIS 모의 예수금', value: diagnosis.hudCashDisplay },
+        { label: 'KIS 총 평가자산', value: diagnosis.hudEquityDisplay },
       ],
     },
     'pl-market-quote': {
       nodeId: 'pl-market-quote',
       tone: 'healthy',
-      statusBadge: '수동 조회 선행 필수',
+      statusBadge: '주문 폼 시세 조회',
       pulseIntensity: 0.35,
       shieldFlare: false,
       metrics: [
         { label: '종목 입력', value: '6자리 코드 · 빠른 칩 선택' },
-        { label: '확인 항목', value: '현재가 · 호가단위 · 상/하한가' },
+        { label: '최종 확인 시점', value: '/paper 주문 폼 입력 시 현재가·호가단위 확인' },
       ],
     },
     'pl-global-risk': {
@@ -186,12 +209,16 @@ export function buildPaperLensGraph(
     },
     'pl-autopilot-limits': {
       nodeId: 'pl-autopilot-limits',
-      tone: lossLatchLocked ? 'alert' : 'locked',
-      statusBadge: lossLatchLocked ? '손실 한도 잠금' : 'min(전역, 자율) 적용',
+      tone: lossLatchLocked ? 'alert' : !diagnosis.hasAutopilotSnapshot ? 'warning' : 'locked',
+      statusBadge: lossLatchLocked
+        ? '손실 한도 잠금'
+        : !diagnosis.hasAutopilotSnapshot
+          ? '미연결 · 확인 대기'
+          : 'min(전역, 자율) 적용',
       pulseIntensity: lossLatchLocked ? 0.9 : 0.55,
       shieldFlare: lossLatchLocked,
       metrics: [
-        { label: '자율 실효 1회', value: diagnosis.tripleLimits.autopilotMaxOrder, tone: 'active' },
+        { label: '자율 실효 1회', value: diagnosis.tripleLimits.autopilotMaxOrder, tone: diagnosis.hasAutopilotSnapshot ? 'active' : 'warning' },
         { label: '자율 실효 종목', value: diagnosis.tripleLimits.autopilotMaxPosition },
         { label: '자율 실효 일손실', value: diagnosis.tripleLimits.autopilotDailyLoss },
       ],
@@ -199,17 +226,25 @@ export function buildPaperLensGraph(
     'pl-signalbook-prep': {
       nodeId: 'pl-signalbook-prep',
       tone: autopilot?.signalBook && autopilot.signalBook.candidates.length > 0 ? 'active' : 'healthy',
-      statusBadge: autopilot?.signalBook
-        ? `후보 ${formatOntologyCount(autopilot.signalBook.candidates.length, '종목', presentationMode)}`
-        : '후보 큐 대기',
+      statusBadge: !diagnosis.hasAutopilotSnapshot
+        ? '미연결 · 확인 대기'
+        : autopilot?.signalBook
+          ? `후보 ${formatOntologyCount(autopilot.signalBook.candidates.length, '종목', presentationMode)}`
+          : presentationMode
+            ? '후보 비공개'
+            : '후보 큐 대기',
       pulseIntensity: 0.45,
       shieldFlare: false,
       metrics: [
         {
           label: '후보 종목',
-          value: autopilot?.signalBook
-            ? formatOntologyCount(autopilot.signalBook.candidates.length, '종목', presentationMode)
-            : '미생성',
+          value: !diagnosis.hasAutopilotSnapshot
+            ? '미연결 · 확인 대기'
+            : autopilot?.signalBook
+              ? formatOntologyCount(autopilot.signalBook.candidates.length, '종목', presentationMode)
+              : presentationMode
+                ? '••종목'
+                : '미생성',
         },
         {
           label: '저장 전략',
@@ -220,19 +255,25 @@ export function buildPaperLensGraph(
     'pl-manual-qty-limit': {
       nodeId: 'pl-manual-qty-limit',
       tone: 'healthy',
-      statusBadge: `수동 최대 ${diagnosis.tripleLimits.manualMaxQty}`,
+      statusBadge: `적용 한도 ${diagnosis.tripleLimits.manualMaxQty}`,
       pulseIntensity: 0.4,
       shieldFlare: false,
       metrics: [
-        { label: '수동 수량 상한', value: diagnosis.tripleLimits.manualMaxQty },
-        { label: '1회 승인 계약', value: diagnosis.tripleLimits.hasMinimumRun ? '활성 (승인 상한 동시 적용)' : '일반 모의 모드' },
+        { label: '적용 수량 상한', value: diagnosis.tripleLimits.manualMaxQty },
+        {
+          label: '1회 승인 계약',
+          value: diagnosis.tripleLimits.hasMinimumRun
+            ? '활성 (min(수동 한도, 승인 상한) 적용)'
+            : '일반 모의 모드 (기본 5주 또는 설정값)',
+        },
       ],
     },
     'pl-track-a-shadow': {
       nodeId: 'pl-track-a-shadow',
       tone: autopilot?.policy.executionMode === 'shadow' ? 'active' : 'healthy',
-      statusBadge:
-        autopilot?.policy.executionMode === 'shadow'
+      statusBadge: !diagnosis.hasAutopilotSnapshot
+        ? '미연결 · 확인 대기'
+        : autopilot?.policy.executionMode === 'shadow'
           ? presentationMode
             ? '선택됨 (비공개)'
             : '현재 Shadow 선택'
@@ -246,73 +287,120 @@ export function buildPaperLensGraph(
     },
     'pl-track-a-autopilot': {
       nodeId: 'pl-track-a-autopilot',
-      tone: diagnosis.socketConflict.conflictActive
-        ? 'alert'
-        : autopilot?.armed
-          ? 'active'
-          : diagnosis.armBlocks.length > 0
+      tone:
+        diagnosis.socketConflict.owner === 'manual'
+          ? 'alert'
+          : !diagnosis.hasAutopilotSnapshot
             ? 'warning'
-            : 'healthy',
-      statusBadge: autopilot?.armed
-        ? diagnosis.phaseLabel
-        : diagnosis.armBlocks.length > 0
-          ? `차단 ${formatOntologyCount(diagnosis.armBlocks.length, '건', presentationMode)}`
-          : '가동 준비됨',
+            : autopilot?.armed
+              ? 'active'
+              : diagnosis.armBlocks.length > 0
+                ? 'warning'
+                : 'healthy',
+      statusBadge: !diagnosis.hasAutopilotSnapshot
+        ? '미연결 · 확인 대기'
+        : autopilot?.armed
+          ? diagnosis.phaseLabel
+          : diagnosis.armBlocks.length > 0
+            ? `차단 ${formatOntologyCount(diagnosis.armBlocks.length, '건', presentationMode)}`
+            : presentationMode
+              ? '가동 상태 비공개'
+              : '가동 가능',
       pulseIntensity: autopilot?.armed ? 0.85 : 0.5,
       shieldFlare: diagnosis.socketConflict.conflictActive,
       metrics: [
-        { label: '운용 단계', value: diagnosis.phaseLabel, tone: diagnosis.phaseTone },
+        { label: '가동 상태', value: diagnosis.armStatusLabel, tone: diagnosis.phaseTone },
+        { label: '신규 매수 허용', value: diagnosis.newBuyStatusLabel },
         { label: '실행 모드', value: diagnosis.executionModeLabel },
-        {
-          label: '가동 차단 사유',
-          value:
-            diagnosis.armBlocks.length === 0
-              ? '0건 (가동 가능)'
-              : formatOntologyCount(diagnosis.armBlocks.length, '건', presentationMode),
-          tone: diagnosis.armBlocks.length > 0 ? 'warning' : 'active',
-        },
       ],
     },
     'pl-realtime-socket': {
       nodeId: 'pl-realtime-socket',
-      tone: diagnosis.socketConflict.conflictActive ? 'alert' : 'warning',
-      statusBadge: diagnosis.socketConflict.conflictActive ? '소켓 충돌 감지!' : '단일 점유 주의',
+      tone:
+        diagnosis.socketConflict.owner === 'manual'
+          ? 'alert'
+          : diagnosis.socketConflict.owner === 'morning'
+            ? 'warning'
+            : 'warning',
+      statusBadge:
+        diagnosis.socketConflict.owner === 'manual'
+          ? '소켓 충돌(수동)!'
+          : diagnosis.socketConflict.owner === 'morning'
+            ? '장전 보호 점유 중'
+            : '단일 점유 주의',
       pulseIntensity: diagnosis.socketConflict.conflictActive ? 1.0 : 0.6,
       shieldFlare: diagnosis.socketConflict.conflictActive,
       metrics: [
         { label: '현재 점유 주체', value: diagnosis.socketConflict.ownerLabel, tone: diagnosis.socketConflict.conflictActive ? 'alert' : 'healthy' },
-        { label: '충돌 규칙', value: '수동 실시간 ON → 자동 가동 차단 (socket-manual)', tone: 'warning' },
+        { label: '조치 안내', value: diagnosis.socketConflict.actionLabel, tone: 'warning' },
       ],
     },
     'pl-track-b-manual': {
       nodeId: 'pl-track-b-manual',
-      tone: unresolvedCount > 0 || halted ? 'alert' : 'warning',
-      statusBadge: `게이트 ${diagnosis.manualBlockingGates.length}건 확인`,
-      pulseIntensity: 0.45,
-      shieldFlare: unresolvedCount > 0 || halted,
+      tone: diagnosis.manualBlockingGates.length > 0 ? 'alert' : 'healthy',
+      statusBadge: presentationMode
+        ? '서버 게이트 ••건'
+        : diagnosis.manualBlockingGates.length > 0
+          ? `서버 차단 ${diagnosis.manualBlockingGates.length}건`
+          : '서버 확인 · 폼 검증',
+      pulseIntensity: diagnosis.manualBlockingGates.length > 0 ? 0.7 : 0.4,
+      shieldFlare: diagnosis.manualBlockingGates.length > 0,
       metrics: [
-        { label: '잠금 해제 조건', value: '시세·일봉 조회 선행 + 11개 게이트 통과' },
-        { label: '대표 현재 사유', value: diagnosis.manualBlockingGates[0] ?? '주문 준비 가능' },
+        {
+          label: '서버 독립 게이트',
+          value: presentationMode
+            ? '••건 확인'
+            : diagnosis.manualBlockingGates.length > 0
+              ? diagnosis.manualBlockingGates[0]
+              : '서버 상태 기준 차단 0건',
+          tone: diagnosis.manualBlockingGates.length > 0 ? 'alert' : 'active',
+        },
+        { label: '주문 폼 입력 확인', value: diagnosis.manualFormCheckNote },
       ],
     },
     'pl-order-receipt-vs-fill': {
       nodeId: 'pl-order-receipt-vs-fill',
-      tone: aux.ledger.accepted > 0 ? 'warning' : 'healthy',
-      statusBadge: presentationMode
-        ? '접수 •• · 체결 ••'
-        : `접수 ${aux.ledger.accepted} · 체결 ${aux.ledger.filled}`,
+      tone: ledgerStatus === 'error' ? 'alert' : ledgerStatus === 'ready' && aux.ledger.accepted > 0 ? 'warning' : 'healthy',
+      statusBadge:
+        ledgerStatus === 'error'
+          ? '원장 조회 실패'
+          : ledgerStatus === 'idle'
+            ? '원장 확인 대기'
+            : presentationMode
+              ? '접수 •• · 체결 ••'
+              : `접수 ${aux.ledger.accepted} · 체결 ${aux.ledger.filled}`,
       pulseIntensity: 0.4,
       shieldFlare: false,
       metrics: [
         { label: '핵심 원칙', value: '주문 접수(accepted) ≠ 체결 완료(filled)', tone: 'warning' },
-        { label: '체결 완료', value: formatOntologyCount(aux.ledger.filled, '건', presentationMode) },
+        {
+          label: '체결 완료',
+          value:
+            ledgerStatus === 'error'
+              ? '원장 조회 실패'
+              : ledgerStatus === 'idle'
+                ? '확인 대기'
+                : formatOntologyCount(aux.ledger.filled, '건', presentationMode),
+        },
       ],
     },
     'pl-ledger-vs-broker': {
       nodeId: 'pl-ledger-vs-broker',
-      tone: unresolvedCount > 0 ? 'alert' : diagnosis.paperOrdersUnqueried ? 'healthy' : 'active',
-      statusBadge: diagnosis.paperOrdersUnqueried ? '당일 주문 조회 전' : '원장 대조 준비',
-      pulseIntensity: unresolvedCount > 0 ? 0.9 : 0.45,
+      tone:
+        unresolvedCount > 0 || ledgerStatus === 'error'
+          ? 'alert'
+          : diagnosis.paperOrdersUnqueried || ledgerStatus === 'idle'
+            ? 'healthy'
+            : 'active',
+      statusBadge:
+        ledgerStatus === 'error'
+          ? '원장 조회 실패'
+          : ledgerStatus === 'idle'
+            ? '원장 확인 대기'
+            : diagnosis.paperOrdersUnqueried
+              ? '당일 주문 조회 전'
+              : '원장 대조 준비',
+      pulseIntensity: unresolvedCount > 0 || ledgerStatus === 'error' ? 0.9 : 0.45,
       shieldFlare: unresolvedCount > 0,
       metrics: [
         { label: 'KIS 당일 주문', value: diagnosis.todayOrdersSummaryLabel },
@@ -321,15 +409,28 @@ export function buildPaperLensGraph(
     },
     'pl-chart-holdings': {
       nodeId: 'pl-chart-holdings',
-      tone: effectiveHoldings.length > 0 ? 'active' : 'healthy',
-      statusBadge: `보유 ${formatOntologyCount(effectiveHoldings.length, '종목', presentationMode)}`,
-      pulseIntensity: effectiveHoldings.length > 0 ? 0.6 : 0.35,
+      tone:
+        diagnosis.accountState === 'failed'
+          ? 'alert'
+          : diagnosis.accountState === 'queried' && kisPositions.length > 0
+            ? 'active'
+            : 'healthy',
+      statusBadge:
+        diagnosis.accountState === 'queried'
+          ? `KIS 보유 ${formatOntologyCount(kisPositions.length, '종목', presentationMode)}`
+          : diagnosis.accountFreshnessLabel,
+      pulseIntensity: diagnosis.accountState === 'queried' && kisPositions.length > 0 ? 0.6 : 0.35,
       shieldFlare: false,
       metrics: [
-        { label: '대표 보유 종목', value: leadHoldingName },
+        { label: 'KIS 보유 현황', value: leadHoldingName },
         {
-          label: '누적 평가손익',
-          value: pnlRaw === null ? '수동 조회 전' : formatOntologyWon(pnlRaw, presentationMode),
+          label: 'KIS 누적 평가손익',
+          value:
+            diagnosis.accountState !== 'queried'
+              ? diagnosis.accountFreshnessLabel
+              : pnlRaw === null
+                ? '수동 조회 전'
+                : formatOntologyWon(pnlRaw, presentationMode),
         },
         { label: '차트 표시', value: '매수/매도 마커 · 샹들리에 추적손절선' },
       ],
@@ -337,58 +438,79 @@ export function buildPaperLensGraph(
     'pl-cancel-409-boundary': {
       nodeId: 'pl-cancel-409-boundary',
       tone: 'locked',
-      statusBadge: diagnosis.tripleLimits.cancelProbeEnabled ? 'cancelProbe 예외 활성' : 'VTS 409 미지원',
+      statusBadge: cancelBoundaryBadge,
       pulseIntensity: 0.5,
       shieldFlare: false,
       metrics: [
-        { label: '일반 모의(VTS)', value: 'API 정정·취소 409 비활성 (KIS 앱 처리)', tone: 'locked' },
-        {
-          label: '1회 승인 예외',
-          value: diagnosis.tripleLimits.cancelProbeEnabled ? 'cancelProbe 1회 한정 열림' : '미활성 (일반 모드)',
-        },
+        { label: '일반 모의(VTS)', value: 'API 정정·취소 409 비활성 (KIS 앱 수동 취소)', tone: 'locked' },
+        { label: '1회 승인 예외', value: cancelBoundaryMetric },
       ],
     },
     'pl-instant-disarm': {
       nodeId: 'pl-instant-disarm',
       tone: autopilot?.armed ? 'active' : 'healthy',
-      statusBadge: autopilot?.armed ? '즉시 해제 대기 가능' : '현재 비가동',
+      statusBadge: !diagnosis.hasAutopilotSnapshot
+        ? '미연결 · 확인 대기'
+        : autopilot?.armed
+          ? '즉시 해제 대기 가능'
+          : '현재 비가동',
       pulseIntensity: 0.4,
       shieldFlare: false,
       metrics: [
         { label: '작동 시점', value: '가동 중 언제든 1클릭 즉시 멈춤', tone: 'active' },
-        { label: '보유 종목 영향', value: '신규 매수만 중지 · 기존 보유 유지' },
+        { label: '보유 종목 영향', value: '신규 매수만 중지 · 기존 보유분 별도 관리' },
       ],
     },
     'pl-auto-halt-5': {
       nodeId: 'pl-auto-halt-5',
-      tone:
-        halted || unresolvedCount > 0 || lossLatchLocked
-          ? 'alert'
-          : diagnosis.activeLatchBadges[0]?.tone === 'warning'
-            ? 'warning'
-            : 'locked',
-      statusBadge:
-        halted || unresolvedCount > 0 || lossLatchLocked ? '안전 정지 발동!' : '5종 자동 감시 중',
-      pulseIntensity: halted || unresolvedCount > 0 || lossLatchLocked ? 0.95 : 0.55,
-      shieldFlare: halted || unresolvedCount > 0 || lossLatchLocked,
+      tone: anyHardHalt
+        ? 'alert'
+        : foreignOrderBuyBlocked || protectiveOnlyLatch
+          ? 'warning'
+          : 'locked',
+      statusBadge: anyHardHalt
+        ? '안전 정지·차단 활성'
+        : foreignOrderBuyBlocked || protectiveOnlyLatch
+          ? '매수 제한 활성'
+          : '활성 정지 없음',
+      pulseIntensity: anyHardHalt ? 0.95 : 0.55,
+      shieldFlare: anyHardHalt,
       metrics: diagnosis.activeLatchBadges.slice(0, 3).map((badge, idx) => ({
-        label: idx === 0 ? '현재 래치' : `추가 상태 #${idx}`,
+        label: idx === 0 ? '현재 활성 상태' : `추가 상태 #${idx}`,
         value: badge.label,
         tone: badge.tone,
       })),
     },
     'pl-unknown-recovery': {
       nodeId: 'pl-unknown-recovery',
-      tone: unresolvedCount > 0 ? 'alert' : 'locked',
+      tone: unresolvedCount > 0 || ledgerStatus === 'error' ? 'alert' : 'locked',
       statusBadge:
-        unresolvedCount > 0
-          ? `복구 필요 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}`
-          : '미확정 0건 (정상)',
+        ledgerStatus === 'error'
+          ? '원장 조회 실패'
+          : ledgerStatus === 'idle'
+            ? '원장 확인 대기'
+            : unresolvedCount > 0
+              ? `복구 확인 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}`
+              : presentationMode
+                ? '미확정 ••건'
+                : '미확정 0건 (정상)',
       pulseIntensity: unresolvedCount > 0 ? 1.0 : 0.45,
       shieldFlare: unresolvedCount > 0,
       metrics: [
-        { label: '미확정 주문', value: formatOntologyCount(unresolvedCount, '건', presentationMode), tone: unresolvedCount > 0 ? 'alert' : 'active' },
-        { label: '복구 순서', value: '1단계 불명 복구 조회 → 2단계 선택 주문 연결' },
+        {
+          label: '미확정 주문',
+          value:
+            ledgerStatus === 'error'
+              ? '원장 조회 실패'
+              : ledgerStatus === 'idle'
+                ? '확인 대기'
+                : formatOntologyCount(unresolvedCount, '건', presentationMode),
+          tone: unresolvedCount > 0 || ledgerStatus === 'error' ? 'alert' : 'active',
+        },
+        {
+          label: '행 상태별 복구',
+          value: '재주문 금지 · 전송 중 대기 / 불명 복구 조회 / 수동 종결 복구',
+        },
       ],
     },
     'pl-plane-l-lock': {

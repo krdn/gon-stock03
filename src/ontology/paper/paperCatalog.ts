@@ -582,7 +582,7 @@ export const PAPER_LENS_NODES: readonly OntologyNode[] = [
       howToSteps: [
         '자율 관제판 차트에서 매수(▲)·매도(▼) 체결 마커와 추적손절선 위치를 확인합니다.',
         '주가가 오르면 추적손절선(샹들리에)도 따라 올라가 수익을 지킵니다.',
-        '발표·화면공유 시에는 상단 "프레젠테이션 모드"를 켜면 종목명과 금액이 모두 가려집니다.',
+        '발표·화면공유 시 상단 "프레젠테이션 모드"를 켜면 현재 온톨로지 화면의 종목명·금액이 가려집니다(/paper로 이동하면 실제 모의 수치가 표시되니 주의하세요).',
       ],
       paperAnchorHref: '/paper#paper-autopilot',
       paperAnchorLabel: '관제판·차트(#paper-autopilot) 이동',
@@ -621,7 +621,7 @@ export const PAPER_LENS_NODES: readonly OntologyNode[] = [
       howToSteps: [
         '일반 모의투자에서 미체결 주문을 취소하려면 KIS 모의 앱/HTS에서 수동 취소합니다.',
         '취소 후 /paper로 돌아와 "계좌·주문 조회"를 누르면 취소 수량이 원장에 반영됩니다.',
-        '단, 1회 승인 계약에 취소 검증(cancelProbe)이 포함된 특수 검증 세션에서만 1회 한정으로 버튼이 열립니다.',
+        '단, 1회 승인 계약에 취소 검증(cancelProbe)이 있고 유효시간 내 취소 가능 대상(cancellation.candidate)이 확인된 경우에만 #paper-cancel에서 1회 한정으로 취소 요청이 열립니다.',
       ],
       paperAnchorHref: '/paper#paper-cancel',
       paperAnchorLabel: '잔량 취소(#paper-cancel) 구역 이동',
@@ -726,19 +726,19 @@ export const PAPER_LENS_NODES: readonly OntologyNode[] = [
     z: -1.8,
     route: '/paper#paper-ledger',
     routeLabel: '/paper 불명 복구 이동',
-    summary: '주문 전송 중 응답이 끊긴 "응답 불명(unknown)" 주문은 절대 재전송하지 않고 1단계 불명 복구 조회(inspect) → 2단계 KIS 확인 후 선택 주문 연결(confirm)로 안전하게 풉니다.',
+    summary: '전송 중(sending) 또는 응답 불명(unknown) 미확정 주문은 절대 재주문하지 않고 #paper-ledger에서 행 상태별 복구(전송 중 대기 / 불명 복구 조회 / 수동 종결 복구)로 안전하게 풉니다.',
     planeTag: 'P',
     isHardGate: true,
     paperDetail: {
       stepNumber: 5,
       stepTitle: '안전 정지·비상 복구 대처',
       track: 'safety',
-      uiTerm: '1단계 불명 복구 조회(inspect) → 2단계 선택 주문 연결(confirm)',
-      plainTranslation: '통신이 끊겨 주문이 들어갔는지 모를 때 "또 누르면 두 번 사질 수 있으니" 증권사 기록과 1:1로 확인해 안전하게 푸는 절차입니다.',
+      uiTerm: '행 상태별 복구: 전송 중 대기 / 불명 복구 조회(inspect)→연결 / 수동 종결 복구',
+      plainTranslation: '통신이 끊겨 주문 결과를 모를 때 "또 누르면 두 번 사질 수 있으니" 절대 재주문하지 말고 원장 행의 상태에 맞는 복구 버튼으로 안전하게 푸는 절차입니다.',
       howToSteps: [
-        '#paper-ledger의 미확정 주문 행에서 "불명 복구 조회"를 누릅니다(주문을 다시 보내는 버튼이 아닙니다).',
-        '증권사 당일 주문에서 일치 후보가 딱 1건으로 확인되면 KIS 모의 앱과 종목·수량·가격을 대조합니다.',
-        '확인 체크 후 "선택 주문 연결"을 누르면 미확정 잠금이 풀리고 정상 상태로 복귀합니다.',
+        '전송 중(sending) 행은 원장 다시 읽기로 응답 도착을 기다리며 중복 전송하지 않습니다.',
+        '주문번호가 없는 응답 불명(unknown) 행은 1단계 "불명 복구 조회(inspect)" → KIS 앱 대조 → 2단계 "선택 주문 연결(confirm)"로 복구합니다.',
+        '주문번호(brokerId)가 이미 기록된 응답 불명 행은 KIS 모의 앱과 대조한 뒤 "수동 대조 종결 확정"으로 정리합니다.',
       ],
       paperAnchorHref: '/paper#paper-ledger',
       paperAnchorLabel: '불명 복구(#paper-ledger) 이동',
@@ -1169,9 +1169,9 @@ export const PAPER_SCENARIOS: readonly PaperScenario[] = [
       {
         stageIndex: 2,
         stepLabel: '③ 익절 매도',
-        title: '추적손절선 터치 → 자동 보호 익절 매도 발주',
+        title: '추적손절선 터치 → 모의 매도 주문 접수·체결 대기',
         beginnerNarrative:
-          '주가가 상승을 멈추고 추적손절선 아래로 내려오면, 자율매매가 자동으로 모의 매도 주문을 접수해 수익을 확정합니다.',
+          '주가가 상승을 멈추고 추적손절선 아래로 내려오면, 자율매매가 모의 매도 주문을 접수하고 체결을 기다립니다(접수 직후에는 아직 체결 완료 전입니다).',
         activeNodeIds: ['pl-chart-holdings', 'pl-track-a-autopilot', 'pl-order-receipt-vs-fill'],
         wavefrontNodeIds: ['pl-track-a-autopilot', 'pl-order-receipt-vs-fill'],
         activeEdgePairs: [
@@ -1180,8 +1180,8 @@ export const PAPER_SCENARIOS: readonly PaperScenario[] = [
         ],
         shieldGateIds: [],
         callouts: [
-          { id: 'ps2-2a', nodeId: 'pl-track-a-autopilot', badge: '③ 매도', title: '자동 익절 매도 발주', tone: 'warning' },
-          { id: 'ps2-2b', nodeId: 'pl-order-receipt-vs-fill', badge: '접수', title: '매도 주문 접수 완료', tone: 'info' },
+          { id: 'ps2-2a', nodeId: 'pl-track-a-autopilot', badge: '③ 매도', title: '모의 매도 접수·체결 대기', tone: 'warning' },
+          { id: 'ps2-2b', nodeId: 'pl-order-receipt-vs-fill', badge: '접수≠체결', title: '매도 주문 접수 후 체결 대기', tone: 'info' },
         ],
         actionLabel: '당일 주문(#paper-broker) 보기',
         actionHref: '/paper#paper-broker',
@@ -1189,9 +1189,9 @@ export const PAPER_SCENARIOS: readonly PaperScenario[] = [
       {
         stageIndex: 3,
         stepLabel: '④ 익절 정산',
-        title: '매도 체결 완료 · 원장 대조 및 예수금 복원',
+        title: '매도 체결 완료 · 체결 완료분 손익 확정 확인',
         beginnerNarrative:
-          '매도 체결이 완료되면 차트에 매도 마커(▼)가 찍히고, 앱 주문 원장·KIS 당일 주문이 일치하며 예수금이 복원됩니다. 원하면 언제든 "즉시 해제"로 쉴 수 있습니다.',
+          '체결 완료된 수량에 대해 손익 확정을 확인하고 차트 매도 마커(▼)·앱 주문 원장·KIS 당일 주문을 대조합니다. 원하면 언제든 "즉시 해제"로 쉴 수 있습니다.',
         activeNodeIds: ['pl-order-receipt-vs-fill', 'pl-ledger-vs-broker', 'pl-chart-holdings', 'pl-instant-disarm'],
         wavefrontNodeIds: ['pl-ledger-vs-broker', 'pl-chart-holdings'],
         activeEdgePairs: [
@@ -1238,9 +1238,9 @@ export const PAPER_SCENARIOS: readonly PaperScenario[] = [
       {
         stageIndex: 1,
         stepLabel: '② 시세 조회',
-        title: '6자리 시세·일봉 조회 → 호가·수량 한도 통과로 잠금 해제',
+        title: '6자리 시세·일봉 조회 + 서버·수량 게이트 모두 통과 확인',
         beginnerNarrative:
-          '종목을 고르고 "시세·일봉 조회"를 누르면 현재가·상하한가·호가단위가 불러와지고, 입력 수량이 수동 최대 주수 이하일 때 11개 잠금이 모두 해제됩니다.',
+          '종목을 고르고 "시세·일봉 조회"를 누르면 현재가·상하한가·호가단위가 불러와집니다. 입력 수량이 적용 한도 이내이고 긴급정지·미확정 주문·실시간 대조 등 나머지 서버 게이트까지 모두 통과하면 확인 버튼이 열립니다.',
         activeNodeIds: ['pl-market-quote', 'pl-manual-qty-limit', 'pl-track-b-manual'],
         wavefrontNodeIds: ['pl-market-quote', 'pl-manual-qty-limit'],
         activeEdgePairs: [
@@ -1324,9 +1324,9 @@ export const PAPER_SCENARIOS: readonly PaperScenario[] = [
       {
         stageIndex: 1,
         stepLabel: '② 자동 정지',
-        title: '5종 자동 정지 · 매수 차단 래치 발동 (중복 주문·추가 손실 0건)',
+        title: '5종 자동 정지 · 매수 차단 래치 발동 (신규 매수·중복 발주 즉시 차단)',
         beginnerNarrative:
-          '앱이 자동으로 신규 매수를 전면 잠급니다(executionBuyHalt / lossLatch). 자동 재전송은 절대 하지 않으며 실거래(Plane L)도 영구 잠금으로 격리되어 안전합니다.',
+          '앱이 신규 매수·중복 발주를 즉시 차단합니다(executionBuyHalt / lossLatch). 기존 보유분의 시장 가격 변동은 별도로 관리되며, 실거래(Plane L)는 영구 잠금으로 격리됩니다.',
         activeNodeIds: ['pl-ledger-vs-broker', 'pl-auto-halt-5', 'pl-plane-l-lock'],
         wavefrontNodeIds: ['pl-auto-halt-5'],
         activeEdgePairs: [

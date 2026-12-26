@@ -206,9 +206,13 @@ export default function Ontology() {
 
     setAuxRefreshing(true);
     try {
-      const next = await fetchOntologyAuxiliaryData(controller.signal);
+      const next = await fetchOntologyAuxiliaryData(controller.signal, lens);
       if (mountedRef.current && !controller.signal.aborted && auxReqSeqRef.current === reqId) {
-        setAux(next);
+        setAux(prev =>
+          lens === 'paper'
+            ? { ...next, aiAlpha: prev.aiAlpha, forwardPaper: prev.forwardPaper }
+            : next,
+        );
       }
     } finally {
       if (auxAbortRef.current === controller) {
@@ -218,7 +222,7 @@ export default function Ontology() {
         setAuxRefreshing(false);
       }
     }
-  }, []);
+  }, [lens]);
 
   useEffect(() => {
     if (!visible) {
@@ -775,16 +779,14 @@ export default function Ontology() {
                 data-testid="ontology-paper-socket-pill"
               >
                 <Zap size={13} aria-hidden="true" />
-                {paperGraph.diagnosis.socketConflict.conflictActive
-                  ? '소켓 충돌(socket-manual)'
-                  : `소켓: ${paperGraph.diagnosis.socketConflict.ownerLabel}`}
+                {paperGraph.diagnosis.socketConflict.hudPillText}
               </span>
               <span className="ontology-pill is-safe">
                 <Layers size={13} aria-hidden="true" />
                 5단계 · 4D 시나리오 4종 · 읽기 전용
               </span>
               <span className="ontology-pill metric" data-testid="ontology-live-equity">
-                자산 <strong>{telemetry.equityDisplay}</strong> · 예수금 <strong>{telemetry.cashDisplay}</strong>
+                KIS 모의 자산 <strong>{paperGraph.diagnosis.hudEquityDisplay}</strong> · 예수금 <strong>{paperGraph.diagnosis.hudCashDisplay}</strong>
               </span>
             </>
           ) : !isStrategyView ? (

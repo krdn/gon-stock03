@@ -6,7 +6,7 @@
  * - 초보자가 3초 안에 순서·두 갈래 길(자동 vs 수동)·수동 소켓 충돌 경고·실시간 막힘 진단·4D 가상 상황을 읽을 수 있도록 설계했다.
  * - 100% 읽기 전용이며 변이 HTTP 요청을 0건 유지한다.
  */
-import { AlertTriangle, ArrowRight, Box, CheckCircle2, Lock, ShieldAlert, Sparkles } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowRight, Box, CheckCircle2, Lock, ShieldAlert, Sparkles } from 'lucide-react';
 import type {
   FourDCalloutPin,
   LiveHealthTone,
@@ -179,9 +179,7 @@ export function PaperGuideFlowView(props: PaperGuideFlowViewProps) {
           <div className="paper-diagnosis-footer">
             <span className="paper-diagnosis-meta">
               운용 단계: <strong>{diagnosis.phaseLabel}</strong> · 모드: <strong>{diagnosis.executionModeLabel}</strong>
-              {diagnosis.armBlocks.length > 0 && (
-                <> · 가동 차단 <strong>{presentationMode ? '••건' : `${diagnosis.armBlocks.length}건`}</strong></>
-              )}
+              {' · '}<strong>{diagnosis.armStatusLabel}</strong> · <strong>{diagnosis.newBuyStatusLabel}</strong>
             </span>
             <button
               type="button"
@@ -193,6 +191,11 @@ export function PaperGuideFlowView(props: PaperGuideFlowViewProps) {
               <ArrowRight size={13} aria-hidden="true" />
             </button>
           </div>
+          {presentationMode && (
+            <p className="paper-mask-caption" data-testid="paper-guide-mask-notice">
+              발표 마스킹은 현재 온톨로지 화면에만 적용됩니다. /paper로 이동하면 실제 모의 수치가 표시되니 주의하세요.
+            </p>
+          )}
         </section>
 
         <section
@@ -256,12 +259,12 @@ export function PaperGuideFlowView(props: PaperGuideFlowViewProps) {
         </section>
       )}
 
-      {/* 2D 대화형 SVG 5단계 사용 흐름도 */}
+      {/* 2D 대화형 SVG 5단계 사용 흐름도 (데스크톱/태블릿 · role="group"으로 대화형 노드 ARIA 정합화) */}
       <div className="paper-2d-svg-wrap">
         <svg
           className="paper-2d-svg"
           viewBox="0 0 980 556"
-          role="img"
+          role="group"
           aria-label="KIS 모의매매 초보자 5단계 사용 흐름도 (2D SVG)"
           data-testid="paper-2d-flow-svg"
         >
@@ -504,6 +507,59 @@ export function PaperGuideFlowView(props: PaperGuideFlowViewProps) {
             );
           })}
         </svg>
+      </div>
+
+      {/* 모바일(<=700px) 고가독성 세로 단계 흐름도 (980px SVG 축소 대신 선명한 반응형 단계·화살표 제공) */}
+      <div className="paper-mobile-flow" data-testid="paper-mobile-flow" aria-label="모바일 세로 5단계 모의매매 사용 흐름도">
+        {LAYER_BANDS.map((band, bandIdx) => {
+          const bandNodes = SVG_NODES.filter(n => n.layer === band.id);
+          return (
+            <div key={band.id} className="paper-mobile-stage-wrap">
+              <div className="paper-mobile-stage" style={{ borderColor: `${band.accent}77` }}>
+                <div className="paper-mobile-stage-head">
+                  <span className="paper-step-num" style={{ color: band.accent }}>
+                    {band.step} ({band.id})
+                  </span>
+                  <strong>{band.label}</strong>
+                </div>
+                <div className="paper-mobile-nodes">
+                  {bandNodes.map(pos => {
+                    const overlay = nodeOverlays[pos.id];
+                    const toneColor = TONE_COLOR[overlay?.tone ?? 'healthy'];
+                    const isSelected = selectedNodeId === pos.id;
+                    const isActive = activeNodeIds.has(pos.id);
+                    const pin = calloutByNodeId.get(pos.id);
+                    return (
+                      <button
+                        key={pos.id}
+                        type="button"
+                        className={`paper-mobile-node-btn${isSelected ? ' is-selected' : ''}${isActive ? ' is-active' : ''}`}
+                        data-testid={`paper-mobile-node-${pos.id}`}
+                        aria-pressed={isSelected}
+                        onClick={() => onSelectNode(pos.id)}
+                      >
+                        <span className="paper-mobile-node-head">
+                          <span className="paper-mobile-dot" style={{ background: toneColor }} aria-hidden="true" />
+                          <strong>{pos.title}</strong>
+                          {pin && <span className="paper-mobile-pin">{pin.badge}</span>}
+                        </span>
+                        <span className="paper-mobile-node-sub">{pos.sub}</span>
+                        <span className="paper-mobile-node-status" style={{ color: toneColor }}>
+                          {overlay?.statusBadge ?? pos.layer}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              {bandIdx < LAYER_BANDS.length - 1 && (
+                <div className="paper-mobile-arrow" aria-hidden="true">
+                  <ArrowDown size={15} />
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
 
       {/* 초보자 5단계 대화형 요약 카드 (1단계~5단계 · 실제 화면 용어 + 쉬운 번역 + /paper#... 바로 이동) */}

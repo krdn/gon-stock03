@@ -18,6 +18,7 @@ import type {
   LiveNodeOverlay,
   LiveSatelliteItem,
   LiveTelemetrySummary,
+  OntologyLens,
   TradingSettingsSummary,
 } from './types';
 
@@ -144,6 +145,7 @@ export function createEmptyAuxiliaryData(): LiveAuxiliaryData {
     fetchedAt: null,
     ledger: {
       available: false,
+      status: 'idle',
       total: 0,
       sending: 0,
       accepted: 0,
@@ -153,6 +155,8 @@ export function createEmptyAuxiliaryData(): LiveAuxiliaryData {
       filled: 0,
       cancelled: 0,
       hasMinimumRun: false,
+      minimumRunMaxQty: null,
+      hasCancelCandidate: false,
     },
     aiAlpha: {
       available: false,
@@ -191,6 +195,7 @@ export function createEmptyAuxiliaryData(): LiveAuxiliaryData {
 export function parseLedgerCountsSafely(payload: unknown): LedgerStatusCounts {
   const base: LedgerStatusCounts = {
     available: false,
+    status: 'error',
     total: 0,
     sending: 0,
     accepted: 0,
@@ -200,15 +205,30 @@ export function parseLedgerCountsSafely(payload: unknown): LedgerStatusCounts {
     filled: 0,
     cancelled: 0,
     hasMinimumRun: false,
+    minimumRunMaxQty: null,
+    hasCancelCandidate: false,
   };
   if (!payload || typeof payload !== 'object' || !Array.isArray((payload as { orders?: unknown }).orders)) {
     return base;
   }
-  const obj = payload as { orders: unknown[]; minimumRun?: { active?: unknown } };
+  const obj = payload as {
+    orders: unknown[];
+    minimumRun?: { active?: unknown; maxQty?: unknown };
+    cancellation?: { candidate?: unknown } | null;
+  };
   const orders = obj.orders;
   base.available = true;
+  base.status = 'ready';
   base.total = orders.length;
   base.hasMinimumRun = obj.minimumRun?.active === true;
+  if (base.hasMinimumRun) {
+    const rawMaxQty = obj.minimumRun?.maxQty;
+    base.minimumRunMaxQty =
+      typeof rawMaxQty === 'number' && Number.isInteger(rawMaxQty) && rawMaxQty > 0 ? rawMaxQty : 1;
+  }
+  base.hasCancelCandidate = Boolean(
+    obj.cancellation && typeof obj.cancellation === 'object' && obj.cancellation.candidate != null,
+  );
   for (const item of orders) {
     if (!item || typeof item !== 'object') continue;
     const st = (item as { status?: unknown }).status;
@@ -398,10 +418,30 @@ async function fetchJsonSafely(url: string, signal?: AbortSignal): Promise<unkno
 
 /**
  * `/ontology` 화면 마운트·가시 상태 한정 읽기 전용 보조 조회(100% GET 전용).
- * 404·미초기화·DEMO 환경에서도 예외를 던지거나 콘솔 오류를 발생시키지 않고 graceful 요약 반환.
- * 주의: `/api/research/genomes`·`/candidates`는 `ensureService()` 부작용으로 호출하지 않는다.
+ * - `lens === 'paper'` 활성 시 허용 목록(`/api/kis/ledger`, `/api/trading-settings`) 2종만 조회해
+ *   연구 엔드포인트(`/api/research/ai-alpha/latest-scores`, `/api/research/alpha-forward-paper`) 호출을 0건으로 차단한다.
+ * - `lens === 'system' | 'strategy'` 전환 시에만 기존 4종 읽기 전용 GET을 모두 조회한다.
+ * - 주의: `/api/research/genomes`·`/candidates`는 어떤 렌즈에서도 절대 호출하지 않는다.
  */
-export async function fetchOntologyAuxiliaryData(signal?: AbortSignal): Promise<LiveAuxiliaryData> {
+export async function fetchOntologyAuxiliaryData(
+  signal?: AbortSignal,
+  lens: OntologyLens = 'system',
+): Promise<LiveAuxiliaryData> {
+  if (lens === 'paper') {
+    const [ledgerRaw, tradingSettingsRaw] = await Promise.all([
+      fetchJsonSafely('/api/kis/ledger', signal),
+      fetchJsonSafely('/api/trading-settings', signal),
+    ]);
+    const empty = createEmptyAuxiliaryData();
+    return {
+      fetchedAt: new Date().toISOString(),
+      ledger: parseLedgerCountsSafely(ledgerRaw),
+      aiAlpha: empty.aiAlpha,
+      forwardPaper: empty.forwardPaper,
+      tradingSettings: parseTradingSettingsSafely(tradingSettingsRaw),
+    };
+  }
+
   const [ledgerRaw, aiAlphaRaw, forwardPaperRaw, tradingSettingsRaw] = await Promise.all([
     fetchJsonSafely('/api/kis/ledger', signal),
     fetchJsonSafely('/api/research/ai-alpha/latest-scores', signal),
@@ -453,20 +493,22 @@ export function deriveLiveTelemetry(
 
   const activeStrategies = state.strategies.filter(s => s.active);
   const kisBalance = connection.balance;
-  const rawCash = isLivePaper && kisBalance ? kisBalance.cash : state.cash;
   const demoEquity =
     state.cash +
     state.positions.reduce(
       (sum, pos) => sum + pos.qty * (state.instruments.find(i => i.code === pos.code)?.price ?? pos.average),
       0,
     );
-  const rawEquity = isLivePaper && kisBalance ? kisBalance.totalEquity : demoEquity;
+  // Major 1: KIS 모의 운영 평면(Plane P)에서는 KIS 잔고 미조회(balance 부재) 시 DEMO 현금·보유로 폴백 혼입하지 않는다.
+  const rawCash = isLivePaper ? kisBalance?.cash : state.cash;
+  const rawEquity = isLivePaper ? kisBalance?.totalEquity : demoEquity;
   const rawSettlement = isLivePaper && kisBalance ? kisBalance.settlementCash : undefined;
   const rawNextDay = isLivePaper && kisBalance ? kisBalance.nextDayCash : undefined;
-  const rawPnl =
-    isLivePaper && performanceSummary?.totalPnlWon !== null && performanceSummary?.totalPnlWon !== undefined
+  const rawPnl = isLivePaper
+    ? kisBalance && performanceSummary?.totalPnlWon !== null && performanceSummary?.totalPnlWon !== undefined
       ? performanceSummary.totalPnlWon
-      : demoEquity - state.startingEquity;
+      : undefined
+    : demoEquity - state.startingEquity;
 
   const cashDisplay = formatOntologyWon(rawCash, presentationMode);
   const equityDisplay = formatOntologyWon(rawEquity, presentationMode);
@@ -475,7 +517,7 @@ export function deriveLiveTelemetry(
   const pnlDisplay = formatOntologyWon(rawPnl, presentationMode);
 
   const kisPositions = kisBalance?.positions ?? [];
-  const holdings = isLivePaper && kisPositions.length > 0
+  const holdings = isLivePaper
     ? kisPositions.map(p => ({ code: p.code, name: p.name, qty: p.qty, average: p.average, price: p.price }))
     : state.positions.map(p => {
         const inst = state.instruments.find(i => i.code === p.code);

@@ -271,14 +271,25 @@ export function PaperLensInspector(props: PaperLensInspectorProps) {
           </dl>
         </div>
 
-        {/* 가동 차단 사유 & 수동 11게이트 프리뷰 */}
+        {/* 가동 차단 사유 & 수동 서버 독립 게이트 + 주문 폼 안내 */}
         <div className="ontology-metrics-box" data-testid="paper-inspector-blocks">
           <h3>
             <AlertTriangle size={13} aria-hidden="true" />
             <span>실시간 막힘 진단 (SSOT)</span>
           </h3>
-          {diagnosis.armBlocks.length === 0 ? (
-            <p className="paper-inspector-ok">자동 자율매매 가동 차단 사유 0건 — 준비 완료 상태입니다.</p>
+          <p className="paper-inspector-sub" data-testid="paper-arm-vs-buy-status">
+            <strong>{diagnosis.armStatusLabel}</strong> · <strong>{diagnosis.newBuyStatusLabel}</strong>
+          </p>
+          {!diagnosis.hasAutopilotSnapshot ? (
+            <p className="paper-inspector-sub">
+              자율 모의매매 스냅샷 미연결 · 확인 대기 상태입니다. /paper에서 서버 최신 상태를 확인하세요.
+            </p>
+          ) : diagnosis.armBlocks.length === 0 ? (
+            <p className="paper-inspector-ok">
+              {presentationMode
+                ? '자동 자율매매 가동 차단 사유 ••건 (발표 마스킹)'
+                : '자동 자율매매 가동 차단 사유 0건 — 가동 가능 상태입니다.'}
+            </p>
           ) : (
             <ul className="paper-block-list">
               {diagnosis.armBlocks.map(block => (
@@ -297,22 +308,29 @@ export function PaperLensInspector(props: PaperLensInspectorProps) {
               ))}
             </ul>
           )}
-          <div className="paper-manual-gates-note">
-            <strong>길 B(수동 주문) 초기 잠금 안내 ({diagnosis.manualBlockingGates.length}건):</strong>
-            <ul>
-              {diagnosis.manualBlockingGates.slice(0, 3).map(reason => (
-                <li key={reason}>{reason}</li>
-              ))}
-            </ul>
+          <div className="paper-manual-gates-note" data-testid="paper-manual-gates-note">
+            <strong>
+              길 B(수동 주문) 서버 독립 게이트 ({presentationMode ? '••건' : `${diagnosis.manualBlockingGates.length}건`}):
+            </strong>
+            {diagnosis.manualBlockingGates.length > 0 ? (
+              <ul>
+                {diagnosis.manualBlockingGates.slice(0, 3).map(reason => (
+                  <li key={reason}>{reason}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="paper-inspector-sub">서버 상태 기준 확인됨 (긴급정지·원장·실시간 독립 차단 없음)</p>
+            )}
+            <p className="paper-inspector-sub">{diagnosis.manualFormCheckNote}</p>
           </div>
         </div>
 
-        {/* 보유 요약 (발표 모드 마스킹 확인) */}
+        {/* 보유 요약 (KIS 전용 · DEMO 비혼입 · 발표 모드 전수 마스킹) */}
         <div className="ontology-metrics-box" data-testid="paper-inspector-holdings">
-          <h3>보유·원장 현황 (읽기 전용)</h3>
+          <h3>KIS 모의 보유·원장 현황 (읽기 전용)</h3>
           <dl className="ontology-metrics-grid">
             <div>
-              <dt>계좌·보유</dt>
+              <dt>KIS 계좌·보유</dt>
               <dd>{diagnosis.holdingsSummaryLabel}</dd>
             </div>
             <div>
@@ -327,18 +345,30 @@ export function PaperLensInspector(props: PaperLensInspectorProps) {
               <dt>연결 전략 요약</dt>
               <dd>{diagnosis.strategyPreviewLabel}</dd>
             </div>
-            {diagnosis.holdingPreviews.length > 0 && (
+            {presentationMode ? (
               <div>
                 <dt>보유 목록 미리보기</dt>
-                <dd>
-                  {diagnosis.holdingPreviews.map(h => `${h.label} (${h.qtyText})`).join(', ')}
-                </dd>
+                <dd>보유 목록 비공개 (종목 수·상세 마스킹)</dd>
               </div>
+            ) : (
+              diagnosis.holdingPreviews.length > 0 && (
+                <div>
+                  <dt>보유 목록 미리보기</dt>
+                  <dd>
+                    {diagnosis.holdingPreviews.map(h => `${h.label} (${h.qtyText})`).join(', ')}
+                  </dd>
+                </div>
+              )
             )}
           </dl>
+          {presentationMode && (
+            <p className="paper-mask-caption" data-testid="paper-mask-scope-note">
+              프레젠테이션 마스킹은 현재 온톨로지 화면에만 적용됩니다. /paper 화면으로 이동하면 실제 모의 수치가 표시되니 주의하세요.
+            </p>
+          )}
         </div>
 
-        {/* 5종 자동 정지 사유 안내 */}
+        {/* 5종 자동 정지 사유 안내 (현재 활성 차단 vs 직전 정지 이력 분리) */}
         <div className="ontology-metrics-box" data-testid="paper-inspector-halts">
           <h3>
             <ShieldAlert size={13} aria-hidden="true" />
@@ -349,8 +379,12 @@ export function PaperLensInspector(props: PaperLensInspectorProps) {
               <li key={item.id} className={item.active ? 'is-active' : undefined}>
                 <div className="paper-halt-head">
                   <strong>{item.title}</strong>
-                  <span className={`ontology-status-chip tone-${item.active ? 'alert' : 'healthy'}`}>
-                    {item.active ? '작동 중' : '감시 중'}
+                  <span
+                    className={`ontology-status-chip tone-${
+                      item.active ? 'alert' : item.isLastHistory ? 'warning' : 'healthy'
+                    }`}
+                  >
+                    {item.active ? '작동 중' : item.isLastHistory ? '직전 정지 이력' : '감시 중'}
                   </span>
                 </div>
                 <small>{item.description}</small>
@@ -507,7 +541,9 @@ export function PaperLensInspector(props: PaperLensInspectorProps) {
           ))}
         </div>
         {presentationMode && (
-          <p className="paper-mask-caption">프레젠테이션 마스킹 ON — 금액·수량·보유 종목명·전략명이 비공개 처리 중입니다.</p>
+          <p className="paper-mask-caption" data-testid="paper-mask-scope-note">
+            프레젠테이션 마스킹 ON — 현재 온톨로지 화면의 금액·수량·보유 종목명·전략명만 비공개 처리됩니다(/paper 이동 시 실제 모의 수치 표시 주의).
+          </p>
         )}
       </div>
     </div>

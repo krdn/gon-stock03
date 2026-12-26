@@ -5,6 +5,8 @@ import { DEFAULT_PAPER_AUTOPILOT_POLICY, type PaperAutopilotSnapshot } from '../
 import { disconnectedConnection, emptyStatus } from '../shared/status.ts';
 import {
   createEmptyAuxiliaryData,
+  deriveLiveTelemetry,
+  fetchOntologyAuxiliaryData,
   parseLedgerCountsSafely,
   parseTradingSettingsSafely,
   type OntologyWorkbenchSlice,
@@ -32,6 +34,19 @@ function createSlice(overrides?: Partial<OntologyWorkbenchSlice>): OntologyWorkb
     paperRisk: { day: '2026-12-24', baselineEquity: 10_000_000, unresolvedCount: 0, orders: null },
     available: true,
     ...overrides,
+  };
+}
+
+function makeReadyAux() {
+  const base = createEmptyAuxiliaryData();
+  return {
+    ...base,
+    fetchedAt: '2026-12-24T01:00:00.000Z',
+    ledger: {
+      ...base.ledger,
+      available: true,
+      status: 'ready' as const,
+    },
   };
 }
 
@@ -95,7 +110,6 @@ test('모의매매 사용법 렌즈 5단계 매핑·좌표 비겹침·실링크 
   const nodeMap = new Map(PAPER_LENS_NODES.map(n => [n.id, n]));
   assert.equal(nodeMap.size, PAPER_LENS_NODES.length, '중복 노드 ID 금지');
 
-  // 모든 노드에 초보자 상세 메타·화면 용어·쉬운 번역·/paper 딥링크 구비 검증
   for (const node of PAPER_LENS_NODES) {
     assert.ok(node.paperDetail, `paperDetail 누락: ${node.id}`);
     assert.ok(node.paperDetail.uiTerm.length > 0);
@@ -104,7 +118,6 @@ test('모의매매 사용법 렌즈 5단계 매핑·좌표 비겹침·실링크 
     assert.ok(node.paperDetail.paperAnchorHref.startsWith('/paper#'));
   }
 
-  // 같은 층 노드 간 좌표 비겹침 (거리 >= 2.8)
   for (let i = 0; i < PAPER_LENS_NODES.length; i++) {
     for (let j = i + 1; j < PAPER_LENS_NODES.length; j++) {
       const a = PAPER_LENS_NODES[i];
@@ -115,13 +128,12 @@ test('모의매매 사용법 렌즈 5단계 매핑·좌표 비겹침·실링크 
     }
   }
 
-  // 모든 링크 양 끝점 실존 검증
   for (const link of PAPER_LENS_LINKS) {
     assert.ok(nodeMap.has(link.source), `미존재 source: ${link.source}`);
     assert.ok(nodeMap.has(link.target), `미존재 target: ${link.target}`);
   }
 
-  const graph = buildPaperLensGraph(createSlice(), createEmptyAuxiliaryData(), {
+  const graph = buildPaperLensGraph(createSlice(), makeReadyAux(), {
     selectedNodeId: null,
     presentationMode: false,
   });
@@ -170,7 +182,7 @@ test('4종 4D 가상 상황 시나리오: 모든 단계 activeEdgePairs·노드�
 
 test('비활성 렌즈 null 조기 반환 및 PM-03 3초 폴링 토폴로지 키·참조 불변성 검증', () => {
   const slice0 = createSlice();
-  const aux = createEmptyAuxiliaryData();
+  const aux = makeReadyAux();
   const opts = { selectedNodeId: null, presentationMode: false };
 
   assert.equal(buildPaperLensGraphIfActive('system', slice0, aux, opts), null);
@@ -179,7 +191,6 @@ test('비활성 렌즈 null 조기 반환 및 PM-03 3초 폴링 토폴로지 키
   const g0 = buildPaperLensGraphIfActive('paper', slice0, aux, opts);
   assert.ok(g0 !== null);
 
-  // 3초 폴링 시뮬레이션: state·현금·updatedAt이 바뀌어도 토폴로지 키 및 nodes/links 참조 불변
   const slice3 = createSlice({
     state: {
       ...slice0.state,
@@ -199,84 +210,315 @@ test('비활성 렌즈 null 조기 반환 및 PM-03 3초 폴링 토폴로지 키
   assert.equal(g3.links, g0.links);
 });
 
-test('SSOT 가드 진단: balance/orders 수동 조회 전 정직 표기 · socket-manual 충돌 감지 · 11게이트 · 비상 래치', () => {
-  // 1) 초기 미조회 상태(balance === null, orders === null) + 수동 실시간 소켓 충돌(socket-manual)
-  const conflictAutopilot = makeAutopilot({
-    session: {
-      hasKisCredentials: true,
-      hasHtsId: true,
-      wsOwned: false,
-      socketOwner: 'manual',
-      subscribedCodes: [],
-      reconciledAt: null,
-      lastDefensePollAt: null,
-    },
-  });
-  const sliceConflict = createSlice({
-    autopilot: conflictAutopilot,
-    connection: { ...disconnectedConnection(), configured: true, balance: undefined },
-    paperRisk: { day: '2026-12-24', baselineEquity: 10_000_000, unresolvedCount: 0, orders: null },
-  });
-  const diagConflict = derivePaperLiveDiagnosis(sliceConflict, createEmptyAuxiliaryData(), false);
+test('Major 1 반례: KIS 미조회 시 DEMO 자산·보유 혼입 0건, 조회 실패 vs 실제 0원·0종목 및 원장 대기·실패 구분', () => {
+  const baseState = initialState();
+  const stateWithDemoHoldings = {
+    ...baseState,
+    cash: 8_341_000,
+    positions: [{ code: '005930', qty: 30, average: 70_000 }],
+  };
 
-  assert.equal(diagConflict.accountBalanceUnqueried, true);
-  assert.equal(diagConflict.paperOrdersUnqueried, true);
-  assert.equal(diagConflict.accountFreshnessLabel, '수동 조회 전');
-  assert.equal(diagConflict.socketConflict.conflictActive, true);
-  assert.equal(diagConflict.socketConflict.owner, 'manual');
-  assert.ok(diagConflict.armBlocks.some(b => b.id === 'socket-manual'));
-  assert.ok(
-    diagConflict.manualBlockingGates.some(r => r.includes('KIS 현재가를 먼저 조회하세요')),
-    'describeBlockingGates SSOT 사유가 포함되어야 합니다',
+  // 1) KIS 미조회(balance undefined) + 원장 초기 대기(idle): DEMO 자산·종목 0건 혼입
+  const unqueriedGraph = buildPaperLensGraph(
+    createSlice({
+      state: stateWithDemoHoldings,
+      connection: { ...disconnectedConnection(), configured: true, balance: undefined },
+    }),
+    createEmptyAuxiliaryData(),
+    { selectedNodeId: null, presentationMode: false },
   );
-  assert.equal(diagConflict.headlineNextHref, '/paper#paper-realtime');
+  assert.equal(unqueriedGraph.diagnosis.accountState, 'unqueried');
+  assert.equal(unqueriedGraph.diagnosis.hudEquityDisplay, '수동 조회 전');
+  assert.equal(unqueriedGraph.diagnosis.hudCashDisplay, '수동 조회 전');
+  assert.equal(unqueriedGraph.diagnosis.holdingPreviews.length, 0);
+  assert.equal(unqueriedGraph.diagnosis.holdingsSummaryLabel.includes('삼성전자'), false);
+  assert.equal(unqueriedGraph.diagnosis.holdingsSummaryLabel.includes('8,341,000'), false);
+  assert.equal(unqueriedGraph.nodeOverlays['pl-chart-holdings'].statusBadge, '수동 조회 전');
+  assert.equal(unqueriedGraph.nodeOverlays['pl-order-receipt-vs-fill'].statusBadge, '원장 확인 대기');
+  assert.equal(unqueriedGraph.nodeOverlays['pl-unknown-recovery'].statusBadge, '원장 확인 대기');
 
-  // 2) 응답 불명 주문 + executionBuyHalt + foreignOrderBuyBlocked + lossLatch 동시 감지
-  const haltAutopilot = makeAutopilot({
-    phase: 'halted',
-    haltReason: 'unknown_order',
-    lossLatch: {
-      day: '2026-12-24',
-      baselineEquity: 10_000_000,
-      currentEquity: 9_600_000,
-      drawdown: 400_000,
-      dailyLossLimit: 250_000,
-      locked: true,
-    },
-  });
-  const sliceHalt = createSlice({
-    autopilot: haltAutopilot,
-    paperRisk: { day: '2026-12-24', baselineEquity: 10_000_000, unresolvedCount: 2, orders: null },
-    executionBuyHaltLocked: true,
-    foreignOrderBuyBlocked: true,
-  });
-  const diagHalt = derivePaperLiveDiagnosis(sliceHalt, createEmptyAuxiliaryData(), false);
-  assert.equal(diagHalt.headlineTone, 'alert');
-  assert.equal(diagHalt.headlineNextHref, '/paper#paper-ledger');
-  assert.ok(diagHalt.armBlocks.some(b => b.id === 'unresolved-orders'));
-  assert.ok(diagHalt.activeLatchBadges.some(b => b.label.includes('executionBuyHalt')));
-  assert.ok(diagHalt.activeLatchBadges.some(b => b.label.includes('foreignOrderBuyBlocked')));
-  assert.ok(diagHalt.activeLatchBadges.some(b => b.label.includes('일일 손실 한도')));
-  assert.equal(diagHalt.haltGuidanceItems.length, 6);
-  assert.ok(diagHalt.haltGuidanceItems.some(h => h.id === 'unknown_order' && h.active));
+  // 2) KIS 계좌 조회 실패 + 원장 조회 실패(parseLedgerCountsSafely(null))
+  const failedLedgerAux = {
+    ...createEmptyAuxiliaryData(),
+    fetchedAt: '2026-12-24T01:00:00.000Z',
+    ledger: parseLedgerCountsSafely(null),
+  };
+  const failedGraph = buildPaperLensGraph(
+    createSlice({
+      state: stateWithDemoHoldings,
+      connection: {
+        ...disconnectedConnection(),
+        configured: true,
+        failure: { kind: 'network', message: '계좌 조회 시간 초과' },
+        status: { ...emptyStatus('kis-paper'), phase: 'error', complete: false },
+      },
+    }),
+    failedLedgerAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(failedGraph.diagnosis.accountState, 'failed');
+  assert.equal(failedGraph.diagnosis.hudEquityDisplay, '조회 실패');
+  assert.equal(failedGraph.diagnosis.ledgerStatus, 'error');
+  assert.equal(failedGraph.nodeOverlays['pl-order-receipt-vs-fill'].statusBadge, '원장 조회 실패');
+  assert.equal(failedGraph.nodeOverlays['pl-unknown-recovery'].statusBadge, '원장 조회 실패');
 
-  // 3) liveAdapter 읽기 전용 boolean 보강(hasMinimumRun · cancelProbeEnabled, 민감 ID 0건)
-  const parsedLedger = parseLedgerCountsSafely({
-    minimumRun: { active: true, requestId: 'SECRET-REQ-1111', maxQty: 1 },
+  // 3) KIS 실제 조회 완료: 0원·0종목 정직 표기
+  const queriedZeroGraph = buildPaperLensGraph(
+    createSlice({
+      state: stateWithDemoHoldings,
+      connection: {
+        ...disconnectedConnection(),
+        configured: true,
+        connected: true,
+        status: { ...emptyStatus('kis-paper'), phase: 'ready', complete: true },
+        balance: { cash: 0, totalEquity: 0, positions: [] },
+      },
+    }),
+    makeReadyAux(),
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(queriedZeroGraph.diagnosis.accountState, 'queried');
+  assert.equal(queriedZeroGraph.diagnosis.hudEquityDisplay, '0원');
+  assert.equal(queriedZeroGraph.diagnosis.hudCashDisplay, '0원');
+  assert.ok(queriedZeroGraph.diagnosis.holdingsSummaryLabel.includes('0종목'));
+
+  // 4) liveAdapter Plane P(armed) + balance 미조회 시 DEMO cash/positions 비혼입 검증
+  const planePTelemetry = deriveLiveTelemetry(
+    createSlice({
+      state: stateWithDemoHoldings,
+      autopilot: makeAutopilot({ armed: true, phase: 'live_ws' }),
+      connection: { ...disconnectedConnection(), configured: true, balance: undefined },
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.equal(planePTelemetry.activePlaneId, 'plane-p-paper');
+  assert.equal(planePTelemetry.cashDisplay, '미확인');
+  assert.equal(planePTelemetry.equityDisplay, '미확인');
+  assert.equal(planePTelemetry.holdingCount, 0);
+});
+
+test('Major 2 반례: autopilot 부재 시 미연결·확인 대기 표기, calendarFresh=false(/data) 반영 및 가동/신규매수 분리', () => {
+  // 1) autopilot === undefined: Shadow 관찰·준비 양호 오안내 금지
+  const noApGraph = buildPaperLensGraph(
+    createSlice({
+      autopilot: undefined,
+      connection: { ...disconnectedConnection(), configured: true },
+    }),
+    makeReadyAux(),
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(noApGraph.diagnosis.hasAutopilotSnapshot, false);
+  assert.equal(noApGraph.diagnosis.executionModeLabel, '미연결 · 확인 대기');
+  assert.equal(noApGraph.diagnosis.tripleLimits.autopilotMaxOrder, '미연결 · 확인 대기');
+  assert.ok(noApGraph.diagnosis.armBlocks.some(b => b.id === 'autopilot-unavailable'));
+  assert.equal(noApGraph.diagnosis.headlineBadge.includes('양호'), false);
+  assert.equal(noApGraph.diagnosis.headlineBadge.includes('Shadow'), false);
+  assert.equal(noApGraph.nodeOverlays['pl-track-a-autopilot'].statusBadge, '미연결 · 확인 대기');
+
+  // 2) calendarFresh === false -> calendar-stale -> /data 조치 링크 일관 반영
+  const staleCalDiag = derivePaperLiveDiagnosis(
+    createSlice({
+      autopilot: makeAutopilot({
+        calendarFresh: false,
+        calendarWarning: 'KRX 거래일 달력이 만료되었습니다.',
+      }),
+      connection: { ...disconnectedConnection(), configured: true },
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.ok(staleCalDiag.armBlocks.some(b => b.id === 'calendar-stale'));
+  assert.equal(staleCalDiag.headlineNextHref, '/data');
+  assert.ok(staleCalDiag.headlineBadge.includes('달력'));
+  assert.equal(staleCalDiag.steps[2].nextActionHref, '/data');
+
+  // 3) 가동 중(armed) + foreignOrderBuyBlocked: 가동 가능/가동 중 상태와 신규 매수 차단 분리
+  const splitDiag = derivePaperLiveDiagnosis(
+    createSlice({
+      autopilot: makeAutopilot({ armed: true, phase: 'live_ws', wsMode: 'live_ws' }),
+      foreignOrderBuyBlocked: true,
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.ok(splitDiag.armStatusLabel.includes('가동 중'));
+  assert.ok(splitDiag.newBuyStatusLabel.includes('신규 매수 차단'));
+});
+
+test('Major 3 반례: socketOwner === morning(장전 보호 감시)과 manual(수동 실시간) 엄격 분리', () => {
+  // 1) morning: 절대 수동 실시간 중지(#paper-realtime) 또는 socket-manual 안내 금지
+  const morningDiag = derivePaperLiveDiagnosis(
+    createSlice({
+      autopilot: makeAutopilot({
+        session: {
+          hasKisCredentials: true,
+          hasHtsId: true,
+          wsOwned: false,
+          socketOwner: 'morning',
+          subscribedCodes: ['005930'],
+          reconciledAt: null,
+          lastDefensePollAt: null,
+        },
+      }),
+      connection: { ...disconnectedConnection(), configured: true },
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.equal(morningDiag.socketConflict.owner, 'morning');
+  assert.equal(morningDiag.socketConflict.conflictActive, true);
+  assert.ok(morningDiag.socketConflict.hudPillText.includes('socket-morning'));
+  assert.equal(morningDiag.socketConflict.hudPillText.includes('socket-manual'), false);
+  assert.equal(morningDiag.socketConflict.actionHref, '/portfolio?environment=kis-paper');
+  assert.equal(morningDiag.headlineNextHref, '/portfolio?environment=kis-paper');
+  assert.equal(morningDiag.steps[2].nextActionHref, '/portfolio?environment=kis-paper');
+  assert.equal(morningDiag.steps[2].nextActionLabel.includes('실시간 중지'), false);
+
+  // 2) manual: 수동 실시간 중지(#paper-realtime) 및 socket-manual 안내
+  const manualDiag = derivePaperLiveDiagnosis(
+    createSlice({
+      autopilot: makeAutopilot({
+        session: {
+          hasKisCredentials: true,
+          hasHtsId: true,
+          wsOwned: false,
+          socketOwner: 'manual',
+          subscribedCodes: [],
+          reconciledAt: null,
+          lastDefensePollAt: null,
+        },
+      }),
+      connection: { ...disconnectedConnection(), configured: true },
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.equal(manualDiag.socketConflict.owner, 'manual');
+  assert.equal(manualDiag.socketConflict.conflictActive, true);
+  assert.ok(manualDiag.socketConflict.hudPillText.includes('socket-manual'));
+  assert.equal(manualDiag.socketConflict.actionHref, '/paper#paper-realtime');
+  assert.equal(manualDiag.headlineNextHref, '/paper#paper-realtime');
+  assert.equal(manualDiag.steps[2].nextActionHref, '/paper#paper-realtime');
+});
+
+test('Major 4 & Minor 1~3 반례: DEFAULT_PAPER_MAX_QTY(5)·minimumRun.maxQty·realtime.required·cancelProbe·행 상태별 복구·이력 분리', () => {
+  // 1) paperManualMaxQty 미설정 시 기본값 5주 + minimumRun.maxQty(2주) min 적용
+  const baseState = initialState();
+  const stateNoManualQty = { ...baseState, paperManualMaxQty: undefined };
+  const defaultQtyDiag = derivePaperLiveDiagnosis(
+    createSlice({ state: stateNoManualQty, autopilot: makeAutopilot() }),
+    makeReadyAux(),
+    false,
+  );
+  assert.equal(defaultQtyDiag.tripleLimits.manualMaxQtyRaw, 5);
+  assert.equal(defaultQtyDiag.tripleLimits.manualMaxQty, '5주');
+
+  const parsedMinRun = parseLedgerCountsSafely({
+    minimumRun: { active: true, requestId: 'SECRET-REQ-1111', maxQty: 2 },
+    cancellation: { candidate: null, reason: '일반 모의 미지원' },
     orders: [{ status: 'accepted', requestId: 'SECRET-REQ-2222', brokerId: '99887766' }],
   });
-  assert.equal(parsedLedger.hasMinimumRun, true);
-  assert.equal(JSON.stringify(parsedLedger).includes('SECRET-REQ'), false);
-  assert.equal(JSON.stringify(parsedLedger).includes('99887766'), false);
+  assert.equal(parsedMinRun.hasMinimumRun, true);
+  assert.equal(parsedMinRun.minimumRunMaxQty, 2);
+  assert.equal(parsedMinRun.hasCancelCandidate, false);
+  assert.equal(JSON.stringify(parsedMinRun).includes('SECRET-REQ'), false);
+  assert.equal(JSON.stringify(parsedMinRun).includes('99887766'), false);
 
   const parsedTrading = parseTradingSettingsSafely({
     active: { kind: 'once', cancelProbe: true },
   });
-  assert.equal(parsedTrading.hasActiveOnceContract, true);
   assert.equal(parsedTrading.cancelProbeEnabled, true);
+
+  // 2) realtime.required === true && phase === 'stopped' -> 서버 독립 게이트 차단 반영 + Minor 1 cancelProbe 표기
+  const minRunGraph = buildPaperLensGraph(
+    createSlice({
+      state: { ...baseState, paperManualMaxQty: 10 },
+      autopilot: makeAutopilot(),
+      realtime: {
+        required: true,
+        phase: 'stopped',
+        fresh: false,
+        ordersAllowed: false,
+        code: '005930',
+        quoteSeconds: 5,
+        lastQuoteAt: null,
+        reconciledAt: null,
+      } as OntologyWorkbenchSlice['realtime'],
+    }),
+    { ...makeReadyAux(), ledger: parsedMinRun, tradingSettings: parsedTrading },
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(minRunGraph.diagnosis.tripleLimits.manualMaxQtyRaw, 2);
+  assert.equal(minRunGraph.diagnosis.tripleLimits.manualMaxQty, '2주');
+  assert.ok(
+    minRunGraph.diagnosis.manualBlockingGates.some(r => r.includes('실시간 시세 신선도')),
+    'realtime.required && stopped 시 독립 차단 게이트에 포함되어야 합니다',
+  );
+  assert.ok(minRunGraph.diagnosis.manualFormCheckNote.includes('/paper 주문 폼'));
+  const cancelMetric = minRunGraph.nodeOverlays['pl-cancel-409-boundary'].metrics[1]?.value ?? '';
+  assert.ok(cancelMetric.includes('검증 승인 있음'));
+  assert.equal(cancelMetric.includes('열림'), false);
+
+  // 3) Minor 2: 미확정 주문 시 일괄 '불명 복구 조회' 대신 '행 상태별 복구' 안내
+  const unresolvedDiag = derivePaperLiveDiagnosis(
+    createSlice({
+      autopilot: makeAutopilot(),
+      paperRisk: { day: '2026-12-24', baselineEquity: 10_000_000, unresolvedCount: 2, orders: null },
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.ok(unresolvedDiag.headlineNow.includes('재주문하지 말고'));
+  assert.ok(unresolvedDiag.headlineNow.includes('행 상태별 복구'));
+  assert.ok(unresolvedDiag.steps[4].nowSummary.includes('행 상태별 복구'));
+
+  // 4) Minor 3: 해소된 직전 정지 이력(haltReason='unknown_order', unresolved=0, disarmed)과 현재 활성 차단 분리
+  const resolvedHistoryGraph = buildPaperLensGraph(
+    createSlice({
+      autopilot: makeAutopilot({ phase: 'disarmed', haltReason: 'unknown_order' }),
+      paperRisk: { day: '2026-12-24', baselineEquity: 10_000_000, unresolvedCount: 0, orders: null },
+    }),
+    makeReadyAux(),
+    { selectedNodeId: null, presentationMode: false },
+  );
+  const unknownItem = resolvedHistoryGraph.diagnosis.haltGuidanceItems.find(h => h.id === 'unknown_order')!;
+  assert.equal(unknownItem.active, false);
+  assert.equal(unknownItem.isLastHistory, true);
+  assert.equal(resolvedHistoryGraph.nodeOverlays['pl-auto-halt-5'].statusBadge, '활성 정지 없음');
+  assert.equal(resolvedHistoryGraph.diagnosis.steps[4].statusBadge, '활성 정지 없음');
 });
 
-test('PM-04 프레젠테이션 모드 마스킹: 보유 종목명/코드·금액·손익·전략명·집계 건수 100% 비공개', () => {
+test('Major 5 반례: fetchOntologyAuxiliaryData는 paper 렌즈에서 ledger·trading-settings 2종만 조회한다', async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requestedUrls.push(url);
+    return new Response(JSON.stringify({ orders: [] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await fetchOntologyAuxiliaryData(undefined, 'paper');
+    assert.deepEqual([...requestedUrls].sort(), ['/api/kis/ledger', '/api/trading-settings']);
+
+    requestedUrls.length = 0;
+    await fetchOntologyAuxiliaryData(undefined, 'system');
+    assert.deepEqual([...requestedUrls].sort(), [
+      '/api/kis/ledger',
+      '/api/research/ai-alpha/latest-scores',
+      '/api/research/alpha-forward-paper',
+      '/api/trading-settings',
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('PM-04 / Minor 5 프레젠테이션 모드 전수 마스킹: 0건·종목명·코드·금액·손익·전략명·게이트 수 100% 비공개', () => {
   const baseState = initialState();
   const sensitiveState = {
     ...baseState,
@@ -310,16 +552,17 @@ test('PM-04 프레젠테이션 모드 마스킹: 보유 종목명/코드·금액
         totalEquity: 12_345_678,
         positions: [
           { code: '005930', name: '삼성전자', qty: 19, sellable: 19, average: 71_500, price: 76_000 },
+          { code: '000660', name: 'SK하이닉스', qty: 8, sellable: 8, average: 190_000, price: 200_000 },
         ],
       },
     },
     paperRisk: {
       day: '2026-12-24',
       baselineEquity: 12_000_000,
-      unresolvedCount: 1,
+      unresolvedCount: 0,
       orders: {
         observedAt: '2026-12-24T01:00:00.000Z',
-        rows: [{ code: '005930', side: 'buy', price: 75_000, remaining: 3, cancelled: false }],
+        rows: [],
       },
     },
     autopilot: makeAutopilot({
@@ -343,18 +586,21 @@ test('PM-04 프레젠테이션 모드 마스킹: 보유 종목명/코드·금액
   });
 
   const aux = {
-    ...createEmptyAuxiliaryData(),
+    ...makeReadyAux(),
     ledger: {
       available: true,
+      status: 'ready' as const,
       total: 14,
       sending: 0,
       accepted: 2,
-      unknown: 1,
+      unknown: 0,
       rejected: 0,
       partial: 0,
-      filled: 11,
+      filled: 12,
       cancelled: 0,
       hasMinimumRun: false,
+      minimumRunMaxQty: null,
+      hasCancelCandidate: false,
     },
   };
 
@@ -370,7 +616,9 @@ test('PM-04 프레젠테이션 모드 마스킹: 보유 종목명/코드·금액
 
   for (const forbidden of [
     '삼성전자',
+    'SK하이닉스',
     '005930',
+    '000660',
     '초비밀',
     'secret-strat-01',
     '1,234,567',
@@ -382,6 +630,8 @@ test('PM-04 프레젠테이션 모드 마스킹: 보유 종목명/코드·금액
     '17주',
     '19주',
     '총 14건',
+    '당일 브로커 주문 0건',
+    '미확정 0건',
   ]) {
     assert.equal(
       serialized.includes(forbidden),
@@ -392,6 +642,7 @@ test('PM-04 프레젠테이션 모드 마스킹: 보유 종목명/코드·금액
 
   assert.equal(maskedGraph.diagnosis.tripleLimits.globalMaxOrder, '••••');
   assert.equal(maskedGraph.diagnosis.tripleLimits.manualMaxQty, '••주');
+  assert.equal(maskedGraph.diagnosis.holdingPreviews.length, 1);
   assert.equal(maskedGraph.diagnosis.holdingPreviews[0]?.label, '보유 종목 #1');
   assert.equal(maskedGraph.diagnosis.holdingPreviews[0]?.qtyText, '••주');
   assert.ok(maskedGraph.diagnosis.strategyPreviewLabel.includes('전략 #1'));

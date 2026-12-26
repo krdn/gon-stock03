@@ -299,6 +299,8 @@ export interface LiveNodeOverlay {
 
 export interface LedgerStatusCounts {
   available: boolean;
+  /** 원장 조회 상태 (`idle`: 초기 대기, `ready`: 수신 완료, `error`: 조회 실패). */
+  status?: 'idle' | 'ready' | 'error';
   total: number;
   sending: number;
   accepted: number;
@@ -308,6 +310,10 @@ export interface LedgerStatusCounts {
   filled: number;
   cancelled: number;
   hasMinimumRun?: boolean;
+  /** 1회 승인 계약 활성 시 승인 수량 상한(민감 ID 미포함). */
+  minimumRunMaxQty?: number | null;
+  /** 잔량 취소 가능 대상(`cancellation.candidate`) 존재 여부(민감 ID 미포함). */
+  hasCancelCandidate?: boolean;
 }
 
 export interface AiAlphaSummary {
@@ -510,8 +516,10 @@ export interface PaperTripleSafetyLimits {
   autopilotDailyLoss: string;
   autopilotExecutionModeLabel: string;
   manualMaxQty: string;
+  manualMaxQtyRaw: number;
   hasMinimumRun: boolean;
   cancelProbeEnabled: boolean;
+  hasCancelCandidate: boolean;
 }
 
 /** 실시간 소켓 점유 및 자동↔수동 충돌 진단 요약. */
@@ -519,6 +527,7 @@ export interface PaperSocketConflictView {
   conflictActive: boolean;
   owner: 'manual' | 'morning' | 'autopilot' | 'none';
   ownerLabel: string;
+  hudPillText: string;
   badgeText: string;
   explanation: string;
   actionLabel: string;
@@ -532,8 +541,15 @@ export interface PaperLiveDiagnosis {
   headlineNow: string;
   headlineNextLabel: string;
   headlineNextHref: string;
+  hasAutopilotSnapshot: boolean;
+  armStatusLabel: string;
+  newBuyStatusLabel: string;
+  accountState: 'offline' | 'unqueried' | 'failed' | 'queried';
   accountBalanceUnqueried: boolean;
   paperOrdersUnqueried: boolean;
+  ledgerStatus: 'idle' | 'ready' | 'error';
+  hudEquityDisplay: string;
+  hudCashDisplay: string;
   accountFreshnessLabel: string;
   accountFreshnessTone: LiveHealthTone;
   phaseLabel: string;
@@ -548,13 +564,18 @@ export interface PaperLiveDiagnosis {
     actionLabel?: string;
     actionHref?: string;
   }[];
+  /** 서버 상태 기준 독립 차단 게이트 사유 목록(주문 폼 입력 전에도 확정 가능). */
   manualBlockingGates: readonly string[];
+  /** 주문 폼 입력(시세·일봉 조회·호가·수량) 의존 게이트 안내 문구. */
+  manualFormCheckNote: string;
   tripleLimits: PaperTripleSafetyLimits;
   haltGuidanceItems: readonly {
     id: string;
     title: string;
     description: string;
     active: boolean;
+    /** 과거 해소된 직전 정지 이력 여부(현재 활성 차단과 구분). */
+    isLastHistory: boolean;
     actionLabel: string;
     actionHref: string;
   }[];
