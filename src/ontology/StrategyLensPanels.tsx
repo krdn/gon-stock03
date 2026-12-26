@@ -1,4 +1,4 @@
-import { ArrowRight, Layers, Pause, Play, ShieldAlert, Sparkles } from 'lucide-react';
+import { ArrowRight, Cpu, Layers, Pause, Play, ShieldAlert, Sparkles } from 'lucide-react';
 import { STRATEGY_UNAVAILABLE_BADGES } from './strategyLensData';
 import type {
   LiveNodeOverlay,
@@ -170,9 +170,11 @@ interface StrategyLensInspectorProps {
   deckMap: ReadonlyMap<string, OntologyDeck>;
   expandedClusters: ReadonlySet<StrategyClusterId>;
   presentationMode: boolean;
+  isMicro2D: boolean;
   onNavigate: (to: string) => void;
   onToggleCluster: (clusterId: StrategyClusterId) => void;
   onSelectNode: (nodeId: string) => void;
+  onOpenMicro2D: () => void;
 }
 
 /** 전략 렌즈 우측 상세 패널 (파라미터·지표·호환성·실가동 배지·4대 미제공 배지·스튜디오 열기). */
@@ -184,9 +186,11 @@ export function StrategyLensInspector(props: StrategyLensInspectorProps) {
     deckMap,
     expandedClusters,
     presentationMode,
+    isMicro2D,
     onNavigate,
     onToggleCluster,
     onSelectNode,
+    onOpenMicro2D,
   } = props;
 
   const renderUnavailableSection = () => (
@@ -318,6 +322,15 @@ export function StrategyLensInspector(props: StrategyLensInspectorProps) {
         >
           <span>{detail.studioLabel}</span>
           <ArrowRight size={14} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          className={`ontology-btn${isMicro2D ? ' active' : ''}`}
+          data-testid="ontology-inspector-open-2d"
+          onClick={onOpenMicro2D}
+        >
+          <Cpu size={13} aria-hidden="true" />
+          <span>{isMicro2D ? '2D 회로도 표시 중' : '2D 회로도 심화'}</span>
         </button>
         {detail.easyRoute && (
           <button

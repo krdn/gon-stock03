@@ -1258,3 +1258,231 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* ── v2 Semantic LOD 배지 · 전략 스튜디오 탐색 필터 · Micro 2D SVG 정밀 회로도 ── */
+
+.ontology-lod-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 9px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  color: #7dd3fc;
+  white-space: nowrap;
+}
+
+.ontology-strategy-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ontology-strategy-filters select {
+  width: 100%;
+  min-width: 0;
+  background: #060d1b;
+  color: #e2e8f0;
+  border: 1px solid #263d5c;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 11px;
+}
+
+.ontology-strategy-filter-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  min-width: 0;
+}
+
+.ontology-micro-2d {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: radial-gradient(circle at 50% 0%, #0a1830 0%, #040914 75%);
+  min-height: 540px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ontology-micro-2d-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ontology-micro-2d-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: #7dd3fc;
+  min-width: 0;
+}
+
+.ontology-micro-2d-title strong {
+  display: block;
+  font-size: 13px;
+  color: #f8fafc;
+}
+
+.ontology-micro-2d-title small {
+  display: block;
+  font-size: 11px;
+  color: #94a3b8;
+  overflow-wrap: anywhere;
+}
+
+.ontology-micro-2d-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ontology-micro-lock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(244, 63, 94, 0.16);
+  border: 1px solid rgba(251, 113, 133, 0.5);
+  color: #fda4af;
+  max-width: 100%;
+}
+
+.ontology-micro-timeline-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(7, 14, 28, 0.86);
+  border: 1px solid #1e324d;
+  min-width: 0;
+}
+
+.ontology-micro-tl-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #7dd3fc;
+  white-space: nowrap;
+}
+
+.ontology-micro-tl-pills {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ontology-micro-tl-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: #0a1426;
+  border: 1px solid #1e324d;
+  color: #cbd5e1;
+  font-size: 10px;
+  min-width: 0;
+}
+
+.ontology-micro-tl-btn.is-empty {
+  border-style: dashed;
+  color: #64748b;
+}
+
+.ontology-micro-tl-btn.active {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: #38bdf8;
+  border-style: solid;
+  color: #ffffff;
+}
+
+.ontology-micro-svg-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid #1e324d;
+  background: #050b16;
+}
+
+.ontology-micro-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 100%;
+}
+
+.ontology-svg-node {
+  cursor: pointer;
+}
+
+.ontology-svg-node:hover rect {
+  filter: brightness(1.18);
+}
+
+.ontology-svg-bus.is-animated {
+  stroke-dasharray: 6 4;
+  animation: ontology-bus-flow 1.2s linear infinite;
+}
+
+@keyframes ontology-bus-flow {
+  from {
+    stroke-dashoffset: 20;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.ontology-micro-2d-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.ontology-micro-2d-foot span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+@media (max-width: 700px) {
+  .ontology-micro-2d {
+    min-height: 360px;
+    padding: 9px;
+  }
+  .ontology-micro-tl-pills {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 380px) {
+  .ontology-strategy-filter-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ontology-micro-tl-pills {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

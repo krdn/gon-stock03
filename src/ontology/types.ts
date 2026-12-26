@@ -20,6 +20,26 @@ export type StrategyClusterId =
 /** 전략 렌즈 4D 모드 (`live`: 실시간 신호·포지션 펄스, `timeline`: 최근 5거래일 신호 타임라인). */
 export type StrategyFourDMode = 'live' | 'timeline';
 
+/** Semantic LOD 3단계 시각화 모드 (`macro`: 3D 디오라마, `meso`: 직교 CAD 분해, `micro`: 2D SVG 정밀 회로도). */
+export type OntologyLodMode = 'macro' | 'meso' | 'micro';
+
+/** 3단계 자동 폴백 렌더링 백엔드 등급 (`WebGPU+TSL → WebGL2+TSL → 2.5D Canvas`). */
+export type RendererTier = 'three-webgpu' | 'three-webgl2' | 'fallback-25d';
+
+/** 전략 스튜디오 탐색기 호환성 필터. */
+export type StrategyCompatibilityFilter = 'all' | 'demo' | 'kis-paper' | 'daily-only';
+
+/** 전략 스튜디오 탐색기 실행/활성 필터. */
+export type StrategyActivityFilter = 'all' | 'active' | 'inactive';
+
+/** 전략 스튜디오 탐색기 통합 필터 상태. */
+export interface StrategyFilterState {
+  query: string;
+  cluster: 'ALL' | StrategyClusterId;
+  compatibility: StrategyCompatibilityFilter;
+  activity: StrategyActivityFilter;
+}
+
 export type OntologyNodeRole =
   | 'ai-quant'
   | 'frontend'
@@ -361,6 +381,8 @@ export interface StrategyLensGraph {
   selectedThroughPath: StrategyThroughPath;
   timelineDays: StrategyTimelineDay[];
   livePulseNodeIds: string[];
+  /** 구조 토폴로지 불변성 시그니처 (PM-03: 3초 폴링 재빌드 방지 검증용). */
+  topologyKey?: string;
   counts: {
     staticSingle: number;
     staticPortfolio: number;

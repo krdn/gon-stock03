@@ -68,7 +68,7 @@ test('전략 렌즈(/ontology): 5층 기본·클러스터 펼침·관통 경로�
   );
   expect(desktopOverflow).toBeLessThanOrEqual(0);
 
-  await page.locator('.ontology-4d-deck').scrollIntoViewIfNeeded();
+  await page.locator('.ontology-stage-card').scrollIntoViewIfNeeded();
   await maybeCapture(page, 'strategy-lens-5deck.png');
 
   // 기본 접힘 상태 확인 후 저장 사용자 전략 클러스터 펼침 + 전략 선택
@@ -113,10 +113,21 @@ test('전략 렌즈(/ontology): 5층 기본·클러스터 펼침·관통 경로�
   assertClean();
 });
 
-test('전략 렌즈(/ontology): 4D 최근 5거래일 신호 타임라인·직교 CAD 층간 분해·전체화면 복귀', async ({
+test('전략 렌즈(/ontology): 4D 최근 5거래일 신호 타임라인(결정적 시계)·직교 CAD 층간 분해·전체화면 복귀', async ({
   page,
 }) => {
   const assertClean = attachStrategyLensGuards(page);
+
+  // M3: 브라우저 시계 및 /api/state 기준 시각을 결정적 KRX 거래일(2026-12-24 15:00 KST)로 고정해 자정/휴일 플레이크 제거
+  await page.clock.setFixedTime(new Date('2026-12-24T06:00:00.000Z'));
+  await page.route('**/api/state', async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    if (body && typeof body === 'object' && body.state && typeof body.state === 'object') {
+      body.state.updatedAt = '2026-12-24T06:00:00.000Z';
+    }
+    await route.fulfill({ response, json: body });
+  });
 
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto('/ontology?lens=strategy');
@@ -125,16 +136,18 @@ test('전략 렌즈(/ontology): 4D 최근 5거래일 신호 타임라인·직교
   await expect(page.locator('.ontology-canvas-el')).toBeVisible({ timeout: 15000 });
   await expect(page.getByTestId('ontology-lens-strategy')).toHaveAttribute('aria-selected', 'true');
 
-  // 4D 최근 5거래일 신호 타임라인 스크러버 전환 + 5개 거래일 슬롯 확인
+  // 4D 최근 5거래일 신호 타임라인 스크러버 전환 + 결정적 5개 KRX 거래일 슬롯(12-18 ~ 12-24) 확인
   await page.getByTestId('ontology-strategy-mode-timeline').click();
   const timelinePanel = page.getByTestId('ontology-strategy-timeline-panel');
   await expect(timelinePanel).toBeVisible();
-  await expect(page.getByTestId('ontology-timeline-day-0')).toBeVisible();
-  await expect(page.getByTestId('ontology-timeline-day-4')).toBeVisible();
+  await expect(page.getByTestId('ontology-timeline-day-0')).toContainText('12-18');
+  await expect(page.getByTestId('ontology-timeline-day-4')).toContainText('12-24');
+  await expect(page.getByTestId('ontology-strategy-timeline-date')).toContainText('2026-12-24 KRX');
   await expect(page.getByTestId('ontology-timeline-empty-slot')).toContainText('빈 칸');
 
   await page.getByTestId('ontology-timeline-day-2').click();
   await expect(page.getByTestId('ontology-strategy-timeline-slider')).toHaveValue('2');
+  await expect(page.getByTestId('ontology-strategy-timeline-date')).toContainText('2026-12-22 KRX');
   await page.locator('.ontology-4d-deck').scrollIntoViewIfNeeded();
   await maybeCapture(page, 'strategy-lens-4d-timeline.png');
 
@@ -154,6 +167,81 @@ test('전략 렌즈(/ontology): 4D 최근 5거래일 신호 타임라인·직교
   await expect(page.getByTestId('ontology-page')).toHaveClass(/is-fullscreen/);
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('ontology-page')).not.toHaveClass(/is-fullscreen/);
+
+  assertClean();
+});
+
+test('전략 렌즈(/ontology): 전략 탐색 필터·Micro 2D SVG 정밀 회로도 전환 및 프레젠테이션 마스킹 검증', async ({
+  page,
+}) => {
+  const assertClean = attachStrategyLensGuards(page);
+
+  await page.clock.setFixedTime(new Date('2026-12-24T06:00:00.000Z'));
+  await page.route('**/api/state', async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    if (body && typeof body === 'object' && body.state && typeof body.state === 'object') {
+      body.state.updatedAt = '2026-12-24T06:00:00.000Z';
+    }
+    await route.fulfill({ response, json: body });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto('/ontology?lens=strategy');
+
+  await expect(page.getByTestId('ontology-page')).toBeVisible();
+  await expect(page.locator('.ontology-canvas-el')).toBeVisible({ timeout: 15000 });
+
+  // 전략 스튜디오 탐색 필터 (6계통 선택 → 자동 펼침 + 호환성 필터)
+  await page.getByTestId('ontology-filter-cluster').selectOption('user');
+  await expect(page.getByTestId('ontology-node-btn-sl-user-0')).toBeVisible();
+  await page.getByTestId('ontology-filter-compat').selectOption('demo');
+  await expect(page.getByTestId('ontology-node-btn-sl-user-0')).toBeVisible();
+  await page.getByTestId('ontology-node-btn-sl-user-0').click();
+
+  // 원클릭 Micro 2D SVG 정밀 회로도 전환 + L1~L5 & Plane L 영구 잠금 검증
+  await page.getByTestId('ontology-lod-2d-toggle').click();
+  await expect(page.getByTestId('ontology-lod-2d-toggle')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('ontology-lod-indicator')).toContainText('LOD · Micro 2D');
+  const microSvg = page.getByTestId('ontology-micro-2d-svg');
+  await expect(microSvg).toBeVisible();
+  await expect(microSvg).toContainText('L1 시장데이터·유니버스');
+  await expect(microSvg).toContainText('L3 전략 코어·파라미터');
+  await expect(microSvg).toContainText('Plane L 실거래');
+  await expect(microSvg).toContainText('추세를 따라가는');
+
+  const desktopOverflow2d = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(desktopOverflow2d).toBeLessThanOrEqual(0);
+  await maybeCapture(page, 'strategy-lens-micro-2d-circuit.png');
+
+  // 프레젠테이션 모드 ON: 2D SVG 회로도 및 검색 필터 전수 마스킹 검증
+  await page.getByTestId('ontology-search-input').fill('추세를 따라가는');
+  await page.getByTestId('ontology-presentation-toggle').click();
+  await expect(page.getByTestId('ontology-search-input')).toHaveValue('');
+  await expect(microSvg).toContainText('전략 #');
+  await expect(microSvg).not.toContainText('추세를 따라가는');
+  await expect(microSvg).not.toContainText('069500');
+  await expect(microSvg).toContainText('•••');
+
+  // 모바일 390px 및 320px에서도 2D SVG 정밀 회로도 가로 넘침 0px 검증
+  await page.setViewportSize({ width: 390, height: 844 });
+  const overflow390 = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow390).toBeLessThanOrEqual(0);
+
+  await page.setViewportSize({ width: 320, height: 740 });
+  const overflow320 = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow320).toBeLessThanOrEqual(0);
+
+  // 3D 디오라마 복귀 확인
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.getByTestId('ontology-micro-back-3d').click();
+  await expect(page.locator('.ontology-canvas-el')).toBeVisible({ timeout: 15000 });
 
   assertClean();
 });
@@ -211,9 +299,13 @@ test('전략 렌즈(/ontology): prefers-reduced-motion 2.5D 폴백 클러스터 
   await expect(page.getByTestId('ontology-page')).toBeVisible();
   await expect(page.locator('[data-renderer="fallback-25d"]')).toBeVisible({ timeout: 15000 });
 
-  // 2.5D 폴백 상태에서 클러스터 펼침 반영 확인
+  // 2.5D 폴백 상태에서 클러스터 펼침 + 2D 정밀 회로도 전환 호환성 확인
   await page.getByTestId('ontology-cluster-toggle-preset').click();
   await expect(page.getByTestId('ontology-node-btn-sl-preset-preset-stable-kodex200-ma')).toBeVisible();
+  await page.getByTestId('ontology-lod-2d-toggle').click();
+  await expect(page.getByTestId('ontology-micro-2d-svg')).toBeVisible();
+  await page.getByTestId('ontology-micro-back-3d').click();
+  await expect(page.locator('[data-renderer="fallback-25d"]')).toBeVisible();
 
   const canvas = page.locator('[data-renderer="fallback-25d"] .ontology-canvas-el');
   await canvas.scrollIntoViewIfNeeded();
