@@ -35,12 +35,21 @@
   min-height: 32px;
 }
 
-.paper-tools .paper-help-toggle {
+.paper-tools .paper-help-toggle,
+.paper-tools .paper-visual-guide-link {
   flex-shrink: 0;
   min-height: 32px;
   padding: 5px 10px;
   font-size: 12px;
   gap: 6px;
+}
+
+.paper-tools .paper-visual-guide-link {
+  margin-right: auto;
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  white-space: nowrap;
 }
 
 .paper-quick-nav {
@@ -1173,6 +1182,11 @@
 @media (max-width: 600px) {
   .paper-tools {
     flex-wrap: wrap;
+  }
+  .paper-tools .paper-visual-guide-link {
+    margin-right: 0;
+    max-width: 100%;
+    white-space: normal;
   }
   .paper-hud {
     grid-template-columns: minmax(0, 1fr);

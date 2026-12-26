@@ -690,7 +690,7 @@ export function Fallback25DOntologyCanvas(props: OntologyCanvasProps) {
     <div
       ref={containerRef}
       className="ontology-canvas-stage"
-      data-renderer="fallback-25d"
+      data-renderer={props.isSuspenseFallback ? 'fallback-25d-loading' : 'fallback-25d'}
     >
       <canvas
         ref={canvasRef}

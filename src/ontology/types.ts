@@ -5,8 +5,18 @@
 
 export type OntologyLayerId = 'L5' | 'L4' | 'L3' | 'L2' | 'L1';
 
-/** `/ontology` 시각화 렌즈 모드 (`system`: 시스템 아키텍처, `strategy`: 전략 데이터 흐름). */
-export type OntologyLens = 'system' | 'strategy';
+/** `/ontology` 시각화 렌즈 모드 (`system`: 시스템 아키텍처, `strategy`: 전략 데이터 흐름, `paper`: KIS 모의매매 초보자 사용법). */
+export type OntologyLens = 'system' | 'strategy' | 'paper';
+
+/** KIS 모의매매 사용법 렌즈 4D 가상 상황 시나리오 4종 식별자. */
+export type PaperScenarioId =
+  | 'autopilot-first-buy'
+  | 'profit-chandelier-exit'
+  | 'manual-order-11-gates'
+  | 'unknown-halt-recovery';
+
+/** KIS 모의매매 사용법 렌즈 4D 제어 모드 (`live`: 실시간 막힘 진단, `scenario`: 4종 가상 상황 재생). */
+export type PaperFourDMode = 'live' | 'scenario';
 
 /** 전략 렌즈 L3 계통 클러스터 6종 식별자. */
 export type StrategyClusterId =
@@ -183,6 +193,7 @@ export interface OntologyNode {
   isInstancedMember?: boolean;
   clusterMemberCount?: number;
   strategyDetail?: StrategyNodeDetail;
+  paperDetail?: PaperNodeDetail;
   architectureModules: ArchitectureModuleSpec[];
 }
 
@@ -288,6 +299,8 @@ export interface LiveNodeOverlay {
 
 export interface LedgerStatusCounts {
   available: boolean;
+  /** 원장 조회 상태 (`idle`: 초기 대기, `ready`: 수신 완료, `error`: 조회 실패). */
+  status?: 'idle' | 'ready' | 'error';
   total: number;
   sending: number;
   accepted: number;
@@ -296,6 +309,11 @@ export interface LedgerStatusCounts {
   partial: number;
   filled: number;
   cancelled: number;
+  hasMinimumRun?: boolean;
+  /** 1회 승인 계약 활성 시 승인 수량 상한(민감 ID 미포함). */
+  minimumRunMaxQty?: number | null;
+  /** 잔량 취소 가능 대상(`cancellation.candidate`) 존재 여부(민감 ID 미포함). */
+  hasCancelCandidate?: boolean;
 }
 
 export interface AiAlphaSummary {
@@ -324,6 +342,10 @@ export interface TradingSettingsSummary {
   hasDraftStrategyPlan: boolean;
   usageAttempts: number | null;
   usageAmount: number | null;
+  hasActiveOnceContract?: boolean;
+  /** 활성 1회 승인 계약(`active.kind === 'once'`)의 승인 수량 상한(민감 ID 미포함). */
+  onceMaxQty?: number | null;
+  cancelProbeEnabled?: boolean;
 }
 
 export interface LiveAuxiliaryData {
@@ -427,4 +449,174 @@ export interface LiveTelemetrySummary {
   nodeOverlays: Record<string, LiveNodeOverlay>;
   liveSatellitesByNodeId: Record<string, LiveSatelliteItem[]>;
   aux: LiveAuxiliaryData;
+}
+
+/** 모의매매 사용법 렌즈 노드 초보자 상세 메타데이터. */
+export interface PaperNodeDetail {
+  stepNumber: 1 | 2 | 3 | 4 | 5;
+  stepTitle: string;
+  track?: 'common' | 'track-a' | 'track-b' | 'conflict' | 'safety';
+  uiTerm: string;
+  plainTranslation: string;
+  howToSteps: readonly string[];
+  paperAnchorHref: string;
+  paperAnchorLabel: string;
+  secondaryHref?: string;
+  secondaryLabel?: string;
+  cautionNote?: string;
+}
+
+/** 모의매매 사용법 5단계 중 1개 단계의 실시간 진단 요약. */
+export interface PaperStepDiagnosis {
+  layer: OntologyLayerId;
+  stepNumber: 1 | 2 | 3 | 4 | 5;
+  title: string;
+  subtitle: string;
+  primaryNodeId: string;
+  uiTerm: string;
+  plainTranslation: string;
+  tone: LiveHealthTone;
+  statusBadge: string;
+  nowSummary: string;
+  nextActionLabel: string;
+  nextActionHref: string;
+  highlights: readonly LiveMetricItem[];
+}
+
+/** 모의매매 사용법 4D 가상 상황 시나리오 단계 1건. */
+export interface PaperScenarioStage {
+  stageIndex: 0 | 1 | 2 | 3;
+  stepLabel: string;
+  title: string;
+  beginnerNarrative: string;
+  activeNodeIds: readonly string[];
+  wavefrontNodeIds: readonly string[];
+  activeEdgePairs: readonly [string, string][];
+  shieldGateIds: readonly string[];
+  callouts: readonly FourDCalloutPin[];
+  actionLabel: string;
+  actionHref: string;
+}
+
+/** 모의매매 사용법 4D 가상 상황 시나리오 1건. */
+export interface PaperScenario {
+  id: PaperScenarioId;
+  shortTitle: string;
+  title: string;
+  summary: string;
+  trackBadge: string;
+  stages: readonly [PaperScenarioStage, PaperScenarioStage, PaperScenarioStage, PaperScenarioStage];
+}
+
+/** 모의매매 3중 안전 한도 요약 (발표 모드 마스킹 적용). */
+export interface PaperTripleSafetyLimits {
+  globalMaxOrder: string;
+  globalMaxPosition: string;
+  globalDailyLoss: string;
+  autopilotMaxOrder: string;
+  autopilotMaxPosition: string;
+  autopilotDailyLoss: string;
+  autopilotExecutionModeLabel: string;
+  manualMaxQty: string;
+  manualMaxQtyRaw: number | null;
+  /** 원장 및 1회 승인 상한까지 확인되어 적용 수량 한도가 확정되었는지 여부. */
+  manualLimitConfirmed: boolean;
+  hasMinimumRun: boolean;
+  cancelProbeEnabled: boolean;
+  hasCancelCandidate: boolean;
+}
+
+/** 실시간 소켓 점유 및 자동↔수동 충돌 진단 요약. */
+export interface PaperSocketConflictView {
+  conflictActive: boolean;
+  owner: 'manual' | 'morning' | 'autopilot' | 'none';
+  ownerLabel: string;
+  hudPillText: string;
+  badgeText: string;
+  explanation: string;
+  actionLabel: string;
+  actionHref: string;
+}
+
+/** `/paper` 순수 판정 SSOT 헬퍼에서 파생한 실시간 진단 종합 모델. */
+export interface PaperLiveDiagnosis {
+  headlineTone: LiveHealthTone;
+  headlineBadge: string;
+  headlineNow: string;
+  headlineNextLabel: string;
+  headlineNextHref: string;
+  hasAutopilotSnapshot: boolean;
+  armStatusLabel: string;
+  newBuyStatusLabel: string;
+  /** 신규 자동 매수 가능 여부의 UI 강조 톤(`paperDiagnostics` ↔ `paperGraphBuilder` SSOT). */
+  newBuyStatusTone: LiveHealthTone;
+  /** `armed && live_paper && phase === 'live_ws' && wsMode === 'live_ws'`이며 차단·보류가 모두 없을 때만 true. */
+  newBuyAllowedNow: boolean;
+  accountState: 'offline' | 'unqueried' | 'failed' | 'queried';
+  accountBalanceUnqueried: boolean;
+  paperOrdersUnqueried: boolean;
+  ledgerStatus: 'idle' | 'ready' | 'error';
+  hudEquityDisplay: string;
+  hudCashDisplay: string;
+  accountFreshnessLabel: string;
+  accountFreshnessTone: LiveHealthTone;
+  phaseLabel: string;
+  phaseTone: LiveHealthTone;
+  wsModeLabel: string;
+  wsModeTone: LiveHealthTone;
+  executionModeLabel: string;
+  socketConflict: PaperSocketConflictView;
+  armBlocks: readonly {
+    id: string;
+    reason: string;
+    actionLabel?: string;
+    actionHref?: string;
+  }[];
+  /** 서버 상태 기준 독립 차단 게이트 사유 목록(주문 폼 입력 전에도 확정 가능). */
+  manualBlockingGates: readonly string[];
+  /** 주문 폼 입력(시세·일봉 조회·호가·수량) 의존 게이트 안내 문구. */
+  manualFormCheckNote: string;
+  tripleLimits: PaperTripleSafetyLimits;
+  haltGuidanceItems: readonly {
+    id: string;
+    title: string;
+    description: string;
+    active: boolean;
+    /** 과거 해소된 직전 정지 이력 여부(현재 활성 차단과 구분). */
+    isLastHistory: boolean;
+    /** 현재 정지 항목 판정 상태: 작동 중(active), 직전 정지 이력(history), 감시 중(monitoring), 오프라인·미연결 확인 대기(pending). */
+    status: 'active' | 'history' | 'monitoring' | 'pending';
+    actionLabel: string;
+    actionHref: string;
+  }[];
+  /** 5종 자동 정지와 분리된 매수 차단·보류 래치 목록(`lossLatch`·`executionBuyHalt`·`foreignOrderBuyBlocked` 등). */
+  buyBlockLatches: readonly {
+    id: string;
+    title: string;
+    description: string;
+    active: boolean;
+    /** 현재 래치 판정 상태: 작동 중(active), 정상(ok), 스냅샷·서버 미연결 확인 대기(pending). */
+    status: 'active' | 'ok' | 'pending';
+    tone: LiveHealthTone;
+  }[];
+  activeLatchBadges: readonly { label: string; tone: LiveHealthTone }[];
+  todayOrdersSummaryLabel: string;
+  ledgerSummaryLabel: string;
+  holdingsSummaryLabel: string;
+  holdingPreviews: readonly { label: string; qtyText: string }[];
+  strategyPreviewLabel: string;
+  steps: readonly PaperStepDiagnosis[];
+}
+
+/** 모의매매 사용법 렌즈 5층 그래프·진단·4D 시나리오 결합 모델. */
+export interface PaperLensGraph {
+  decks: readonly OntologyDeck[];
+  xAxisTicks: readonly OntologyXAxisTick[];
+  nodes: OntologyNode[];
+  links: OntologyLink[];
+  nodeOverlays: Record<string, LiveNodeOverlay>;
+  diagnosis: PaperLiveDiagnosis;
+  scenarios: readonly PaperScenario[];
+  /** 구조 토폴로지 불변성 시그니처 (PM-03: 3초 폴링 재빌드 방지 검증용). */
+  topologyKey: string;
 }
