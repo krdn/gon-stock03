@@ -32,4 +32,6 @@ export interface OntologyCanvasProps {
   onSelectNode: (nodeId: string | null) => void;
   onHoverNode: (nodeId: string | null) => void;
   onWebglFallback?: () => void;
+  /** Suspense 지연 로딩 중 임시 표시 여부(로딩 완료 전 조기 인터랙션·리마운트 구분용). */
+  isSuspenseFallback?: boolean;
 }
