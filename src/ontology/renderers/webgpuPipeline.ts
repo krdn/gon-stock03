@@ -33,46 +33,61 @@ import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { sobel } from 'three/addons/tsl/display/SobelOperatorNode.js';
 import type { RendererTier } from '../types';
 
-/** 브라우저가 WebGL2 또는 WebGL 컨텍스트를 생성할 수 있는지 탐색하고 즉시 컨텍스트를 해제한다(PM-06). */
-export function canCreateWebGLContext(): boolean {
-  if (typeof document === 'undefined') return false;
+interface WebGLCapabilityProbe {
+  available: boolean;
+  isSoftware: boolean;
+}
+
+// n1: 세션 내 1회만 임시 탐색 컨텍스트를 생성·즉시 해제해 중복 WebGL 컨텍스트 생성을 제거한다(PM-06).
+let cachedWebGLProbe: WebGLCapabilityProbe | null = null;
+
+function probeWebGLCapabilities(): WebGLCapabilityProbe {
+  if (cachedWebGLProbe !== null) {
+    return cachedWebGLProbe;
+  }
+  if (typeof document === 'undefined') {
+    return { available: false, isSoftware: true };
+  }
   try {
     const testCanvas = document.createElement('canvas');
     const gl =
       testCanvas.getContext('webgl2', { failIfMajorPerformanceCaveat: false }) ||
       testCanvas.getContext('webgl', { failIfMajorPerformanceCaveat: false });
-    if (!gl) return false;
+    if (!gl) {
+      cachedWebGLProbe = { available: false, isSoftware: true };
+      return cachedWebGLProbe;
+    }
+    let isSoftware = false;
+    try {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      const rendererInfo = ext
+        ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '')
+        : String(gl.getParameter(gl.RENDERER) ?? '');
+      isSoftware = /swiftshader|llvmpipe|software|mesa offscreen|basic render/i.test(rendererInfo);
+    } catch {
+      isSoftware = true;
+    }
     try {
       gl.getExtension('WEBGL_lose_context')?.loseContext();
     } catch {
       // 임시 탐색 컨텍스트 해제 예외는 무시한다.
     }
-    return true;
+    cachedWebGLProbe = { available: true, isSoftware };
+    return cachedWebGLProbe;
   } catch {
-    return false;
+    cachedWebGLProbe = { available: false, isSoftware: true };
+    return cachedWebGLProbe;
   }
 }
 
-/** SwiftShader/llvmpipe 등 소프트웨어 WebGL 환경 여부를 판별한다(고부하 후처리 우회 기준). */
+/** 브라우저가 WebGL2 또는 WebGL 컨텍스트를 생성할 수 있는지 세션 캐시 기반으로 반환한다(PM-06/n1). */
+export function canCreateWebGLContext(): boolean {
+  return probeWebGLCapabilities().available;
+}
+
+/** SwiftShader/llvmpipe 등 소프트웨어 WebGL 환경 여부를 세션 캐시 기반으로 판별한다(n1). */
 export function detectSoftwareWebGL(): boolean {
-  if (typeof document === 'undefined') return true;
-  try {
-    const testCanvas = document.createElement('canvas');
-    const gl = testCanvas.getContext('webgl2', { failIfMajorPerformanceCaveat: false });
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    const rendererInfo = ext
-      ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? '')
-      : String(gl.getParameter(gl.RENDERER) ?? '');
-    try {
-      gl.getExtension('WEBGL_lose_context')?.loseContext();
-    } catch {
-      // 임시 탐색 컨텍스트 해제 예외는 무시한다.
-    }
-    return /swiftshader|llvmpipe|software|mesa offscreen|basic render/i.test(rendererInfo);
-  } catch {
-    return true;
-  }
+  return probeWebGLCapabilities().isSoftware;
 }
 
 /**
@@ -167,10 +182,21 @@ export async function initWebGPUPipeline(params: {
   const backend = renderer.backend as {
     isWebGPUBackend?: boolean;
     gl?: WebGL2RenderingContext | null;
+    device?: { lost?: Promise<{ reason?: string; message?: string }> } | null;
   };
   const isWebGPU = backend?.isWebGPUBackend === true;
   const tier: Exclude<RendererTier, 'fallback-25d'> = isWebGPU ? 'three-webgpu' : 'three-webgl2';
   const isSoftwareGpu = !isWebGPU && detectSoftwareWebGL();
+  let pipelineDisposed = false;
+
+  // m1: WebGPU 백엔드 디바이스 손실(`device.lost`) 감시 — 정상 언마운트가 아닌 손실 시 2.5D 폴백 전환 보장
+  if (isWebGPU && backend.device?.lost) {
+    void backend.device.lost.then(info => {
+      if (pipelineDisposed || isDisposed()) return;
+      if (info?.reason === 'destroyed') return;
+      onFallback();
+    });
+  }
 
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(width, height);
@@ -289,6 +315,7 @@ export async function initWebGPUPipeline(params: {
       renderer.render(scene, camera);
     },
     dispose: () => {
+      pipelineDisposed = true;
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       try {
         renderer.setAnimationLoop(null);

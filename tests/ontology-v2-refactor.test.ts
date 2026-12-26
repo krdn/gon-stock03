@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { initialState } from '../shared/fixtures.ts';
+import { DEFAULT_PAPER_AUTOPILOT_POLICY, type PaperAutopilotSnapshot } from '../shared/paper-autopilot.ts';
 import { disconnectedConnection, emptyStatus } from '../shared/status.ts';
 import {
   createEmptyAuxiliaryData,
@@ -85,8 +86,8 @@ test('PM-03 3초 폴링 토폴로지 참조·키 안정화: 가격·예수금·�
   const key3 = computeTopologyKey(stable3.nodes, stable3.links, stable3.decks, stable3.xAxisTicks, 1.0);
   assert.equal(key3, key0, '3초 폴링만으로 토폴로지 키가 변하면 안 됩니다');
   assert.equal(hasTopologyChanged(key0, key3), false);
-  assert.equal(stable3.links, stable0.links, '동일 토폴로지 폴링 시 links 배열 참조를 보존해야 합니다');
-  assert.equal(stable3.nodes, stable0.nodes, '표시 내용까지 동일한 폴링 시 nodes 배열 참조를 보존해야 합니다');
+  assert.equal(g3.links, g0.links, '동일 토폴로지 폴링 시 interned links 배열 참조를 순수 보존해야 합니다');
+  assert.equal(stable3.links, stable0.links, 'stabilizeStrategyGraph 역시 links 배열 참조를 보존해야 합니다');
 
   // 구조 변경 시(클러스터 추가 펼침 / 선택 변경 / 층간 분해 변경) 반드시 토폴로지 키 변경 탐지
   const gExpanded = buildStrategyLensGraph(sliceT3, aux, {
@@ -123,6 +124,140 @@ test('PM-03 3초 폴링 토폴로지 참조·키 안정화: 가격·예수금·�
     1.0,
   );
   assert.equal(hasTopologyChanged(key3, keyDifferentSel), true, '선택 전략 관통 링크 변경 시 토폴로지 재빌드 트리거');
+});
+
+test('M1 음성 회귀: SignalBook 투표 수(liveBadges)·전략 parameters 변경 시 topologyKey는 불변이면서 최신 표시값이 즉시 반영된다', () => {
+  const baseState = initialState();
+  const aux = createEmptyAuxiliaryData();
+  const expanded = new Set<StrategyClusterId>(['user', 'signalbook']);
+  const opts = {
+    expandedClusters: expanded,
+    selectedNodeId: 'sl-user-0',
+    presentationMode: false,
+    anchorDate: '2026-12-24',
+  };
+
+  const makeAutopilotWithTrendVote = (trendVote: -1 | 0 | 1): PaperAutopilotSnapshot => ({
+    revision: 2,
+    armed: true,
+    armedAt: '2026-12-24T00:05:00.000Z',
+    phase: 'live_ws',
+    wsMode: 'live_ws',
+    haltReason: null,
+    day: '2026-12-24',
+    calendarFresh: true,
+    calendarWarning: null,
+    policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'shadow' },
+    effectiveLimits: {
+      maxOrderAmount: 1_000_000,
+      maxPositionAmount: 2_500_000,
+      dailyLossLimit: 300_000,
+      minCashReservePct: 15,
+      maxPositions: 5,
+      ledgerOrderCount: 5,
+      ledgerBuyAllowed: true,
+      ledgerProtectiveExitSlotsRemaining: 50,
+    },
+    lossLatch: {
+      day: '2026-12-24',
+      baselineEquity: 10_000_000,
+      currentEquity: 10_050_000,
+      drawdown: 0,
+      dailyLossLimit: 300_000,
+      locked: false,
+    },
+    session: {
+      hasKisCredentials: true,
+      hasHtsId: true,
+      wsOwned: true,
+      socketOwner: 'autopilot',
+      subscribedCodes: ['005930'],
+      reconciledAt: '2026-12-24T00:06:00.000Z',
+      lastDefensePollAt: null,
+    },
+    signalBook: {
+      day: '2026-12-24',
+      inputsHash: '2'.repeat(64),
+      generatedAt: '2026-12-24T00:01:00.000Z',
+      midSession: false,
+      cautiousMacro: false,
+      studioCandidatesUsed: 0,
+      subscribedCodes: ['005930'],
+      candidates: [
+        {
+          code: '005930',
+          name: '삼성전자',
+          kind: 'stock',
+          heldQty: 5,
+          asOfDate: '20261224',
+          lastClose: 72800,
+          entryTriggerPrice: 71700,
+          breakoutOnly: false,
+          stopPrice: 70200,
+          takeProfitPrice: 78600,
+          chandelierStop: 70800,
+          atrValue: 1100,
+          relativeVolume: 1.3,
+          votes: { trend: trendVote, squeeze: 0, meanReversion: 0, breakout: 0, studio: 0, totalScore: trendVote },
+          studioEvidence: null,
+          vetoed: false,
+          vetoReasons: [],
+          allocatedBudget: 700_000,
+          exposureRoom: 1_400_000,
+          subscribed: true,
+          sources: ['holding'],
+          reasons: [],
+        },
+      ],
+      warnings: [],
+    },
+    positions: [],
+    dailyClose: null,
+    events: [],
+    message: 'Shadow 가동',
+  });
+
+  // t=0초: trend 투표 0(관망), 저장 전략 fast=5 / slow=20 / qty=1
+  const g0 = buildStrategyLensGraph(
+    createSlice({ state: baseState, autopilot: makeAutopilotWithTrendVote(0) }),
+    aux,
+    opts,
+  );
+  const s0 = stabilizeStrategyGraph(null, g0)!;
+  const sbTrend0 = s0.nodes.find(n => n.id === 'sl-sb-trend')!;
+  const user0 = s0.nodes.find(n => n.id === 'sl-user-0')!;
+  assert.ok(sbTrend0.strategyDetail?.liveBadges.some(b => b.label === '투표 관망'));
+  assert.equal(user0.strategyDetail?.parameters.find(p => p.label === '기준 수량')?.value, '1주');
+
+  // t=3초: 동일 토폴로지(노드/링크 구조 동일)에서 trend 투표 +1, 전략 파라미터 fast=9/slow=30/qty=7 변경
+  const updatedState = {
+    ...baseState,
+    strategies: baseState.strategies.map((st, idx) =>
+      idx === 0 ? { ...st, fast: 9, slow: 30, qty: 7 } : st,
+    ),
+  };
+  const g3 = buildStrategyLensGraph(
+    createSlice({ state: updatedState, autopilot: makeAutopilotWithTrendVote(1) }),
+    aux,
+    opts,
+  );
+  const s3 = stabilizeStrategyGraph(s0, g3)!;
+
+  // 토폴로지 키와 links 참조는 불변(3D 지오메트리 재빌드 0건)
+  assert.equal(s3.topologyKey, s0.topologyKey);
+  assert.equal(hasTopologyChanged(s0.topologyKey!, s3.topologyKey!), false);
+  assert.equal(s3.links, s0.links);
+
+  // 인스펙터·Micro2DCircuitView용 최신 nodes 표시값(liveBadges·parameters)은 낡은 값 없이 즉시 반영!
+  const sbTrend3 = s3.nodes.find(n => n.id === 'sl-sb-trend')!;
+  const user3 = s3.nodes.find(n => n.id === 'sl-user-0')!;
+  assert.ok(
+    sbTrend3.strategyDetail?.liveBadges.some(b => b.label === '투표 +1/-0'),
+    'SignalBook 투표 수 변경이 liveBadges에 즉시 반영되어야 합니다',
+  );
+  assert.equal(user3.strategyDetail?.parameters.find(p => p.label === '단기 기간(fast)')?.value, '9');
+  assert.equal(user3.strategyDetail?.parameters.find(p => p.label === '장기 기간(slow)')?.value, '30');
+  assert.equal(user3.strategyDetail?.parameters.find(p => p.label === '기준 수량')?.value, '7주');
 });
 
 test('전략 스튜디오 탐색 필터(6계통·호환성·실행상태·검색어) 및 프레젠테이션 마스킹 누출 차단(PM-04)', () => {
@@ -246,4 +381,27 @@ test('전략 스튜디오 탐색 필터(6계통·호환성·실행상태·검색
   );
   assert.ok(maskedSearch.length >= 1);
   assert.equal(maskedSearch.every(n => /^전략 #\d+$/.test(n.label)), true);
+
+  // m4 정책 경계: 프레젠테이션 모드에서도 compatibility/activity 필터는 기존 인스펙터 노출 범위(호환성·활성 메타)와
+  // 동일하게 동작하되, 필터 결과 노드 페이로드에 원문 민감정보(전략명·ID·종목코드·환경 코드)를 전혀 노출하지 않는다.
+  const maskedDemoCompat = filterStrategyNodes(
+    maskedGraph.nodes,
+    'ALL',
+    { ...DEFAULT_STRATEGY_FILTER_STATE, cluster: 'user', compatibility: 'demo', activity: 'active' },
+    true,
+  );
+  assert.equal(maskedDemoCompat.length, 1);
+  assert.match(maskedDemoCompat[0].label, /^전략 #\d+$/);
+  const maskedFilteredJson = JSON.stringify({
+    label: maskedDemoCompat[0].label,
+    summary: maskedDemoCompat[0].summary,
+    detail: maskedDemoCompat[0].strategyDetail,
+  });
+  for (const forbidden of ['초비밀', '삼성전자', 'secret-strat-id-99', '005930', 'kis-paper']) {
+    assert.equal(
+      maskedFilteredJson.includes(forbidden),
+      false,
+      `프레젠테이션 모드 필터 결과에 민감정보(${forbidden})가 노출되면 안 됩니다`,
+    );
+  }
 });

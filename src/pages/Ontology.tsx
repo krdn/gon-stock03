@@ -55,7 +55,6 @@ import {
   STRATEGY_LENS_DECKS,
   buildStrategyLensGraphIfActive,
   filterStrategyNodes,
-  stabilizeStrategyGraph,
 } from '../ontology/strategyLensData';
 import { StrategyLensFourDDeck, StrategyLensInspector } from '../ontology/StrategyLensPanels';
 import type {
@@ -74,7 +73,6 @@ import type {
   StrategyCompatibilityFilter,
   StrategyFilterState,
   StrategyFourDMode,
-  StrategyLensGraph,
 } from '../ontology/types';
 import './Ontology.css';
 
@@ -274,20 +272,17 @@ export default function Ontology() {
     [workbenchSlice, aux, presentationMode],
   );
 
-  // 전략 렌즈 5층 그래프·오버레이·선택 관통 경로·최근 5거래일 신호 타임라인 파생
-  // M1: 시스템 렌즈 활성 시 조기 반환(null)해 매 폴링 전략 그래프 재계산을 제거한다.
-  // PM-03: 3초 폴링만으로 토폴로지가 불변일 때 nodes/links 참조를 안정화한다.
-  const prevStrategyGraphRef = useRef<StrategyLensGraph | null>(null);
-  const strategyGraph = useMemo(() => {
-    const raw = buildStrategyLensGraphIfActive(lens, workbenchSlice, aux, {
-      expandedClusters,
-      selectedNodeId: lens === 'strategy' ? selectedNodeId : null,
-      presentationMode,
-    });
-    const stabilized = stabilizeStrategyGraph(prevStrategyGraphRef.current, raw);
-    prevStrategyGraphRef.current = stabilized;
-    return stabilized;
-  }, [lens, workbenchSlice, aux, expandedClusters, selectedNodeId, presentationMode]);
+  // 전략 렌즈 5층 그래프·오버레이·선택 관통 경로·최근 5거래일 신호 타임라인 순수 파생
+  // M1: 시스템 렌즈 활성 시 조기 반환(null) · PM-03/m3: ref 부수효과 없이 interned links + topologyKey로 재빌드 차단
+  const strategyGraph = useMemo(
+    () =>
+      buildStrategyLensGraphIfActive(lens, workbenchSlice, aux, {
+        expandedClusters,
+        selectedNodeId: lens === 'strategy' ? selectedNodeId : null,
+        presentationMode,
+      }),
+    [lens, workbenchSlice, aux, expandedClusters, selectedNodeId, presentationMode],
+  );
 
   const strategyDeckMap = useMemo(
     () => new Map(STRATEGY_LENS_DECKS.map(d => [d.id, d])),
@@ -500,14 +495,12 @@ export default function Ontology() {
       : 'macro';
 
   const handleTogglePresentationMode = () => {
-    setPresentationMode(prev => {
-      const next = !prev;
-      if (next) {
-        // PM-04: 프레젠테이션 모드 진입 시 검색창 민감 키워드 즉시 초기화
-        setSearchQuery('');
-      }
-      return next;
-    });
+    const next = !presentationMode;
+    setPresentationMode(next);
+    if (next) {
+      // PM-04/m3: 프레젠테이션 모드 진입 시 검색창 민감 키워드 즉시 초기화 (StrictMode 순수성 유지)
+      setSearchQuery('');
+    }
   };
 
   const handleLensChange = (nextLens: OntologyLens) => {

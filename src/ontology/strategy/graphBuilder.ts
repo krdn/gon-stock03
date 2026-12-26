@@ -113,9 +113,33 @@ export function buildStrategyLensGraphIfActive(
   return buildStrategyLensGraph(slice, aux, options);
 }
 
+const MAX_INTERNED_LINK_SETS = 16;
+const internedLinksCache = new Map<string, OntologyLink[]>();
+
 /**
- * 이전/현재 전략 그래프의 구조적 토폴로지가 동일하면 `links` 참조(및 표시 문자열 동일 시 `nodes` 참조)를
- * 재사용해 3초 실시간 폴링만으로 React/Three.js 토폴로지 리빌드가 촉발되지 않게 안정화한다(PM-03).
+ * 동일한 링크 토폴로지 시그니처에 대해 `OntologyLink[]` 배열 참조를 순수 결정론적으로 재사용한다(PM-03/m3).
+ * React 렌더 중 ref 부수효과 없이 3초 폴링 시 `links` 참조 안정성을 보장한다.
+ */
+function internStrategyLinks(links: OntologyLink[]): OntologyLink[] {
+  const sig = links
+    .map(l => `${l.id}|${l.source}>${l.target}|${l.relation}|${l.isBackbone ? 1 : 0}`)
+    .join(';');
+  const cached = internedLinksCache.get(sig);
+  if (cached) return cached;
+  if (internedLinksCache.size >= MAX_INTERNED_LINK_SETS) {
+    const oldestKey = internedLinksCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      internedLinksCache.delete(oldestKey);
+    }
+  }
+  internedLinksCache.set(sig, links);
+  return links;
+}
+
+/**
+ * 이전/현재 전략 그래프의 구조적 토폴로지가 동일하면 `links` 참조와 `topologyKey`를 안정화하고,
+ * `nodes`는 항상 최신 표시 스냅샷(`parameters`·`liveBadges`·`universeItems`·`compatibility` 등)을 반환한다(M1).
+ * 3D 지오메트리 재빌드 방지는 `ThreeOntologyCanvas`의 `computeTopologyKey`가 전담한다(PM-03).
  */
 export function stabilizeStrategyGraph(
   prev: StrategyLensGraph | null,
@@ -133,34 +157,10 @@ export function stabilizeStrategyGraph(
     return next;
   }
 
-  // 링크 구조가 동일하면 이전 links 배열 참조 보존
-  const stableLinks = prev.links;
-
-  // 노드의 표시 라벨·요약·세부 스냅샷까지 동일하면 nodes 배열 참조도 보존
-  let nodesDisplayIdentical = prev.nodes.length === next.nodes.length;
-  if (nodesDisplayIdentical) {
-    for (let i = 0; i < next.nodes.length; i += 1) {
-      const a = prev.nodes[i];
-      const b = next.nodes[i];
-      if (
-        a.id !== b.id ||
-        a.label !== b.label ||
-        a.shortLabel !== b.shortLabel ||
-        a.summary !== b.summary ||
-        a.strategyDetail?.environmentBadge !== b.strategyDetail?.environmentBadge ||
-        a.strategyDetail?.isLiveActive !== b.strategyDetail?.isLiveActive ||
-        a.strategyDetail?.displayId !== b.strategyDetail?.displayId
-      ) {
-        nodesDisplayIdentical = false;
-        break;
-      }
-    }
-  }
-
   return {
     ...next,
-    nodes: nodesDisplayIdentical ? prev.nodes : next.nodes,
-    links: stableLinks,
+    nodes: next.nodes,
+    links: prev.links,
     topologyKey: nextKey,
   };
 }
@@ -1798,9 +1798,10 @@ export function buildStrategyLensGraph(
     presentationMode,
   });
 
+  const stableLinks = internStrategyLinks(links);
   const topologyKey = computeTopologyKey(
     nodes,
-    links,
+    stableLinks,
     STRATEGY_LENS_DECKS,
     STRATEGY_LENS_X_AXIS_TICKS,
     1.0,
@@ -1810,7 +1811,7 @@ export function buildStrategyLensGraph(
     decks: STRATEGY_LENS_DECKS,
     xAxisTicks: STRATEGY_LENS_X_AXIS_TICKS,
     nodes,
-    links,
+    links: stableLinks,
     nodeOverlays,
     clusters,
     selectedThroughPath,

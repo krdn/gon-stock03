@@ -173,6 +173,8 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
 
       setRendererTier(prev => (prev === pipeline.tier ? prev : pipeline.tier));
 
+      let partialCleanup: (() => void) | null = null;
+      try {
       const renderer = pipeline.renderer;
       const controls = new OrbitControls(activeCamera, renderer.domElement);
       controls.enableDamping = true;
@@ -1069,9 +1071,24 @@ export default function ThreeOntologyCanvas(props: OntologyCanvasProps) {
         updateCameraModeRef.current = null;
         resetCameraRef.current = null;
       };
+      partialCleanup = cleanupEngine;
+      } catch {
+        // m2: 파이프라인 초기화 이후 씬·리소스 조립 예외 시 리소스 정리 + 2.5D 폴백 전환(unhandled rejection 방지)
+        if (partialCleanup) {
+          partialCleanup();
+        } else {
+          pipeline.dispose();
+        }
+        cleanupEngine = null;
+        triggerFallback();
+      }
     };
 
-    void boot();
+    void boot().catch(() => {
+      if (!disposed) {
+        setRendererTier('fallback-25d');
+      }
+    });
 
     return () => {
       disposed = true;
