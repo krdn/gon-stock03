@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { initialState } from '../shared/fixtures.ts';
-import { DEFAULT_PAPER_AUTOPILOT_POLICY, type PaperAutopilotSnapshot } from '../shared/paper-autopilot.ts';
+import {
+  DEFAULT_PAPER_AUTOPILOT_POLICY,
+  type PaperAutopilotSnapshot,
+  type PaperAutopilotWsMode,
+} from '../shared/paper-autopilot.ts';
 import { disconnectedConnection, emptyStatus } from '../shared/status.ts';
 import {
   createEmptyAuxiliaryData,
@@ -667,13 +671,14 @@ test('R2/R3 M1 반례: 신규 자동 매수 가능 여부(shadow/비가동/restr
   );
   assert.equal(restrictedGraph.diagnosis.newBuyStatusLabel, '전용 계약 우선 (자율 매수 비활성)');
 
-  // 8) armed: true + executionMode: 'live_paper' (차단 없음) -> '신규 자동 매수 허용 (한도 내)'
+  // 8) armed: true + executionMode: 'live_paper' + phase: 'live_ws' + wsMode: 'live_ws' (차단 없음) -> '신규 자동 매수 허용 (한도 내)'
   const livePaperArmed = buildPaperLensGraph(
     createSlice({
       connection: connected,
       autopilot: makeAutopilot({
         armed: true,
         phase: 'live_ws',
+        wsMode: 'live_ws',
         policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' },
       }),
     }),
@@ -681,10 +686,220 @@ test('R2/R3 M1 반례: 신규 자동 매수 가능 여부(shadow/비가동/restr
     { selectedNodeId: null, presentationMode: false },
   );
   assert.equal(livePaperArmed.diagnosis.newBuyStatusLabel, '신규 자동 매수 허용 (한도 내)');
+  assert.equal(livePaperArmed.diagnosis.newBuyAllowedNow, true);
+  assert.equal(livePaperArmed.diagnosis.newBuyStatusTone, 'active');
   assert.equal(
     livePaperArmed.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value,
     '신규 자동 매수 허용 (한도 내)',
   );
+  assert.equal(livePaperArmed.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.tone, 'active');
+});
+
+test('R4 Major 1 반례: AutopilotPhase x AutopilotWsMode 전 상태 완전 분기(pre_open/arming/post_close/live_ws+idle/rest_fallback)', () => {
+  const readyAux = makeReadyAux();
+  const connected = { ...disconnectedConnection(), configured: true };
+  const livePaperPolicy = { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' as const };
+  const shadowPolicy = { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'shadow' as const };
+
+  // 1) pre_open_ready / idle -> 개장 전 대기
+  const preOpen = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'pre_open_ready',
+        wsMode: 'idle',
+        policy: livePaperPolicy,
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(preOpen.diagnosis.newBuyStatusLabel, '개장 전 대기 (장중 실시간 WS 진입 후 매수)');
+  assert.equal(preOpen.diagnosis.newBuyAllowedNow, false);
+  assert.equal(
+    preOpen.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value,
+    '개장 전 대기 (장중 실시간 WS 진입 후 매수)',
+  );
+
+  // 2) arming / connecting -> 실시간 구독·초기 대조 중
+  const arming = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'arming',
+        wsMode: 'connecting',
+        policy: livePaperPolicy,
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(arming.diagnosis.newBuyStatusLabel, '실시간 구독·초기 대조 중 (연결 완료 후 매수)');
+  assert.equal(arming.diagnosis.newBuyAllowedNow, false);
+
+  // 2-b) live_ws / connecting -> 실시간 구독·초기 대조 중
+  const liveConnecting = derivePaperLiveDiagnosis(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'live_ws',
+        wsMode: 'connecting',
+        policy: livePaperPolicy,
+      }),
+    }),
+    readyAux,
+    false,
+  );
+  assert.equal(liveConnecting.newBuyStatusLabel, '실시간 구독·초기 대조 중 (연결 완료 후 매수)');
+  assert.equal(liveConnecting.newBuyAllowedNow, false);
+
+  // 3) post_close_done / idle (live_paper & shadow 각각)
+  const postCloseLive = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'post_close_done',
+        wsMode: 'idle',
+        policy: livePaperPolicy,
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(postCloseLive.diagnosis.newBuyStatusLabel, '장후 마감 완료 (금일 신규 매수 종료)');
+  assert.equal(postCloseLive.diagnosis.newBuyAllowedNow, false);
+
+  const postCloseShadow = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'post_close_done',
+        wsMode: 'idle',
+        policy: shadowPolicy,
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(postCloseShadow.diagnosis.newBuyStatusLabel, '장후 마감 완료 (가상 관찰 종료)');
+  assert.equal(postCloseShadow.diagnosis.newBuyAllowedNow, false);
+
+  // 4) live_ws / idle -> WS 미활성으로 허용 금지 ('신규 매수 대기 (장중 실시간 WS 활성 필요)')
+  const liveIdle = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'live_ws',
+        wsMode: 'idle',
+        policy: livePaperPolicy,
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(liveIdle.diagnosis.newBuyStatusLabel, '신규 매수 대기 (장중 실시간 WS 활성 필요)');
+  assert.equal(liveIdle.diagnosis.newBuyAllowedNow, false);
+  assert.equal(liveIdle.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.tone, 'warning');
+
+  // 5) wsMode: 'rest_fallback' 및 'defense_only_rest' -> 방어 전용 REST 보류
+  for (const wsMode of ['defense_only_rest', 'rest_fallback'] as unknown as PaperAutopilotWsMode[]) {
+    const restFallback = buildPaperLensGraph(
+      createSlice({
+        connection: connected,
+        autopilot: makeAutopilot({
+          armed: true,
+          phase: 'live_ws',
+          wsMode,
+          policy: livePaperPolicy,
+        }),
+      }),
+      readyAux,
+      { selectedNodeId: null, presentationMode: false },
+    );
+    assert.equal(restFallback.diagnosis.newBuyStatusLabel, '신규 매수 보류 · 방어 전용 REST');
+    assert.equal(restFallback.diagnosis.newBuyAllowedNow, false);
+    assert.equal(restFallback.nodeOverlays['pl-auto-halt-5'].statusBadge, '매수 보류·제한 활성');
+  }
+});
+
+test('R4 Minor 1~2 반례: 오프라인 최상단 가드(캐시 lossLatch/halted 잔존 상충 차단) 및 950건 전체 원장 주문 집계 문구 정정', () => {
+  // Minor 1: telemetry.available === false + 직전 lossLatch.locked=true & phase='halted' & state.risk.halted=true 캐시 잔존
+  const cachedHaltedState = initialState();
+  cachedHaltedState.risk.halted = true;
+  const cachedHaltedAp = makeAutopilot({
+    armed: true,
+    phase: 'halted',
+    haltReason: 'auth_failed',
+    lossLatch: {
+      day: '2026-12-24',
+      baselineEquity: 10_000_000,
+      currentEquity: 9_600_000,
+      drawdown: 400_000,
+      dailyLossLimit: 250_000,
+      locked: true,
+    },
+  });
+  const offlineCachedGraph = buildPaperLensGraph(
+    createSlice({
+      available: false,
+      state: cachedHaltedState,
+      autopilot: cachedHaltedAp,
+    }),
+    makeReadyAux(),
+    { selectedNodeId: null, presentationMode: false },
+  );
+
+  assert.equal(offlineCachedGraph.diagnosis.hasAutopilotSnapshot, false);
+  assert.equal(offlineCachedGraph.diagnosis.armStatusLabel, '확인 대기 (서버 오프라인)');
+  assert.equal(offlineCachedGraph.diagnosis.newBuyStatusLabel, '신규 매수 확인 대기');
+  assert.equal(offlineCachedGraph.diagnosis.steps[4].statusBadge, '확인 대기 (오프라인)');
+  assert.equal(offlineCachedGraph.diagnosis.activeLatchBadges[0]?.label, '서버 오프라인 · 확인 대기');
+  assert.equal(offlineCachedGraph.nodeOverlays['pl-auto-halt-5'].statusBadge, '확인 대기 (오프라인)');
+  assert.equal(offlineCachedGraph.nodeOverlays['pl-track-a-autopilot'].statusBadge, '확인 대기 (오프라인)');
+  assert.equal(offlineCachedGraph.nodeOverlays['pl-global-risk'].statusBadge, '확인 대기 (오프라인)');
+  assert.equal(offlineCachedGraph.nodeOverlays['pl-autopilot-limits'].statusBadge, '확인 대기 (오프라인)');
+
+  for (const haltItem of offlineCachedGraph.diagnosis.haltGuidanceItems) {
+    assert.equal(haltItem.status, 'pending', `오프라인 시 5종 정지 항목 ${haltItem.id}는 pending이어야 합니다`);
+    assert.equal(haltItem.active, false);
+    assert.equal(haltItem.isLastHistory, false);
+  }
+  for (const latch of offlineCachedGraph.diagnosis.buyBlockLatches) {
+    assert.equal(latch.status, 'pending', `오프라인 시 래치 항목 ${latch.id}는 pending이어야 합니다`);
+    assert.equal(latch.active, false);
+    assert.equal(latch.tone, 'warning');
+  }
+
+  // Minor 2: 950건 상한 문구가 매수만이 아닌 전송 완료 전체 원장 주문(!notSent)과 보호청산 예비 슬롯 보존을 명시
+  const slotFullDiag = derivePaperLiveDiagnosis(
+    createSlice({
+      connection: { ...disconnectedConnection(), configured: true },
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'live_ws',
+        wsMode: 'live_ws',
+        policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' },
+        effectiveLimits: {
+          ...makeAutopilot().effectiveLimits,
+          ledgerOrderCount: 950,
+          ledgerBuyAllowed: false,
+        },
+      }),
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.ok(slotFullDiag.headlineNow.includes('전체 원장 주문'));
+  assert.ok(slotFullDiag.headlineNow.includes('보호청산 예비 슬롯'));
+  const ledgerLatch = slotFullDiag.buyBlockLatches.find(l => l.id === 'ledger_buy_limit')!;
+  assert.ok(ledgerLatch.description.includes('전체 원장 주문'));
+  assert.ok(ledgerLatch.description.includes('보호청산 예비 슬롯'));
 });
 
 test('R2 M2 반례: trading-settings(once) 성공 + kis/ledger 단독 실패 시 적용 한도 단정 표기 금지 (maxQty 포함/미포함)', () => {

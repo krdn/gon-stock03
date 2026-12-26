@@ -381,10 +381,20 @@ export function PaperLensInspector(props: PaperLensInspectorProps) {
                   <strong>{item.title}</strong>
                   <span
                     className={`ontology-status-chip tone-${
-                      item.active ? 'alert' : item.isLastHistory ? 'warning' : 'healthy'
+                      item.status === 'active'
+                        ? 'alert'
+                        : item.status === 'history' || item.status === 'pending'
+                          ? 'warning'
+                          : 'healthy'
                     }`}
                   >
-                    {item.active ? '작동 중' : item.isLastHistory ? '직전 정지 이력' : '감시 중'}
+                    {item.status === 'active'
+                      ? '작동 중'
+                      : item.status === 'pending'
+                        ? '확인 대기'
+                        : item.status === 'history'
+                          ? '직전 정지 이력'
+                          : '감시 중'}
                   </span>
                 </div>
                 <small>{item.description}</small>

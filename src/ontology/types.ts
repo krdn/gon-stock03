@@ -548,6 +548,10 @@ export interface PaperLiveDiagnosis {
   hasAutopilotSnapshot: boolean;
   armStatusLabel: string;
   newBuyStatusLabel: string;
+  /** 신규 자동 매수 가능 여부의 UI 강조 톤(`paperDiagnostics` ↔ `paperGraphBuilder` SSOT). */
+  newBuyStatusTone: LiveHealthTone;
+  /** `armed && live_paper && phase === 'live_ws' && wsMode === 'live_ws'`이며 차단·보류가 모두 없을 때만 true. */
+  newBuyAllowedNow: boolean;
   accountState: 'offline' | 'unqueried' | 'failed' | 'queried';
   accountBalanceUnqueried: boolean;
   paperOrdersUnqueried: boolean;
@@ -580,6 +584,8 @@ export interface PaperLiveDiagnosis {
     active: boolean;
     /** 과거 해소된 직전 정지 이력 여부(현재 활성 차단과 구분). */
     isLastHistory: boolean;
+    /** 현재 정지 항목 판정 상태: 작동 중(active), 직전 정지 이력(history), 감시 중(monitoring), 오프라인·미연결 확인 대기(pending). */
+    status: 'active' | 'history' | 'monitoring' | 'pending';
     actionLabel: string;
     actionHref: string;
   }[];

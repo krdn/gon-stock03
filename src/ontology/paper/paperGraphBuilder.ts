@@ -7,6 +7,7 @@
  *   `topologyKey`가 3초 폴링에서 변하지 않도록 보장해 불필요한 3D 지오메트리 재빌드를 차단한다.
  * - Major 1: KIS 계좌 미조회/실패 시 DEMO 보유/잔고를 절대 혼입하지 않고 원장 대기·실패를 0건과 구분한다.
  */
+import { AUTOPILOT_LEDGER_BUY_CAP } from '../../../shared/paper-autopilot';
 import { readAutopilotSnapshot } from '../../components/paper-autopilot-helpers';
 import { resolveEdgePairIds } from '../graphEngine';
 import {
@@ -98,37 +99,47 @@ export function buildPaperLensGraph(
   options: BuildPaperLensOptions,
 ): PaperLensGraph {
   const { presentationMode } = options;
-  const { state, connection, paperRisk, performanceSummary } = slice;
-  const autopilot = slice.autopilot ?? readAutopilotSnapshot(state);
+  const { state, connection, performanceSummary } = slice;
+  const liveAvailable = slice.available;
+  const rawAutopilot = slice.autopilot ?? readAutopilotSnapshot(state);
+  const autopilot = liveAvailable ? rawAutopilot : null;
+  const paperRisk = liveAvailable ? slice.paperRisk : undefined;
   const diagnosis = derivePaperLiveDiagnosis(slice, aux, presentationMode);
 
   const hasKisCredentials = autopilot ? autopilot.session.hasKisCredentials : connection.configured;
   const ledgerStatus = diagnosis.ledgerStatus;
-  const unresolvedCount =
-    paperRisk?.unresolvedCount ??
-    (ledgerStatus === 'ready' ? aux.ledger.sending + aux.ledger.unknown : 0);
-  const halted = state.risk.halted === true;
-  const lossLatchLocked = autopilot?.lossLatch.locked === true;
+  const unresolvedCount = liveAvailable
+    ? (paperRisk?.unresolvedCount ??
+      (ledgerStatus === 'ready' ? aux.ledger.sending + aux.ledger.unknown : 0))
+    : 0;
+  const halted = liveAvailable && state.risk.halted === true;
+  const lossLatchLocked = liveAvailable && autopilot?.lossLatch.locked === true;
   const stateExt = state as typeof state & {
     executionBuyHalt?: { locked?: boolean };
     foreignOrderBuyBlocked?: boolean;
     protectiveOnlyLatch?: boolean;
   };
   const executionBuyHaltLocked =
-    slice.executionBuyHaltLocked ?? stateExt.executionBuyHalt?.locked === true;
+    liveAvailable && (slice.executionBuyHaltLocked ?? stateExt.executionBuyHalt?.locked === true);
   const foreignOrderBuyBlocked =
-    slice.foreignOrderBuyBlocked ?? stateExt.foreignOrderBuyBlocked === true;
+    liveAvailable && (slice.foreignOrderBuyBlocked ?? stateExt.foreignOrderBuyBlocked === true);
   const protectiveOnlyLatch =
-    slice.protectiveOnlyLatch ?? (stateExt.protectiveOnlyLatch === true || autopilot?.protectiveOnlyLatch === true);
-  const calendarStale = autopilot?.calendarFresh === false;
-  const baselineUnverified = autopilot?.baselineUnverified === true;
+    liveAvailable &&
+    (slice.protectiveOnlyLatch ?? (stateExt.protectiveOnlyLatch === true || autopilot?.protectiveOnlyLatch === true));
+  const calendarStale = liveAvailable && autopilot?.calendarFresh === false;
+  const baselineUnverified = liveAvailable && autopilot?.baselineUnverified === true;
+  const wsModeRaw = autopilot?.wsMode as string | undefined;
+  const isDefenseRestWsMode =
+    liveAvailable && (wsModeRaw === 'defense_only_rest' || wsModeRaw === 'rest_fallback');
   const phaseProtectiveOrDefense =
-    autopilot?.phase === 'protective_only' || autopilot?.phase === 'defense_only_rest';
+    liveAvailable &&
+    (autopilot?.phase === 'protective_only' || autopilot?.phase === 'defense_only_rest' || isDefenseRestWsMode);
   const activeAuthOrReconcileHalt =
+    liveAvailable &&
     autopilot?.phase === 'halted' &&
     (autopilot.haltReason === 'auth_failed' || autopilot.haltReason === 'reconcile_failed');
   const ledgerOrderCount = autopilot?.effectiveLimits.ledgerOrderCount ?? 0;
-  const ledgerBuyFlagFalse = autopilot?.effectiveLimits.ledgerBuyAllowed === false;
+  const ledgerBuyFlagFalse = liveAvailable && autopilot?.effectiveLimits.ledgerBuyAllowed === false;
   const hasSpecificBuyBlockOrDefer =
     halted ||
     unresolvedCount > 0 ||
@@ -139,17 +150,19 @@ export function buildPaperLensGraph(
     baselineUnverified ||
     protectiveOnlyLatch ||
     phaseProtectiveOrDefense;
-  const ledgerBuySlotFull = ledgerBuyFlagFalse && ledgerOrderCount >= 950;
+  const ledgerBuySlotFull = ledgerBuyFlagFalse && ledgerOrderCount >= AUTOPILOT_LEDGER_BUY_CAP;
   const ledgerBuyServerGate = ledgerBuyFlagFalse && !ledgerBuySlotFull && !hasSpecificBuyBlockOrDefer;
   const anyHardHalt =
-    halted ||
-    unresolvedCount > 0 ||
-    lossLatchLocked ||
-    executionBuyHaltLocked ||
-    ledgerBuySlotFull ||
-    activeAuthOrReconcileHalt ||
-    calendarStale;
+    liveAvailable &&
+    (halted ||
+      unresolvedCount > 0 ||
+      lossLatchLocked ||
+      executionBuyHaltLocked ||
+      ledgerBuySlotFull ||
+      activeAuthOrReconcileHalt ||
+      calendarStale);
   const anySoftRestrict =
+    liveAvailable &&
     !anyHardHalt &&
     (foreignOrderBuyBlocked || protectiveOnlyLatch || baselineUnverified || phaseProtectiveOrDefense || ledgerBuyServerGate);
 
@@ -227,8 +240,8 @@ export function buildPaperLensGraph(
     },
     'pl-global-risk': {
       nodeId: 'pl-global-risk',
-      tone: halted ? 'alert' : 'locked',
-      statusBadge: halted ? '긴급정지 ON' : '1차 안전 울타리',
+      tone: !liveAvailable ? 'warning' : halted ? 'alert' : 'locked',
+      statusBadge: !liveAvailable ? '확인 대기 (오프라인)' : halted ? '긴급정지 ON' : '1차 안전 울타리',
       pulseIntensity: halted ? 0.95 : 0.5,
       shieldFlare: halted,
       metrics: [
@@ -239,12 +252,20 @@ export function buildPaperLensGraph(
     },
     'pl-autopilot-limits': {
       nodeId: 'pl-autopilot-limits',
-      tone: lossLatchLocked ? 'alert' : !diagnosis.hasAutopilotSnapshot ? 'warning' : 'locked',
-      statusBadge: lossLatchLocked
-        ? '손실 한도 잠금'
-        : !diagnosis.hasAutopilotSnapshot
-          ? '미연결 · 확인 대기'
-          : 'min(전역, 자율) 적용',
+      tone: !liveAvailable
+        ? 'warning'
+        : lossLatchLocked
+          ? 'alert'
+          : !diagnosis.hasAutopilotSnapshot
+            ? 'warning'
+            : 'locked',
+      statusBadge: !liveAvailable
+        ? '확인 대기 (오프라인)'
+        : lossLatchLocked
+          ? '손실 한도 잠금'
+          : !diagnosis.hasAutopilotSnapshot
+            ? '미연결 · 확인 대기'
+            : 'min(전역, 자율) 적용',
       pulseIntensity: lossLatchLocked ? 0.9 : 0.55,
       shieldFlare: lossLatchLocked,
       metrics: [
@@ -325,39 +346,38 @@ export function buildPaperLensGraph(
     },
     'pl-track-a-autopilot': {
       nodeId: 'pl-track-a-autopilot',
-      tone:
-        diagnosis.socketConflict.owner === 'manual'
+      tone: !liveAvailable
+        ? 'warning'
+        : diagnosis.socketConflict.owner === 'manual'
           ? 'alert'
           : !diagnosis.hasAutopilotSnapshot
             ? 'warning'
-            : autopilot?.armed
+            : diagnosis.newBuyAllowedNow
               ? 'active'
-              : diagnosis.armBlocks.length > 0
-                ? 'warning'
-                : 'healthy',
-      statusBadge: !diagnosis.hasAutopilotSnapshot
-        ? '미연결 · 확인 대기'
-        : autopilot?.armed
-          ? diagnosis.phaseLabel
-          : diagnosis.armBlocks.length > 0
-            ? `차단 ${formatOntologyCount(diagnosis.armBlocks.length, '건', presentationMode)}`
-            : presentationMode
-              ? '가동 상태 비공개'
-              : '가동 가능',
-      pulseIntensity: autopilot?.armed ? 0.85 : 0.5,
+              : anyHardHalt
+                ? 'alert'
+                : anySoftRestrict || diagnosis.armBlocks.length > 0
+                  ? 'warning'
+                  : 'healthy',
+      statusBadge: !liveAvailable
+        ? '확인 대기 (오프라인)'
+        : !diagnosis.hasAutopilotSnapshot
+          ? '미연결 · 확인 대기'
+          : autopilot?.armed
+            ? diagnosis.phaseLabel
+            : diagnosis.armBlocks.length > 0
+              ? `차단 ${formatOntologyCount(diagnosis.armBlocks.length, '건', presentationMode)}`
+              : presentationMode
+                ? '가동 상태 비공개'
+                : '가동 가능',
+      pulseIntensity: diagnosis.newBuyAllowedNow ? 0.85 : 0.5,
       shieldFlare: diagnosis.socketConflict.conflictActive,
       metrics: [
         { label: '가동 상태', value: diagnosis.armStatusLabel, tone: diagnosis.phaseTone },
         {
           label: '신규 자동 매수',
           value: diagnosis.newBuyStatusLabel,
-          tone: anyHardHalt
-            ? 'alert'
-            : anySoftRestrict || !diagnosis.hasAutopilotSnapshot
-              ? 'warning'
-              : autopilot?.armed && autopilot.policy.executionMode === 'live_paper' && autopilot.phase !== 'restricted_disabled'
-                ? 'active'
-                : 'healthy',
+          tone: diagnosis.newBuyStatusTone,
         },
         { label: '실행 모드', value: diagnosis.executionModeLabel },
       ],
@@ -496,12 +516,14 @@ export function buildPaperLensGraph(
     },
     'pl-instant-disarm': {
       nodeId: 'pl-instant-disarm',
-      tone: autopilot?.armed ? 'active' : 'healthy',
-      statusBadge: !diagnosis.hasAutopilotSnapshot
-        ? '미연결 · 확인 대기'
-        : autopilot?.armed
-          ? '즉시 해제 대기 가능'
-          : '현재 비가동',
+      tone: !liveAvailable ? 'warning' : autopilot?.armed ? 'active' : 'healthy',
+      statusBadge: !liveAvailable
+        ? '확인 대기 (오프라인)'
+        : !diagnosis.hasAutopilotSnapshot
+          ? '미연결 · 확인 대기'
+          : autopilot?.armed
+            ? '즉시 해제 대기 가능'
+            : '현재 비가동',
       pulseIntensity: 0.4,
       shieldFlare: false,
       metrics: [
@@ -511,20 +533,24 @@ export function buildPaperLensGraph(
     },
     'pl-auto-halt-5': {
       nodeId: 'pl-auto-halt-5',
-      tone: anyHardHalt
-        ? 'alert'
-        : anySoftRestrict || !slice.available || !diagnosis.hasAutopilotSnapshot
-          ? 'warning'
-          : 'locked',
-      statusBadge: anyHardHalt
-        ? '안전 정지·차단 활성'
-        : anySoftRestrict
-          ? '매수 보류·제한 활성'
-          : !slice.available || !diagnosis.hasAutopilotSnapshot
-            ? '정지·래치 확인 대기'
-            : '활성 정지 없음',
-      pulseIntensity: anyHardHalt ? 0.95 : 0.55,
-      shieldFlare: anyHardHalt,
+      tone: !liveAvailable
+        ? 'warning'
+        : anyHardHalt
+          ? 'alert'
+          : anySoftRestrict || !diagnosis.hasAutopilotSnapshot
+            ? 'warning'
+            : 'locked',
+      statusBadge: !liveAvailable
+        ? '확인 대기 (오프라인)'
+        : anyHardHalt
+          ? '안전 정지·차단 활성'
+          : anySoftRestrict
+            ? '매수 보류·제한 활성'
+            : !diagnosis.hasAutopilotSnapshot
+              ? '정지·래치 확인 대기'
+              : '활성 정지 없음',
+      pulseIntensity: !liveAvailable ? 0.45 : anyHardHalt ? 0.95 : 0.55,
+      shieldFlare: liveAvailable && anyHardHalt,
       metrics: diagnosis.activeLatchBadges.slice(0, 3).map((badge, idx) => ({
         label: idx === 0 ? '현재 활성 상태' : `추가 상태 #${idx}`,
         value: badge.label,
@@ -533,9 +559,10 @@ export function buildPaperLensGraph(
     },
     'pl-unknown-recovery': {
       nodeId: 'pl-unknown-recovery',
-      tone: unresolvedCount > 0 || ledgerStatus === 'error' ? 'alert' : 'locked',
-      statusBadge:
-        ledgerStatus === 'error'
+      tone: !liveAvailable ? 'warning' : unresolvedCount > 0 || ledgerStatus === 'error' ? 'alert' : 'locked',
+      statusBadge: !liveAvailable
+        ? '확인 대기 (오프라인)'
+        : ledgerStatus === 'error'
           ? '원장 조회 실패'
           : ledgerStatus === 'idle'
             ? '원장 확인 대기'
@@ -544,18 +571,19 @@ export function buildPaperLensGraph(
               : presentationMode
                 ? '미확정 ••건'
                 : '미확정 0건 (정상)',
-      pulseIntensity: unresolvedCount > 0 ? 1.0 : 0.45,
-      shieldFlare: unresolvedCount > 0,
+      pulseIntensity: liveAvailable && unresolvedCount > 0 ? 1.0 : 0.45,
+      shieldFlare: liveAvailable && unresolvedCount > 0,
       metrics: [
         {
           label: '미확정 주문',
-          value:
-            ledgerStatus === 'error'
+          value: !liveAvailable
+            ? '확인 대기'
+            : ledgerStatus === 'error'
               ? '원장 조회 실패'
               : ledgerStatus === 'idle'
                 ? '확인 대기'
                 : formatOntologyCount(unresolvedCount, '건', presentationMode),
-          tone: unresolvedCount > 0 || ledgerStatus === 'error' ? 'alert' : 'active',
+          tone: !liveAvailable ? 'warning' : unresolvedCount > 0 || ledgerStatus === 'error' ? 'alert' : 'active',
         },
         {
           label: '행 상태별 복구',
