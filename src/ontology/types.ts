@@ -343,6 +343,8 @@ export interface TradingSettingsSummary {
   usageAttempts: number | null;
   usageAmount: number | null;
   hasActiveOnceContract?: boolean;
+  /** 활성 1회 승인 계약(`active.kind === 'once'`)의 승인 수량 상한(민감 ID 미포함). */
+  onceMaxQty?: number | null;
   cancelProbeEnabled?: boolean;
 }
 
@@ -516,7 +518,9 @@ export interface PaperTripleSafetyLimits {
   autopilotDailyLoss: string;
   autopilotExecutionModeLabel: string;
   manualMaxQty: string;
-  manualMaxQtyRaw: number;
+  manualMaxQtyRaw: number | null;
+  /** 원장 및 1회 승인 상한까지 확인되어 적용 수량 한도가 확정되었는지 여부. */
+  manualLimitConfirmed: boolean;
   hasMinimumRun: boolean;
   cancelProbeEnabled: boolean;
   hasCancelCandidate: boolean;
@@ -578,6 +582,14 @@ export interface PaperLiveDiagnosis {
     isLastHistory: boolean;
     actionLabel: string;
     actionHref: string;
+  }[];
+  /** 5종 자동 정지와 분리된 매수 차단·보류 래치 목록(`lossLatch`·`executionBuyHalt`·`foreignOrderBuyBlocked` 등). */
+  buyBlockLatches: readonly {
+    id: string;
+    title: string;
+    description: string;
+    active: boolean;
+    tone: LiveHealthTone;
   }[];
   activeLatchBadges: readonly { label: string; tone: LiveHealthTone }[];
   todayOrdersSummaryLabel: string;

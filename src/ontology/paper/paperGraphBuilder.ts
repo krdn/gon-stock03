@@ -121,7 +121,23 @@ export function buildPaperLensGraph(
   const protectiveOnlyLatch =
     slice.protectiveOnlyLatch ?? (stateExt.protectiveOnlyLatch === true || autopilot?.protectiveOnlyLatch === true);
   const calendarStale = autopilot?.calendarFresh === false;
-  const anyHardHalt = halted || unresolvedCount > 0 || lossLatchLocked || executionBuyHaltLocked || calendarStale;
+  const ledgerBuyBlocked = autopilot?.effectiveLimits.ledgerBuyAllowed === false;
+  const baselineUnverified = autopilot?.baselineUnverified === true;
+  const phaseProtectiveOrDefense =
+    autopilot?.phase === 'protective_only' || autopilot?.phase === 'defense_only_rest';
+  const activeAuthOrReconcileHalt =
+    autopilot?.phase === 'halted' &&
+    (autopilot.haltReason === 'auth_failed' || autopilot.haltReason === 'reconcile_failed');
+  const anyHardHalt =
+    halted ||
+    unresolvedCount > 0 ||
+    lossLatchLocked ||
+    executionBuyHaltLocked ||
+    ledgerBuyBlocked ||
+    activeAuthOrReconcileHalt ||
+    calendarStale;
+  const anySoftRestrict =
+    !anyHardHalt && (foreignOrderBuyBlocked || protectiveOnlyLatch || baselineUnverified || phaseProtectiveOrDefense);
 
   const activeStrategies = state.strategies.filter(s => s.active);
   const leadStrategyName =
@@ -254,16 +270,24 @@ export function buildPaperLensGraph(
     },
     'pl-manual-qty-limit': {
       nodeId: 'pl-manual-qty-limit',
-      tone: 'healthy',
-      statusBadge: `적용 한도 ${diagnosis.tripleLimits.manualMaxQty}`,
+      tone: diagnosis.tripleLimits.manualLimitConfirmed ? 'healthy' : 'warning',
+      statusBadge: diagnosis.tripleLimits.manualLimitConfirmed
+        ? `적용 한도 ${diagnosis.tripleLimits.manualMaxQty}`
+        : '한도 확인 대기 (원장 필요)',
       pulseIntensity: 0.4,
       shieldFlare: false,
       metrics: [
-        { label: '적용 수량 상한', value: diagnosis.tripleLimits.manualMaxQty },
+        {
+          label: diagnosis.tripleLimits.manualLimitConfirmed ? '적용 수량 상한' : '수동 수량 한도 상태',
+          value: diagnosis.tripleLimits.manualMaxQty,
+          tone: diagnosis.tripleLimits.manualLimitConfirmed ? undefined : 'warning',
+        },
         {
           label: '1회 승인 계약',
           value: diagnosis.tripleLimits.hasMinimumRun
-            ? '활성 (min(수동 한도, 승인 상한) 적용)'
+            ? diagnosis.tripleLimits.manualLimitConfirmed
+              ? '활성 (min(수동 한도, 승인 상한) 적용)'
+              : '활성 (min(수동 한도, 승인 상한) 적용 · 원장 확인 필요)'
             : '일반 모의 모드 (기본 5주 또는 설정값)',
         },
       ],
@@ -310,7 +334,15 @@ export function buildPaperLensGraph(
       shieldFlare: diagnosis.socketConflict.conflictActive,
       metrics: [
         { label: '가동 상태', value: diagnosis.armStatusLabel, tone: diagnosis.phaseTone },
-        { label: '신규 매수 허용', value: diagnosis.newBuyStatusLabel },
+        {
+          label: '신규 매수 허용',
+          value: diagnosis.newBuyStatusLabel,
+          tone: anyHardHalt
+            ? 'alert'
+            : anySoftRestrict || !diagnosis.hasAutopilotSnapshot
+              ? 'warning'
+              : 'active',
+        },
         { label: '실행 모드', value: diagnosis.executionModeLabel },
       ],
     },
@@ -463,15 +495,11 @@ export function buildPaperLensGraph(
     },
     'pl-auto-halt-5': {
       nodeId: 'pl-auto-halt-5',
-      tone: anyHardHalt
-        ? 'alert'
-        : foreignOrderBuyBlocked || protectiveOnlyLatch
-          ? 'warning'
-          : 'locked',
+      tone: anyHardHalt ? 'alert' : anySoftRestrict ? 'warning' : 'locked',
       statusBadge: anyHardHalt
         ? '안전 정지·차단 활성'
-        : foreignOrderBuyBlocked || protectiveOnlyLatch
-          ? '매수 제한 활성'
+        : anySoftRestrict
+          ? '매수 보류·제한 활성'
           : '활성 정지 없음',
       pulseIntensity: anyHardHalt ? 0.95 : 0.55,
       shieldFlare: anyHardHalt,

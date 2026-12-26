@@ -489,6 +489,181 @@ test('Major 4 & Minor 1~3 반례: DEFAULT_PAPER_MAX_QTY(5)·minimumRun.maxQty·r
   assert.equal(resolvedHistoryGraph.diagnosis.steps[4].statusBadge, '활성 정지 없음');
 });
 
+test('R2 M1 반례: 스냅샷 부재·ledgerBuyAllowed=false·baselineUnverified·defense_only_rest·protective_only 신규 매수 보류/차단 정합', () => {
+  const readyAux = makeReadyAux();
+
+  // 1) !hasAutopilotSnapshot -> '신규 매수 확인 대기'
+  const noSnap = buildPaperLensGraph(
+    createSlice({ autopilot: undefined, connection: { ...disconnectedConnection(), configured: true } }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(noSnap.diagnosis.newBuyStatusLabel, '신규 매수 확인 대기');
+  assert.equal(noSnap.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value, '신규 매수 확인 대기');
+
+  // 2) effectiveLimits.ledgerBuyAllowed === false -> 원장 매수 한도 차단
+  const ledgerLimitAp = makeAutopilot({
+    armed: true,
+    phase: 'live_ws',
+    effectiveLimits: {
+      ...makeAutopilot().effectiveLimits,
+      ledgerBuyAllowed: false,
+    },
+  });
+  const ledgerBlocked = buildPaperLensGraph(
+    createSlice({ autopilot: ledgerLimitAp }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(ledgerBlocked.diagnosis.newBuyStatusLabel, '신규 매수 차단 (원장 매수 한도)');
+  assert.equal(ledgerBlocked.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value, '신규 매수 차단 (원장 매수 한도)');
+  assert.equal(ledgerBlocked.nodeOverlays['pl-auto-halt-5'].statusBadge, '안전 정지·차단 활성');
+
+  // 3) baselineUnverified === true -> 기준 자산 미확인 보류
+  const baselineUnverifiedGraph = buildPaperLensGraph(
+    createSlice({ autopilot: makeAutopilot({ armed: true, phase: 'live_ws', baselineUnverified: true }) }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(baselineUnverifiedGraph.diagnosis.newBuyStatusLabel, '신규 매수 보류 (기준 자산 미확인)');
+  assert.equal(
+    baselineUnverifiedGraph.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value,
+    '신규 매수 보류 (기준 자산 미확인)',
+  );
+
+  // 4) phase === 'defense_only_rest' -> 방어 전용 REST 보류
+  const defenseGraph = buildPaperLensGraph(
+    createSlice({ autopilot: makeAutopilot({ armed: true, phase: 'defense_only_rest', wsMode: 'defense_only_rest' }) }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(defenseGraph.diagnosis.newBuyStatusLabel, '신규 매수 보류 · 방어 전용 REST');
+  assert.equal(defenseGraph.nodeOverlays['pl-auto-halt-5'].statusBadge, '매수 보류·제한 활성');
+
+  // 5) phase === 'protective_only' -> 보호 전용 보류
+  const protectiveGraph = buildPaperLensGraph(
+    createSlice({ autopilot: makeAutopilot({ armed: true, phase: 'protective_only' }) }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(protectiveGraph.diagnosis.newBuyStatusLabel, '신규 매수 보류 · 보호 전용');
+  assert.equal(protectiveGraph.diagnosis.steps[4].statusBadge, '매수 보류·제한 활성');
+});
+
+test('R2 M2 반례: trading-settings(once) 성공 + kis/ledger 단독 실패 시 적용 한도 단정 표기 금지 (maxQty 포함/미포함)', () => {
+  const failedLedger = parseLedgerCountsSafely(null);
+  assert.equal(failedLedger.status, 'error');
+
+  // 1) once 계약에 maxQty=2 포함 + ledger 실패: onceMaxQty 보조 추출하되 원장 조회 필요 명시
+  const tradingWithQty = parseTradingSettingsSafely({
+    active: { kind: 'once', maxQty: 2, cancelProbe: false },
+  });
+  assert.equal(tradingWithQty.onceMaxQty, 2);
+
+  const graphWithQty = buildPaperLensGraph(
+    createSlice({ state: { ...initialState(), paperManualMaxQty: 5 }, autopilot: makeAutopilot() }),
+    { ...createEmptyAuxiliaryData(), fetchedAt: '2026-12-24T01:00:00.000Z', ledger: failedLedger, tradingSettings: tradingWithQty },
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(graphWithQty.diagnosis.tripleLimits.manualLimitConfirmed, false);
+  assert.equal(graphWithQty.diagnosis.tripleLimits.manualMaxQtyRaw, 2);
+  assert.ok(graphWithQty.diagnosis.tripleLimits.manualMaxQty.includes('확인 대기 (원장 조회 필요'));
+  assert.ok(graphWithQty.diagnosis.tripleLimits.manualMaxQty.includes('계약 상한 2주'));
+  assert.equal(graphWithQty.nodeOverlays['pl-manual-qty-limit'].statusBadge, '한도 확인 대기 (원장 필요)');
+
+  // 2) once 계약에 maxQty 미포함 + ledger 실패: '적용 한도 5주' 단정 금지 + 확인 대기 표기
+  const tradingWithoutQty = parseTradingSettingsSafely({
+    active: { kind: 'once', cancelProbe: false },
+  });
+  assert.equal(tradingWithoutQty.onceMaxQty, null);
+
+  const graphWithoutQty = buildPaperLensGraph(
+    createSlice({ state: { ...initialState(), paperManualMaxQty: 5 }, autopilot: makeAutopilot() }),
+    { ...createEmptyAuxiliaryData(), fetchedAt: '2026-12-24T01:00:00.000Z', ledger: failedLedger, tradingSettings: tradingWithoutQty },
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(graphWithoutQty.diagnosis.tripleLimits.manualLimitConfirmed, false);
+  assert.equal(graphWithoutQty.diagnosis.tripleLimits.manualMaxQtyRaw, null);
+  assert.equal(graphWithoutQty.diagnosis.tripleLimits.manualMaxQty, '확인 대기 (원장 조회 필요 · 수동 설정 5주)');
+  assert.equal(graphWithoutQty.diagnosis.steps[1].nowSummary.includes('수동 적용 한도 5주'), false);
+
+  // 3) 발표 모드 시 수동 설정 N주도 마스킹
+  const maskedFailed = derivePaperLiveDiagnosis(
+    createSlice({ state: { ...initialState(), paperManualMaxQty: 5 }, autopilot: makeAutopilot() }),
+    { ...createEmptyAuxiliaryData(), fetchedAt: '2026-12-24T01:00:00.000Z', ledger: failedLedger, tradingSettings: tradingWithoutQty },
+    true,
+  );
+  assert.equal(maskedFailed.tripleLimits.manualMaxQty.includes('5주'), false);
+  assert.ok(maskedFailed.tripleLimits.manualMaxQty.includes('••주'));
+});
+
+test('R2 m1~m3 반례: halted+auth/reconcile L5 일치·순수 5종 정지·발표 모드 0건 마스킹·sending/pending 중복 합산 제거', () => {
+  const readyAux = makeReadyAux();
+
+  // m1: phase === 'halted' + auth_failed / reconcile_failed -> 패널('작동 중')과 L5 요약·노드 일치 + 순수 5종 유지
+  for (const reason of ['auth_failed', 'reconcile_failed'] as const) {
+    const haltGraph = buildPaperLensGraph(
+      createSlice({ autopilot: makeAutopilot({ phase: 'halted', haltReason: reason }) }),
+      readyAux,
+      { selectedNodeId: null, presentationMode: false },
+    );
+    assert.equal(haltGraph.diagnosis.haltGuidanceItems.length, 5, '5종 자동 정지 사유는 순수 5종이어야 합니다');
+    assert.equal(
+      haltGraph.diagnosis.haltGuidanceItems.some(h => h.id === 'daily_loss_limit'),
+      false,
+      'lossLatch는 별도 buyBlockLatches로 분리되어야 합니다',
+    );
+    assert.ok(haltGraph.diagnosis.buyBlockLatches.some(l => l.id === 'loss_latch'));
+    const targetItem = haltGraph.diagnosis.haltGuidanceItems.find(h => h.id === reason)!;
+    assert.equal(targetItem.active, true);
+    assert.equal(haltGraph.diagnosis.steps[4].statusBadge, '안전 정지·차단 활성');
+    assert.equal(haltGraph.nodeOverlays['pl-auto-halt-5'].statusBadge, '안전 정지·차단 활성');
+    assert.equal(haltGraph.diagnosis.newBuyStatusLabel, '신규 매수 차단 중');
+    assert.ok(haltGraph.diagnosis.headlineBadge.includes('강제 정지'));
+  }
+
+  // m2: presentationMode === true + 스냅샷 존재 + 차단 0건 -> '가동 가능 (차단 0건)'의 '0건' 마스킹
+  const readyUnarmedMasked = derivePaperLiveDiagnosis(
+    createSlice({
+      autopilot: makeAutopilot({ armed: false, phase: 'disarmed' }),
+      connection: { ...disconnectedConnection(), configured: true },
+    }),
+    readyAux,
+    true,
+  );
+  assert.equal(readyUnarmedMasked.armBlocks.length, 0);
+  assert.equal(readyUnarmedMasked.armStatusLabel, '가동 가능 (건수 비공개)');
+  assert.equal(readyUnarmedMasked.armStatusLabel.includes('0건'), false);
+
+  // m3: 서버 ledger.sending=1은 unknown/unresolvedCount 단일 게이트로만 반영(로컬 pending 중복 합산 금지)
+  const sendingAux = {
+    ...readyAux,
+    ledger: {
+      ...readyAux.ledger,
+      total: 1,
+      sending: 1,
+      unknown: 0,
+    },
+  };
+  const sendingDiag = derivePaperLiveDiagnosis(
+    createSlice({
+      autopilot: makeAutopilot(),
+      paperRisk: { day: '2026-12-24', baselineEquity: 10_000_000, unresolvedCount: 1, orders: null },
+    }),
+    sendingAux,
+    false,
+  );
+  assert.equal(
+    sendingDiag.manualBlockingGates.filter(r => r.includes('미확정(전송 중·응답 불명)')).length,
+    1,
+  );
+  assert.equal(
+    sendingDiag.manualBlockingGates.some(r => r.includes('전송 결과 미확인 요청')),
+    false,
+    '서버 sending을 로컬 sessionStorage pending 게이트에 중복 합산하면 안 됩니다',
+  );
+});
+
 test('Major 5 반례: fetchOntologyAuxiliaryData는 paper 렌즈에서 ledger·trading-settings 2종만 조회한다', async () => {
   const originalFetch = globalThis.fetch;
   const requestedUrls: string[] = [];

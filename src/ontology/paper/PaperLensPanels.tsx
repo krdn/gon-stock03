@@ -368,7 +368,7 @@ export function PaperLensInspector(props: PaperLensInspectorProps) {
           )}
         </div>
 
-        {/* 5종 자동 정지 사유 안내 (현재 활성 차단 vs 직전 정지 이력 분리) */}
+        {/* 5종 자동 정지 사유 안내 (순수 5종 · 현재 활성 차단 vs 직전 정지 이력 분리) */}
         <div className="ontology-metrics-box" data-testid="paper-inspector-halts">
           <h3>
             <ShieldAlert size={13} aria-hidden="true" />
@@ -388,6 +388,27 @@ export function PaperLensInspector(props: PaperLensInspectorProps) {
                   </span>
                 </div>
                 <small>{item.description}</small>
+              </li>
+            ))}
+          </ul>
+        </div>
+
+        {/* 별도 매수 차단·보류 래치 (일일 손실 한도·원장 매수 한도·기준 자산 미확인 등) */}
+        <div className="ontology-metrics-box" data-testid="paper-inspector-latches">
+          <h3>
+            <Shield size={13} aria-hidden="true" />
+            <span>매수 차단 · 보류 래치 (손실 한도·보호 전용)</span>
+          </h3>
+          <ul className="paper-halt-list">
+            {diagnosis.buyBlockLatches.map(latch => (
+              <li key={latch.id} className={latch.active ? 'is-active' : undefined}>
+                <div className="paper-halt-head">
+                  <strong>{latch.title}</strong>
+                  <span className={`ontology-status-chip tone-${latch.active ? latch.tone : 'healthy'}`}>
+                    {latch.active ? '작동 중' : '정상'}
+                  </span>
+                </div>
+                <small>{latch.description}</small>
               </li>
             ))}
           </ul>

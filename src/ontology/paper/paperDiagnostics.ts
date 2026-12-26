@@ -66,7 +66,7 @@ const SERVER_GATE_PLACEHOLDER_QUOTE: KisQuote = {
 };
 
 const MANUAL_FORM_CHECK_NOTE =
-  '시세·일봉 조회, 호가단위·입력 수량 한도는 /paper 주문 폼에서 입력 시 최종 확인됩니다.';
+  '시세·일봉 조회, 호가단위·입력 수량 한도 및 브라우저 전송 미확인(pending) 상태는 /paper 주문 폼에서 최종 확인됩니다.';
 
 function mapCockpitTone(tone: CockpitTone): LiveHealthTone {
   if (tone === 'ok') return 'active';
@@ -110,7 +110,26 @@ export function derivePaperLiveDiagnosis(
     slice.protectiveOnlyLatch ?? (stateExt.protectiveOnlyLatch === true || autopilot?.protectiveOnlyLatch === true);
   const lossLatchLocked = autopilot?.lossLatch.locked === true;
   const halted = state.risk.halted === true;
-  const newBuyBlocked = halted || unresolvedCount > 0 || executionBuyHaltLocked || lossLatchLocked || foreignOrderBuyBlocked;
+  const ledgerBuyBlocked = autopilot?.effectiveLimits.ledgerBuyAllowed === false;
+  const baselineUnverified = autopilot?.baselineUnverified === true;
+  const phaseProtectiveOnly = autopilot?.phase === 'protective_only';
+  const phaseDefenseOnlyRest = autopilot?.phase === 'defense_only_rest';
+  const lastHaltReason = autopilot?.haltReason ?? null;
+  const isPhaseHalted = autopilot?.phase === 'halted';
+  const activeAuthOrReconcileHalt =
+    isPhaseHalted && (lastHaltReason === 'auth_failed' || lastHaltReason === 'reconcile_failed');
+
+  const newBuyBlocked =
+    halted ||
+    unresolvedCount > 0 ||
+    executionBuyHaltLocked ||
+    lossLatchLocked ||
+    foreignOrderBuyBlocked ||
+    ledgerBuyBlocked ||
+    isPhaseHalted;
+  const newBuyDeferred =
+    !newBuyBlocked &&
+    (baselineUnverified || protectiveOnlyLatch || phaseProtectiveOnly || phaseDefenseOnlyRest);
 
   // ── 1단계 SSOT: KIS 전용 잔고 상태 (DEMO 자산·보유 혼입 0건) ──
   const accountFreshness = describeAccountBalanceFreshness(available, connection, autopilot);
@@ -158,13 +177,28 @@ export function derivePaperLiveDiagnosis(
           ? '확인 대기'
           : '수동 조회 전';
 
-  // ── 2단계 SSOT: 전역 · 자율 실효(스냅샷 없으면 미연결·확인 대기) · 수동 수량 한도(Paper.tsx 동일 식) ──
+  // ── 2단계 SSOT: 전역 · 자율 실효(스냅샷 없으면 미연결·확인 대기) · 수동 수량 한도(원장 실패/1회 승인 미확인 구분) ──
   const apLimits = summarizeAutopilotLimits(autopilot);
   const manualLimit = state.paperManualMaxQty ?? DEFAULT_PAPER_MAX_QTY;
-  const effectiveManualLimit =
-    aux.ledger.hasMinimumRun && aux.ledger.minimumRunMaxQty != null
-      ? Math.min(manualLimit, aux.ledger.minimumRunMaxQty)
+  const hasMinimumRun = Boolean(aux.ledger.hasMinimumRun || aux.tradingSettings.hasActiveOnceContract);
+  const resolvedApprovalMaxQty = aux.ledger.minimumRunMaxQty ?? aux.tradingSettings.onceMaxQty ?? null;
+  const manualLimitConfirmed =
+    ledgerStatus === 'ready' && (!hasMinimumRun || resolvedApprovalMaxQty !== null);
+  const fallbackEffectiveLimit =
+    hasMinimumRun && resolvedApprovalMaxQty !== null
+      ? Math.min(manualLimit, resolvedApprovalMaxQty)
       : manualLimit;
+  const manualMaxQtyRaw = manualLimitConfirmed
+    ? fallbackEffectiveLimit
+    : hasMinimumRun && resolvedApprovalMaxQty !== null
+      ? fallbackEffectiveLimit
+      : null;
+  const manualMaxQty = manualLimitConfirmed
+    ? formatOntologyQty(fallbackEffectiveLimit, presentationMode)
+    : hasMinimumRun && resolvedApprovalMaxQty !== null
+      ? `확인 대기 (원장 조회 필요 · 계약 상한 ${formatOntologyQty(fallbackEffectiveLimit, presentationMode)} · 수동 설정 ${formatOntologyQty(manualLimit, presentationMode)})`
+      : `확인 대기 (원장 조회 필요 · 수동 설정 ${formatOntologyQty(manualLimit, presentationMode)})`;
+
   const executionModeLabel = autopilot
     ? AUTOPILOT_EXECUTION_MODE_LABELS[autopilot.policy.executionMode]
     : '미연결 · 확인 대기';
@@ -189,9 +223,10 @@ export function derivePaperLiveDiagnosis(
         ? formatOntologyWon(apLimits.effectiveDailyLossLimit, false)
         : '미연결 · 확인 대기',
     autopilotExecutionModeLabel: presentationMode ? '운용 모드 비공개' : executionModeLabel,
-    manualMaxQty: formatOntologyQty(effectiveManualLimit, presentationMode),
-    manualMaxQtyRaw: effectiveManualLimit,
-    hasMinimumRun: Boolean(aux.ledger.hasMinimumRun || aux.tradingSettings.hasActiveOnceContract),
+    manualMaxQty,
+    manualMaxQtyRaw,
+    manualLimitConfirmed,
+    hasMinimumRun,
     cancelProbeEnabled: Boolean(aux.tradingSettings.cancelProbeEnabled),
     hasCancelCandidate: Boolean(aux.ledger.hasCancelCandidate),
   };
@@ -330,7 +365,7 @@ export function derivePaperLiveDiagnosis(
             actionHref: socketOwner === 'autopilot' ? '/paper#paper-autopilot' : '/paper#paper-realtime',
           };
 
-  // 수동 모의주문 서버 독립 차단 게이트 (Paper.tsx:377-378 및 describeBlockingGates SSOT 정합)
+  // 수동 모의주문 서버 독립 차단 게이트 (m3: 서버 sending은 unknown/unresolvedCount에서 단일 집계, 로컬 sessionStorage pending 중복 합산 금지)
   const manualRealtimeBlocked = Boolean(
     realtime?.required && (!realtime.ordersAllowed || !realtime.fresh),
   );
@@ -341,14 +376,14 @@ export function derivePaperLiveDiagnosis(
     storageError: false,
     ledger: ledgerGateState,
     halted,
-    hasPending: ledgerStatus === 'ready' && aux.ledger.sending > 0,
+    hasPending: false,
     unknown: unresolvedCount > 0,
     realtimeBlocked: manualRealtimeBlocked,
     realtimeMismatch: false,
     realtimeCode: presentationMode ? null : (realtime?.code ?? null),
     checkedCode: presentationMode ? '005930' : (realtime?.code ?? '005930'),
     overLimit: false,
-    effectiveLimit: effectiveManualLimit,
+    effectiveLimit: fallbackEffectiveLimit,
     quote: SERVER_GATE_PLACEHOLDER_QUOTE,
     code: SERVER_GATE_PLACEHOLDER_QUOTE.code,
     busy: false,
@@ -413,41 +448,67 @@ export function derivePaperLiveDiagnosis(
       ? `${formatOntologyRatio(activeStrategyCount, state.strategies.length, false, '개')} · ${formatOntologyStrategyLabel(state.strategies[0].name, 0, false)}`
       : '등록 전략 0개';
 
-  // ── 5단계 SSOT: 5종 정지 사유(현재 활성 차단 vs 과거 해소된 직전 정지 이력 분리) + 매수 차단 래치 ──
-  const lastHaltReason = autopilot?.haltReason ?? null;
-  const isPhaseHalted = autopilot?.phase === 'halted';
-  const haltGuidanceItems: PaperLiveDiagnosis['haltGuidanceItems'] = [
+  // ── 5단계 SSOT: 순수 5종 자동 정지 사유(현재 활성 vs 직전 정지 이력) + 별도 매수 차단·보류 래치(m1) ──
+  const haltGuidanceItems: PaperLiveDiagnosis['haltGuidanceItems'] = (
+    ['risk_halted', 'unknown_order', 'calendar_stale', 'reconcile_failed', 'auth_failed'] as const
+  ).map(reasonKey => {
+    const meta = AUTOPILOT_HALT_GUIDANCE[reasonKey];
+    const active =
+      (reasonKey === 'risk_halted' && halted) ||
+      (reasonKey === 'unknown_order' && unresolvedCount > 0) ||
+      (reasonKey === 'calendar_stale' && autopilot?.calendarFresh === false) ||
+      (reasonKey === 'reconcile_failed' && isPhaseHalted && lastHaltReason === 'reconcile_failed') ||
+      (reasonKey === 'auth_failed' && isPhaseHalted && lastHaltReason === 'auth_failed');
+    const isLastHistory = !active && lastHaltReason === reasonKey;
+    return {
+      id: reasonKey,
+      title: meta.title,
+      description: meta.description,
+      active,
+      isLastHistory,
+      actionLabel: reasonKey === 'unknown_order' ? '행 상태별 복구(#paper-ledger) 확인' : meta.actionLabel,
+      actionHref: normalizeAnchorHref(meta.actionHref) ?? '/paper#paper-autopilot',
+    };
+  });
+
+  const buyBlockLatches: PaperLiveDiagnosis['buyBlockLatches'] = [
     {
-      id: 'daily_loss_limit',
+      id: 'loss_latch',
       title: '일일 손실 한도 도달 (lossLatch)',
       description:
         '당일 평가손실이 실효 일일 손실 한도에 도달하면 추가 신규 매수가 자동 잠깁니다(기존 보유분 가격 변동은 별도 관리).',
       active: lossLatchLocked,
-      isLastHistory: false,
-      actionLabel: '자율 관제판(#paper-autopilot) 확인',
-      actionHref: '/paper#paper-autopilot',
+      tone: lossLatchLocked ? 'alert' : 'healthy',
     },
-    ...(
-      ['unknown_order', 'calendar_stale', 'reconcile_failed', 'auth_failed', 'risk_halted'] as const
-    ).map(reasonKey => {
-      const meta = AUTOPILOT_HALT_GUIDANCE[reasonKey];
-      const active =
-        (reasonKey === 'risk_halted' && halted) ||
-        (reasonKey === 'unknown_order' && unresolvedCount > 0) ||
-        (reasonKey === 'calendar_stale' && autopilot?.calendarFresh === false) ||
-        (reasonKey === 'reconcile_failed' && isPhaseHalted && lastHaltReason === 'reconcile_failed') ||
-        (reasonKey === 'auth_failed' && isPhaseHalted && lastHaltReason === 'auth_failed');
-      const isLastHistory = !active && lastHaltReason === reasonKey;
-      return {
-        id: reasonKey,
-        title: meta.title,
-        description: meta.description,
-        active,
-        isLastHistory,
-        actionLabel: reasonKey === 'unknown_order' ? '행 상태별 복구(#paper-ledger) 확인' : meta.actionLabel,
-        actionHref: normalizeAnchorHref(meta.actionHref) ?? '/paper#paper-autopilot',
-      };
-    }),
+    {
+      id: 'execution_buy_halt',
+      title: '체결 이상 매수 정지 (executionBuyHalt)',
+      description: '미확인 체결 이상이 감지되면 원장 확인이 끝날 때까지 신규 매수가 자동 차단됩니다.',
+      active: executionBuyHaltLocked,
+      tone: executionBuyHaltLocked ? 'alert' : 'healthy',
+    },
+    {
+      id: 'foreign_order_buy_blocked',
+      title: '외부 주문 감지 매수 차단 (foreignOrderBuyBlocked)',
+      description: '앱 밖에서 발생한 주문이 감지되면 원장 불일치를 막기 위해 신규 매수가 차단됩니다.',
+      active: foreignOrderBuyBlocked,
+      tone: foreignOrderBuyBlocked ? 'warning' : 'healthy',
+    },
+    {
+      id: 'ledger_buy_limit',
+      title: '당일 원장 매수 한도 (ledgerBuyAllowed=false)',
+      description: '당일 원장 주문 슬롯 한도에 도달하면 보호 매도 슬롯만 남기고 신규 매수를 차단합니다.',
+      active: ledgerBuyBlocked,
+      tone: ledgerBuyBlocked ? 'alert' : 'healthy',
+    },
+    {
+      id: 'baseline_or_protective',
+      title: '기준 자산 미확인 · 보호 전용 보류',
+      description:
+        '개장·전일 기준자산 미검증(baselineUnverified) 또는 방어·보호 전용 단계(protective_only / defense_only_rest)에서는 신규 매수가 보류됩니다.',
+      active: baselineUnverified || protectiveOnlyLatch || phaseProtectiveOnly || phaseDefenseOnlyRest,
+      tone: baselineUnverified || protectiveOnlyLatch || phaseProtectiveOnly || phaseDefenseOnlyRest ? 'warning' : 'healthy',
+    },
   ];
 
   const activeLatchBadges: { label: string; tone: LiveHealthTone }[] = [];
@@ -458,9 +519,18 @@ export function derivePaperLiveDiagnosis(
       tone: 'alert',
     });
   }
+  if (activeAuthOrReconcileHalt && lastHaltReason) {
+    activeLatchBadges.push({
+      label: `${AUTOPILOT_HALT_GUIDANCE[lastHaltReason].title} (${lastHaltReason})`,
+      tone: 'alert',
+    });
+  }
   if (lossLatchLocked) activeLatchBadges.push({ label: '일일 손실 한도 래치 ON', tone: 'alert' });
   if (executionBuyHaltLocked) {
     activeLatchBadges.push({ label: '체결 이상 매수 정지 (executionBuyHalt)', tone: 'alert' });
+  }
+  if (ledgerBuyBlocked) {
+    activeLatchBadges.push({ label: '신규 매수 차단 (원장 매수 한도)', tone: 'alert' });
   }
   if (foreignOrderBuyBlocked) {
     activeLatchBadges.push({ label: '외부 주문 감지 매수 차단 (foreignOrderBuyBlocked)', tone: 'warning' });
@@ -468,8 +538,13 @@ export function derivePaperLiveDiagnosis(
   if (autopilot?.calendarFresh === false) {
     activeLatchBadges.push({ label: 'KRX 거래일 달력 만료 (가동 차단)', tone: 'alert' });
   }
-  if (protectiveOnlyLatch) {
-    activeLatchBadges.push({ label: '보호 매도 전용 모드 (protectiveOnlyLatch)', tone: 'warning' });
+  if (baselineUnverified) {
+    activeLatchBadges.push({ label: '신규 매수 보류 (기준 자산 미확인)', tone: 'warning' });
+  }
+  if (phaseDefenseOnlyRest) {
+    activeLatchBadges.push({ label: '신규 매수 보류 · 방어 전용 REST', tone: 'warning' });
+  } else if (protectiveOnlyLatch || phaseProtectiveOnly) {
+    activeLatchBadges.push({ label: '신규 매수 보류 · 보호 전용', tone: 'warning' });
   }
   if (activeLatchBadges.length === 0) {
     if (lastHaltReason) {
@@ -482,7 +557,7 @@ export function derivePaperLiveDiagnosis(
     }
   }
 
-  // ── 가동 가능 여부와 신규 매수 허용 여부 분리 표기 (Major 2) ──
+  // ── 가동 가능 여부와 신규 매수 허용 여부 분리 표기 (Major 2 · M1 · m2) ──
   const armStatusLabel = !hasAutopilotSnapshot
     ? '가동 확인 대기 (스냅샷 미연결)'
     : autopilot?.armed
@@ -491,15 +566,23 @@ export function derivePaperLiveDiagnosis(
         : `자율 가동 중 (${phaseMeta.label})`
       : armBlocks.length > 0
         ? `가동 차단 (${formatOntologyCount(armBlocks.length, '건', presentationMode)})`
-        : '가동 가능 (차단 0건)';
+        : presentationMode
+          ? '가동 가능 (건수 비공개)'
+          : '가동 가능 (차단 0건)';
 
-  const newBuyStatusLabel = !available
+  const newBuyStatusLabel = !available || !hasAutopilotSnapshot
     ? '신규 매수 확인 대기'
-    : newBuyBlocked
+    : halted || unresolvedCount > 0 || executionBuyHaltLocked || lossLatchLocked || foreignOrderBuyBlocked || isPhaseHalted
       ? '신규 매수 차단 중'
-      : protectiveOnlyLatch
-        ? '보호 매도 전용 (신규 매수 제한)'
-        : '신규 매수 허용 (한도 내)';
+      : ledgerBuyBlocked
+        ? '신규 매수 차단 (원장 매수 한도)'
+        : baselineUnverified
+          ? '신규 매수 보류 (기준 자산 미확인)'
+          : phaseDefenseOnlyRest
+            ? '신규 매수 보류 · 방어 전용 REST'
+            : protectiveOnlyLatch || phaseProtectiveOnly
+              ? '신규 매수 보류 · 보호 전용'
+              : '신규 매수 허용 (한도 내)';
 
   // ── 최상단 실시간 막힘 진단 헤드라인 (모든 armBlocks 사유 일관 반영 · Major 2/3) ──
   const primaryArmBlock = armBlocks[0] ?? null;
@@ -522,14 +605,27 @@ export function derivePaperLiveDiagnosis(
     headlineNow = `미확정(전송 중·응답 불명) 주문 ${formatOntologyCount(unresolvedCount, '건', presentationMode)}이 남아 신규 주문과 자동 가동이 잠겨 있습니다. 재주문하지 말고 #paper-ledger에서 행 상태별 복구(전송 중 대기 / 불명 복구 조회 / 수동 종결 복구)를 확인하세요.`;
     headlineNextLabel = '행 상태별 복구(#paper-ledger) 이동';
     headlineNextHref = '/paper#paper-ledger';
-  } else if (halted || executionBuyHaltLocked || lossLatchLocked) {
+  } else if (activeAuthOrReconcileHalt && lastHaltReason) {
+    const haltMeta = AUTOPILOT_HALT_GUIDANCE[lastHaltReason];
     headlineTone = 'alert';
-    headlineBadge = halted ? '전역 긴급정지 작동 중' : '신규 매수 차단 래치 작동 중';
+    headlineBadge = `${haltMeta.title} (강제 정지)`;
+    headlineNow = haltMeta.description;
+    headlineNextLabel = haltMeta.actionLabel;
+    headlineNextHref = normalizeAnchorHref(haltMeta.actionHref) ?? '/paper#paper-autopilot';
+  } else if (halted || executionBuyHaltLocked || lossLatchLocked || ledgerBuyBlocked) {
+    headlineTone = 'alert';
+    headlineBadge = halted
+      ? '전역 긴급정지 작동 중'
+      : ledgerBuyBlocked
+        ? '신규 매수 차단 (원장 매수 한도)'
+        : '신규 매수 차단 래치 작동 중';
     headlineNow = halted
       ? '전역 긴급정지가 켜져 있어 자동 가동과 신규 모의 주문이 모두 차단되었습니다.'
       : executionBuyHaltLocked
         ? '체결 이상 감지(executionBuyHalt)로 신규 매수가 자동 잠겨 있습니다(기존 보유분 관리는 별도 확인).'
-        : '당일 손실 한도 도달(lossLatch)로 신규 매수가 자동 차단되었습니다(기존 보유분 가격 변동은 별도 관리).';
+        : lossLatchLocked
+          ? '당일 손실 한도 도달(lossLatch)로 신규 매수가 자동 차단되었습니다(기존 보유분 가격 변동은 별도 관리).'
+          : '당일 원장 매수 주문 한도(ledgerBuyAllowed=false)에 도달해 신규 매수가 차단되었습니다.';
     headlineNextLabel = halted ? '위험 관리(/risk) 확인' : '정지 안내(#paper-autopilot) 확인';
     headlineNextHref = halted ? '/risk' : '/paper#paper-autopilot';
   } else if (!hasAutopilotSnapshot) {
@@ -588,12 +684,18 @@ export function derivePaperLiveDiagnosis(
       headlineNextLabel = primaryArmBlock.actionLabel ?? '자율 모의매매(#paper-autopilot) 확인';
       headlineNextHref = primaryArmBlock.actionHref ?? '/paper#paper-autopilot';
     }
-  } else if (foreignOrderBuyBlocked || protectiveOnlyLatch) {
+  } else if (foreignOrderBuyBlocked || newBuyDeferred) {
     headlineTone = 'warning';
-    headlineBadge = foreignOrderBuyBlocked ? '외부 주문 감지 · 신규 매수 차단' : '보호 매도 전용 모드';
+    headlineBadge = foreignOrderBuyBlocked
+      ? '외부 주문 감지 · 신규 매수 차단'
+      : newBuyStatusLabel;
     headlineNow = foreignOrderBuyBlocked
       ? '외부 주문이 감지되어(foreignOrderBuyBlocked) 신규 매수가 차단된 상태입니다. 원장과 당일 주문을 대조하세요.'
-      : '보호 매도 전용 모드(protectiveOnlyLatch)가 적용되어 신규 매수가 제한됩니다.';
+      : baselineUnverified
+        ? '개장·전일 기준자산 미검증(baselineUnverified)으로 신규 매수가 보류되고 보호 매도만 허용됩니다.'
+        : phaseDefenseOnlyRest
+          ? '방어 전용 REST 폴백 단계(defense_only_rest)에서는 신규 매수가 보류되고 기존 포지션 보호 감시만 수행합니다.'
+          : '보호 매도 전용 상태(protective_only / protectiveOnlyLatch)로 신규 매수가 보류됩니다.';
     headlineNextLabel = '자율 관제판(#paper-autopilot) 확인';
     headlineNextHref = '/paper#paper-autopilot';
   } else if (accountState === 'failed') {
@@ -681,15 +783,23 @@ export function derivePaperLiveDiagnosis(
       uiTerm: '전역 한도(/risk) · min(전역, 자율정책) · paperManualMaxQty',
       plainTranslation:
         '가장 바깥 전역 한도, 그 안의 자율 실효 한도(작은 값 자동 적용), 수동 최대 주수 상한까지 3겹 안전망이 과다 주문을 막습니다.',
-      tone: halted ? 'alert' : !hasAutopilotSnapshot ? 'warning' : 'healthy',
-      statusBadge: halted ? '긴급정지 잠금' : !hasAutopilotSnapshot ? '자율 한도 확인 대기' : '3중 한도 활성',
-      nowSummary: `전역 1회 ${tripleLimits.globalMaxOrder} · 자율 실효 ${tripleLimits.autopilotMaxOrder} · 수동 적용 한도 ${tripleLimits.manualMaxQty}`,
+      tone: halted ? 'alert' : !hasAutopilotSnapshot || !manualLimitConfirmed ? 'warning' : 'healthy',
+      statusBadge: halted
+        ? '긴급정지 잠금'
+        : !hasAutopilotSnapshot || !manualLimitConfirmed
+          ? '한도 확인 대기'
+          : '3중 한도 활성',
+      nowSummary: `전역 1회 ${tripleLimits.globalMaxOrder} · 자율 실효 ${tripleLimits.autopilotMaxOrder} · 수동 한도 ${tripleLimits.manualMaxQty}`,
       nextActionLabel: '자율 한도·후보(#paper-autopilot)',
       nextActionHref: '/paper#paper-autopilot',
       highlights: [
         { label: '전역 1회 / 일손실', value: `${tripleLimits.globalMaxOrder} / ${tripleLimits.globalDailyLoss}` },
         { label: '자율 실효 1회', value: tripleLimits.autopilotMaxOrder, tone: hasAutopilotSnapshot ? 'active' : 'warning' },
-        { label: '수동 적용 한도', value: tripleLimits.manualMaxQty },
+        {
+          label: manualLimitConfirmed ? '수동 적용 한도' : '수동 수량 한도',
+          value: tripleLimits.manualMaxQty,
+          tone: manualLimitConfirmed ? undefined : 'warning',
+        },
       ],
     },
     {
@@ -733,7 +843,11 @@ export function derivePaperLiveDiagnosis(
       nextActionLabel: l3ActionLabel,
       nextActionHref: l3ActionHref,
       highlights: [
-        { label: '가동 / 매수 상태', value: `${armStatusLabel} · ${newBuyStatusLabel}`, tone: newBuyBlocked ? 'alert' : autopilot?.armed ? 'active' : 'healthy' },
+        {
+          label: '가동 / 매수 상태',
+          value: `${armStatusLabel} · ${newBuyStatusLabel}`,
+          tone: newBuyBlocked ? 'alert' : newBuyDeferred || !hasAutopilotSnapshot ? 'warning' : autopilot?.armed ? 'active' : 'healthy',
+        },
         { label: '실시간 소켓', value: socketConflict.ownerLabel, tone: socketConflict.conflictActive ? 'alert' : 'healthy' },
         {
           label: '길 B 서버 게이트',
@@ -795,18 +909,29 @@ export function derivePaperLiveDiagnosis(
       plainTranslation:
         '불안하면 언제든 "즉시 해제"를 누르세요. 손실 한도·응답 불명·달력 노후·대조 불일치·인증 만료 시 신규 매수가 자동 잠기며, 미확정 주문은 행 상태별 복구로 안전하게 풉니다.',
       tone:
-        halted || unresolvedCount > 0 || lossLatchLocked || executionBuyHaltLocked || autopilot?.calendarFresh === false
+        halted ||
+        unresolvedCount > 0 ||
+        lossLatchLocked ||
+        executionBuyHaltLocked ||
+        ledgerBuyBlocked ||
+        activeAuthOrReconcileHalt ||
+        autopilot?.calendarFresh === false
           ? 'alert'
-          : foreignOrderBuyBlocked || protectiveOnlyLatch
+          : foreignOrderBuyBlocked || newBuyDeferred
             ? 'warning'
             : 'active',
       statusBadge:
         unresolvedCount > 0
           ? `복구 확인 필요 (${formatOntologyCount(unresolvedCount, '건', presentationMode)})`
-          : halted || lossLatchLocked || executionBuyHaltLocked || autopilot?.calendarFresh === false
+          : halted ||
+              lossLatchLocked ||
+              executionBuyHaltLocked ||
+              ledgerBuyBlocked ||
+              activeAuthOrReconcileHalt ||
+              autopilot?.calendarFresh === false
             ? '안전 정지·차단 활성'
-            : foreignOrderBuyBlocked || protectiveOnlyLatch
-              ? '매수 제한 활성'
+            : foreignOrderBuyBlocked || newBuyDeferred
+              ? '매수 보류·제한 활성'
               : '활성 정지 없음',
       nowSummary:
         unresolvedCount > 0
@@ -850,6 +975,7 @@ export function derivePaperLiveDiagnosis(
     manualFormCheckNote: MANUAL_FORM_CHECK_NOTE,
     tripleLimits,
     haltGuidanceItems,
+    buyBlockLatches,
     activeLatchBadges,
     todayOrdersSummaryLabel,
     ledgerSummaryLabel,

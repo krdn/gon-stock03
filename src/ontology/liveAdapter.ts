@@ -183,6 +183,7 @@ export function createEmptyAuxiliaryData(): LiveAuxiliaryData {
       usageAttempts: null,
       usageAmount: null,
       hasActiveOnceContract: false,
+      onceMaxQty: null,
       cancelProbeEnabled: false,
     },
   };
@@ -342,6 +343,7 @@ export function parseTradingSettingsSafely(payload: unknown): TradingSettingsSum
     usageAttempts: null,
     usageAmount: null,
     hasActiveOnceContract: false,
+    onceMaxQty: null,
     cancelProbeEnabled: false,
   };
   if (!payload || typeof payload !== 'object') return base;
@@ -361,6 +363,11 @@ export function parseTradingSettingsSafely(payload: unknown): TradingSettingsSum
 
   const isStrategyActive = active?.kind === 'strategy';
   const hasActiveOnceContract = active?.kind === 'once';
+  const rawOnceMaxQty = hasActiveOnceContract ? active?.maxQty : undefined;
+  const onceMaxQty =
+    typeof rawOnceMaxQty === 'number' && Number.isInteger(rawOnceMaxQty) && rawOnceMaxQty > 0
+      ? rawOnceMaxQty
+      : null;
   const cancelProbeEnabled = hasActiveOnceContract && active?.cancelProbe === true;
   const activeStrategyId =
     isStrategyActive && typeof active.strategyId === 'string'
@@ -402,6 +409,7 @@ export function parseTradingSettingsSafely(payload: unknown): TradingSettingsSum
     usageAttempts,
     usageAmount,
     hasActiveOnceContract,
+    onceMaxQty,
     cancelProbeEnabled,
   };
 }
