@@ -404,8 +404,20 @@ export function PaperLensInspector(props: PaperLensInspectorProps) {
               <li key={latch.id} className={latch.active ? 'is-active' : undefined}>
                 <div className="paper-halt-head">
                   <strong>{latch.title}</strong>
-                  <span className={`ontology-status-chip tone-${latch.active ? latch.tone : 'healthy'}`}>
-                    {latch.active ? '작동 중' : '정상'}
+                  <span
+                    className={`ontology-status-chip tone-${
+                      latch.status === 'active'
+                        ? latch.tone
+                        : latch.status === 'pending'
+                          ? 'warning'
+                          : 'healthy'
+                    }`}
+                  >
+                    {latch.status === 'active'
+                      ? '작동 중'
+                      : latch.status === 'pending'
+                        ? '확인 대기'
+                        : '정상'}
                   </span>
                 </div>
                 <small>{latch.description}</small>

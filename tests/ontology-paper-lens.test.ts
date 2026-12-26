@@ -489,65 +489,202 @@ test('Major 4 & Minor 1~3 반례: DEFAULT_PAPER_MAX_QTY(5)·minimumRun.maxQty·r
   assert.equal(resolvedHistoryGraph.diagnosis.steps[4].statusBadge, '활성 정지 없음');
 });
 
-test('R2 M1 반례: 스냅샷 부재·ledgerBuyAllowed=false·baselineUnverified·defense_only_rest·protective_only 신규 매수 보류/차단 정합', () => {
+test('R2/R3 M1 반례: 신규 자동 매수 가능 여부(shadow/비가동/restricted_disabled/live_paper) 및 ledgerBuyAllowed 복합 플래그 우선순위 정합', () => {
   const readyAux = makeReadyAux();
+  const baseLimits = makeAutopilot().effectiveLimits;
+  const connected = { ...disconnectedConnection(), configured: true };
 
-  // 1) !hasAutopilotSnapshot -> '신규 매수 확인 대기'
+  // 0) !hasAutopilotSnapshot -> '신규 매수 확인 대기'
   const noSnap = buildPaperLensGraph(
-    createSlice({ autopilot: undefined, connection: { ...disconnectedConnection(), configured: true } }),
+    createSlice({ autopilot: undefined, connection: connected }),
     readyAux,
     { selectedNodeId: null, presentationMode: false },
   );
   assert.equal(noSnap.diagnosis.newBuyStatusLabel, '신규 매수 확인 대기');
   assert.equal(noSnap.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value, '신규 매수 확인 대기');
 
-  // 2) effectiveLimits.ledgerBuyAllowed === false -> 원장 매수 한도 차단
-  const ledgerLimitAp = makeAutopilot({
-    armed: true,
-    phase: 'live_ws',
-    effectiveLimits: {
-      ...makeAutopilot().effectiveLimits,
-      ledgerBuyAllowed: false,
-    },
-  });
-  const ledgerBlocked = buildPaperLensGraph(
-    createSlice({ autopilot: ledgerLimitAp }),
+  // 1) baselineUnverified: true + ledgerBuyAllowed: false + ledgerOrderCount: 2 -> 기준 자산 미확인(원장 슬롯 오진 금지)
+  const baselineWithFlag = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'live_ws',
+        baselineUnverified: true,
+        effectiveLimits: { ...baseLimits, ledgerOrderCount: 2, ledgerBuyAllowed: false },
+      }),
+    }),
     readyAux,
     { selectedNodeId: null, presentationMode: false },
   );
-  assert.equal(ledgerBlocked.diagnosis.newBuyStatusLabel, '신규 매수 차단 (원장 매수 한도)');
-  assert.equal(ledgerBlocked.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value, '신규 매수 차단 (원장 매수 한도)');
-  assert.equal(ledgerBlocked.nodeOverlays['pl-auto-halt-5'].statusBadge, '안전 정지·차단 활성');
-
-  // 3) baselineUnverified === true -> 기준 자산 미확인 보류
-  const baselineUnverifiedGraph = buildPaperLensGraph(
-    createSlice({ autopilot: makeAutopilot({ armed: true, phase: 'live_ws', baselineUnverified: true }) }),
-    readyAux,
-    { selectedNodeId: null, presentationMode: false },
-  );
-  assert.equal(baselineUnverifiedGraph.diagnosis.newBuyStatusLabel, '신규 매수 보류 (기준 자산 미확인)');
+  assert.equal(baselineWithFlag.diagnosis.newBuyStatusLabel, '신규 매수 보류 (기준 자산 미확인)');
+  assert.equal(baselineWithFlag.diagnosis.headlineBadge, '신규 매수 보류 (기준 자산 미확인)');
   assert.equal(
-    baselineUnverifiedGraph.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value,
+    baselineWithFlag.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value,
     '신규 매수 보류 (기준 자산 미확인)',
   );
+  assert.equal(baselineWithFlag.nodeOverlays['pl-auto-halt-5'].statusBadge, '매수 보류·제한 활성');
+  assert.equal(
+    baselineWithFlag.diagnosis.activeLatchBadges.some(b => b.label.includes('원장 매수')),
+    false,
+    'baselineUnverified가 선행할 때 원장 매수 슬롯/한도로 오진하면 안 됩니다',
+  );
+  assert.equal(
+    baselineWithFlag.diagnosis.buyBlockLatches.find(l => l.id === 'ledger_buy_limit')?.active,
+    false,
+  );
 
-  // 4) phase === 'defense_only_rest' -> 방어 전용 REST 보류
+  // 2) protectiveOnlyLatch: true + ledgerBuyAllowed: false + ledgerOrderCount: 2 -> 보호 전용(원장 슬롯 오진 금지)
+  const protectiveWithFlag = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      protectiveOnlyLatch: true,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'protective_only',
+        protectiveOnlyLatch: true,
+        effectiveLimits: { ...baseLimits, ledgerOrderCount: 2, ledgerBuyAllowed: false },
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(protectiveWithFlag.diagnosis.newBuyStatusLabel, '신규 매수 보류 · 보호 전용');
+  assert.equal(protectiveWithFlag.diagnosis.headlineBadge, '신규 매수 보류 · 보호 전용');
+  assert.equal(protectiveWithFlag.diagnosis.steps[4].statusBadge, '매수 보류·제한 활성');
+  assert.equal(
+    protectiveWithFlag.diagnosis.activeLatchBadges.some(b => b.label.includes('원장 매수')),
+    false,
+    'protectiveOnlyLatch가 선행할 때 원장 매수 슬롯/한도로 오진하면 안 됩니다',
+  );
+  assert.equal(
+    protectiveWithFlag.diagnosis.buyBlockLatches.find(l => l.id === 'ledger_buy_limit')?.active,
+    false,
+  );
+
+  // 2-b) phase === 'defense_only_rest' -> 방어 전용 REST 보류
   const defenseGraph = buildPaperLensGraph(
-    createSlice({ autopilot: makeAutopilot({ armed: true, phase: 'defense_only_rest', wsMode: 'defense_only_rest' }) }),
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({ armed: true, phase: 'defense_only_rest', wsMode: 'defense_only_rest' }),
+    }),
     readyAux,
     { selectedNodeId: null, presentationMode: false },
   );
   assert.equal(defenseGraph.diagnosis.newBuyStatusLabel, '신규 매수 보류 · 방어 전용 REST');
   assert.equal(defenseGraph.nodeOverlays['pl-auto-halt-5'].statusBadge, '매수 보류·제한 활성');
 
-  // 5) phase === 'protective_only' -> 보호 전용 보류
-  const protectiveGraph = buildPaperLensGraph(
-    createSlice({ autopilot: makeAutopilot({ armed: true, phase: 'protective_only' }) }),
+  // 3) ledgerOrderCount: 950 + ledgerBuyAllowed: false (다른 구체 플래그 모두 false) -> '원장 매수 슬롯 상한 도달'
+  const slotFullGraph = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'live_ws',
+        policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' },
+        effectiveLimits: { ...baseLimits, ledgerOrderCount: 950, ledgerBuyAllowed: false },
+      }),
+    }),
     readyAux,
     { selectedNodeId: null, presentationMode: false },
   );
-  assert.equal(protectiveGraph.diagnosis.newBuyStatusLabel, '신규 매수 보류 · 보호 전용');
-  assert.equal(protectiveGraph.diagnosis.steps[4].statusBadge, '매수 보류·제한 활성');
+  assert.equal(slotFullGraph.diagnosis.newBuyStatusLabel, '원장 매수 슬롯 상한 도달');
+  assert.equal(slotFullGraph.diagnosis.headlineBadge, '원장 매수 슬롯 상한 도달');
+  assert.equal(slotFullGraph.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value, '원장 매수 슬롯 상한 도달');
+  assert.equal(slotFullGraph.nodeOverlays['pl-auto-halt-5'].statusBadge, '안전 정지·차단 활성');
+  assert.equal(slotFullGraph.diagnosis.buyBlockLatches.find(l => l.id === 'ledger_buy_limit')?.active, true);
+
+  // 4) ledgerOrderCount: 2 + ledgerBuyAllowed: false (다른 구체 플래그 모두 false) -> '서버 매수 보류 게이트 작동 (서킷브레이커·유예 구간 등)'
+  const serverGateGraph = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'live_ws',
+        policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' },
+        effectiveLimits: { ...baseLimits, ledgerOrderCount: 2, ledgerBuyAllowed: false },
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(
+    serverGateGraph.diagnosis.newBuyStatusLabel,
+    '서버 매수 보류 게이트 작동 (서킷브레이커·유예 구간 등)',
+  );
+  assert.equal(
+    serverGateGraph.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value,
+    '서버 매수 보류 게이트 작동 (서킷브레이커·유예 구간 등)',
+  );
+  assert.equal(serverGateGraph.nodeOverlays['pl-auto-halt-5'].statusBadge, '매수 보류·제한 활성');
+  assert.equal(serverGateGraph.diagnosis.buyBlockLatches.find(l => l.id === 'ledger_buy_limit')?.active, true);
+
+  // 5) armed: true + executionMode: 'shadow' -> '가상 관찰 전용 (모의 발주 안 함)'
+  const shadowArmed = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'live_ws',
+        policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'shadow' },
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(shadowArmed.diagnosis.newBuyStatusLabel, '가상 관찰 전용 (모의 발주 안 함)');
+  assert.equal(shadowArmed.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value, '가상 관찰 전용 (모의 발주 안 함)');
+
+  // 6) armed: false (차단 없음) -> '자율 비가동 대기 (매수 차단 없음)'
+  for (const mode of ['shadow', 'live_paper'] as const) {
+    const disarmedGraph = buildPaperLensGraph(
+      createSlice({
+        connection: connected,
+        autopilot: makeAutopilot({
+          armed: false,
+          phase: 'disarmed',
+          policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: mode },
+        }),
+      }),
+      readyAux,
+      { selectedNodeId: null, presentationMode: false },
+    );
+    assert.equal(disarmedGraph.diagnosis.newBuyStatusLabel, '자율 비가동 대기 (매수 차단 없음)');
+  }
+
+  // 7) phase: 'restricted_disabled' -> '전용 계약 우선 (자율 매수 비활성)'
+  const restrictedGraph = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: false,
+        phase: 'restricted_disabled',
+        policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' },
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(restrictedGraph.diagnosis.newBuyStatusLabel, '전용 계약 우선 (자율 매수 비활성)');
+
+  // 8) armed: true + executionMode: 'live_paper' (차단 없음) -> '신규 자동 매수 허용 (한도 내)'
+  const livePaperArmed = buildPaperLensGraph(
+    createSlice({
+      connection: connected,
+      autopilot: makeAutopilot({
+        armed: true,
+        phase: 'live_ws',
+        policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' },
+      }),
+    }),
+    readyAux,
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(livePaperArmed.diagnosis.newBuyStatusLabel, '신규 자동 매수 허용 (한도 내)');
+  assert.equal(
+    livePaperArmed.nodeOverlays['pl-track-a-autopilot'].metrics[1]?.value,
+    '신규 자동 매수 허용 (한도 내)',
+  );
 });
 
 test('R2 M2 반례: trading-settings(once) 성공 + kis/ledger 단독 실패 시 적용 한도 단정 표기 금지 (maxQty 포함/미포함)', () => {
@@ -587,14 +724,65 @@ test('R2 M2 반례: trading-settings(once) 성공 + kis/ledger 단독 실패 시
   assert.equal(graphWithoutQty.diagnosis.tripleLimits.manualMaxQty, '확인 대기 (원장 조회 필요 · 수동 설정 5주)');
   assert.equal(graphWithoutQty.diagnosis.steps[1].nowSummary.includes('수동 적용 한도 5주'), false);
 
-  // 3) 발표 모드 시 수동 설정 N주도 마스킹
+  // 3) R3 Minor 1 반례: 수동 설정 1주 < 계약 상한 2주 + ledger 실패 시 '계약 상한'에 원계약 값 2주 그대로 표기
+  const tighterManualGraph = buildPaperLensGraph(
+    createSlice({ state: { ...initialState(), paperManualMaxQty: 1 }, autopilot: makeAutopilot() }),
+    { ...createEmptyAuxiliaryData(), fetchedAt: '2026-12-24T01:00:00.000Z', ledger: failedLedger, tradingSettings: tradingWithQty },
+    { selectedNodeId: null, presentationMode: false },
+  );
+  assert.equal(tighterManualGraph.diagnosis.tripleLimits.manualLimitConfirmed, false);
+  assert.equal(
+    tighterManualGraph.diagnosis.tripleLimits.manualMaxQty,
+    '확인 대기 (원장 조회 필요 · 계약 상한 2주 · 수동 설정 1주)',
+  );
+
+  // 4) 발표 모드 시 계약 상한·수동 설정 N주 모두 마스킹
   const maskedFailed = derivePaperLiveDiagnosis(
-    createSlice({ state: { ...initialState(), paperManualMaxQty: 5 }, autopilot: makeAutopilot() }),
-    { ...createEmptyAuxiliaryData(), fetchedAt: '2026-12-24T01:00:00.000Z', ledger: failedLedger, tradingSettings: tradingWithoutQty },
+    createSlice({ state: { ...initialState(), paperManualMaxQty: 1 }, autopilot: makeAutopilot() }),
+    { ...createEmptyAuxiliaryData(), fetchedAt: '2026-12-24T01:00:00.000Z', ledger: failedLedger, tradingSettings: tradingWithQty },
     true,
   );
-  assert.equal(maskedFailed.tripleLimits.manualMaxQty.includes('5주'), false);
-  assert.ok(maskedFailed.tripleLimits.manualMaxQty.includes('••주'));
+  assert.equal(maskedFailed.tripleLimits.manualMaxQty.includes('2주'), false);
+  assert.equal(maskedFailed.tripleLimits.manualMaxQty.includes('1주'), false);
+  assert.ok(maskedFailed.tripleLimits.manualMaxQty.includes('계약 상한 ••주'));
+  assert.ok(maskedFailed.tripleLimits.manualMaxQty.includes('수동 설정 ••주'));
+});
+
+test('R3 Minor 2~3 반례: 5종 정지 정적 요약 통일 및 !hasAutopilotSnapshot / !available 시 래치 확인 대기 표기', () => {
+  const readyAux = makeReadyAux();
+
+  // Minor 2: 정지 5종 정적 요약 문구 통일 ('긴급정지·불명·달력·대조·인증')
+  const haltNode = PAPER_LENS_NODES.find(n => n.id === 'pl-auto-halt-5')!;
+  assert.ok(haltNode.summary.includes('긴급정지·불명·달력·대조·인증'));
+  const normalDiag = derivePaperLiveDiagnosis(createSlice({ autopilot: makeAutopilot() }), readyAux, false);
+  assert.ok(normalDiag.steps[4].plainTranslation.includes('긴급정지·불명·달력·대조·인증'));
+
+  // Minor 3a: available: true + autopilot: undefined -> autopilot 의존 래치는 'pending'('확인 대기')
+  const noApDiag = derivePaperLiveDiagnosis(
+    createSlice({ available: true, autopilot: undefined }),
+    readyAux,
+    false,
+  );
+  for (const id of ['loss_latch', 'ledger_buy_limit', 'baseline_or_protective'] as const) {
+    const item = noApDiag.buyBlockLatches.find(l => l.id === id)!;
+    assert.equal(item.status, 'pending', `autopilot 부재 시 ${id}는 pending이어야 합니다`);
+    assert.equal(item.active, false);
+    assert.equal(item.tone, 'warning');
+  }
+  assert.equal(noApDiag.steps[4].statusBadge, '정지·래치 확인 대기');
+
+  // Minor 3b: available: false (오프라인) -> 전체 래치 항목 모두 'pending'('확인 대기'), 'ok' 0건
+  const offlineDiag = derivePaperLiveDiagnosis(
+    createSlice({ available: false, autopilot: undefined }),
+    createEmptyAuxiliaryData(),
+    false,
+  );
+  assert.equal(offlineDiag.buyBlockLatches.length, 5);
+  for (const item of offlineDiag.buyBlockLatches) {
+    assert.equal(item.status, 'pending', `오프라인 시 ${item.id}는 pending이어야 합니다`);
+    assert.equal(item.active, false);
+    assert.equal(item.tone, 'warning');
+  }
 });
 
 test('R2 m1~m3 반례: halted+auth/reconcile L5 일치·순수 5종 정지·발표 모드 0건 마스킹·sending/pending 중복 합산 제거', () => {

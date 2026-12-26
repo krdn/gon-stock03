@@ -121,23 +121,37 @@ export function buildPaperLensGraph(
   const protectiveOnlyLatch =
     slice.protectiveOnlyLatch ?? (stateExt.protectiveOnlyLatch === true || autopilot?.protectiveOnlyLatch === true);
   const calendarStale = autopilot?.calendarFresh === false;
-  const ledgerBuyBlocked = autopilot?.effectiveLimits.ledgerBuyAllowed === false;
   const baselineUnverified = autopilot?.baselineUnverified === true;
   const phaseProtectiveOrDefense =
     autopilot?.phase === 'protective_only' || autopilot?.phase === 'defense_only_rest';
   const activeAuthOrReconcileHalt =
     autopilot?.phase === 'halted' &&
     (autopilot.haltReason === 'auth_failed' || autopilot.haltReason === 'reconcile_failed');
+  const ledgerOrderCount = autopilot?.effectiveLimits.ledgerOrderCount ?? 0;
+  const ledgerBuyFlagFalse = autopilot?.effectiveLimits.ledgerBuyAllowed === false;
+  const hasSpecificBuyBlockOrDefer =
+    halted ||
+    unresolvedCount > 0 ||
+    executionBuyHaltLocked ||
+    foreignOrderBuyBlocked ||
+    lossLatchLocked ||
+    autopilot?.phase === 'halted' ||
+    baselineUnverified ||
+    protectiveOnlyLatch ||
+    phaseProtectiveOrDefense;
+  const ledgerBuySlotFull = ledgerBuyFlagFalse && ledgerOrderCount >= 950;
+  const ledgerBuyServerGate = ledgerBuyFlagFalse && !ledgerBuySlotFull && !hasSpecificBuyBlockOrDefer;
   const anyHardHalt =
     halted ||
     unresolvedCount > 0 ||
     lossLatchLocked ||
     executionBuyHaltLocked ||
-    ledgerBuyBlocked ||
+    ledgerBuySlotFull ||
     activeAuthOrReconcileHalt ||
     calendarStale;
   const anySoftRestrict =
-    !anyHardHalt && (foreignOrderBuyBlocked || protectiveOnlyLatch || baselineUnverified || phaseProtectiveOrDefense);
+    !anyHardHalt &&
+    (foreignOrderBuyBlocked || protectiveOnlyLatch || baselineUnverified || phaseProtectiveOrDefense || ledgerBuyServerGate);
 
   const activeStrategies = state.strategies.filter(s => s.active);
   const leadStrategyName =
@@ -335,13 +349,15 @@ export function buildPaperLensGraph(
       metrics: [
         { label: '가동 상태', value: diagnosis.armStatusLabel, tone: diagnosis.phaseTone },
         {
-          label: '신규 매수 허용',
+          label: '신규 자동 매수',
           value: diagnosis.newBuyStatusLabel,
           tone: anyHardHalt
             ? 'alert'
             : anySoftRestrict || !diagnosis.hasAutopilotSnapshot
               ? 'warning'
-              : 'active',
+              : autopilot?.armed && autopilot.policy.executionMode === 'live_paper' && autopilot.phase !== 'restricted_disabled'
+                ? 'active'
+                : 'healthy',
         },
         { label: '실행 모드', value: diagnosis.executionModeLabel },
       ],
@@ -495,12 +511,18 @@ export function buildPaperLensGraph(
     },
     'pl-auto-halt-5': {
       nodeId: 'pl-auto-halt-5',
-      tone: anyHardHalt ? 'alert' : anySoftRestrict ? 'warning' : 'locked',
+      tone: anyHardHalt
+        ? 'alert'
+        : anySoftRestrict || !slice.available || !diagnosis.hasAutopilotSnapshot
+          ? 'warning'
+          : 'locked',
       statusBadge: anyHardHalt
         ? '안전 정지·차단 활성'
         : anySoftRestrict
           ? '매수 보류·제한 활성'
-          : '활성 정지 없음',
+          : !slice.available || !diagnosis.hasAutopilotSnapshot
+            ? '정지·래치 확인 대기'
+            : '활성 정지 없음',
       pulseIntensity: anyHardHalt ? 0.95 : 0.55,
       shieldFlare: anyHardHalt,
       metrics: diagnosis.activeLatchBadges.slice(0, 3).map((badge, idx) => ({

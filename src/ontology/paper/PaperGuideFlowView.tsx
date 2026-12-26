@@ -79,7 +79,7 @@ const SVG_NODES: readonly SvgNodePos[] = [
 
   // Row 5 (L5)
   { id: 'pl-instant-disarm', x: 112, y: 466, w: 196, h: 64, title: '언제든 즉시 해제', sub: '1클릭 신규 매수 멈춤', layer: 'L5' },
-  { id: 'pl-auto-halt-5', x: 326, y: 466, w: 214, h: 64, title: '5종 자동 정지 · 래치', sub: '손실·불명·달력·대조·인증', layer: 'L5' },
+  { id: 'pl-auto-halt-5', x: 326, y: 466, w: 214, h: 64, title: '5종 자동 정지 · 래치', sub: '긴급정지·불명·달력·대조·인증', layer: 'L5' },
   { id: 'pl-unknown-recovery', x: 558, y: 466, w: 190, h: 64, title: '불명 복구 2단계', sub: '1.조회(inspect) → 2.연결', layer: 'L5' },
   { id: 'pl-plane-l-lock', x: 766, y: 466, w: 190, h: 64, title: '실거래(Plane L) 잠금', sub: '실제 돈 0원 영구 차단', layer: 'L5' },
 ];

@@ -589,6 +589,8 @@ export interface PaperLiveDiagnosis {
     title: string;
     description: string;
     active: boolean;
+    /** 현재 래치 판정 상태: 작동 중(active), 정상(ok), 스냅샷·서버 미연결 확인 대기(pending). */
+    status: 'active' | 'ok' | 'pending';
     tone: LiveHealthTone;
   }[];
   activeLatchBadges: readonly { label: string; tone: LiveHealthTone }[];
