@@ -753,6 +753,13 @@ function PaperForm() {
     return () => window.cancelAnimationFrame(frame);
   }, [cockpitJumpNonce]);
 
+  useEffect(() => {
+    const targetId = location.hash.replace(/^#/, '');
+    if (!targetId || targetId === AUTOPILOT_POLICY_ANCHOR_ID) return;
+    const frame = window.requestAnimationFrame(() => jumpToSection(targetId));
+    return () => window.cancelAnimationFrame(frame);
+  }, [location.hash]);
+
   function handleQuickNavClick(event: React.MouseEvent<HTMLAnchorElement>, id: string) {
     event.preventDefault();
     jumpToSection(id);
@@ -1026,6 +1033,13 @@ function PaperForm() {
           <BookOpen size={14} aria-hidden="true" />
           KIS 모의 매매 사용방법
         </button>
+        <Link
+          to="/ontology?lens=paper"
+          className="button secondary paper-visual-guide-link"
+          data-testid="paper-visual-guide-link"
+        >
+          시각 사용법 가이드 (2D/3D)
+        </Link>
         <nav className="paper-quick-nav" aria-label="KIS 모의 매매 빠른 이동">
           {PAPER_QUICK_NAV.map(([id, label]) => (
             <a key={id} href={`#${id}`} onClick={event => handleQuickNavClick(event, id)}>

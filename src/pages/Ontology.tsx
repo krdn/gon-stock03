@@ -57,6 +57,13 @@ import {
   filterStrategyNodes,
 } from '../ontology/strategyLensData';
 import { StrategyLensFourDDeck, StrategyLensInspector } from '../ontology/StrategyLensPanels';
+import {
+  PAPER_LENS_DECKS,
+  buildPaperLensGraphIfActive,
+  resolvePaperScenarioState,
+} from '../ontology/paperLensData';
+import { PaperGuideFlowView } from '../ontology/paper/PaperGuideFlowView';
+import { PaperLensFourDDeck, PaperLensInspector } from '../ontology/paper/PaperLensPanels';
 import type {
   CameraMode,
   FourDCalloutPin,
@@ -66,6 +73,8 @@ import type {
   OntologyLayerId,
   OntologyLens,
   OntologyLodMode,
+  PaperFourDMode,
+  PaperScenarioId,
   RenderQuality,
   SatelliteMode,
   StrategyActivityFilter,
@@ -90,28 +99,39 @@ function detectInitialQuality(): RenderQuality {
   return window.innerWidth >= 768 ? 'high' : 'standard';
 }
 
+function parseLensParam(param: string | null): OntologyLens {
+  if (param === 'strategy') return 'strategy';
+  if (param === 'paper') return 'paper';
+  return 'system';
+}
+
 export default function Ontology() {
   const workbench = useWorkbench();
   const visible = usePageVisibility();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const lensParam = searchParams.get('lens');
+  const prevLensParamRef = useRef<string | null>(lensParam);
 
   const [aux, setAux] = useState<LiveAuxiliaryData>(() => createEmptyAuxiliaryData());
   const [auxRefreshing, setAuxRefreshing] = useState(false);
 
-  // 렌즈 상태 ('system' 기본값 유지 · ?lens=strategy 초기 진입 지원, URL 역동기화 없음)
-  const [lens, setLens] = useState<OntologyLens>(() =>
-    searchParams.get('lens') === 'strategy' ? 'strategy' : 'system',
-  );
+  // 렌즈 상태 ('system' 기본값 유지 · ?lens=strategy / ?lens=paper 초기 진입 지원, URL 역동기화 없음)
+  const [lens, setLens] = useState<OntologyLens>(() => parseLensParam(lensParam));
   const [expandedClusters, setExpandedClusters] = useState<Set<StrategyClusterId>>(() => new Set());
   const [strategyFourDMode, setStrategyFourDMode] = useState<StrategyFourDMode>('live');
   const [strategyTimelineIdx, setStrategyTimelineIdx] = useState<number>(4);
 
-  // HUD 제어 상태
+  // 모의매매 사용법 렌즈 4D 가상 상황 상태
+  const [paperFourDMode, setPaperFourDMode] = useState<PaperFourDMode>('live');
+  const [paperScenarioId, setPaperScenarioId] = useState<PaperScenarioId>('autopilot-first-buy');
+  const [paperStageIdx, setPaperStageIdx] = useState<0 | 1 | 2 | 3>(0);
+
+  // HUD 제어 상태 (D3: ?lens=paper 진입 시 2D 단계별 흐름도 기본 오픈 · system/strategy는 기존 3D 유지)
   const [presentationMode, setPresentationMode] = useState(false);
   const [cameraMode, setCameraMode] = useState<CameraMode>('perspective');
   const [explodeFactor, setExplodeFactor] = useState(1.0);
-  const [lod2dMode, setLod2dMode] = useState(false);
+  const [lod2dMode, setLod2dMode] = useState<boolean>(() => parseLensParam(lensParam) === 'paper');
   const [quality, setQuality] = useState<RenderQuality>(() => detectInitialQuality());
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => detectReducedMotion());
   const [resetToken, setResetToken] = useState(0);
@@ -220,9 +240,31 @@ export default function Ontology() {
     };
   }, [visible, loadAux]);
 
-  // 4D 재생 루프 (시스템: day-cycle/kinetic · 전략: 최근 5거래일 타임라인)
+  // 라우트 쿼리(?lens=...) 변경 시에만 외부 내비게이션 동기화 (탭 클릭과 되먹임 없음)
+  useEffect(() => {
+    if (prevLensParamRef.current === lensParam) return;
+    prevLensParamRef.current = lensParam;
+    const nextLens = parseLensParam(lensParam);
+    setLens(nextLens);
+    setLod2dMode(nextLens === 'paper');
+    setSelectedNodeId(null);
+    setHoveredNodeId(null);
+    setLayerFilter('ALL');
+    setSearchQuery('');
+    setPlaying(false);
+  }, [lensParam]);
+
+  // 4D 재생 루프 (시스템: day-cycle/kinetic · 전략: 최근 5거래일 타임라인 · 모의매매: 4종 가상 상황)
   useEffect(() => {
     if (!playing) return;
+    if (lens === 'paper') {
+      if (paperFourDMode !== 'scenario') return;
+      const id = window.setInterval(() => {
+        if (document.hidden) return;
+        setPaperStageIdx(prev => ((prev >= 3 ? 0 : prev + 1) as 0 | 1 | 2 | 3));
+      }, 1700);
+      return () => window.clearInterval(id);
+    }
     if (lens === 'strategy') {
       if (strategyFourDMode !== 'timeline') return;
       const id = window.setInterval(() => {
@@ -241,7 +283,7 @@ export default function Ontology() {
       }
     }, 280);
     return () => window.clearInterval(id);
-  }, [playing, lens, fourDMode, strategyFourDMode]);
+  }, [playing, lens, fourDMode, strategyFourDMode, paperFourDMode]);
 
   const workbenchSlice = useMemo(
     () => ({
@@ -282,6 +324,29 @@ export default function Ontology() {
         presentationMode,
       }),
     [lens, workbenchSlice, aux, expandedClusters, selectedNodeId, presentationMode],
+  );
+
+  // 모의매매 사용법 렌즈 5층 그래프·SSOT 막힘 진단 순수 파생 (비활성 렌즈 시 즉시 null 반환)
+  const paperGraph = useMemo(
+    () =>
+      buildPaperLensGraphIfActive(lens, workbenchSlice, aux, {
+        selectedNodeId: lens === 'paper' ? selectedNodeId : null,
+        presentationMode,
+      }),
+    [lens, workbenchSlice, aux, selectedNodeId, presentationMode],
+  );
+
+  const paperDeckMap = useMemo(
+    () => new Map(PAPER_LENS_DECKS.map(d => [d.id, d])),
+    [],
+  );
+  const paperNodeMap = useMemo(
+    () => new Map((paperGraph?.nodes ?? []).map(n => [n.id, n])),
+    [paperGraph],
+  );
+  const paperScenarioState = useMemo(
+    () => resolvePaperScenarioState(paperScenarioId, paperStageIdx),
+    [paperScenarioId, paperStageIdx],
   );
 
   const strategyDeckMap = useMemo(
@@ -417,20 +482,96 @@ export default function Ontology() {
     };
   }, [strategyGraph, strategyFourDMode, strategyTimelineIdx, telemetry.halted, telemetry.lossLatchLocked, telemetry.executionBuyHaltLocked]);
 
+  // 모의매매 사용법 렌즈 캔버스 활성 집합 + 4D 가상 상황 재생 병합 (2D 흐름도·3D 입체 지도 공용)
+  const paperCanvasState = useMemo(() => {
+    const nodesSet = new Set<string>();
+    const linksSet = new Set<string>();
+    const waveSet = new Set<string>();
+    const shieldSet = new Set<string>();
+    const pins: FourDCalloutPin[] = [];
+
+    if (!paperGraph) {
+      return {
+        activeNodeIds: nodesSet,
+        activeLinkIds: linksSet,
+        wavefrontNodeIds: waveSet,
+        shieldGateIds: shieldSet,
+        callouts: pins,
+      };
+    }
+
+    shieldSet.add('pl-plane-l-lock');
+    if (paperGraph.diagnosis.socketConflict.conflictActive) {
+      shieldSet.add('pl-realtime-socket');
+    }
+
+    if (paperFourDMode === 'scenario') {
+      for (const id of paperScenarioState.activeNodeIds) nodesSet.add(id);
+      for (const id of paperScenarioState.activeLinkIds) linksSet.add(id);
+      for (const id of paperScenarioState.wavefrontNodeIds) waveSet.add(id);
+      for (const id of paperScenarioState.shieldGateIds) shieldSet.add(id);
+      for (const pin of paperScenarioState.callouts) pins.push(pin);
+    } else if (selectedNodeId && paperNodeMap.has(selectedNodeId)) {
+      nodesSet.add(selectedNodeId);
+      for (const link of paperGraph.links) {
+        if (link.source === selectedNodeId || link.target === selectedNodeId) {
+          linksSet.add(link.id);
+          nodesSet.add(link.source);
+          nodesSet.add(link.target);
+        }
+      }
+    }
+
+    return {
+      activeNodeIds: nodesSet,
+      activeLinkIds: linksSet,
+      wavefrontNodeIds: waveSet,
+      shieldGateIds: shieldSet,
+      callouts: pins,
+    };
+  }, [paperGraph, paperFourDMode, paperScenarioState, selectedNodeId, paperNodeMap]);
+
   const isStrategyView = lens === 'strategy' && strategyGraph !== null;
-  const activeDecks = isStrategyView ? strategyGraph.decks : ONTOLOGY_DECKS;
-  const activeDeckMap = isStrategyView ? strategyDeckMap : ONTOLOGY_DECK_MAP;
-  const activeNodes = isStrategyView ? strategyGraph.nodes : ONTOLOGY_NODES;
-  const activeLinks = isStrategyView ? strategyGraph.links : ONTOLOGY_LINKS;
-  const activeNodeMap = isStrategyView ? strategyNodeMap : ONTOLOGY_NODE_MAP;
-  const activeTicks = isStrategyView ? strategyGraph.xAxisTicks : ONTOLOGY_X_AXIS_TICKS;
+  const isPaperView = lens === 'paper' && paperGraph !== null;
+  const activeDecks = isPaperView
+    ? paperGraph.decks
+    : isStrategyView
+      ? strategyGraph.decks
+      : ONTOLOGY_DECKS;
+  const activeDeckMap = isPaperView
+    ? paperDeckMap
+    : isStrategyView
+      ? strategyDeckMap
+      : ONTOLOGY_DECK_MAP;
+  const activeNodes = isPaperView
+    ? paperGraph.nodes
+    : isStrategyView
+      ? strategyGraph.nodes
+      : ONTOLOGY_NODES;
+  const activeLinks = isPaperView
+    ? paperGraph.links
+    : isStrategyView
+      ? strategyGraph.links
+      : ONTOLOGY_LINKS;
+  const activeNodeMap = isPaperView
+    ? paperNodeMap
+    : isStrategyView
+      ? strategyNodeMap
+      : ONTOLOGY_NODE_MAP;
+  const activeTicks = isPaperView
+    ? paperGraph.xAxisTicks
+    : isStrategyView
+      ? strategyGraph.xAxisTicks
+      : ONTOLOGY_X_AXIS_TICKS;
 
   const canvasTelemetry = useMemo(
     () =>
-      isStrategyView
-        ? { ...telemetry, nodeOverlays: strategyGraph.nodeOverlays }
-        : telemetry,
-    [isStrategyView, telemetry, strategyGraph],
+      isPaperView
+        ? { ...telemetry, nodeOverlays: paperGraph.nodeOverlays }
+        : isStrategyView
+          ? { ...telemetry, nodeOverlays: strategyGraph.nodeOverlays }
+          : telemetry,
+    [isPaperView, isStrategyView, telemetry, paperGraph, strategyGraph],
   );
 
   const selectedNode = useMemo(
@@ -506,6 +647,8 @@ export default function Ontology() {
   const handleLensChange = (nextLens: OntologyLens) => {
     if (nextLens === lens) return;
     setLens(nextLens);
+    // D3: 모의매매 사용법 탭 진입 시 2D 단계별 사용 흐름도 기본 오픈 · 시스템/전략 복귀 시 기본 3D 유지
+    setLod2dMode(nextLens === 'paper');
     setSelectedNodeId(null);
     setHoveredNodeId(null);
     setLayerFilter('ALL');
@@ -565,6 +708,13 @@ export default function Ontology() {
     }
   };
 
+  const handlePaperModeChange = (next: PaperFourDMode) => {
+    setPaperFourDMode(next);
+    if (next === 'live') {
+      setPlaying(false);
+    }
+  };
+
   return (
     <div
       className={`ontology-page${fullscreen ? ' is-fullscreen' : ''}`}
@@ -594,8 +744,50 @@ export default function Ontology() {
             >
               <span>전략 렌즈</span>
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={lens === 'paper'}
+              className={lens === 'paper' ? 'active' : undefined}
+              data-testid="ontology-lens-paper"
+              onClick={() => handleLensChange('paper')}
+            >
+              <span>모의매매 사용법</span>
+            </button>
           </div>
-          {!isStrategyView ? (
+          {isPaperView ? (
+            <>
+              <span
+                className={`ontology-pill ${
+                  paperGraph.diagnosis.headlineTone === 'alert'
+                    ? 'is-alert'
+                    : paperGraph.diagnosis.headlineTone === 'active'
+                      ? 'is-active'
+                      : 'is-safe'
+                }`}
+                data-testid="ontology-paper-status-pill"
+              >
+                <Shield size={13} aria-hidden="true" />
+                {paperGraph.diagnosis.headlineBadge}
+              </span>
+              <span
+                className={`ontology-pill ${paperGraph.diagnosis.socketConflict.conflictActive ? 'is-alert' : ''}`}
+                data-testid="ontology-paper-socket-pill"
+              >
+                <Zap size={13} aria-hidden="true" />
+                {paperGraph.diagnosis.socketConflict.conflictActive
+                  ? '소켓 충돌(socket-manual)'
+                  : `소켓: ${paperGraph.diagnosis.socketConflict.ownerLabel}`}
+              </span>
+              <span className="ontology-pill is-safe">
+                <Layers size={13} aria-hidden="true" />
+                5단계 · 4D 시나리오 4종 · 읽기 전용
+              </span>
+              <span className="ontology-pill metric" data-testid="ontology-live-equity">
+                자산 <strong>{telemetry.equityDisplay}</strong> · 예수금 <strong>{telemetry.cashDisplay}</strong>
+              </span>
+            </>
+          ) : !isStrategyView ? (
             <>
               <span
                 className={`ontology-pill plane ${!presentationMode && telemetry.activePlaneId === 'plane-p-paper' ? 'is-live' : ''}`}
@@ -666,7 +858,15 @@ export default function Ontology() {
             onClick={() => setLod2dMode(v => !v)}
           >
             <Cpu size={14} aria-hidden="true" />
-            <span>{lod2dMode ? '2D 정밀 회로도 ON' : '2D 정밀 회로도'}</span>
+            <span>
+              {isPaperView
+                ? lod2dMode
+                  ? '2D 사용 흐름도 ON'
+                  : '2D 사용 흐름도'
+                : lod2dMode
+                  ? '2D 정밀 회로도 ON'
+                  : '2D 정밀 회로도'}
+            </span>
           </button>
 
           <span className="ontology-lod-pill" data-testid="ontology-lod-indicator">
@@ -754,8 +954,31 @@ export default function Ontology() {
         </div>
       </section>
 
-      {/* 4D 타임라인 · 장애 파급 · Blast · 최단 경로(시스템) 또는 5거래일 신호 타임라인·클러스터(전략) 제어 덱 */}
-      {isStrategyView ? (
+      {/* 4D 타임라인 · 장애 파급 · Blast · 최단 경로(시스템) 또는 5거래일(전략) 또는 초보자 4종 가상 상황(모의매매) 제어 덱 */}
+      {isPaperView ? (
+        <PaperLensFourDDeck
+          graph={paperGraph}
+          mode={paperFourDMode}
+          scenarioId={paperScenarioId}
+          stageIndex={paperStageIdx}
+          activeScenario={paperScenarioState.scenario}
+          activeStage={paperScenarioState.stage}
+          playing={playing}
+          is2DView={lod2dMode}
+          onModeChange={handlePaperModeChange}
+          onScenarioChange={nextId => {
+            setPaperScenarioId(nextId);
+            setPaperStageIdx(0);
+            setPlaying(false);
+          }}
+          onStageChange={idx => {
+            setPaperStageIdx(idx);
+            setPlaying(false);
+          }}
+          onTogglePlaying={() => setPlaying(p => !p)}
+          onToggleViewMode={to2D => setLod2dMode(to2D)}
+        />
+      ) : isStrategyView ? (
         <StrategyLensFourDDeck
           graph={strategyGraph}
           mode={strategyFourDMode}
@@ -1043,9 +1266,11 @@ export default function Ontology() {
         <aside className="ontology-directory" aria-label="온톨로지 객체 디렉터리">
           <div className="ontology-panel-head">
             <h2>
-              {isStrategyView
-                ? `전략·계층 목록 (${presentationMode ? '••' : filteredDirectory.length})`
-                : `객체 목록 (${filteredDirectory.length})`}
+              {isPaperView
+                ? `모의매매 5단계 목록 (${filteredDirectory.length})`
+                : isStrategyView
+                  ? `전략·계층 목록 (${presentationMode ? '••' : filteredDirectory.length})`
+                  : `객체 목록 (${filteredDirectory.length})`}
             </h2>
             {selectedNodeId && (
               <button
@@ -1064,9 +1289,11 @@ export default function Ontology() {
             placeholder={
               presentationMode
                 ? '마스킹 라벨·계층 검색...'
-                : lens === 'strategy'
-                  ? '전략·지표·가드레일 검색...'
-                  : '노드·게이트·평면 검색...'
+                : lens === 'paper'
+                  ? '단계·기능·안전 한도 검색...'
+                  : lens === 'strategy'
+                    ? '전략·지표·가드레일 검색...'
+                    : '노드·게이트·평면 검색...'
             }
             aria-label="온톨로지 객체 검색"
             value={searchQuery}
@@ -1184,9 +1411,25 @@ export default function Ontology() {
           </ul>
         </aside>
 
-        {/* 중앙 3D/4D 캔버스 또는 Semantic LOD Micro 2D SVG 정밀 회로도 무대 */}
+        {/* 중앙 3D/4D 캔버스 또는 2D 대화형 사용 흐름도 / Semantic LOD Micro 2D SVG 정밀 회로도 무대 */}
         <section className="ontology-stage-card" aria-label="5층 3D/4D 아키텍처 캔버스">
-          {lod2dMode ? (
+          {lod2dMode && isPaperView ? (
+            <PaperGuideFlowView
+              graph={paperGraph}
+              selectedNodeId={selectedNodeId}
+              fourDMode={paperFourDMode}
+              activeScenario={paperScenarioState.scenario}
+              activeStage={paperScenarioState.stage}
+              activeNodeIds={paperCanvasState.activeNodeIds}
+              activeLinkIds={paperCanvasState.activeLinkIds}
+              callouts={paperCanvasState.callouts}
+              presentationMode={presentationMode}
+              reducedMotion={reducedMotion}
+              onSelectNode={setSelectedNodeId}
+              onNavigate={navigate}
+              onSwitchTo3D={() => setLod2dMode(false)}
+            />
+          ) : lod2dMode ? (
             <Micro2DCircuitView
               lens={lens}
               strategyGraph={strategyGraph}
@@ -1208,6 +1451,7 @@ export default function Ontology() {
             <Suspense
               fallback={
                 <Fallback25DOntologyCanvas
+                  isSuspenseFallback
                   nodes={activeNodes}
                   links={activeLinks}
                   decks={activeDecks}
@@ -1215,12 +1459,42 @@ export default function Ontology() {
                   telemetry={canvasTelemetry}
                   selectedNodeId={selectedNodeId}
                   hoveredNodeId={hoveredNodeId}
-                  activeNodeIds={lens === 'strategy' ? strategyCanvasState.activeNodeIds : activeNodeIds}
-                  activeLinkIds={lens === 'strategy' ? strategyCanvasState.activeLinkIds : activeLinkIds}
-                  wavefrontNodeIds={lens === 'strategy' ? strategyCanvasState.wavefrontNodeIds : wavefrontNodeIds}
-                  shieldGateIds={lens === 'strategy' ? strategyCanvasState.shieldGateIds : shieldGateIds}
+                  activeNodeIds={
+                    isPaperView
+                      ? paperCanvasState.activeNodeIds
+                      : isStrategyView
+                        ? strategyCanvasState.activeNodeIds
+                        : activeNodeIds
+                  }
+                  activeLinkIds={
+                    isPaperView
+                      ? paperCanvasState.activeLinkIds
+                      : isStrategyView
+                        ? strategyCanvasState.activeLinkIds
+                        : activeLinkIds
+                  }
+                  wavefrontNodeIds={
+                    isPaperView
+                      ? paperCanvasState.wavefrontNodeIds
+                      : isStrategyView
+                        ? strategyCanvasState.wavefrontNodeIds
+                        : wavefrontNodeIds
+                  }
+                  shieldGateIds={
+                    isPaperView
+                      ? paperCanvasState.shieldGateIds
+                      : isStrategyView
+                        ? strategyCanvasState.shieldGateIds
+                        : shieldGateIds
+                  }
                   satellites={satellites}
-                  callouts={lens === 'strategy' ? strategyCanvasState.callouts : callouts}
+                  callouts={
+                    isPaperView
+                      ? paperCanvasState.callouts
+                      : isStrategyView
+                        ? strategyCanvasState.callouts
+                        : callouts
+                  }
                   cameraMode={cameraMode}
                   explodeFactor={explodeFactor}
                   quality={quality}
@@ -1239,12 +1513,42 @@ export default function Ontology() {
                 telemetry={canvasTelemetry}
                 selectedNodeId={selectedNodeId}
                 hoveredNodeId={hoveredNodeId}
-                activeNodeIds={lens === 'strategy' ? strategyCanvasState.activeNodeIds : activeNodeIds}
-                activeLinkIds={lens === 'strategy' ? strategyCanvasState.activeLinkIds : activeLinkIds}
-                wavefrontNodeIds={lens === 'strategy' ? strategyCanvasState.wavefrontNodeIds : wavefrontNodeIds}
-                shieldGateIds={lens === 'strategy' ? strategyCanvasState.shieldGateIds : shieldGateIds}
+                activeNodeIds={
+                  isPaperView
+                    ? paperCanvasState.activeNodeIds
+                    : isStrategyView
+                      ? strategyCanvasState.activeNodeIds
+                      : activeNodeIds
+                }
+                activeLinkIds={
+                  isPaperView
+                    ? paperCanvasState.activeLinkIds
+                    : isStrategyView
+                      ? strategyCanvasState.activeLinkIds
+                      : activeLinkIds
+                }
+                wavefrontNodeIds={
+                  isPaperView
+                    ? paperCanvasState.wavefrontNodeIds
+                    : isStrategyView
+                      ? strategyCanvasState.wavefrontNodeIds
+                      : wavefrontNodeIds
+                }
+                shieldGateIds={
+                  isPaperView
+                    ? paperCanvasState.shieldGateIds
+                    : isStrategyView
+                      ? strategyCanvasState.shieldGateIds
+                      : shieldGateIds
+                }
                 satellites={satellites}
-                callouts={lens === 'strategy' ? strategyCanvasState.callouts : callouts}
+                callouts={
+                  isPaperView
+                    ? paperCanvasState.callouts
+                    : isStrategyView
+                      ? strategyCanvasState.callouts
+                      : callouts
+                }
                 cameraMode={cameraMode}
                 explodeFactor={explodeFactor}
                 quality={quality}
@@ -1258,9 +1562,13 @@ export default function Ontology() {
 
           <div className="ontology-stage-legend">
             <span>
-              {lens === 'strategy'
-                ? '클러스터 클릭 시 InstancedMesh 펼침 · 전략 클릭 시 L1~L5 관통 경로 강조 · 드래그 회전 · 휠 확대'
-                : '드래그 회전 · Shift+드래그 이동 · 휠 확대 · 노드 클릭 시 1홉 인과 경로·3D 위성 전개'}
+              {isPaperView
+                ? lod2dMode
+                  ? '단계 카드나 2D 박스를 클릭하면 우측에 쉬운 번역과 /paper 바로 이동 버튼이 열립니다 · 상단 버튼으로 3D/4D 지도 전환'
+                  : '5층 3D/4D 모의매매 지도 · 드래그 회전 · 휠 확대 · 4D 시나리오 재생 중 단계별 콜아웃 확인'
+                : lens === 'strategy'
+                  ? '클러스터 클릭 시 InstancedMesh 펼침 · 전략 클릭 시 L1~L5 관통 경로 강조 · 드래그 회전 · 휠 확대'
+                  : '드래그 회전 · Shift+드래그 이동 · 휠 확대 · 노드 클릭 시 1홉 인과 경로·3D 위성 전개'}
             </span>
             <span>읽기 전용 · 주문/변경 API 호출 0건 · 실거래(Plane L) 영구 잠금</span>
           </div>
@@ -1268,7 +1576,19 @@ export default function Ontology() {
 
         {/* 우측 Object Explorer 인스펙터 */}
         <aside className="ontology-inspector" aria-label="객체 상세 인스펙터" data-testid="ontology-inspector">
-          {isStrategyView ? (
+          {isPaperView ? (
+            <PaperLensInspector
+              graph={paperGraph}
+              selectedNode={selectedNode}
+              selectedOverlay={selectedOverlay}
+              deckMap={paperDeckMap}
+              presentationMode={presentationMode}
+              is2DView={lod2dMode}
+              onNavigate={navigate}
+              onSelectNode={setSelectedNodeId}
+              onToggleViewMode={to2D => setLod2dMode(to2D)}
+            />
+          ) : isStrategyView ? (
             <StrategyLensInspector
               graph={strategyGraph}
               selectedNode={selectedNode}

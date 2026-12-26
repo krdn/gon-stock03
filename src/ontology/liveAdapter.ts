@@ -152,6 +152,7 @@ export function createEmptyAuxiliaryData(): LiveAuxiliaryData {
       partial: 0,
       filled: 0,
       cancelled: 0,
+      hasMinimumRun: false,
     },
     aiAlpha: {
       available: false,
@@ -177,6 +178,8 @@ export function createEmptyAuxiliaryData(): LiveAuxiliaryData {
       hasDraftStrategyPlan: false,
       usageAttempts: null,
       usageAmount: null,
+      hasActiveOnceContract: false,
+      cancelProbeEnabled: false,
     },
   };
 }
@@ -196,13 +199,16 @@ export function parseLedgerCountsSafely(payload: unknown): LedgerStatusCounts {
     partial: 0,
     filled: 0,
     cancelled: 0,
+    hasMinimumRun: false,
   };
   if (!payload || typeof payload !== 'object' || !Array.isArray((payload as { orders?: unknown }).orders)) {
     return base;
   }
-  const orders = (payload as { orders: unknown[] }).orders;
+  const obj = payload as { orders: unknown[]; minimumRun?: { active?: unknown } };
+  const orders = obj.orders;
   base.available = true;
   base.total = orders.length;
+  base.hasMinimumRun = obj.minimumRun?.active === true;
   for (const item of orders) {
     if (!item || typeof item !== 'object') continue;
     const st = (item as { status?: unknown }).status;
@@ -315,6 +321,8 @@ export function parseTradingSettingsSafely(payload: unknown): TradingSettingsSum
     hasDraftStrategyPlan: false,
     usageAttempts: null,
     usageAmount: null,
+    hasActiveOnceContract: false,
+    cancelProbeEnabled: false,
   };
   if (!payload || typeof payload !== 'object') return base;
   const obj = payload as Record<string, unknown>;
@@ -332,6 +340,8 @@ export function parseTradingSettingsSafely(payload: unknown): TradingSettingsSum
       : null;
 
   const isStrategyActive = active?.kind === 'strategy';
+  const hasActiveOnceContract = active?.kind === 'once';
+  const cancelProbeEnabled = hasActiveOnceContract && active?.cancelProbe === true;
   const activeStrategyId =
     isStrategyActive && typeof active.strategyId === 'string'
       ? sanitizeOntologyText(active.strategyId)
@@ -371,6 +381,8 @@ export function parseTradingSettingsSafely(payload: unknown): TradingSettingsSum
     hasDraftStrategyPlan,
     usageAttempts,
     usageAmount,
+    hasActiveOnceContract,
+    cancelProbeEnabled,
   };
 }
 
