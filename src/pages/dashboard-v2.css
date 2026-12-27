@@ -5,6 +5,33 @@
   min-width: 0;
 }
 
+/* /ontology?lens=dashboard 시각 관제 지도 상단 바로가기 (본체 카드 무침습 형제 바) */
+.dash-visual-control-bar {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  min-width: 0;
+}
+.dash-visual-control-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.dash-col-right > .dash-visual-control-bar {
+  margin-bottom: -4px;
+}
+.dash-col-right > .dash-visual-control-bar .dash-visual-control-link {
+  width: 100%;
+}
+
 /* 1스크린 65:35 비대칭 메인 (Desktop 좌/우 독립 2열 비결합 · Mobile DOM=시각=Tab 일치 스택) */
 .dash-hero-grid {
   display: grid;
@@ -1139,6 +1166,17 @@
 @media (max-width: 700px) {
   .dash-home {
     gap: 8px;
+  }
+  .dash-visual-control-bar {
+    margin-bottom: -5px;
+  }
+  .dash-visual-control-link {
+    min-height: 24px;
+    padding: 2px 8px;
+    font-size: 11px;
+    line-height: 1.15;
+    max-width: 100%;
+    white-space: normal;
   }
   .dash-hero-stack {
     gap: 3px;

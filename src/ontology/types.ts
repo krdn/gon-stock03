@@ -5,8 +5,35 @@
 
 export type OntologyLayerId = 'L5' | 'L4' | 'L3' | 'L2' | 'L1';
 
-/** `/ontology` 시각화 렌즈 모드 (`system`: 시스템 아키텍처, `strategy`: 전략 데이터 흐름, `paper`: KIS 모의매매 초보자 사용법). */
-export type OntologyLens = 'system' | 'strategy' | 'paper';
+/** `/ontology` 시각화 렌즈 모드 (`system`: 시스템 아키텍처, `strategy`: 전략 데이터 흐름, `paper`: KIS 모의매매 초보자 사용법, `dashboard`: 대시보드 총괄 관제). */
+export type OntologyLens = 'system' | 'strategy' | 'paper' | 'dashboard';
+
+/** 대시보드 총괄 관제 렌즈 4D 가상 운용·방어 시나리오 4종 식별자. */
+export type DashboardScenarioId =
+  | 'normal-day-cycle'
+  | 'ws-disconnect-block'
+  | 'unknown-order-buy-halt'
+  | 'daily-loss-protective-sell';
+
+/** 대시보드 총괄 관제 렌즈 4D 제어 모드 (`live`: 실시간 총괄 관제, `scenario`: 4종 가상 시나리오 재생). */
+export type DashboardFourDMode = 'live' | 'scenario';
+
+/** 하루 자동매매 6단계 운용 타임라인 식별자. */
+export type DashboardTimelineStageId =
+  | 'preopen-arm'
+  | 'open-eval'
+  | 'intraday-gates'
+  | 'close-reconcile'
+  | 'online-backup'
+  | 'alpha-scoring';
+
+/** 5중 안전 방어막(Hard Gate Shield) 식별자. */
+export type DashboardShieldId =
+  | 'kill-switch'
+  | 'execution-buy-halt'
+  | 'protective-only-latch'
+  | 'foreign-order-block'
+  | 'ws-rest-reconcile';
 
 /** KIS 모의매매 사용법 렌즈 4D 가상 상황 시나리오 4종 식별자. */
 export type PaperScenarioId =
@@ -194,6 +221,7 @@ export interface OntologyNode {
   clusterMemberCount?: number;
   strategyDetail?: StrategyNodeDetail;
   paperDetail?: PaperNodeDetail;
+  dashboardDetail?: DashboardNodeDetail;
   architectureModules: ArchitectureModuleSpec[];
 }
 
@@ -617,6 +645,179 @@ export interface PaperLensGraph {
   nodeOverlays: Record<string, LiveNodeOverlay>;
   diagnosis: PaperLiveDiagnosis;
   scenarios: readonly PaperScenario[];
+  /** 구조 토폴로지 불변성 시그니처 (PM-03: 3초 폴링 재빌드 방지 검증용). */
+  topologyKey: string;
+}
+
+/** 대시보드 총괄 관제 렌즈 노드 상세 메타데이터. */
+export interface DashboardNodeDetail {
+  tierNumber: 1 | 2 | 3 | 4 | 5;
+  tierTitle: string;
+  category: 'timeline' | 'shield' | 'account' | 'alert' | 'infra';
+  uiTerm: string;
+  plainTranslation: string;
+  checkSteps: readonly string[];
+  actionHref: string;
+  actionLabel: string;
+  secondaryHref?: string;
+  secondaryLabel?: string;
+  cautionNote?: string;
+}
+
+/** 하루 자동매매 6단계 운용 타임라인 항목 1건. */
+export interface DashboardTimelineStage {
+  id: DashboardTimelineStageId;
+  stepNumber: 1 | 2 | 3 | 4 | 5 | 6;
+  timeLabel: string;
+  title: string;
+  shortTitle: string;
+  summary: string;
+  status: 'active' | 'done' | 'upcoming' | 'blocked' | 'offline';
+  statusLabel: string;
+  tone: LiveHealthTone;
+  nodeId: string;
+  actionLabel: string;
+  actionHref: string;
+}
+
+/** 5중 안전 방어막(Hard Gate Shield) 실시간 상태 1건. */
+export interface DashboardShieldStatus {
+  id: DashboardShieldId;
+  title: string;
+  codeName: string;
+  status: 'open' | 'locked' | 'standby' | 'offline';
+  statusBadge: string;
+  tone: LiveHealthTone;
+  plainExplanation: string;
+  resolutionGuide: string;
+  actionLabel: string;
+  actionHref: string;
+  nodeId: string;
+}
+
+/** 반복 경보 인과 압축 카드 1건 (`[원인 클러스터(×N) → 자동 방어 결과 → 권장 확인 행동 1가지]`). */
+export interface DashboardAlertCauseCard {
+  id: string;
+  causeCluster: string;
+  repeatCount: number;
+  repeatBadge: string;
+  level: 'error' | 'warning';
+  levelLabel: '오류' | '경고';
+  envLabel: string;
+  autoDefenseResult: string;
+  recommendedAction: string;
+  actionLabel: string;
+  actionHref: string;
+  nodeId: string;
+}
+
+/** KIS 모의 계좌 전용 요약 (미조회 시 DEMO 폴백 절대 금지). */
+export interface DashboardKisAccountSummary {
+  accountState: 'offline' | 'unqueried' | 'failed' | 'queried';
+  statusBadge: string;
+  tone: LiveHealthTone;
+  totalReturnPctDisplay: string;
+  dailyPnlDisplay: string;
+  equityDisplay: string;
+  cashDisplay: string;
+  pendingOrdersDisplay: string;
+  unresolvedOrdersDisplay: string;
+  holdingsCountDisplay: string;
+  freshnessNote: string;
+  actionLabel: string;
+  actionHref: string;
+}
+
+/** DEMO 합성 계좌 전용 요약 (KIS 모의 계좌와 데이터·시각 엄격 분리). */
+export interface DashboardDemoAccountSummary {
+  statusBadge: string;
+  tone: LiveHealthTone;
+  equityDisplay: string;
+  pnlDisplay: string;
+  cashDisplay: string;
+  pendingOrdersDisplay: string;
+  activeStrategiesDisplay: string;
+  holdingsCountDisplay: string;
+  actionLabel: string;
+  actionHref: string;
+}
+
+/** 대시보드 총괄 관제 렌즈 4D 가상 시나리오 단계 1건. */
+export interface DashboardScenarioStage {
+  stageIndex: 0 | 1 | 2 | 3;
+  stepLabel: string;
+  title: string;
+  narrative: string;
+  activeNodeIds: readonly string[];
+  wavefrontNodeIds: readonly string[];
+  activeEdgePairs: readonly [string, string][];
+  shieldGateIds: readonly string[];
+  callouts: readonly FourDCalloutPin[];
+  actionLabel: string;
+  actionHref: string;
+}
+
+/** 대시보드 총괄 관제 렌즈 4D 가상 시나리오 1건. */
+export interface DashboardScenario {
+  id: DashboardScenarioId;
+  shortTitle: string;
+  title: string;
+  summary: string;
+  categoryBadge: string;
+  stages: readonly [
+    DashboardScenarioStage,
+    DashboardScenarioStage,
+    DashboardScenarioStage,
+    DashboardScenarioStage,
+  ];
+}
+
+/** 대시보드 총괄 관제 실시간 진단 종합 모델 (SSOT 직접 파생 · 오프라인 Fail-Closed · 발표 마스킹). */
+export interface DashboardLiveDiagnosis {
+  offline: boolean;
+  hasAutopilotSnapshot: boolean;
+  headlineTone: LiveHealthTone;
+  headlineBadge: string;
+  headlineNow: string;
+  headlineNextLabel: string;
+  headlineNextHref: string;
+  /** 현재 운용 단계 한 줄 쉬운 번역 배지. */
+  phasePlainBadge: string;
+  phasePlainTone: LiveHealthTone;
+  phaseLabel: string;
+  wsModeLabel: string;
+  executionModeLabel: string;
+  armStatusLabel: string;
+  newBuyStatusLabel: string;
+  newBuyStatusTone: LiveHealthTone;
+  newBuyAllowedNow: boolean;
+  /** HUD 상단 요약 배지 문구 (오프라인 시 '확인 대기 (오프라인)' 통일). */
+  hudShieldBadge: string;
+  hudShieldTone: LiveHealthTone;
+  hudAccountBadge: string;
+  timelineStages: readonly DashboardTimelineStage[];
+  activeTimelineStageId: DashboardTimelineStageId | null;
+  shields: readonly DashboardShieldStatus[];
+  lockedShieldCount: number;
+  kisAccount: DashboardKisAccountSummary;
+  demoAccount: DashboardDemoAccountSummary;
+  alertCards: readonly DashboardAlertCauseCard[];
+  totalImportantEventCount: number;
+  alertSummaryBadge: string;
+  alertSummaryTone: LiveHealthTone;
+  alertEmptyMessage: string;
+  alertingChannelNote: string;
+}
+
+/** 대시보드 총괄 관제 렌즈 5층 그래프·실시간 진단·4D 시나리오 결합 모델. */
+export interface DashboardLensGraph {
+  decks: readonly OntologyDeck[];
+  xAxisTicks: readonly OntologyXAxisTick[];
+  nodes: OntologyNode[];
+  links: OntologyLink[];
+  nodeOverlays: Record<string, LiveNodeOverlay>;
+  diagnosis: DashboardLiveDiagnosis;
+  scenarios: readonly DashboardScenario[];
   /** 구조 토폴로지 불변성 시그니처 (PM-03: 3초 폴링 재빌드 방지 검증용). */
   topologyKey: string;
 }

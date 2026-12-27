@@ -32,6 +32,8 @@ export interface OntologyWorkbenchSlice {
   autopilot?: PaperAutopilotSnapshot;
   performanceSummary?: KisPerformanceSummary;
   available: boolean;
+  /** 서버 단조 기준 시각(epoch ms · 기기 시계 폴백 금지). */
+  serverNow?: number;
   /** state에 확장 필드가 붙어 있는 경우 읽기 전용 상태 플래그만 추출(식별자 차단). */
   executionBuyHaltLocked?: boolean;
   foreignOrderBuyBlocked?: boolean;
@@ -426,7 +428,7 @@ async function fetchJsonSafely(url: string, signal?: AbortSignal): Promise<unkno
 
 /**
  * `/ontology` 화면 마운트·가시 상태 한정 읽기 전용 보조 조회(100% GET 전용).
- * - `lens === 'paper'` 활성 시 허용 목록(`/api/kis/ledger`, `/api/trading-settings`) 2종만 조회해
+ * - `lens === 'paper' | 'dashboard'` 활성 시 허용 목록(`/api/kis/ledger`, `/api/trading-settings`) 2종만 조회해
  *   연구 엔드포인트(`/api/research/ai-alpha/latest-scores`, `/api/research/alpha-forward-paper`) 호출을 0건으로 차단한다.
  * - `lens === 'system' | 'strategy'` 전환 시에만 기존 4종 읽기 전용 GET을 모두 조회한다.
  * - 주의: `/api/research/genomes`·`/candidates`는 어떤 렌즈에서도 절대 호출하지 않는다.
@@ -435,7 +437,7 @@ export async function fetchOntologyAuxiliaryData(
   signal?: AbortSignal,
   lens: OntologyLens = 'system',
 ): Promise<LiveAuxiliaryData> {
-  if (lens === 'paper') {
+  if (lens === 'paper' || lens === 'dashboard') {
     const [ledgerRaw, tradingSettingsRaw] = await Promise.all([
       fetchJsonSafely('/api/kis/ledger', signal),
       fetchJsonSafely('/api/trading-settings', signal),

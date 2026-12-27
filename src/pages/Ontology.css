@@ -1242,7 +1242,7 @@
   .ontology-lens-switch {
     width: 100%;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .ontology-lens-switch button {
     padding: 4px 4px;
@@ -2199,6 +2199,11 @@
 }
 
 @media (max-width: 700px) {
+  .ontology-lens-switch {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .paper-2d-svg-wrap {
     display: none;
   }
@@ -2219,5 +2224,645 @@
   }
   .paper-view-toggle-group .ontology-btn {
     justify-content: center;
+  }
+}
+
+/* ── 대시보드 총괄 관제 렌즈 (/ontology?lens=dashboard) 2D 보드 · 6단계 타임라인 · 5중 방어막 · 경보 압축 ── */
+
+.dash-lens-2d {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  background: radial-gradient(circle at top left, #0c1931 0%, #060d1c 62%, #040914 100%);
+  color: #e2e8f0;
+  min-width: 0;
+}
+
+.dash-lens-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+  min-width: 0;
+}
+
+.dash-lens-head-copy {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.dash-lens-kicker {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  color: #7dd3fc;
+  letter-spacing: 0.02em;
+  margin-bottom: 3px;
+}
+
+.dash-lens-head-copy h2 {
+  margin: 0 0 4px;
+  font-size: 17px;
+  color: #f8fafc;
+}
+
+.dash-lens-head-copy p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #94a3b8;
+  overflow-wrap: anywhere;
+}
+
+.dash-lens-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+}
+
+.dash-lens-headline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: rgba(9, 18, 34, 0.94);
+  border: 1px solid #1e324d;
+  min-width: 0;
+}
+
+.dash-lens-headline.tone-alert {
+  border-color: rgba(248, 113, 113, 0.72);
+  background: rgba(69, 10, 10, 0.34);
+}
+
+.dash-lens-headline.tone-warning {
+  border-color: rgba(251, 191, 36, 0.65);
+  background: rgba(69, 26, 3, 0.25);
+}
+
+.dash-lens-headline.tone-active {
+  border-color: rgba(52, 211, 153, 0.58);
+}
+
+.dash-lens-headline-top,
+.dash-lens-headline-foot,
+.dash-lens-4d-banner-foot,
+.dash-alert-compressor-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dash-lens-headline-meta {
+  font-size: 11px;
+  color: #94a3b8;
+  overflow-wrap: anywhere;
+}
+
+.dash-lens-headline-meta strong {
+  color: #e2e8f0;
+}
+
+.dash-lens-headline-now {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #f1f5f9;
+  overflow-wrap: anywhere;
+}
+
+.dash-lens-quick-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.dash-lens-quick-nav .ontology-btn {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.dash-lens-4d-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid rgba(167, 139, 250, 0.75);
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.2), rgba(14, 165, 233, 0.16));
+  min-width: 0;
+}
+
+.dash-lens-4d-banner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.dash-lens-4d-banner-head strong {
+  font-size: 13px;
+  color: #f8fafc;
+}
+
+.dash-lens-4d-banner p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #e2e8f0;
+  overflow-wrap: anywhere;
+}
+
+.dash-lens-virtual-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(168, 85, 247, 0.28);
+  border: 1px solid rgba(192, 132, 252, 0.72);
+  color: #f3e8ff;
+}
+
+.dash-lens-section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: rgba(8, 16, 30, 0.9);
+  border: 1px solid #1e324d;
+  min-width: 0;
+}
+
+.dash-lens-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.dash-lens-section-head h3 {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.dash-lens-section-sub {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+/* ① 6단계 타임라인 그리드 */
+.dash-timeline-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.dash-timeline-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: #0a1426;
+  border: 1px solid #1e324d;
+  min-width: 0;
+}
+
+.dash-timeline-card.status-active,
+.dash-timeline-card.is-scenario-hit {
+  border-color: #38bdf8;
+  background: rgba(14, 165, 233, 0.14);
+}
+
+.dash-timeline-card.status-blocked {
+  border-color: rgba(248, 113, 113, 0.75);
+  background: rgba(127, 29, 29, 0.25);
+}
+
+.dash-timeline-card.status-offline {
+  border-color: rgba(251, 191, 36, 0.55);
+}
+
+.dash-timeline-card.is-selected {
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.65);
+}
+
+.dash-timeline-select {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.dash-timeline-card-top {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.dash-timeline-time {
+  font-size: 11px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #7dd3fc;
+}
+
+.dash-timeline-select strong {
+  font-size: 12.5px;
+  color: #f8fafc;
+}
+
+.dash-timeline-select p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #cbd5e1;
+  overflow-wrap: anywhere;
+}
+
+.dash-timeline-card-foot {
+  margin-top: auto;
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ② 5중 안전 방어막 그리드 */
+.dash-shields-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.dash-shield-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  background: #0a1426;
+  border: 1px solid #1e324d;
+  min-width: 0;
+}
+
+.dash-shield-card:last-child {
+  grid-column: 1 / -1;
+}
+
+.dash-shield-card.status-locked {
+  border-color: rgba(248, 113, 113, 0.8);
+  background: rgba(127, 29, 29, 0.28);
+}
+
+.dash-shield-card.status-offline {
+  border-color: rgba(251, 191, 36, 0.58);
+  background: rgba(69, 26, 3, 0.2);
+}
+
+.dash-shield-card.is-selected,
+.dash-shield-card.is-scenario-hit {
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.5);
+}
+
+.dash-shield-head,
+.dash-shield-foot,
+.dash-account-card-head,
+.dash-account-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dash-shield-title-btn,
+.dash-account-title-btn,
+.dash-alert-select-btn,
+.dash-inspector-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dash-inspector-shield-head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.dash-inspector-link-btn {
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+
+.dash-shield-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #cbd5e1;
+  overflow-wrap: anywhere;
+}
+
+.dash-shield-code {
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #94a3b8;
+  overflow-wrap: anywhere;
+}
+
+/* 계좌 분리 그리드 */
+.dash-account-split-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.dash-account-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 9px;
+  background: #0a1426;
+  border: 1px solid #243b5e;
+  min-width: 0;
+}
+
+.dash-account-card.is-kis {
+  border-left: 3px solid #38bdf8;
+}
+
+.dash-account-card.is-demo {
+  border-left: 3px solid #34d399;
+}
+
+.dash-plane-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.dash-plane-badge.plane-p {
+  background: rgba(56, 189, 248, 0.2);
+  color: #bae6fd;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+}
+
+.dash-plane-badge.plane-a {
+  background: rgba(52, 211, 153, 0.18);
+  color: #a7f3d0;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+}
+
+.dash-account-metrics {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.dash-account-metrics > div {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid #16263f;
+  min-width: 0;
+}
+
+.dash-account-metrics dt {
+  font-size: 10px;
+  color: #94a3b8;
+  margin-bottom: 2px;
+}
+
+.dash-account-metrics dd {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #f8fafc;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.dash-account-card-foot {
+  margin-top: auto;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+/* ③ 반복 경보 인과 압축기 */
+.dash-alert-cause-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dash-alert-cause-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) auto minmax(0, 1.15fr) auto minmax(0, 1.2fr);
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  background: #0a1426;
+  border: 1px solid #243b5e;
+  min-width: 0;
+}
+
+.dash-alert-cause-card.level-error {
+  border-color: rgba(248, 113, 113, 0.72);
+  background: rgba(127, 29, 29, 0.22);
+}
+
+.dash-alert-cause-card.level-warning {
+  border-color: rgba(251, 191, 36, 0.58);
+  background: rgba(69, 26, 3, 0.22);
+}
+
+.dash-alert-cause-step {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid #1e324d;
+  min-width: 0;
+}
+
+.dash-alert-cause-step p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #e2e8f0;
+  overflow-wrap: anywhere;
+}
+
+.dash-alert-step-tag {
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 700;
+  background: rgba(248, 113, 113, 0.18);
+  color: #fecaca;
+}
+
+.dash-alert-step-tag.defense {
+  background: rgba(167, 139, 250, 0.2);
+  color: #ddd6fe;
+}
+
+.dash-alert-step-tag.action {
+  background: rgba(52, 211, 153, 0.18);
+  color: #a7f3d0;
+}
+
+.dash-alert-cause-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.dash-alert-level-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.dash-alert-level-pill.level-error {
+  background: rgba(239, 68, 68, 0.25);
+  color: #fecaca;
+}
+
+.dash-alert-level-pill.level-warning {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+}
+
+.dash-alert-env-pill {
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.dash-alert-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #38bdf8;
+}
+
+.dash-alert-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px dashed #334155;
+  color: #cbd5e1;
+  font-size: 11.5px;
+  line-height: 1.48;
+}
+
+.dash-alert-empty svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: #fbbf24;
+}
+
+.dash-alert-compressor-foot {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.dash-alert-compressor-foot strong {
+  color: #e2e8f0;
+}
+
+@media (max-width: 980px) {
+  .dash-timeline-grid,
+  .dash-shields-grid,
+  .dash-account-split-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dash-shield-card:last-child {
+    grid-column: auto;
+  }
+  .dash-alert-cause-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dash-alert-arrow {
+    transform: rotate(90deg);
+  }
+}
+
+@media (max-width: 700px) {
+  .dash-lens-2d {
+    padding: 10px;
+    gap: 10px;
+  }
+  .dash-lens-head-copy h2 {
+    font-size: 15px;
+  }
+  .dash-account-metrics {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
