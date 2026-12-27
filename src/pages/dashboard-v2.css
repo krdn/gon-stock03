@@ -43,7 +43,7 @@
 .dash-col-left,
 .dash-col-right {
   display: grid;
-  gap: 14px;
+  gap: 10px;
   align-content: start;
   min-width: 0;
 }
@@ -67,13 +67,13 @@
 /* 좌 65% 주 환경 히어로 카드 */
 .dash-hero-card {
   min-width: 0;
-  padding: 18px 22px 16px;
+  padding: 14px 20px 12px;
   border: 1px solid #e6ecf0;
   border-radius: 12px;
   background: #fff;
   display: grid;
   align-content: start;
-  gap: 11px;
+  gap: 8px;
   overflow-wrap: anywhere;
 }
 .dash-hero-card.is-demo {
@@ -160,9 +160,9 @@
 .dash-hero-metrics {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 16px;
+  gap: 6px 16px;
   margin: 0;
-  padding: 10px 0;
+  padding: 7px 0;
   border-top: 1px solid #edf1f4;
   border-bottom: 1px solid #edf1f4;
 }
@@ -229,7 +229,7 @@
 /* 보유 종목 상위 (중첩 카드 없이 행 구분선) */
 .dash-holdings {
   display: grid;
-  gap: 8px;
+  gap: 5px;
 }
 .dash-subhead {
   display: flex;
@@ -254,13 +254,13 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 7px 0;
+  padding: 5px 0;
   border-bottom: 1px solid #edf1f4;
   min-width: 0;
 }
 .dash-holding-row:last-child {
   border-bottom: 0;
-  padding-bottom: 4px;
+  padding-bottom: 2px;
 }
 .dash-holding-name {
   display: grid;
@@ -304,7 +304,7 @@
 /* 계좌 내부 단일 상세 접기 */
 .dash-hero-details {
   border-top: 1px solid #edf1f4;
-  padding-top: 10px;
+  padding-top: 6px;
   font-size: 12px;
   line-height: 1.55;
 }
@@ -312,7 +312,7 @@
   cursor: pointer;
   font-weight: 600;
   color: #28414e;
-  min-height: 28px;
+  min-height: 24px;
   display: flex;
   align-items: center;
 }
@@ -733,9 +733,9 @@
 }
 .dash-watch-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) auto auto;
+  grid-template-columns: minmax(0, 1.35fr) auto auto auto;
   align-items: center;
-  gap: 8px 16px;
+  gap: 8px 14px;
   padding: 11px 0;
   border-bottom: 1px solid #edf1f4;
   min-width: 0;
@@ -1154,6 +1154,31 @@
   .dash-diag-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  /* 태블릿(701~1040px)에서도 고정 사이드바(200px) 내 관심종목 4열 압착·오버플로를 방지한다 */
+  .dash-watch-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 10px;
+  }
+  .dash-watch-id {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .dash-watch-quote {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .dash-watch-spark {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+  .dash-watch-links {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
 }
 
 @media (max-width: 900px) {
@@ -1432,14 +1457,6 @@
   }
   .dash-watch-panel {
     padding: 16px;
-  }
-  .dash-watch-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 6px 10px;
-  }
-  .dash-watch-links {
-    grid-column: 1 / -1;
-    justify-content: flex-start;
   }
   .dash-help-tab {
     flex: 1 1 calc(50% - 6px);

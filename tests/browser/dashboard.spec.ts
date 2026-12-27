@@ -420,7 +420,14 @@ test('Phase 1 65:35 히어로·보유 상위·오늘 할 일·장전 계획 1줄
   await expect(kis.locator('.dash-holding-row:visible')).toHaveCount(2);
 
   expect(nonGets).toEqual([]);
-  expect(apiPaths.every(entry => entry === 'GET /api/state' || entry === 'GET /api/morning')).toBe(true);
+  expect(
+    apiPaths.every(
+      entry =>
+        entry === 'GET /api/state'
+        || entry === 'GET /api/morning'
+        || entry === 'GET /api/data/master',
+    ),
+  ).toBe(true);
 });
 
 test('로컬 진단 백업(JSON·Markdown·클립보드)은 카나리 0바이트·undated·오프라인 미확인·클립보드 실패 방어를 보장한다', async ({ page }) => {
@@ -881,7 +888,14 @@ test('대시보드 KIS 카드 보조 영역은 관측 누적 수익률·당일 �
   await expect(perfBar).toContainText('4거래일 · 입출금 미조정');
   await expect(perfBar.getByRole('link', { name: /수익·추이/ })).toHaveAttribute('href', '/portfolio?tab=performance');
   expect(posts).toBe(0);
-  expect(apiPaths.every(entry => entry === 'GET /api/state' || entry === 'GET /api/morning')).toBe(true);
+  expect(
+    apiPaths.every(
+      entry =>
+        entry === 'GET /api/state'
+        || entry === 'GET /api/morning'
+        || entry === 'GET /api/performance',
+    ),
+  ).toBe(true);
 });
 
 test('대시보드는 D+2 정산금 분해·음수 경계·WS 실시간가 오버라이드·격리 배너를 모바일 390x844 오버플로 0px로 표시한다', async ({ page }) => {

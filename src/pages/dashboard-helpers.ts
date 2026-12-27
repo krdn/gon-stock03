@@ -2305,3 +2305,28 @@ export function formatTodayTodoOverflowSummary(
   if (parts.length === 0) return '';
   return `외 ${parts.join(' · ')} 더 있음`;
 }
+
+export {
+  buildAccountAllocationBar,
+  buildDemoBaselineSummary,
+  buildMasterWatchlistLookup,
+  buildPerformanceMiniCurve,
+  buildWatchlistSparkline,
+  computeKisPendingBuyReserved,
+  resolveMasterWatchlistEntries,
+  type AccountAllocationBarModel,
+  type AccountAllocationSegment,
+  type AllocationBarSegmentKey,
+  type AllocationUnavailableReason,
+  type AvgLineClamp,
+  type BuildAccountAllocationBarInput,
+  type BuildWatchlistSparklineOptions,
+  type DemoBaselineSummary,
+  type MasterMarketBadge,
+  type MasterWatchlistMeta,
+  type PerformanceMiniCurveModel,
+  type PerformanceMiniPoint,
+  type ResolvedMasterWatchlistEntry,
+  type SparklinePoint,
+  type WatchlistSparklineModel,
+} from './dashboard-visual-helpers.ts';

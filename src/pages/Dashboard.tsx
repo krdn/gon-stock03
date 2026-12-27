@@ -13,26 +13,39 @@ import {
   Star,
 } from 'lucide-react';
 import { DashboardHelpPanel } from '../components/DashboardHelpPanel';
+import {
+  AccountAllocationMiniBar,
+  PerformanceMiniCurveSvg,
+  WatchlistSparklineSvg,
+} from '../components/DashboardMiniVisuals';
 import { Badge, Change, Chart, DataStatusLine, PageLink, Stat, confirmedAt, phaseLabels } from '../components/ui';
 import { useServerNow, useWorkbench } from '../context';
 import { copyToClipboard } from '../lib/clipboard';
 import { downloadLocalFile } from '../lib/download';
 import { usePageVisibility } from '../lib/usePageVisibility';
+import { masterDataSchema } from '../../shared/market-data';
 import { won, type Instrument } from '../../shared/model';
+import { performanceSnapshotSchema, type DailyEquityPoint } from '../../shared/performance';
 import {
   applyKisLiveWsPrices,
   portfolioValue,
   resolveKisCashBreakdown,
 } from '../../shared/portfolio';
 import {
+  buildAccountAllocationBar,
   buildActionRadar,
   buildDashboardDiagnosticMarkdown,
   buildDashboardDiagnosticPayload,
+  buildDemoBaselineSummary,
+  buildMasterWatchlistLookup,
+  buildPerformanceMiniCurve,
   buildTodayTodoItems,
+  buildWatchlistSparkline,
   computeAllocationSummary,
   computeDemoExposure,
   computeDemoRiskMetrics,
   computeKisExposure,
+  computeKisPendingBuyReserved,
   computeStrategySummary,
   dedupeImportantAlerts,
   evaluateOrdersFreshness,
@@ -45,9 +58,11 @@ import {
   formatTodayTodoOverflowSummary,
   formatWeight,
   getValidServerNow,
+  resolveMasterWatchlistEntries,
   selectTopHoldings,
   summarizeMorningPlan,
   type DashboardPrimaryEnv,
+  type MasterWatchlistMeta,
   type MorningSummaryResponse,
 } from './dashboard-helpers';
 import './dashboard-v2.css';
@@ -410,9 +425,188 @@ export function Dashboard() {
     () => new Set(state.positions.filter(p => p.qty > 0).map(p => p.code)),
     [state.positions],
   );
+  const demoPosByCode = useMemo(() => {
+    const map = new Map<string, { qty: number; average: number }>();
+    for (const p of state.positions) {
+      if (p.qty > 0 && Number.isFinite(p.average) && p.average > 0) {
+        map.set(p.code, { qty: p.qty, average: p.average });
+      }
+    }
+    return map;
+  }, [state.positions]);
   const kisHeld = useMemo(
     () => new Set((connection.balance?.positions ?? []).filter(p => p.qty > 0).map(p => p.code)),
     [connection.balance],
+  );
+
+  // KIS 관측 누적 성과 미니 2D 곡선용 읽기 전용 GET /api/performance?mode=kis&range=all (2거래일 이상 관측 시에만 조건부 조회)
+  const serverInstanceKey = server?.instanceId ?? 'local';
+  const kisPerfObservedDays = performanceSummary?.observedDays ?? 0;
+  const kisPerfFetchKey = available && kisPerfObservedDays >= 2
+    ? `${serverInstanceKey}|${kisPerfObservedDays}|${performanceSummary?.currentEquity ?? ''}|${performanceSummary?.baselineDay ?? ''}`
+    : '';
+  const [kisPerfState, setKisPerfState] = useState<{
+    status: 'idle' | 'loading' | 'ready' | 'error';
+    instanceKey: string | null;
+    series: DailyEquityPoint[];
+  }>({ status: 'idle', instanceKey: null, series: [] });
+
+  useEffect(() => {
+    if (!kisPerfFetchKey) {
+      setKisPerfState({ status: 'idle', instanceKey: null, series: [] });
+      return;
+    }
+    if (!isVisible) return;
+    const controller = new AbortController();
+    // 서버 인스턴스가 바뀌었으면 직전 인스턴스 곡선 잔상을 즉시 비운다.
+    setKisPerfState(prev =>
+      prev.instanceKey === serverInstanceKey
+        ? { ...prev, status: 'loading' }
+        : { status: 'loading', instanceKey: serverInstanceKey, series: [] },
+    );
+    void fetch('/api/performance?mode=kis&range=all', { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error();
+        const parsed = performanceSnapshotSchema.safeParse(await response.json());
+        if (!controller.signal.aborted) {
+          if (parsed.success && parsed.data.mode === 'kis') {
+            setKisPerfState({
+              status: 'ready',
+              instanceKey: serverInstanceKey,
+              series: parsed.data.series,
+            });
+          } else {
+            setKisPerfState({
+              status: 'error',
+              instanceKey: serverInstanceKey,
+              series: [],
+            });
+          }
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setKisPerfState({
+            status: 'error',
+            instanceKey: serverInstanceKey,
+            series: [],
+          });
+        }
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [kisPerfFetchKey, isVisible, serverInstanceKey]);
+
+  // 실제 마스터 관심종목(합성 미수록 코드) 한글 종목명·시장 배지 복원용 읽기 전용 GET /api/data/master
+  // - 마스터 수집 완료 응답일 때만 인스턴스당 1회 래치하고, `phase: 'loading'` 중에는 이후 가시성·상태 갱신 시 재조회한다.
+  const hasMissingSyntheticWatchlist = watchResult.missingSyntheticCodes.length > 0;
+  const [masterLookupState, setMasterLookupState] = useState<{
+    instanceKey: string | null;
+    lookup: ReadonlyMap<string, MasterWatchlistMeta>;
+  }>(() => ({ instanceKey: null, lookup: new Map() }));
+  const masterFetchedInstanceRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (masterLookupState.instanceKey !== null && masterLookupState.instanceKey !== serverInstanceKey) {
+      masterFetchedInstanceRef.current = null;
+      setMasterLookupState({ instanceKey: null, lookup: new Map() });
+    }
+  }, [masterLookupState.instanceKey, serverInstanceKey]);
+
+  useEffect(() => {
+    if (!available || !isVisible || !hasMissingSyntheticWatchlist) return;
+    if (masterFetchedInstanceRef.current === serverInstanceKey) return;
+    const controller = new AbortController();
+    void fetch('/api/data/master', { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error();
+        const parsed = masterDataSchema.safeParse(await response.json());
+        if (!controller.signal.aborted && parsed.success) {
+          const isMasterLoading = parsed.data.sources.some(src => src.phase === 'loading');
+          if (!isMasterLoading) {
+            masterFetchedInstanceRef.current = serverInstanceKey;
+          }
+          setMasterLookupState({
+            instanceKey: serverInstanceKey,
+            lookup: buildMasterWatchlistLookup(parsed.data),
+          });
+        }
+      })
+      .catch(() => {
+        // 오프라인·실패 시 종목코드 안전 폴백 유지
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [available, isVisible, hasMissingSyntheticWatchlist, serverInstanceKey]);
+
+  const activeMasterLookup = masterLookupState.instanceKey === serverInstanceKey
+    ? masterLookupState.lookup
+    : null;
+  const resolvedMissingWatchlist = useMemo(
+    () => resolveMasterWatchlistEntries(watchResult.filteredMissingCodes, activeMasterLookup),
+    [watchResult.filteredMissingCodes, activeMasterLookup],
+  );
+
+  // 계좌 자산 구성 비중 미니 바 & KIS/DEMO 경량 성과 시각화 모델
+  const kisPendingBuyReserved = useMemo(
+    () => computeKisPendingBuyReserved(ordersFresh.ordersKnown, paperRisk),
+    [ordersFresh.ordersKnown, paperRisk],
+  );
+  const kisAllocationBar = useMemo(
+    () => buildAccountAllocationBar({
+      env: 'kis',
+      confirmed: currentBalance,
+      hasSnapshot: Boolean(kis),
+      totalEquity: kis?.total,
+      cash: kis?.cash,
+      invested: kis?.invested,
+      reservedCash: kisPendingBuyReserved,
+      unpricedCount: kis?.unpriced ?? 0,
+      hasSettlementCash: Boolean(kisCash?.hasSettlementCash),
+    }),
+    [currentBalance, kis, kisPendingBuyReserved, kisCash?.hasSettlementCash],
+  );
+  const kisPerfCurve = useMemo(
+    () =>
+      buildPerformanceMiniCurve(
+        available && kisPerfObservedDays >= 2 && kisPerfState.instanceKey === serverInstanceKey
+          ? kisPerfState.series
+          : [],
+      ),
+    [available, kisPerfObservedDays, kisPerfState.instanceKey, kisPerfState.series, serverInstanceKey],
+  );
+  const kisPerfStatusLabel = useMemo(() => {
+    if (!available || kisPerfState.status === 'error') return '시계열 미확인';
+    if (kisPerfObservedDays === 0) return '시계열 관측 전';
+    if (kisPerfObservedDays === 1 || (kisPerfState.status === 'ready' && kisPerfCurve.reason === 'single_point')) {
+      return '단일 시점 · 2거래일부터 곡선';
+    }
+    if (kisPerfState.status === 'loading') return '시계열 확인 대기';
+    return '시계열 관측 전';
+  }, [available, kisPerfObservedDays, kisPerfState.status, kisPerfCurve.reason]);
+  const demoAllocationBar = useMemo(
+    () => buildAccountAllocationBar({
+      env: 'demo',
+      confirmed: hasLocalSnapshot,
+      hasSnapshot: hasLocalSnapshot,
+      totalEquity: demo.total,
+      cash: demo.cash,
+      invested: demo.invested,
+      reservedCash: demoRisk.pendingBuyReserved,
+      unpricedCount: demo.unpriced,
+    }),
+    [hasLocalSnapshot, demo, demoRisk.pendingBuyReserved],
+  );
+  const demoBaselineSummary = useMemo(
+    () => buildDemoBaselineSummary({
+      confirmed: hasLocalSnapshot,
+      currentEquity: demo.total,
+      startingEquity: state.startingEquity,
+      unpricedCount: demo.unpriced,
+    }),
+    [hasLocalSnapshot, demo.total, state.startingEquity, demo.unpriced],
   );
 
   // 진단·백업 상세 (단일 접힘 <details> 전용)
@@ -625,53 +819,67 @@ export function Dashboard() {
         )}
       </div>
 
-      <div className="dash-perf-bar" aria-label="KIS 관측 누적 성과 요약">
-        <div className="dash-perf-metrics">
-          <span>
-            관측 누적{' '}
-            {performanceSummary && performanceSummary.totalReturnPct !== null ? (
-              <strong
-                className={
-                  performanceSummary.totalReturnPct > 0
-                    ? 'up'
-                    : performanceSummary.totalReturnPct < 0
-                      ? 'down'
-                      : ''
-                }
-              >
-                {performanceSummary.totalReturnPct > 0 ? '+' : ''}
-                {performanceSummary.totalReturnPct.toFixed(2)}%
-              </strong>
-            ) : (
-              <strong>관측 전</strong>
-            )}
-          </span>
-          <span>
-            당일 손익{' '}
-            {(() => {
-              const dailyWon =
-                performanceSummary?.dailyPnlWon ??
-                (paperRisk?.baselineEquity != null && connection.balance?.totalEquity != null
-                  ? Math.round(connection.balance.totalEquity - paperRisk.baselineEquity)
-                  : null);
-              if (dailyWon === null) return <strong>미확인</strong>;
-              const tone = dailyWon > 0 ? 'up' : dailyWon < 0 ? 'down' : '';
-              return (
-                <strong className={tone}>
-                  {dailyWon > 0 ? '+' : ''}
-                  {won(dailyWon)}원
+      <AccountAllocationMiniBar model={kisAllocationBar} testId="kis-allocation-mini-bar" />
+
+      <div
+        className={`dash-perf-bar${kisPerfCurve.renderable ? ' has-curve' : ''}`}
+        role="group"
+        aria-label="KIS 관측 누적 성과 요약"
+      >
+        <div className="dash-perf-bar-top">
+          <div className="dash-perf-metrics">
+            <span>
+              관측 누적{' '}
+              {performanceSummary && performanceSummary.totalReturnPct !== null ? (
+                <strong
+                  className={
+                    performanceSummary.totalReturnPct > 0
+                      ? 'up'
+                      : performanceSummary.totalReturnPct < 0
+                        ? 'down'
+                        : ''
+                  }
+                >
+                  {performanceSummary.totalReturnPct > 0 ? '+' : ''}
+                  {performanceSummary.totalReturnPct.toFixed(2)}%
                 </strong>
-              );
-            })()}
-          </span>
-          {performanceSummary && performanceSummary.observedDays > 0 && (
-            <span className="muted">({performanceSummary.observedDays}거래일 · 입출금 미조정)</span>
-          )}
+              ) : (
+                <strong>관측 전</strong>
+              )}
+            </span>
+            <span>
+              당일 손익{' '}
+              {(() => {
+                const dailyWon =
+                  performanceSummary?.dailyPnlWon ??
+                  (paperRisk?.baselineEquity != null && connection.balance?.totalEquity != null
+                    ? Math.round(connection.balance.totalEquity - paperRisk.baselineEquity)
+                    : null);
+                if (dailyWon === null) return <strong>미확인</strong>;
+                const tone = dailyWon > 0 ? 'up' : dailyWon < 0 ? 'down' : '';
+                return (
+                  <strong className={tone}>
+                    {dailyWon > 0 ? '+' : ''}
+                    {won(dailyWon)}원
+                  </strong>
+                );
+              })()}
+            </span>
+            {performanceSummary && performanceSummary.observedDays > 0 && (
+              <span className="muted">({performanceSummary.observedDays}거래일 · 입출금 미조정)</span>
+            )}
+            {!kisPerfCurve.renderable && (
+              <span className="dash-perf-status-badge" data-testid="kis-performance-curve-status">
+                {kisPerfStatusLabel}
+              </span>
+            )}
+          </div>
+          <Link className="dash-perf-link" to="/portfolio?tab=performance">
+            수익·추이
+            <ArrowRight size={13} aria-hidden="true" />
+          </Link>
         </div>
-        <Link className="dash-perf-link" to="/portfolio?tab=performance">
-          수익·추이
-          <ArrowRight size={13} aria-hidden="true" />
-        </Link>
+        <PerformanceMiniCurveSvg curve={kisPerfCurve} testId="kis-performance-mini-curve" />
       </div>
 
       <details className="dash-hero-details">
@@ -802,6 +1010,39 @@ export function Dashboard() {
             {hasLocalSnapshot ? 'DEMO 보유 종목이 없습니다.' : '로컬 상태 확인 후 보유 상위 종목을 표시합니다.'}
           </p>
         )}
+      </div>
+
+      <AccountAllocationMiniBar model={demoAllocationBar} testId="demo-allocation-mini-bar" />
+
+      <div
+        className="dash-perf-bar is-demo-baseline"
+        role="group"
+        aria-label="DEMO 기준자산 대비 손익 요약"
+        data-testid="demo-baseline-summary"
+      >
+        <div className="dash-perf-metrics">
+          <span>
+            기준자산 대비{' '}
+            <strong className={demoBaselineSummary.tone || undefined}>
+              {demoBaselineSummary.returnPctText}
+            </strong>
+          </span>
+          {demoBaselineSummary.available && demoBaselineSummary.startingEquity !== null && (
+            <>
+              <span>
+                누적 손익{' '}
+                <strong className={demoBaselineSummary.tone || undefined}>
+                  {demoBaselineSummary.deltaWonText}
+                </strong>
+              </span>
+              <span className="muted">(기준 {won(demoBaselineSummary.startingEquity)}원)</span>
+            </>
+          )}
+        </div>
+        <Link className="dash-perf-link" to="/portfolio?environment=demo&tab=performance">
+          성과·추이
+          <ArrowRight size={13} aria-hidden="true" />
+        </Link>
       </div>
 
       <details className="dash-hero-details">
@@ -1102,6 +1343,11 @@ export function Dashboard() {
                     const hasKis = kisHeld.has(s.code);
                     const hasKisCurrent = hasKis && currentBalance;
                     const hasKisStale = hasKis && !currentBalance;
+                    const demoPos = demoPosByCode.get(s.code);
+                    const sparkline = buildWatchlistSparkline(s.history, {
+                      avgPrice: demoPos?.average ?? null,
+                    });
+                    const avgLabel = demoPos ? `DEMO 평단 ${won(demoPos.average)}원` : null;
                     return (
                       <li key={s.code} className="dash-watch-row">
                         <div className="dash-watch-id">
@@ -1124,6 +1370,11 @@ export function Dashboard() {
                             </div>
                           )}
                         </div>
+                        <WatchlistSparklineSvg
+                          model={sparkline}
+                          avgLabel={avgLabel}
+                          code={s.code}
+                        />
                         <div className="dash-watch-quote">
                           <span className="number">{won(s.price)}원</span>
                           <Change value={s.change} />
@@ -1138,20 +1389,42 @@ export function Dashboard() {
                 </ul>
               )}
 
-              {watchResult.filteredMissingCodes.length > 0 && (
+              {resolvedMissingWatchlist.length > 0 && (
                 <div className="dash-missing-watch" role="group" aria-label="합성 미수록 관심종목">
                   <div className="dash-missing-head">
-                    <strong>실제 마스터 관심종목 ({watchResult.filteredMissingCodes.length}종목)</strong>
+                    <strong>실제 마스터 관심종목 ({resolvedMissingWatchlist.length}종목)</strong>
                     <span>합성 8종목 외 저장 종목은 관심종목·모의 매매에서 실제 시세를 확인합니다.</span>
                   </div>
                   <ul className="dash-missing-list">
-                    {watchResult.filteredMissingCodes.map(code => (
-                      <li key={code}>
-                        <code>{code}</code>
+                    {resolvedMissingWatchlist.map(item => (
+                      <li key={item.code} data-testid={`missing-watch-item-${item.code}`}>
+                        <div className="dash-missing-identity">
+                          {item.resolved && item.name && (
+                            <strong className="dash-missing-name">{item.name}</strong>
+                          )}
+                          <code>{item.code}</code>
+                          {item.resolved && item.marketBadge && (
+                            <span
+                              className={`dash-market-badge is-${item.marketBadge.toLowerCase()}`}
+                              title={item.kind === 'etf' && item.exchange ? `${item.exchange} ETF` : undefined}
+                            >
+                              {item.marketBadge}
+                            </span>
+                          )}
+                          {item.resolved && item.removed && (
+                            <span className="dash-market-badge is-removed">마스터 제외</span>
+                          )}
+                          {item.resolved && item.tradingHalted && (
+                            <span className="dash-market-badge is-danger">거래정지</span>
+                          )}
+                          {item.resolved && item.liquidation && (
+                            <span className="dash-market-badge is-removed">정리매매</span>
+                          )}
+                        </div>
                         <div className="dash-missing-links">
                           <Link className="text-link" to="/watchlist">관심목록</Link>
-                          <Link className="text-link" to={`/trade?code=${encodeURIComponent(code)}`}>시세·트레이딩</Link>
-                          <Link className="text-link" to={`/paper?code=${encodeURIComponent(code)}`}>KIS 모의</Link>
+                          <Link className="text-link" to={`/trade?code=${encodeURIComponent(item.code)}`}>시세·트레이딩</Link>
+                          <Link className="text-link" to={`/paper?code=${encodeURIComponent(item.code)}`}>KIS 모의</Link>
                         </div>
                       </li>
                     ))}
