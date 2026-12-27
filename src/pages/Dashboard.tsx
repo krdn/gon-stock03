@@ -9,6 +9,7 @@ import {
   Clock,
   Copy,
   Download,
+  Radar,
   Star,
 } from 'lucide-react';
 import { DashboardHelpPanel } from '../components/DashboardHelpPanel';
@@ -1028,13 +1029,30 @@ export function Dashboard() {
       ? [railTop, heroCard, envStrip, railBottom]
       : [heroCard, envStrip, railTop, railBottom];
 
+  const visualControlShortcut = (
+    <div className="dash-visual-control-bar">
+      <Link
+        to="/ontology?lens=dashboard"
+        className="button secondary dash-visual-control-link"
+        data-testid="dashboard-visual-control-link"
+      >
+        <Radar size={14} aria-hidden="true" />
+        <span>대시보드 시각 관제 지도</span>
+        <ArrowRight size={13} aria-hidden="true" />
+      </Link>
+    </div>
+  );
+
   return (
     <div className="dash-home">
       {/* N7(데스크톱 좌/우 독립 2열 비결합) · N6(모바일 시각=DOM=Tab 순서 일치) · R2(명시적 key 보존) */}
       {isCompactViewport ? (
-        <div className="dash-hero-stack">
-          {compactStackBlocks}
-        </div>
+        <>
+          {visualControlShortcut}
+          <div className="dash-hero-stack">
+            {compactStackBlocks}
+          </div>
+        </>
       ) : (
         <div className="dash-hero-grid">
           <div className="dash-col-left">
@@ -1042,6 +1060,7 @@ export function Dashboard() {
             {envStrip}
           </div>
           <div className="dash-col-right">
+            {visualControlShortcut}
             {railTop}
             {railBottom}
           </div>
