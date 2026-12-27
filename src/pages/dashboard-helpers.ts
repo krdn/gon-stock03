@@ -2313,6 +2313,7 @@ export {
   buildPerformanceMiniCurve,
   buildWatchlistSparkline,
   computeKisPendingBuyReserved,
+  isMasterSnapshotReady,
   resolveMasterWatchlistEntries,
   type AccountAllocationBarModel,
   type AccountAllocationSegment,

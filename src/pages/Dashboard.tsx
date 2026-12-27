@@ -58,6 +58,7 @@ import {
   formatTodayTodoOverflowSummary,
   formatWeight,
   getValidServerNow,
+  isMasterSnapshotReady,
   resolveMasterWatchlistEntries,
   selectTopHoldings,
   summarizeMorningPlan,
@@ -67,6 +68,9 @@ import {
 } from './dashboard-helpers';
 import './dashboard-v2.css';
 import '../components/portfolio/portfolio-performance.css';
+
+/** 마스터 관심종목 미준비(loading·빈 sources·일시 오류) 시 무한 루프 없는 제한 백오프 간격(ms). */
+const MASTER_RETRY_DELAYS_MS = [1500, 3000, 6000] as const;
 
 /**
  * 합성 시세 종목 목록 테이블 (타 화면/호환 re-export용 유지).
@@ -447,22 +451,23 @@ export function Dashboard() {
     : '';
   const [kisPerfState, setKisPerfState] = useState<{
     status: 'idle' | 'loading' | 'ready' | 'error';
-    instanceKey: string | null;
+    queryKey: string | null;
     series: DailyEquityPoint[];
-  }>({ status: 'idle', instanceKey: null, series: [] });
+  }>({ status: 'idle', queryKey: null, series: [] });
 
   useEffect(() => {
     if (!kisPerfFetchKey) {
-      setKisPerfState({ status: 'idle', instanceKey: null, series: [] });
+      setKisPerfState({ status: 'idle', queryKey: null, series: [] });
       return;
     }
     if (!isVisible) return;
+    const reqKey = kisPerfFetchKey;
     const controller = new AbortController();
-    // 서버 인스턴스가 바뀌었으면 직전 인스턴스 곡선 잔상을 즉시 비운다.
+    // 조회 키(인스턴스·관측일·현재 평가자산·기준일)가 달라지면 직전 곡선·MDD 잔상을 즉시 숨긴다.
     setKisPerfState(prev =>
-      prev.instanceKey === serverInstanceKey
-        ? { ...prev, status: 'loading' }
-        : { status: 'loading', instanceKey: serverInstanceKey, series: [] },
+      prev.queryKey === reqKey && prev.status === 'ready'
+        ? prev
+        : { status: 'loading', queryKey: null, series: [] },
     );
     void fetch('/api/performance?mode=kis&range=all', { signal: controller.signal })
       .then(async response => {
@@ -472,13 +477,13 @@ export function Dashboard() {
           if (parsed.success && parsed.data.mode === 'kis') {
             setKisPerfState({
               status: 'ready',
-              instanceKey: serverInstanceKey,
+              queryKey: reqKey,
               series: parsed.data.series,
             });
           } else {
             setKisPerfState({
               status: 'error',
-              instanceKey: serverInstanceKey,
+              queryKey: reqKey,
               series: [],
             });
           }
@@ -488,7 +493,7 @@ export function Dashboard() {
         if (!controller.signal.aborted) {
           setKisPerfState({
             status: 'error',
-            instanceKey: serverInstanceKey,
+            queryKey: reqKey,
             series: [],
           });
         }
@@ -496,50 +501,85 @@ export function Dashboard() {
     return () => {
       controller.abort();
     };
-  }, [kisPerfFetchKey, isVisible, serverInstanceKey]);
+  }, [kisPerfFetchKey, isVisible]);
 
   // 실제 마스터 관심종목(합성 미수록 코드) 한글 종목명·시장 배지 복원용 읽기 전용 GET /api/data/master
-  // - 마스터 수집 완료 응답일 때만 인스턴스당 1회 래치하고, `phase: 'loading'` 중에는 이후 가시성·상태 갱신 시 재조회한다.
+  // - 모든 거래소 출처가 `ready`이고 유효 항목이 준비된 응답만 완료로 래치한다.
+  // - `loading`·빈 `sources`·일시 오류 시 무한 루프 없이 제한 백오프(최대 3회)로 재조회해 복구한다.
   const hasMissingSyntheticWatchlist = watchResult.missingSyntheticCodes.length > 0;
   const [masterLookupState, setMasterLookupState] = useState<{
     instanceKey: string | null;
     lookup: ReadonlyMap<string, MasterWatchlistMeta>;
   }>(() => ({ instanceKey: null, lookup: new Map() }));
-  const masterFetchedInstanceRef = useRef<string | null>(null);
+  const [masterRetryTick, setMasterRetryTick] = useState(0);
+  const masterReadyInstanceRef = useRef<string | null>(null);
+  const masterRetryCountRef = useRef(0);
 
   useEffect(() => {
     if (masterLookupState.instanceKey !== null && masterLookupState.instanceKey !== serverInstanceKey) {
-      masterFetchedInstanceRef.current = null;
+      masterReadyInstanceRef.current = null;
+      masterRetryCountRef.current = 0;
       setMasterLookupState({ instanceKey: null, lookup: new Map() });
+      setMasterRetryTick(0);
     }
   }, [masterLookupState.instanceKey, serverInstanceKey]);
 
   useEffect(() => {
+    if (isVisible && masterReadyInstanceRef.current !== serverInstanceKey) {
+      masterRetryCountRef.current = 0;
+    }
+  }, [isVisible, serverInstanceKey]);
+
+  useEffect(() => {
     if (!available || !isVisible || !hasMissingSyntheticWatchlist) return;
-    if (masterFetchedInstanceRef.current === serverInstanceKey) return;
+    if (masterReadyInstanceRef.current === serverInstanceKey) return;
     const controller = new AbortController();
+    let retryTimer: number | null = null;
+
+    const scheduleBoundedRetry = () => {
+      if (controller.signal.aborted) return;
+      const attempt = masterRetryCountRef.current;
+      if (attempt >= MASTER_RETRY_DELAYS_MS.length) return;
+      masterRetryCountRef.current = attempt + 1;
+      retryTimer = window.setTimeout(() => {
+        if (!controller.signal.aborted) {
+          setMasterRetryTick(tick => tick + 1);
+        }
+      }, MASTER_RETRY_DELAYS_MS[attempt]);
+    };
+
     void fetch('/api/data/master', { signal: controller.signal })
       .then(async response => {
         if (!response.ok) throw new Error();
         const parsed = masterDataSchema.safeParse(await response.json());
-        if (!controller.signal.aborted && parsed.success) {
-          const isMasterLoading = parsed.data.sources.some(src => src.phase === 'loading');
-          if (!isMasterLoading) {
-            masterFetchedInstanceRef.current = serverInstanceKey;
-          }
-          setMasterLookupState({
-            instanceKey: serverInstanceKey,
-            lookup: buildMasterWatchlistLookup(parsed.data),
-          });
+        if (controller.signal.aborted) return;
+        if (!parsed.success) {
+          scheduleBoundedRetry();
+          return;
+        }
+        const nextLookup = buildMasterWatchlistLookup(parsed.data);
+        setMasterLookupState(prev => ({
+          instanceKey: serverInstanceKey,
+          lookup:
+            nextLookup.size > 0 || prev.instanceKey !== serverInstanceKey
+              ? nextLookup
+              : prev.lookup,
+        }));
+        if (isMasterSnapshotReady(parsed.data)) {
+          masterReadyInstanceRef.current = serverInstanceKey;
+          masterRetryCountRef.current = 0;
+        } else {
+          scheduleBoundedRetry();
         }
       })
       .catch(() => {
-        // 오프라인·실패 시 종목코드 안전 폴백 유지
+        scheduleBoundedRetry();
       });
     return () => {
       controller.abort();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [available, isVisible, hasMissingSyntheticWatchlist, serverInstanceKey]);
+  }, [available, isVisible, hasMissingSyntheticWatchlist, serverInstanceKey, masterRetryTick]);
 
   const activeMasterLookup = masterLookupState.instanceKey === serverInstanceKey
     ? masterLookupState.lookup
@@ -568,24 +608,36 @@ export function Dashboard() {
     }),
     [currentBalance, kis, kisPendingBuyReserved, kisCash?.hasSettlementCash],
   );
+  const isKisPerfCurrent =
+    available
+    && kisPerfObservedDays >= 2
+    && kisPerfState.status === 'ready'
+    && kisPerfState.queryKey === kisPerfFetchKey;
   const kisPerfCurve = useMemo(
-    () =>
-      buildPerformanceMiniCurve(
-        available && kisPerfObservedDays >= 2 && kisPerfState.instanceKey === serverInstanceKey
-          ? kisPerfState.series
-          : [],
-      ),
-    [available, kisPerfObservedDays, kisPerfState.instanceKey, kisPerfState.series, serverInstanceKey],
+    () => buildPerformanceMiniCurve(isKisPerfCurrent ? kisPerfState.series : []),
+    [isKisPerfCurrent, kisPerfState.series],
   );
   const kisPerfStatusLabel = useMemo(() => {
-    if (!available || kisPerfState.status === 'error') return '시계열 미확인';
+    if (!available || (kisPerfState.status === 'error' && kisPerfState.queryKey === kisPerfFetchKey)) {
+      return '시계열 미확인';
+    }
     if (kisPerfObservedDays === 0) return '시계열 관측 전';
-    if (kisPerfObservedDays === 1 || (kisPerfState.status === 'ready' && kisPerfCurve.reason === 'single_point')) {
+    if (kisPerfObservedDays === 1 || (isKisPerfCurrent && kisPerfCurve.reason === 'single_point')) {
       return '단일 시점 · 2거래일부터 곡선';
     }
-    if (kisPerfState.status === 'loading') return '시계열 확인 대기';
+    if (kisPerfState.status === 'loading' || kisPerfState.queryKey !== kisPerfFetchKey) {
+      return '성과 추이 갱신 중';
+    }
     return '시계열 관측 전';
-  }, [available, kisPerfObservedDays, kisPerfState.status, kisPerfCurve.reason]);
+  }, [
+    available,
+    kisPerfObservedDays,
+    kisPerfState.status,
+    kisPerfState.queryKey,
+    kisPerfFetchKey,
+    isKisPerfCurrent,
+    kisPerfCurve.reason,
+  ]);
   const demoAllocationBar = useMemo(
     () => buildAccountAllocationBar({
       env: 'demo',

@@ -135,17 +135,19 @@ export function PerformanceMiniCurveSvg({
           stroke="#dde5ea"
           strokeWidth="0.9"
         />
-        {curve.hasDrawdown && (
+        {curve.drawdownAvailable && curve.hasDrawdown && (
           <path d={curve.drawdownAreaPath} fill="rgba(47, 98, 173, 0.16)" />
         )}
-        <polyline
-          points={curve.drawdownPolyline}
-          fill="none"
-          stroke={curve.hasDrawdown ? '#3b669c' : '#9eb0bc'}
-          strokeWidth="1.2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
+        {curve.drawdownAvailable && curve.drawdownPolyline && (
+          <polyline
+            points={curve.drawdownPolyline}
+            fill="none"
+            stroke={curve.hasDrawdown ? '#3b669c' : '#9eb0bc'}
+            strokeWidth="1.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        )}
       </svg>
       <div className="dash-perf-curve-meta">
         <span>누적 수익 · 드로다운(MDD)</span>

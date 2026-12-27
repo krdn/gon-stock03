@@ -494,6 +494,151 @@ test('2단계 분리·오류 경계: KIS 전용 보유 종목은 DEMO 평단선 
   expect(pageErrors).toEqual([]);
 });
 
+test('2단계 R2 보완: 예약액 미확정 보류·D+0 예수금 라벨·마스터 loading/error→ready 자동 복원·성과 queryKey 지연 응답 정합성', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', err => pageErrors.push(err.message));
+
+  // 1) Major 1: 혼합 미체결(지정가 + 시장가 단가 0) → 비중 바 Fail-Closed 보류, D+2 미제공 시 D+0 예수금 라벨 확인
+  let state = buildRichStage2State();
+  state.connection.balance!.settlementCash = undefined;
+  state.connection.balance!.nextDayCash = undefined;
+  state.paperRisk = {
+    day: '20261227',
+    baselineEquity: 10_180_000,
+    baselineSource: 'verified_opening',
+    unresolvedCount: 0,
+    orders: {
+      observedAt: state.status.lastSuccessAt!,
+      rows: [
+        { code: '005930', side: 'buy', price: 70000, remaining: 2, cancelled: false },
+        { code: '000660', side: 'buy', price: 0, remaining: 1, cancelled: false },
+      ],
+    },
+  };
+
+  let masterCalls = 0;
+  let perfCalls = 0;
+  let releaseSecondPerf: (() => void) | null = null;
+  const secondPerfGate = new Promise<void>(resolve => {
+    releaseSecondPerf = resolve;
+  });
+
+  await page.route('**/api/state', route => route.fulfill({ json: state }));
+  await page.route('**/api/morning', route => route.fulfill({ json: { report: null, signals: [] } }));
+  await page.route('**/api/data/master', route => {
+    masterCalls += 1;
+    if (masterCalls === 1) {
+      // 1회차: 수집 중(loading) 응답 → 조기 래치 금지
+      return route.fulfill({
+        json: {
+          instruments: [],
+          removed: [],
+          sources: [
+            {
+              exchange: 'KOSPI',
+              source: 'https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip',
+              phase: 'loading',
+              observedAt: '2026-12-27T05:00:00.000Z',
+              lastSuccessAt: null,
+              error: null,
+              sha256: null,
+              count: 0,
+            },
+          ],
+        },
+      });
+    }
+    if (masterCalls === 2) {
+      // 2회차: 일시적 HTTP 503 오류 → 재조회 계속
+      return route.fulfill({ status: 503, json: { error: 'master-temp-unavailable' } });
+    }
+    // 3회차: ready 완료 응답 → 종목명·시장 배지 자동 복원 및 완료 래치
+    return route.fulfill({ json: SAMPLE_MASTER_DATA });
+  });
+  await page.route('**/api/performance*', async route => {
+    perfCalls += 1;
+    if (perfCalls === 1) {
+      return route.fulfill({ json: SAMPLE_KIS_PERFORMANCE });
+    }
+    await secondPerfGate;
+    return route.fulfill({
+      json: {
+        ...SAMPLE_KIS_PERFORMANCE,
+        summary: {
+          ...SAMPLE_KIS_PERFORMANCE.summary,
+          currentEquity: 10_500_000,
+          totalPnlWon: 500_000,
+          totalReturnPct: 5.0,
+          maxDrawdownPct: -0.9,
+        },
+        series: [
+          ...SAMPLE_KIS_PERFORMANCE.series.slice(0, 3),
+          {
+            ...SAMPLE_KIS_PERFORMANCE.series[5],
+            closingEquity: 10_500_000,
+            cumulativePnlWon: 500_000,
+            cumulativeReturnPct: 5.0,
+            drawdownPct: -0.9,
+          },
+        ],
+      },
+    });
+  });
+
+  await page.goto('/dashboard');
+
+  // Major 1 검증: 시장가 미체결 혼입 시 '주문가능현금 100.0%' 대신 예약액 미확정 보류 문구 표시
+  const kisAlloc = page.getByTestId('kis-allocation-mini-bar');
+  await expect(kisAlloc).toContainText('미체결·불명 주문 예약액 확정 후 자산 비중을 표시합니다');
+  await expect(kisAlloc.locator('.dash-alloc-seg')).toHaveCount(0);
+
+  // 초기 성과 곡선(MDD -1.85%) 확인
+  await expect(page.getByTestId('kis-performance-mini-curve')).toContainText('MDD -1.85%');
+
+  // Minor 1 검증: 초기 loading(1회차) → error 503(2회차) → ready(3회차) 자동 복원 확인
+  await expect(page.getByTestId('missing-watch-item-036930').locator('code')).toHaveText('036930');
+  await expect(page.getByTestId('missing-watch-item-036930')).toContainText('주성엔지니어링', { timeout: 10_000 });
+  await expect(page.getByTestId('missing-watch-item-036930')).toContainText('KOSDAQ');
+  await expect(page.getByTestId('missing-watch-item-009150')).toContainText('삼성전기');
+  expect(masterCalls).toBe(3);
+
+  // Major 1 (D+0 라벨) & Minor 2 (queryKey 불일치 시 과거 MDD 즉시 숨김) 검증:
+  // 시장가 미체결을 제거하고 currentEquity를 10,500,000으로 갱신(다음 3초 /api/state 폴링에서 반영)
+  state = {
+    ...state,
+    revision: state.revision + 1,
+    paperRisk: {
+      ...state.paperRisk!,
+      orders: {
+        observedAt: new Date().toISOString(),
+        rows: [
+          { code: '005930', side: 'buy', price: 70000, remaining: 2, cancelled: false },
+        ],
+      },
+    },
+    performanceSummary: {
+      ...state.performanceSummary!,
+      currentEquity: 10_500_000,
+      totalPnlWon: 500_000,
+      totalReturnPct: 5.0,
+    },
+  };
+
+  // D+2 미제공 상태에서 확정 지정가 미체결만 남으면 '예수금 (D+0 · 정산 전)' 라벨과 '미체결 예약' 3분할 표시
+  await expect(kisAlloc).toContainText('예수금 (D+0 · 정산 전)', { timeout: 8_000 });
+  await expect(kisAlloc).toContainText('미체결 예약');
+  await expect(kisAlloc).not.toContainText('주문가능현금');
+
+  // 새 성과 응답 대기 중에는 과거 MDD -1.85% 곡선을 숨기고 '성과 추이 갱신 중' 표시
+  await expect(page.getByTestId('kis-performance-mini-curve')).toHaveCount(0);
+  await expect(page.getByTestId('kis-performance-curve-status')).toContainText('성과 추이 갱신 중');
+
+  // 2차 성과 응답 해제 시 새 곡선(MDD -0.90%)으로 정확히 갱신
+  releaseSecondPerf!();
+  await expect(page.getByTestId('kis-performance-mini-curve')).toContainText('MDD -0.90%', { timeout: 5_000 });
+  expect(pageErrors).toEqual([]);
+});
+
 for (const viewport of [
   { width: 1440, height: 900, label: '1440px' },
   { width: 768, height: 900, label: '768px' },

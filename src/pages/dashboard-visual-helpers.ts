@@ -21,6 +21,7 @@ export interface AccountAllocationSegment {
 /** 자산 구성 비중 미니 바 미표시 사유 코드. */
 export type AllocationUnavailableReason =
   | 'unconfirmed'
+  | 'reserved_unconfirmed'
   | 'unpriced'
   | 'deficit'
   | 'zero_equity'
@@ -48,7 +49,7 @@ export interface BuildAccountAllocationBarInput {
   totalEquity: number | null | undefined;
   cash: number | null | undefined;
   invested: number | null | undefined;
-  /** 미체결 매수 예약액(선택, 0 초과 시 주문가능현금에서 분리). */
+  /** 미체결 매수 예약액(`null`이면 주문 미대조·불명·시장가 미체결 등으로 확정 불가 → Fail-Closed 보류). */
   reservedCash?: number | null;
   unpricedCount?: number;
   /** KIS D+2 가수도정산금 기준 여부. */
@@ -185,9 +186,22 @@ export function buildAccountAllocationBar(
     };
   }
 
-  const validReserved = typeof reservedCash === 'number' && Number.isFinite(reservedCash) && reservedCash > 0
-    ? reservedCash
-    : 0;
+  // 예약액이 null·비유한·음수이면 미확정으로 간주해 가용 현금 비중 100% 오표기를 Fail-Closed 차단한다.
+  if (
+    reservedCash !== undefined
+    && (reservedCash === null || typeof reservedCash !== 'number' || !Number.isFinite(reservedCash) || reservedCash < 0)
+  ) {
+    return {
+      env,
+      available: false,
+      reason: 'reserved_unconfirmed',
+      emptyMessage: '미체결·불명 주문 예약액 확정 후 자산 비중을 표시합니다',
+      segments: [],
+      totalPct: 0,
+    };
+  }
+
+  const validReserved = reservedCash ?? 0;
   const clampedReserved = Math.min(cash, validReserved);
   const freeCash = Math.max(0, cash - clampedReserved);
   const denom = freeCash + clampedReserved + invested;
@@ -203,8 +217,9 @@ export function buildAccountAllocationBar(
     };
   }
 
+  // D+2 정산금이 없는 D+0 예수금은 주문 가능 금액이 아니므로 라벨을 정직하게 분리한다.
   const cashLabel = env === 'kis'
-    ? (hasSettlementCash ? 'D+2 정산금' : '주문가능현금')
+    ? (hasSettlementCash ? 'D+2 정산금' : '예수금 (D+0 · 정산 전)')
     : '주문가능현금';
   const investedLabel = env === 'kis' ? '보유 종목' : '보유 포지션';
 
@@ -228,24 +243,27 @@ export function buildAccountAllocationBar(
 }
 
 /**
- * KIS 당일 미체결 매수 예약액을 보수적으로 집계한다.
- * - 주문 대조가 신선하고(`ordersKnown === true`) 불명·전송 중 건수가 0건일 때만 산출하며,
- *   단가가 누락(<=0)된 매수 미체결이 섞여 있으면 오추정을 막기 위해 0을 반환한다.
+ * KIS 당일 미체결 매수 예약액을 보수적으로 집계한다(`server/autopilot/tradable-cash.ts` 계약 일치).
+ * - 주문 대조 미확인·만료(`ordersKnown === false`), `paperRisk.orders` 부재, 불명·전송 중 주문 존재,
+ *   또는 단가 미확정(`price <= 0`, 시장가 등) 미체결 매수가 1건이라도 섞여 있으면 `null`(예약액 미확정)을 반환한다.
+ * - 모든 조건이 확정된 경우에만 비음수 예약액 합계(미체결 없으면 확정 `0`)를 반환한다.
  */
 export function computeKisPendingBuyReserved(
   ordersKnown: boolean,
   paperRisk: PaperRiskSnapshot | undefined,
-): number {
+): number | null {
   if (!ordersKnown || !paperRisk || paperRisk.unresolvedCount > 0 || !paperRisk.orders) {
-    return 0;
+    return null;
   }
-  const activeBuys = paperRisk.orders.rows.filter(
-    row => !row.cancelled && row.side === 'buy' && Number.isFinite(row.remaining) && row.remaining > 0,
-  );
-  if (activeBuys.length === 0) return 0;
-  if (activeBuys.some(row => !Number.isFinite(row.price) || row.price <= 0)) return 0;
-  const total = activeBuys.reduce((sum, row) => sum + row.remaining * row.price, 0);
-  return Number.isFinite(total) && total > 0 ? total : 0;
+  let total = 0;
+  for (const row of paperRisk.orders.rows) {
+    if (row.cancelled || row.side !== 'buy') continue;
+    if (!Number.isFinite(row.remaining) || row.remaining < 0) return null;
+    if (row.remaining === 0) continue;
+    if (!Number.isFinite(row.price) || row.price <= 0) return null;
+    total += row.remaining * row.price;
+  }
+  return Number.isFinite(total) && total >= 0 ? total : null;
 }
 
 /** DEMO 계좌 기준자산(`startingEquity`) 대비 누적 손익 요약 모델. */
@@ -355,7 +373,7 @@ export interface PerformanceMiniPoint {
   returnY: number;
   drawdownY: number;
   cumulativeReturnPct: number;
-  drawdownPct: number;
+  drawdownPct: number | null;
 }
 
 /** KIS 관측 누적 성과 요약용 경량 2D 수익·드로다운 미니 SVG 모델. */
@@ -378,6 +396,8 @@ export interface PerformanceMiniCurveModel {
   latestReturnPct: number | null;
   latestReturnText: string;
   latestTone: '' | 'up' | 'down';
+  /** 드로다운 시계열 확정 여부(수익률·드로다운 동시 결측 구간 존재 시 `false`). */
+  drawdownAvailable: boolean;
   maxDrawdownPct: number | null;
   maxDrawdownText: string;
   hasDrawdown: boolean;
@@ -404,6 +424,9 @@ function formatDrawdownPct(value: number): { pct: number; text: string } {
 /**
  * `GET /api/performance?mode=kis&range=all` 일별 시계열에서 경량 2D 누적 수익·드로다운(MDD) SVG 곡선을 생성한다.
  * - 유효 관측 시계열이 0~1건이면 `renderable: false`를 반환해 깨진 그래프 렌더링을 차단한다.
+ * - 마감 평가자산 0원 등으로 `drawdownPct === null`이지만 유효 누적 수익률(`cumulativeReturnPct`)이 존재하면
+ *   직전 고점 배수(`peakWealth`) 대비 실제 드로다운(예: `-100.00%`)을 산출해 고점 회복 왜곡을 차단한다.
+ * - `cumulativeReturnPct`와 `drawdownPct`가 모두 결측인 구간이 섞여 있으면 MDD를 `0.00%`로 위장하지 않고 `미확인`으로 분리한다.
  * - 모든 수익률이 동일하거나 드로다운이 0%인 경우에도 0 나눗셈·`NaN` 좌표를 방지한다.
  */
 export function buildPerformanceMiniCurve(
@@ -418,19 +441,65 @@ export function buildPerformanceMiniCurve(
   const ddTop = returnBottom + 4;
   const ddBottom = height - 4;
 
-  const valid = series
-    .filter(
-      (pt): pt is Pick<DailyEquityPoint, 'day' | 'cumulativeReturnPct' | 'drawdownPct'> & { cumulativeReturnPct: number } =>
-        typeof pt.cumulativeReturnPct === 'number' && Number.isFinite(pt.cumulativeReturnPct),
-    )
-    .map(pt => ({
+  let peakWealth = 1;
+  let hasUnconfirmedDrawdownGap = false;
+  let minKnownDrawdown = 0;
+
+  const valid: {
+    day: string;
+    cumulativeReturnPct: number;
+    drawdownPct: number | null;
+  }[] = [];
+
+  for (const pt of series) {
+    const hasRet = typeof pt.cumulativeReturnPct === 'number' && Number.isFinite(pt.cumulativeReturnPct);
+    const hasDd = typeof pt.drawdownPct === 'number' && Number.isFinite(pt.drawdownPct);
+
+    if (!hasRet && !hasDd) {
+      // 수익률과 드로다운이 모두 결측인 관측일은 실제 저점을 알 수 없으므로 MDD 확정을 보류한다.
+      hasUnconfirmedDrawdownGap = true;
+      continue;
+    }
+
+    if (!hasRet && hasDd) {
+      const clamped = Math.min(0, pt.drawdownPct as number);
+      if (clamped < minKnownDrawdown) minKnownDrawdown = clamped;
+      continue;
+    }
+
+    const ret = pt.cumulativeReturnPct as number;
+    const wealth = Math.max(0, 1 + ret / 100);
+    let resolvedDd: number | null;
+
+    if (hasDd) {
+      resolvedDd = Math.min(0, pt.drawdownPct as number);
+      if (wealth > 0 && resolvedDd > -100) {
+        const impliedPeak = wealth / (1 + resolvedDd / 100);
+        if (Number.isFinite(impliedPeak) && impliedPeak > peakWealth) {
+          peakWealth = impliedPeak;
+        }
+      }
+      if (wealth > peakWealth) peakWealth = wealth;
+    } else if (peakWealth > 0 && Number.isFinite(wealth)) {
+      if (wealth > peakWealth) peakWealth = wealth;
+      const derived = ((wealth - peakWealth) / peakWealth) * 100;
+      resolvedDd = Number.isFinite(derived) ? Math.min(0, derived) : null;
+      if (resolvedDd === null) hasUnconfirmedDrawdownGap = true;
+    } else {
+      resolvedDd = null;
+      hasUnconfirmedDrawdownGap = true;
+    }
+
+    if (resolvedDd !== null && resolvedDd < minKnownDrawdown) {
+      minKnownDrawdown = resolvedDd;
+    }
+
+    valid.push({
       day: pt.day,
-      cumulativeReturnPct: pt.cumulativeReturnPct,
-      drawdownPct:
-        typeof pt.drawdownPct === 'number' && Number.isFinite(pt.drawdownPct)
-          ? Math.min(0, pt.drawdownPct)
-          : 0,
-    }));
+      cumulativeReturnPct: ret,
+      drawdownPct: resolvedDd,
+    });
+  }
 
   if (valid.length === 0) {
     return {
@@ -452,6 +521,7 @@ export function buildPerformanceMiniCurve(
       latestReturnPct: null,
       latestReturnText: '관측 전',
       latestTone: '',
+      drawdownAvailable: false,
       maxDrawdownPct: null,
       maxDrawdownText: '미확인',
       hasDrawdown: false,
@@ -462,7 +532,8 @@ export function buildPerformanceMiniCurve(
   if (valid.length === 1) {
     const only = valid[0];
     const ret = formatSignedReturnPct(only.cumulativeReturnPct);
-    const dd = formatDrawdownPct(only.drawdownPct);
+    const ddAvailable = !hasUnconfirmedDrawdownGap && only.drawdownPct !== null;
+    const dd = ddAvailable ? formatDrawdownPct(Math.min(minKnownDrawdown, only.drawdownPct!)) : null;
     return {
       renderable: false,
       reason: 'single_point',
@@ -482,9 +553,10 @@ export function buildPerformanceMiniCurve(
       latestReturnPct: ret.pct,
       latestReturnText: ret.text,
       latestTone: ret.tone,
-      maxDrawdownPct: dd.pct,
-      maxDrawdownText: dd.text,
-      hasDrawdown: dd.pct < 0,
+      drawdownAvailable: ddAvailable,
+      maxDrawdownPct: dd ? dd.pct : null,
+      maxDrawdownText: dd ? dd.text : '미확인',
+      hasDrawdown: dd ? dd.pct < 0 : false,
       isFlat: true,
     };
   }
@@ -496,9 +568,12 @@ export function buildPerformanceMiniCurve(
   const isFlat = retSpan === 0;
   const returnMidY = roundCoord((returnTop + returnBottom) / 2);
 
-  const minDd = Math.min(0, ...valid.map(pt => pt.drawdownPct));
-  const maxDd = formatDrawdownPct(minDd);
-  const hasDrawdown = maxDd.pct < 0;
+  const drawdownAvailable = !hasUnconfirmedDrawdownGap && valid.every(pt => pt.drawdownPct !== null);
+  const minDd = drawdownAvailable
+    ? Math.min(minKnownDrawdown, ...valid.map(pt => pt.drawdownPct as number))
+    : 0;
+  const maxDd = drawdownAvailable ? formatDrawdownPct(minDd) : null;
+  const hasDrawdown = maxDd !== null && maxDd.pct < 0;
   const innerWidth = width - padX * 2;
   const returnInnerHeight = returnBottom - returnTop;
   const ddInnerHeight = ddBottom - ddTop;
@@ -508,8 +583,8 @@ export function buildPerformanceMiniCurve(
       ? returnMidY
       : roundCoord(returnBottom - ((val - minRet) / retSpan) * returnInnerHeight);
 
-  const mapDrawdownY = (dd: number) =>
-    !hasDrawdown
+  const mapDrawdownY = (dd: number | null) =>
+    !drawdownAvailable || !hasDrawdown || dd === null
       ? roundCoord(ddTop)
       : roundCoord(ddTop + (Math.abs(dd) / Math.abs(minDd)) * ddInnerHeight);
 
@@ -529,8 +604,12 @@ export function buildPerformanceMiniCurve(
   const returnAreaPath = `M ${firstPt.x},${zeroLineY} ${points.map(pt => `L ${pt.x},${pt.returnY}`).join(' ')} L ${lastPt.x},${zeroLineY} Z`;
 
   const drawdownBaselineY = roundCoord(ddTop);
-  const drawdownPolyline = points.map(pt => `${pt.x},${pt.drawdownY}`).join(' ');
-  const drawdownAreaPath = `M ${firstPt.x},${drawdownBaselineY} ${points.map(pt => `L ${pt.x},${pt.drawdownY}`).join(' ')} L ${lastPt.x},${drawdownBaselineY} Z`;
+  const drawdownPolyline = drawdownAvailable
+    ? points.map(pt => `${pt.x},${pt.drawdownY}`).join(' ')
+    : '';
+  const drawdownAreaPath = drawdownAvailable
+    ? `M ${firstPt.x},${drawdownBaselineY} ${points.map(pt => `L ${pt.x},${pt.drawdownY}`).join(' ')} L ${lastPt.x},${drawdownBaselineY} Z`
+    : '';
 
   const latestRet = formatSignedReturnPct(lastPt.cumulativeReturnPct);
 
@@ -553,8 +632,9 @@ export function buildPerformanceMiniCurve(
     latestReturnPct: latestRet.pct,
     latestReturnText: latestRet.text,
     latestTone: latestRet.tone,
-    maxDrawdownPct: maxDd.pct,
-    maxDrawdownText: maxDd.text,
+    drawdownAvailable,
+    maxDrawdownPct: maxDd ? maxDd.pct : null,
+    maxDrawdownText: maxDd ? maxDd.text : '미확인',
     hasDrawdown,
     isFlat,
   };
@@ -733,6 +813,19 @@ export interface ResolvedMasterWatchlistEntry {
   removed: boolean;
   tradingHalted: boolean;
   liquidation: boolean;
+}
+
+/**
+ * `GET /api/data/master` 응답이 모든 거래소 출처 수집 완료(`ready`)와 유효 항목을 갖춘 확정 상태인지 판정한다.
+ * - `sources`가 비어 있거나, `loading`·`error` 출처가 섞여 있거나, 항목이 0건이면 `false`를 반환해 조기 래치를 방지한다.
+ */
+export function isMasterSnapshotReady(
+  snapshot: Pick<MasterDataSnapshot, 'instruments' | 'removed' | 'sources'> | null | undefined,
+): boolean {
+  if (!snapshot) return false;
+  if (!Array.isArray(snapshot.sources) || snapshot.sources.length === 0) return false;
+  if (!snapshot.sources.every(src => src.phase === 'ready')) return false;
+  return (snapshot.instruments?.length ?? 0) > 0 || (snapshot.removed?.length ?? 0) > 0;
 }
 
 /**

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { MasterDataSnapshot } from '../shared/market-data.ts';
 import type { PaperRiskSnapshot } from '../shared/model.ts';
+import { computeDailyPerformanceSeries } from '../shared/performance.ts';
 import {
   buildAccountAllocationBar,
   buildDemoBaselineSummary,
@@ -9,6 +10,7 @@ import {
   buildPerformanceMiniCurve,
   buildWatchlistSparkline,
   computeKisPendingBuyReserved,
+  isMasterSnapshotReady,
   resolveMasterWatchlistEntries,
 } from '../src/pages/dashboard-helpers.ts';
 
@@ -199,7 +201,7 @@ test('buildAccountAllocationBar: KIS 미조회 분리(DEMO 폴백 0건), 합계 
   assert.equal(unpriced.available, false);
   assert.equal(unpriced.reason, 'unpriced');
 
-  // reservedCash > cash 클램프 및 비유한/음수 reservedCash 무시, KIS 3분할 합계 100.0%
+  // reservedCash > cash 클램프 및 KIS 3분할(D+0 예수금 라벨 정합) 합계 100.0%
   const overReserved = buildAccountAllocationBar({
     env: 'kis',
     confirmed: true,
@@ -207,9 +209,11 @@ test('buildAccountAllocationBar: KIS 미조회 분리(DEMO 폴백 0건), 합계 
     cash: 400_000,
     reservedCash: 900_000,
     invested: 600_000,
+    hasSettlementCash: false,
   });
   assert.equal(overReserved.available, true);
   assert.equal(overReserved.segments.length, 3);
+  assert.equal(overReserved.segments[0].label, '예수금 (D+0 · 정산 전)');
   assert.equal(overReserved.segments[0].amount, 0);
   assert.equal(overReserved.segments[1].amount, 400_000);
   assert.equal(
@@ -217,20 +221,21 @@ test('buildAccountAllocationBar: KIS 미조회 분리(DEMO 폴백 0건), 합계 
     1000,
   );
 
-  for (const badReserved of [Number.NaN, -100, Number.POSITIVE_INFINITY]) {
-    const clean = buildAccountAllocationBar({
-      env: 'demo',
+  // 예약액 미확정(null·NaN·음수·Infinity)은 가용 현금 100% 오표기 방지를 위해 Fail-Closed 보류
+  for (const badReserved of [null, Number.NaN, -100, Number.POSITIVE_INFINITY]) {
+    const blocked = buildAccountAllocationBar({
+      env: 'kis',
       confirmed: true,
       totalEquity: 1_000_000,
-      cash: 400_000,
+      cash: 1_000_000,
       reservedCash: badReserved,
-      invested: 600_000,
+      invested: 0,
+      hasSettlementCash: false,
     });
-    assert.equal(clean.segments.length, 2);
-    assert.equal(
-      clean.segments.reduce((sum, seg) => sum + seg.pctTenths, 0),
-      1000,
-    );
+    assert.equal(blocked.available, false);
+    assert.equal(blocked.reason, 'reserved_unconfirmed');
+    assert.equal(blocked.emptyMessage, '미체결·불명 주문 예약액 확정 후 자산 비중을 표시합니다');
+    assert.deepEqual(blocked.segments, []);
   }
 });
 
@@ -249,20 +254,59 @@ test('computeKisPendingBuyReserved & buildDemoBaselineSummary 경계값을 검�
     },
   };
   assert.equal(computeKisPendingBuyReserved(true, sampleRisk), 140_000);
-  assert.equal(computeKisPendingBuyReserved(false, sampleRisk), 0);
-  assert.equal(computeKisPendingBuyReserved(true, { ...sampleRisk, unresolvedCount: 1 }), 0);
-  // 단가 0원(시장가 등) 매수 미체결 혼입 시 오추정 방지를 위해 Fail-Closed 0 반환
+  // 활성 매수 미체결이 0건이고 주문 대조가 신선·불명 0건이면 확정 0 반환
   assert.equal(
     computeKisPendingBuyReserved(true, {
       ...sampleRisk,
-      orders: {
-        observedAt: '2026-12-27T01:00:00.000Z',
-        rows: [
-          { code: '005930', side: 'buy', price: 0, remaining: 2, cancelled: false },
-        ],
-      },
+      orders: { observedAt: '2026-12-27T01:00:00.000Z', rows: [] },
     }),
     0,
+  );
+  // 주문 대조 만료·불명 주문·orders 부재 시 확정 0이 아니라 null(미확정) 반환
+  assert.equal(computeKisPendingBuyReserved(false, sampleRisk), null);
+  assert.equal(computeKisPendingBuyReserved(true, { ...sampleRisk, unresolvedCount: 1 }), null);
+  assert.equal(computeKisPendingBuyReserved(true, { ...sampleRisk, orders: null }), null);
+
+  // [Major 1 반례] 지정가(70,000×2) + 시장가(단가 0×1) 혼합 미체결 시 예약액 null → 비중 바 보류(100% 오표기 차단)
+  const mixedRisk: PaperRiskSnapshot = {
+    ...sampleRisk,
+    orders: {
+      observedAt: '2026-12-27T01:00:00.000Z',
+      rows: [
+        { code: '005930', side: 'buy', price: 70000, remaining: 2, cancelled: false },
+        { code: '000660', side: 'buy', price: 0, remaining: 1, cancelled: false },
+      ],
+    },
+  };
+  const mixedReserve = computeKisPendingBuyReserved(true, mixedRisk);
+  assert.equal(mixedReserve, null);
+  const mixedBar = buildAccountAllocationBar({
+    env: 'kis',
+    confirmed: true,
+    totalEquity: 1_000_000,
+    cash: 1_000_000,
+    invested: 0,
+    reservedCash: mixedReserve,
+    hasSettlementCash: false,
+  });
+  assert.equal(mixedBar.available, false);
+  assert.equal(mixedBar.reason, 'reserved_unconfirmed');
+  assert.deepEqual(mixedBar.segments, []);
+
+  // 지정가 단독 미체결 + D+2 미제공 시 D+0 예수금 라벨·미체결 예약 분리 정합성
+  const limitOnlyBar = buildAccountAllocationBar({
+    env: 'kis',
+    confirmed: true,
+    totalEquity: 1_000_000,
+    cash: 1_000_000,
+    invested: 0,
+    reservedCash: computeKisPendingBuyReserved(true, sampleRisk),
+    hasSettlementCash: false,
+  });
+  assert.equal(limitOnlyBar.available, true);
+  assert.deepEqual(
+    limitOnlyBar.segments.map(seg => `${seg.label} ${seg.pctText}`),
+    ['예수금 (D+0 · 정산 전) 86.0%', '미체결 예약 14.0%', '보유 종목 0.0%'],
   );
 
   const positive = buildDemoBaselineSummary({
@@ -347,19 +391,75 @@ test('buildPerformanceMiniCurve: 빈/단일 시계열, 정상 수익·MDD 곡선
     true,
   );
 
-  // null/NaN 포인트 혼입 필터링 & 음수 전용 시계열
-  const negativeMixed = buildPerformanceMiniCurve([
+  // [Major 2 반례] 기준 100 -> 마감 [100, 0] (shared/performance.ts의 drawdownPct: null) -> MDD -100.00% 및 음영 밴드 표시
+  const zeroCloseSeries = computeDailyPerformanceSeries(
+    [
+      {
+        day: '2026-12-20',
+        completeness: 'complete',
+        baselineEquity: 100,
+        closingEquity: 100,
+        pnlAmount: 0,
+        pnlPct: 0,
+        ordersCount: 0,
+        filledBuyCount: 0,
+        filledSellCount: 0,
+      },
+      {
+        day: '2026-12-21',
+        completeness: 'complete',
+        baselineEquity: 100,
+        closingEquity: 0,
+        pnlAmount: -100,
+        pnlPct: -100,
+        ordersCount: 0,
+        filledBuyCount: 0,
+        filledSellCount: 0,
+      },
+    ],
+    null,
+    'all',
+  );
+  assert.equal(zeroCloseSeries.points[1].cumulativeReturnPct, -100);
+  assert.equal(zeroCloseSeries.points[1].drawdownPct, null);
+
+  const zeroDropCurve = buildPerformanceMiniCurve(zeroCloseSeries.points);
+  assert.equal(zeroDropCurve.renderable, true);
+  assert.equal(zeroDropCurve.latestReturnText, '-100.00%');
+  assert.equal(zeroDropCurve.drawdownAvailable, true);
+  assert.equal(zeroDropCurve.maxDrawdownPct, -100);
+  assert.equal(zeroDropCurve.maxDrawdownText, '-100.00%');
+  assert.equal(zeroDropCurve.hasDrawdown, true);
+  assert.equal(zeroDropCurve.drawdownPolyline.includes('NaN'), false);
+
+  // 고점 125 이후 drawdownPct null인 100 복귀도 고점 대비 -20.00%로 복원
+  const derivedPullback = buildPerformanceMiniCurve([
+    { day: '2026-12-20', cumulativeReturnPct: 0, drawdownPct: 0 },
+    { day: '2026-12-21', cumulativeReturnPct: 25, drawdownPct: 0 },
+    { day: '2026-12-22', cumulativeReturnPct: 0, drawdownPct: null },
+  ]);
+  assert.equal(derivedPullback.drawdownAvailable, true);
+  assert.equal(derivedPullback.maxDrawdownPct, -20);
+  assert.equal(derivedPullback.maxDrawdownText, '-20.00%');
+  assert.equal(derivedPullback.hasDrawdown, true);
+
+  // 수익률·드로다운 동시 결측 구간 혼입 시 MDD를 0.00%로 위장하지 않고 '미확인'으로 분리
+  const unconfirmedGap = buildPerformanceMiniCurve([
     { day: '2026-12-20', cumulativeReturnPct: null, drawdownPct: null },
     { day: '2026-12-21', cumulativeReturnPct: -0.5, drawdownPct: -0.5 },
     { day: '2026-12-22', cumulativeReturnPct: Number.NaN, drawdownPct: -1.0 },
     { day: '2026-12-23', cumulativeReturnPct: -2.25, drawdownPct: -2.25 },
   ]);
-  assert.equal(negativeMixed.renderable, true);
-  assert.equal(negativeMixed.pointCount, 2);
-  assert.equal(negativeMixed.latestTone, 'down');
-  assert.equal(negativeMixed.latestReturnText, '-2.25%');
-  assert.equal(negativeMixed.maxDrawdownText, '-2.25%');
-  assert.equal(negativeMixed.returnPolyline.includes('NaN'), false);
+  assert.equal(unconfirmedGap.renderable, true);
+  assert.equal(unconfirmedGap.pointCount, 2);
+  assert.equal(unconfirmedGap.latestTone, 'down');
+  assert.equal(unconfirmedGap.latestReturnText, '-2.25%');
+  assert.equal(unconfirmedGap.drawdownAvailable, false);
+  assert.equal(unconfirmedGap.maxDrawdownPct, null);
+  assert.equal(unconfirmedGap.maxDrawdownText, '미확인');
+  assert.equal(unconfirmedGap.hasDrawdown, false);
+  assert.equal(unconfirmedGap.drawdownPolyline, '');
+  assert.equal(unconfirmedGap.returnPolyline.includes('NaN'), false);
 });
 
 test('buildMasterWatchlistLookup & resolveMasterWatchlistEntries: 한글 종목명·시장 배지 매핑 및 오프라인·미매핑 폴백을 검증한다', () => {
@@ -415,4 +515,49 @@ test('buildMasterWatchlistLookup & resolveMasterWatchlistEntries: 한글 종목�
   const offline = resolveMasterWatchlistEntries(['036930', '009150'], null);
   assert.equal(offline.every(item => !item.resolved && item.name === null && item.marketBadge === null), true);
   assert.deepEqual(offline.map(item => item.code), ['036930', '009150']);
+
+  // isMasterSnapshotReady: 빈 sources·loading·error·항목 0건은 미준비(false), 전체 ready+유효 항목만 true
+  assert.equal(isMasterSnapshotReady(null), false);
+  assert.equal(isMasterSnapshotReady({ instruments: [], removed: [], sources: [] }), false);
+  assert.equal(
+    isMasterSnapshotReady({
+      instruments: snapshot.instruments,
+      removed: [],
+      sources: [
+        { exchange: 'KOSPI', source: 'x', phase: 'loading', observedAt: '2026-12-27T00:00:00.000Z', lastSuccessAt: null, error: null, sha256: null, count: 0 },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    isMasterSnapshotReady({
+      instruments: snapshot.instruments,
+      removed: [],
+      sources: [
+        { exchange: 'KOSPI', source: 'x', phase: 'error', observedAt: '2026-12-27T00:00:00.000Z', lastSuccessAt: null, error: 'err', sha256: null, count: 0 },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    isMasterSnapshotReady({
+      instruments: [],
+      removed: [],
+      sources: [
+        { exchange: 'KOSPI', source: 'x', phase: 'ready', observedAt: '2026-12-27T00:00:00.000Z', lastSuccessAt: '2026-12-27T00:00:00.000Z', error: null, sha256: null, count: 0 },
+      ],
+    }),
+    false,
+  );
+  assert.equal(
+    isMasterSnapshotReady({
+      instruments: snapshot.instruments,
+      removed: [],
+      sources: [
+        { exchange: 'KOSPI', source: 'x', phase: 'ready', observedAt: '2026-12-27T00:00:00.000Z', lastSuccessAt: '2026-12-27T00:00:00.000Z', error: null, sha256: null, count: 2 },
+        { exchange: 'KOSDAQ', source: 'y', phase: 'ready', observedAt: '2026-12-27T00:00:00.000Z', lastSuccessAt: '2026-12-27T00:00:00.000Z', error: null, sha256: null, count: 1 },
+      ],
+    }),
+    true,
+  );
 });
