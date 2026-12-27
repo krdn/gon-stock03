@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import { DEFAULT_PAPER_AUTOPILOT_POLICY } from '../../shared/paper-autopilot';
 
 const CAPTURE_DIR = process.env.DASHBOARD_LENS_CAPTURE_DIR?.trim() || '';
 
@@ -25,21 +26,42 @@ async function maybeCapture(page: Page, filename: string) {
 
 function attachDashboardLensGuards(
   page: Page,
-  options?: { enforceStrictAllowlist?: boolean; allowAbortedStateError?: boolean },
+  options?: { enforceStrictAllowlist?: boolean; allowedAbortedPathname?: string },
 ) {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   const mutatingRequests: string[] = [];
   const forbiddenResearchRequests: string[] = [];
   const disallowedApiRequests: string[] = [];
+  const unexpectedFailedRequests: string[] = [];
+  let abortedAllowedCount = 0;
   let strictMode = options?.enforceStrictAllowlist ?? false;
 
+  page.on('requestfailed', req => {
+    const pathname = new URL(req.url()).pathname;
+    if (options?.allowedAbortedPathname && pathname === options.allowedAbortedPathname) {
+      abortedAllowedCount += 1;
+      return;
+    }
+    unexpectedFailedRequests.push(`${req.method()} ${pathname}`);
+  });
   page.on('console', msg => {
     if (msg.type() !== 'error') return;
     const text = msg.text();
+    const locUrl = msg.location()?.url ?? '';
+    let locPathname = '';
+    if (locUrl) {
+      try {
+        locPathname = new URL(locUrl).pathname;
+      } catch {
+        locPathname = '';
+      }
+    }
+    // Nit 1: 오프라인 테스트에서도 의도적으로 차단한 지정 경로(/api/state)의 리소스 중단 오류만 정확히 허용한다.
     if (
-      options?.allowAbortedStateError &&
-      (text.includes('ERR_FAILED') || text.includes('Failed to load resource'))
+      options?.allowedAbortedPathname &&
+      locPathname === options.allowedAbortedPathname &&
+      text.includes('ERR_FAILED')
     ) {
       return;
     }
@@ -72,9 +94,13 @@ function attachDashboardLensGuards(
       strictMode = false;
     },
     assertClean: () => {
+      if (options?.allowedAbortedPathname) {
+        expect(abortedAllowedCount).toBeGreaterThan(0);
+      }
       expect(mutatingRequests).toEqual([]);
       expect(forbiddenResearchRequests).toEqual([]);
       expect(disallowedApiRequests).toEqual([]);
+      expect(unexpectedFailedRequests).toEqual([]);
       expect(consoleErrors).toEqual([]);
       expect(pageErrors).toEqual([]);
     },
@@ -195,6 +221,50 @@ test('대시보드 관제(/ontology?lens=dashboard): 5중 방어막 잠금 & 반
       unresolvedCount: 1,
       orders: null,
     };
+    body.autopilot = {
+      revision: 3,
+      armed: true,
+      armedAt: new Date(now).toISOString(),
+      phase: 'defense_only_rest',
+      wsMode: 'defense_only_rest',
+      haltReason: null,
+      day: '2026-12-24',
+      calendarFresh: true,
+      calendarWarning: null,
+      policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' },
+      effectiveLimits: {
+        maxOrderAmount: 1_000_000,
+        maxPositionAmount: 2_500_000,
+        dailyLossLimit: 300_000,
+        minCashReservePct: 15,
+        maxPositions: 5,
+        ledgerOrderCount: 3,
+        ledgerBuyAllowed: false,
+        ledgerProtectiveExitSlotsRemaining: 50,
+      },
+      lossLatch: {
+        day: '2026-12-24',
+        baselineEquity: 10_000_000,
+        currentEquity: 10_000_000,
+        drawdown: 0,
+        dailyLossLimit: 300_000,
+        locked: false,
+      },
+      session: {
+        hasKisCredentials: true,
+        hasHtsId: true,
+        wsOwned: false,
+        socketOwner: null,
+        subscribedCodes: [],
+        reconciledAt: new Date(now).toISOString(),
+        lastDefensePollAt: new Date(now).toISOString(),
+      },
+      signalBook: null,
+      positions: [],
+      dailyClose: null,
+      events: [],
+      message: '방어 전용 REST 전환',
+    };
     await route.fulfill({ response, json: body });
   });
 
@@ -204,12 +274,13 @@ test('대시보드 관제(/ontology?lens=dashboard): 5중 방어막 잠금 & 반
   await expect(page.getByTestId('dashboard-shield-execution-buy-halt')).toContainText('잠금');
   await expect(page.getByTestId('dashboard-shield-protective-only-latch')).toContainText('잠금');
   await expect(page.getByTestId('dashboard-shield-foreign-order-block')).toContainText('잠금');
+  await expect(page.getByTestId('dashboard-shield-ws-rest-reconcile')).toContainText('방어 전용 REST 전환');
 
   const compressor = page.getByTestId('dashboard-alert-compressor');
   await expect(compressor).toContainText('×4');
   await expect(compressor).toContainText('×23');
-  await expect(page.getByTestId('dashboard-alert-card-0')).toContainText('executionBuyHalt');
-  await expect(page.getByTestId('dashboard-alert-card-1')).toContainText('REST');
+  await expect(page.getByTestId('dashboard-alert-card-0')).toContainText('executionBuyHalt 매수 잠금 활성');
+  await expect(page.getByTestId('dashboard-alert-card-1')).toContainText('방어 전용 REST 전환 활성');
 
   await page.setViewportSize({ width: 1440, height: 1120 });
   await page.getByTestId('dashboard-5-shields').evaluate(el => el.scrollIntoView({ block: 'start' }));
@@ -311,17 +382,58 @@ test('대시보드 관제(/ontology?lens=dashboard): 발표 모드 완전 비식
         environment: 'kis-paper',
       },
     ];
-    if (body.autopilot) {
-      body.autopilot.armed = true;
-      body.autopilot.phase = 'post_close_done';
-      body.autopilot.wsMode = 'idle';
-    }
+    // Nit 1: autopilot 부재 시 건너뛰지 않고 장후(post_close_done) + 무장(armed=true) 상태를 명시 주입한다.
+    body.autopilot = {
+      revision: 4,
+      armed: true,
+      armedAt: at,
+      phase: 'post_close_done',
+      wsMode: 'idle',
+      haltReason: null,
+      day: '2026-12-24',
+      calendarFresh: true,
+      calendarWarning: null,
+      policy: { ...DEFAULT_PAPER_AUTOPILOT_POLICY, executionMode: 'live_paper' },
+      effectiveLimits: {
+        maxOrderAmount: 1_000_000,
+        maxPositionAmount: 2_500_000,
+        dailyLossLimit: 300_000,
+        minCashReservePct: 15,
+        maxPositions: 5,
+        ledgerOrderCount: 2,
+        ledgerBuyAllowed: true,
+        ledgerProtectiveExitSlotsRemaining: 50,
+      },
+      lossLatch: {
+        day: '2026-12-24',
+        baselineEquity: 12_000_000,
+        currentEquity: 12_345_678,
+        drawdown: 0,
+        dailyLossLimit: 300_000,
+        locked: false,
+      },
+      session: {
+        hasKisCredentials: true,
+        hasHtsId: true,
+        wsOwned: false,
+        socketOwner: null,
+        subscribedCodes: [],
+        reconciledAt: at,
+        lastDefensePollAt: null,
+      },
+      signalBook: null,
+      positions: [],
+      dailyClose: null,
+      events: [],
+      message: '장후 마감 완료',
+    };
     await route.fulfill({ response, json: body });
   });
 
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto('/ontology?lens=dashboard');
 
+  await expect(page.getByTestId('dashboard-phase-plain-badge')).toContainText('장후 마감 완료');
   await expect(page.getByTestId('dashboard-kis-account-card')).toContainText('+2.88%');
   await expect(page.getByTestId('dashboard-alert-compressor')).toContainText('비밀경보');
 
@@ -337,7 +449,10 @@ test('대시보드 관제(/ontology?lens=dashboard): 발표 모드 완전 비식
   await expect(board).not.toContainText('비밀경보');
   await expect(board).not.toContainText('삼성전자');
   await expect(board).not.toContainText('005930');
-  await expect(page.getByTestId('dashboard-diagnosis-banner')).not.toContainText('실시간 감시 중');
+  const banner = page.getByTestId('dashboard-diagnosis-banner');
+  await expect(banner).toContainText('장후 마감 완료');
+  await expect(banner).not.toContainText('실시간 감시 중');
+  await expect(banner).not.toContainText('장중 실시간 운용 중');
 
   guards.assertClean();
 });
@@ -347,7 +462,7 @@ test('대시보드 관제(/ontology?lens=dashboard): 오프라인 전환 시 전
 }) => {
   const guards = attachDashboardLensGuards(page, {
     enforceStrictAllowlist: true,
-    allowAbortedStateError: true,
+    allowedAbortedPathname: '/api/state',
   });
 
   await page.route('**/api/state', route => route.abort());
@@ -358,6 +473,9 @@ test('대시보드 관제(/ontology?lens=dashboard): 오프라인 전환 시 전
   await expect(page.getByTestId('ontology-dashboard-shield-pill')).toContainText('확인 대기 (오프라인)');
   await expect(page.getByTestId('ontology-live-equity')).toContainText('확인 대기 (오프라인)');
   await expect(page.getByTestId('dashboard-diagnosis-banner')).toContainText('확인 대기 (오프라인)');
+  // Minor 3: live 모드 하단 안내 문구도 오프라인 Fail-Closed 통일 확인
+  await expect(page.getByTestId('dashboard-live-strip-summary')).toContainText('확인 대기 (오프라인)');
+  await expect(page.getByTestId('dashboard-live-strip-summary')).not.toContainText('실시간 총괄 관제 중');
 
   for (const stageId of [
     'preopen-arm',

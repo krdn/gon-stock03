@@ -67,6 +67,7 @@ import { PaperLensFourDDeck, PaperLensInspector } from '../ontology/paper/PaperL
 import {
   DASHBOARD_LENS_DECKS,
   buildDashboardLensGraphIfActive,
+  resolveDashboardCanvasState,
   resolveDashboardScenarioState,
 } from '../ontology/dashboardLensData';
 import { DashboardControlBoardView } from '../ontology/dashboard/DashboardControlBoardView';
@@ -122,9 +123,20 @@ function is2DDefaultLens(lens: OntologyLens): boolean {
   return lens === 'paper' || lens === 'dashboard';
 }
 
+/**
+ * Minor 1: `lens === 'dashboard'` 활성 시에만 `ClockContext`(1초 주기)를 구독해
+ * 비-대시보드 렌즈(`system`·`strategy`·`paper`)의 매초 재렌더 및 메모 무효화를 차단한다.
+ */
+function DashboardClockSubscriber({ onServerNow }: { onServerNow: (now: number) => void }) {
+  const serverNow = useServerNow();
+  useEffect(() => {
+    onServerNow(serverNow);
+  }, [serverNow, onServerNow]);
+  return null;
+}
+
 export default function Ontology() {
   const workbench = useWorkbench();
-  const serverNow = useServerNow();
   const visible = usePageVisibility();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -145,10 +157,14 @@ export default function Ontology() {
   const [paperScenarioId, setPaperScenarioId] = useState<PaperScenarioId>('autopilot-first-buy');
   const [paperStageIdx, setPaperStageIdx] = useState<0 | 1 | 2 | 3>(0);
 
-  // 대시보드 총괄 관제 렌즈 4D 가상 운용·방어 시나리오 상태
+  // 대시보드 총괄 관제 렌즈 4D 가상 운용·방어 시나리오 상태 및 대시보드 전용 서버 시계 스냅샷(Minor 1)
   const [dashboardFourDMode, setDashboardFourDMode] = useState<DashboardFourDMode>('live');
   const [dashboardScenarioId, setDashboardScenarioId] = useState<DashboardScenarioId>('normal-day-cycle');
   const [dashboardStageIdx, setDashboardStageIdx] = useState<0 | 1 | 2 | 3>(0);
+  const [dashboardServerNow, setDashboardServerNow] = useState<number>(NaN);
+  const handleDashboardServerNow = useCallback((now: number) => {
+    setDashboardServerNow(prev => (Object.is(prev, now) ? prev : now));
+  }, []);
 
   // HUD 제어 상태 (paper·dashboard 진입 시 2D 기본 오픈 · system/strategy는 기존 3D 유지)
   const [presentationMode, setPresentationMode] = useState(false);
@@ -330,7 +346,6 @@ export default function Ontology() {
       autopilot: workbench.autopilot,
       performanceSummary: workbench.performanceSummary,
       available: workbench.available,
-      serverNow,
     }),
     [
       workbench.state,
@@ -341,8 +356,16 @@ export default function Ontology() {
       workbench.autopilot,
       workbench.performanceSummary,
       workbench.available,
-      serverNow,
     ],
+  );
+
+  // Minor 1: serverNow 결합 슬라이스는 대시보드 렌즈 전용으로 격리해 타 렌즈 메모 무효화를 0건으로 차단한다.
+  const dashboardWorkbenchSlice = useMemo(
+    () => ({
+      ...workbenchSlice,
+      serverNow: Number.isFinite(dashboardServerNow) ? dashboardServerNow : undefined,
+    }),
+    [workbenchSlice, dashboardServerNow],
   );
 
   // 라이브 텔레메트리 파생 (WorkbenchContext 재사용 · 민감 ID 0건 · 프레젠테이션 마스킹)
@@ -376,11 +399,11 @@ export default function Ontology() {
   // 대시보드 총괄 관제 렌즈 5층 그래프·SSOT 진단 순수 파생 (비활성 렌즈 시 즉시 null 반환)
   const dashboardGraph = useMemo(
     () =>
-      buildDashboardLensGraphIfActive(lens, workbenchSlice, aux, {
+      buildDashboardLensGraphIfActive(lens, dashboardWorkbenchSlice, aux, {
         selectedNodeId: lens === 'dashboard' ? selectedNodeId : null,
         presentationMode,
       }),
-    [lens, workbenchSlice, aux, selectedNodeId, presentationMode],
+    [lens, dashboardWorkbenchSlice, aux, selectedNodeId, presentationMode],
   );
 
   const dashboardDeckMap = useMemo(
@@ -591,56 +614,17 @@ export default function Ontology() {
     };
   }, [paperGraph, paperFourDMode, paperScenarioState, selectedNodeId, paperNodeMap]);
 
-  // 대시보드 총괄 관제 렌즈 캔버스 활성 집합 + 4D 가상 시나리오 병합 (2D 보드·3D 입체 지도 동기화)
-  const dashboardCanvasState = useMemo(() => {
-    const nodesSet = new Set<string>();
-    const linksSet = new Set<string>();
-    const waveSet = new Set<string>();
-    const shieldSet = new Set<string>();
-    const pins: FourDCalloutPin[] = [];
-
-    if (!dashboardGraph) {
-      return {
-        activeNodeIds: nodesSet,
-        activeLinkIds: linksSet,
-        wavefrontNodeIds: waveSet,
-        shieldGateIds: shieldSet,
-        callouts: pins,
-      };
-    }
-
-    if (!dashboardGraph.diagnosis.offline) {
-      shieldSet.add('db-plane-l-lock');
-      for (const sh of dashboardGraph.diagnosis.shields) {
-        if (sh.status === 'locked') shieldSet.add(sh.nodeId);
-      }
-    }
-
-    if (dashboardFourDMode === 'scenario') {
-      for (const id of dashboardScenarioState.activeNodeIds) nodesSet.add(id);
-      for (const id of dashboardScenarioState.activeLinkIds) linksSet.add(id);
-      for (const id of dashboardScenarioState.wavefrontNodeIds) waveSet.add(id);
-      for (const id of dashboardScenarioState.shieldGateIds) shieldSet.add(id);
-      for (const pin of dashboardScenarioState.callouts) pins.push(pin);
-    } else if (selectedNodeId && dashboardNodeMap.has(selectedNodeId)) {
-      nodesSet.add(selectedNodeId);
-      for (const link of dashboardGraph.links) {
-        if (link.source === selectedNodeId || link.target === selectedNodeId) {
-          linksSet.add(link.id);
-          nodesSet.add(link.source);
-          nodesSet.add(link.target);
-        }
-      }
-    }
-
-    return {
-      activeNodeIds: nodesSet,
-      activeLinkIds: linksSet,
-      wavefrontNodeIds: waveSet,
-      shieldGateIds: shieldSet,
-      callouts: pins,
-    };
-  }, [dashboardGraph, dashboardFourDMode, dashboardScenarioState, selectedNodeId, dashboardNodeMap]);
+  // Major 3: 대시보드 총괄 관제 캔버스 강조 집합·오버레이 (시나리오 모드 시 실계좌 잠금과 100% 격리)
+  const dashboardCanvasState = useMemo(
+    () =>
+      resolveDashboardCanvasState({
+        graph: dashboardGraph,
+        fourDMode: dashboardFourDMode,
+        scenarioState: dashboardScenarioState,
+        selectedNodeId: lens === 'dashboard' ? selectedNodeId : null,
+      }),
+    [dashboardGraph, dashboardFourDMode, dashboardScenarioState, lens, selectedNodeId],
+  );
 
   const isStrategyView = lens === 'strategy' && strategyGraph !== null;
   const isPaperView = lens === 'paper' && paperGraph !== null;
@@ -691,20 +675,23 @@ export default function Ontology() {
   const canvasTelemetry = useMemo(
     () =>
       isDashboardView
-        ? { ...telemetry, nodeOverlays: dashboardGraph.nodeOverlays }
+        ? { ...telemetry, nodeOverlays: dashboardCanvasState.canvasNodeOverlays }
         : isPaperView
           ? { ...telemetry, nodeOverlays: paperGraph.nodeOverlays }
           : isStrategyView
             ? { ...telemetry, nodeOverlays: strategyGraph.nodeOverlays }
             : telemetry,
-    [isDashboardView, isPaperView, isStrategyView, telemetry, dashboardGraph, paperGraph, strategyGraph],
+    [isDashboardView, isPaperView, isStrategyView, telemetry, dashboardCanvasState, paperGraph, strategyGraph],
   );
 
   const selectedNode = useMemo(
     () => (selectedNodeId ? activeNodeMap.get(selectedNodeId) ?? null : null),
     [selectedNodeId, activeNodeMap],
   );
-  const selectedOverlay = selectedNode ? canvasTelemetry.nodeOverlays[selectedNode.id] : null;
+  // Major 3: 시나리오 모드에서도 우측 실시간 인스펙터는 실계좌 live 오버레이를 유지해 진단 패널 정합성을 보존한다.
+  const selectedOverlay = selectedNode
+    ? (isDashboardView ? dashboardGraph.nodeOverlays[selectedNode.id] : canvasTelemetry.nodeOverlays[selectedNode.id]) ?? null
+    : null;
   const satellites = useMemo(
     () => (lens === 'system' ? buildSatellitesForNode(selectedNode, satelliteMode, telemetry) : []),
     [lens, selectedNode, satelliteMode, telemetry],
@@ -853,6 +840,7 @@ export default function Ontology() {
       className={`ontology-page${fullscreen ? ' is-fullscreen' : ''}`}
       data-testid="ontology-page"
     >
+      {lens === 'dashboard' && <DashboardClockSubscriber onServerNow={handleDashboardServerNow} />}
       {/* 상단 라이브 텔레메트리 + 렌즈 전환 + 브리핑 제어 HUD */}
       <section className="ontology-hud-bar" aria-label="온톨로지 3D/4D 라이브 제어 바">
         <div className="ontology-hud-status">
@@ -1579,7 +1567,9 @@ export default function Ontology() {
           </div>
           <ul className="ontology-node-list">
             {filteredDirectory.map(node => {
-              const overlay = canvasTelemetry.nodeOverlays[node.id];
+              const overlay = isDashboardView
+                ? dashboardGraph.nodeOverlays[node.id]
+                : canvasTelemetry.nodeOverlays[node.id];
               const isSelected = selectedNodeId === node.id;
               return (
                 <li key={node.id}>
@@ -1620,6 +1610,7 @@ export default function Ontology() {
           {lod2dMode && isDashboardView ? (
             <DashboardControlBoardView
               graph={dashboardGraph}
+              canvasNodeOverlays={dashboardCanvasState.canvasNodeOverlays}
               selectedNodeId={selectedNodeId}
               fourDMode={dashboardFourDMode}
               activeScenario={dashboardScenarioState.scenario}

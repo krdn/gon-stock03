@@ -23,6 +23,10 @@ export {
 export {
   buildDashboardLensGraph,
   buildDashboardLensGraphIfActive,
+  buildDashboardScenarioOverlays,
+  resolveDashboardCanvasState,
   resolveDashboardScenarioState,
   type BuildDashboardLensOptions,
+  type ResolvedDashboardCanvasState,
+  type ResolvedDashboardScenarioState,
 } from './dashboard/dashboardGraphBuilder';

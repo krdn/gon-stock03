@@ -26,11 +26,14 @@ import type {
   DashboardScenarioStage,
   FourDCalloutPin,
   LiveHealthTone,
+  LiveNodeOverlay,
   OntologyLayerId,
 } from '../types';
 
 export interface DashboardControlBoardViewProps {
   graph: DashboardLensGraph;
+  /** 2D SVG 및 모바일 5층 도형에 적용할 노드 오버레이(4D 시나리오 재생 시 실계좌와 완전 격리된 가상 오버레이 사용). */
+  canvasNodeOverlays?: Record<string, LiveNodeOverlay>;
   selectedNodeId: string | null;
   fourDMode: DashboardFourDMode;
   activeScenario: DashboardScenario;
@@ -114,6 +117,7 @@ function truncateLabel(text: string, max: number): string {
 export function DashboardControlBoardView(props: DashboardControlBoardViewProps) {
   const {
     graph,
+    canvasNodeOverlays,
     selectedNodeId,
     fourDMode,
     activeScenario,
@@ -128,7 +132,8 @@ export function DashboardControlBoardView(props: DashboardControlBoardViewProps)
     onSwitchTo3D,
   } = props;
 
-  const { diagnosis, links, nodeOverlays } = graph;
+  const { diagnosis, links } = graph;
+  const nodeOverlays = canvasNodeOverlays ?? graph.nodeOverlays;
   const calloutByNodeId = new Map(callouts.map(c => [c.nodeId, c]));
   const isScenarioActive = fourDMode === 'scenario';
 

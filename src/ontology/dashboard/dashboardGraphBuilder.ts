@@ -12,12 +12,14 @@ import { resolveEdgePairIds } from '../graphEngine';
 import { formatOntologyCount, type OntologyWorkbenchSlice } from '../liveAdapter';
 import { computeTopologyKey } from '../renderers/topologyKey';
 import type {
+  DashboardFourDMode,
   DashboardLensGraph,
   DashboardScenario,
   DashboardScenarioId,
   DashboardScenarioStage,
   FourDCalloutPin,
   LiveAuxiliaryData,
+  LiveHealthTone,
   LiveNodeOverlay,
   OntologyLens,
   OntologyLink,
@@ -347,6 +349,146 @@ export function buildDashboardLensGraph(
     diagnosis,
     scenarios: DASHBOARD_SCENARIOS,
     topologyKey: STATIC_DASHBOARD_TOPOLOGY_KEY,
+  };
+}
+
+/** 4D 시나리오 단계 해석 결과 타입. */
+export type ResolvedDashboardScenarioState = ReturnType<typeof resolveDashboardScenarioState>;
+
+/**
+ * 4D 가상 시나리오 전용 3D/2.5D/2D 노드 오버레이를 순수 생성한다 (Major 3).
+ * - 실계좌 잠금(`diagnosis.shields` / live `nodeOverlays`)을 일절 참조하지 않아
+ *   가상 시나리오 재생 중 실계좌 래치 변경이 3D/2.5D 쉴드 점등(`shieldFlare`)에 누수되지 않는다.
+ */
+export function buildDashboardScenarioOverlays(
+  scenarioState: ResolvedDashboardScenarioState,
+): Record<string, LiveNodeOverlay> {
+  const activeSet = new Set(scenarioState.activeNodeIds);
+  const waveSet = new Set(scenarioState.wavefrontNodeIds);
+  const shieldSet = new Set(scenarioState.shieldGateIds);
+  const isNormalCycle = scenarioState.scenario.id === 'normal-day-cycle';
+
+  const overlays: Record<string, LiveNodeOverlay> = {};
+  for (const node of STATIC_DASHBOARD_NODES) {
+    const isShield = shieldSet.has(node.id);
+    const isWave = waveSet.has(node.id);
+    const isActive = activeSet.has(node.id);
+
+    let tone: LiveHealthTone = 'healthy';
+    let statusBadge = '가상 대기';
+    let pulseIntensity = 0.2;
+
+    if (isShield) {
+      tone = 'locked';
+      statusBadge = '가상 쉴드 발동';
+      pulseIntensity = 1.0;
+    } else if (isWave) {
+      tone = isNormalCycle ? 'active' : 'alert';
+      statusBadge = scenarioState.stage.stepLabel;
+      pulseIntensity = 0.85;
+    } else if (isActive) {
+      tone = 'active';
+      statusBadge = scenarioState.stage.stepLabel;
+      pulseIntensity = 0.65;
+    }
+
+    overlays[node.id] = {
+      nodeId: node.id,
+      tone,
+      statusBadge,
+      pulseIntensity,
+      shieldFlare: isShield,
+      metrics: [
+        { label: '시뮬레이션 모드', value: '가상 시나리오 (실계좌 분리)', tone: 'locked' },
+        { label: '단계', value: `${scenarioState.scenario.shortTitle} · ${scenarioState.stage.stepLabel}` },
+      ],
+    };
+  }
+  return overlays;
+}
+
+/** 2D/3D/2.5D 대시보드 캔버스 강조 집합 및 오버레이 계산 결과. */
+export interface ResolvedDashboardCanvasState {
+  activeNodeIds: Set<string>;
+  activeLinkIds: Set<string>;
+  wavefrontNodeIds: Set<string>;
+  shieldGateIds: Set<string>;
+  callouts: FourDCalloutPin[];
+  canvasNodeOverlays: Record<string, LiveNodeOverlay>;
+}
+
+/**
+ * 대시보드 총괄 관제 3D/2.5D/2D 캔버스 강조 집합과 `nodeOverlays`를 순수 계산한다 (Major 3).
+ * - `fourDMode === 'scenario'`: 실계좌 잠금(`diagnosis.shields`)을 전혀 합산하지 않고
+ *   선택된 가상 시나리오 단계의 `shieldGateIds` 및 순수 가상 `nodeOverlays`만으로 완전 격리한다.
+ * - `fourDMode === 'live'`: 실계좌 진단 `shields` 및 live `nodeOverlays`를 그대로 반영한다.
+ */
+export function resolveDashboardCanvasState(params: {
+  graph: DashboardLensGraph | null;
+  fourDMode: DashboardFourDMode;
+  scenarioState: ResolvedDashboardScenarioState;
+  selectedNodeId: string | null;
+}): ResolvedDashboardCanvasState {
+  const { graph, fourDMode, scenarioState, selectedNodeId } = params;
+  const nodesSet = new Set<string>();
+  const linksSet = new Set<string>();
+  const waveSet = new Set<string>();
+  const shieldSet = new Set<string>();
+  const pins: FourDCalloutPin[] = [];
+
+  if (!graph) {
+    return {
+      activeNodeIds: nodesSet,
+      activeLinkIds: linksSet,
+      wavefrontNodeIds: waveSet,
+      shieldGateIds: shieldSet,
+      callouts: pins,
+      canvasNodeOverlays: {},
+    };
+  }
+
+  if (fourDMode === 'scenario') {
+    for (const id of scenarioState.activeNodeIds) nodesSet.add(id);
+    for (const id of scenarioState.activeLinkIds) linksSet.add(id);
+    for (const id of scenarioState.wavefrontNodeIds) waveSet.add(id);
+    for (const id of scenarioState.shieldGateIds) shieldSet.add(id);
+    for (const pin of scenarioState.callouts) pins.push(pin);
+
+    return {
+      activeNodeIds: nodesSet,
+      activeLinkIds: linksSet,
+      wavefrontNodeIds: waveSet,
+      shieldGateIds: shieldSet,
+      callouts: pins,
+      canvasNodeOverlays: buildDashboardScenarioOverlays(scenarioState),
+    };
+  }
+
+  if (!graph.diagnosis.offline) {
+    shieldSet.add('db-plane-l-lock');
+    for (const sh of graph.diagnosis.shields) {
+      if (sh.status === 'locked') shieldSet.add(sh.nodeId);
+    }
+  }
+
+  if (selectedNodeId && graph.nodes.some(n => n.id === selectedNodeId)) {
+    nodesSet.add(selectedNodeId);
+    for (const link of graph.links) {
+      if (link.source === selectedNodeId || link.target === selectedNodeId) {
+        linksSet.add(link.id);
+        nodesSet.add(link.source);
+        nodesSet.add(link.target);
+      }
+    }
+  }
+
+  return {
+    activeNodeIds: nodesSet,
+    activeLinkIds: linksSet,
+    wavefrontNodeIds: waveSet,
+    shieldGateIds: shieldSet,
+    callouts: pins,
+    canvasNodeOverlays: graph.nodeOverlays,
   };
 }
 

@@ -135,8 +135,16 @@ export function DashboardLensFourDDeck(props: DashboardLensFourDDeckProps) {
               </button>
             ))}
           </div>
-          <p className="ontology-4d-summary">
-            <strong>실시간 총괄 관제 중 ({is2DView ? '2D 보드' : '3D/4D 입체 지도'})</strong> — 위 4종 가상 시나리오를 누르면 실제 계좌·주문을 건드리지 않고 하루 운용·소켓 단절·응답 불명·일일 손실 방어 흐름을 4단계로 재생합니다.
+          <p className="ontology-4d-summary" data-testid="dashboard-live-strip-summary">
+            {graph.diagnosis.offline ? (
+              <>
+                <strong>확인 대기 (오프라인)</strong> — 로컬 서버 연결이 복구되면 실시간 총괄 관제가 자동 재개됩니다. 오프라인 상태에서도 위 4종 가상 시나리오를 읽기 전용으로 재생할 수 있습니다.
+              </>
+            ) : (
+              <>
+                <strong>실시간 총괄 관제 중 ({is2DView ? '2D 보드' : '3D/4D 입체 지도'})</strong> — 위 4종 가상 시나리오를 누르면 실제 계좌·주문을 건드리지 않고 하루 운용·소켓 단절·응답 불명·일일 손실 방어 흐름을 4단계로 재생합니다.
+              </>
+            )}
           </p>
         </div>
       ) : (

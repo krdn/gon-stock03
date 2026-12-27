@@ -803,6 +803,8 @@ export interface DashboardLiveDiagnosis {
   demoAccount: DashboardDemoAccountSummary;
   alertCards: readonly DashboardAlertCauseCard[];
   totalImportantEventCount: number;
+  /** 중복 압축 후 전체 고유 원인 건수(표시 상한 6건 절단 전 원본 개수). */
+  totalUniqueCauseCount: number;
   alertSummaryBadge: string;
   alertSummaryTone: LiveHealthTone;
   alertEmptyMessage: string;

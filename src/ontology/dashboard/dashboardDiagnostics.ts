@@ -531,6 +531,23 @@ function getKstMinutesFromServerNow(validServerNow: number | null): number | nul
   return kstDate.getUTCHours() * 60 + kstDate.getUTCMinutes();
 }
 
+/** 서버 단조 시각(`serverNow`) 기준 KST 일자(`YYYY-MM-DD`)를 추출한다(기기 시계 폴백 금지). */
+function getKstIsoDayFromServerNow(validServerNow: number | null): string | null {
+  if (validServerNow === null) return null;
+  return new Date(validServerNow + KST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/** `YYYY-MM-DD` 또는 `YYYYMMDD` 날짜 문자열을 `YYYY-MM-DD`로 정규화한다. */
+function normalizeIsoDay(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  if (/^\d{8}$/.test(trimmed)) {
+    return `${trimmed.slice(0, 4)}-${trimmed.slice(4, 6)}-${trimmed.slice(6, 8)}`;
+  }
+  return null;
+}
+
 /** 현재 운용 단계와 서버 KST 시각을 결합해 6단계 하루 자동매매 타임라인 상태를 계산한다. */
 function buildDailySixStageTimeline(params: {
   available: boolean;
@@ -539,6 +556,7 @@ function buildDailySixStageTimeline(params: {
   hasAnyHardBlock: boolean;
   isProtectiveOrDefense: boolean;
   aiAlphaAvailable: boolean;
+  aiAlphaAsOfDate: string | null;
 }): { stages: DashboardTimelineStage[]; activeId: DashboardTimelineStageId | null } {
   const {
     available,
@@ -547,6 +565,7 @@ function buildDailySixStageTimeline(params: {
     hasAnyHardBlock,
     isProtectiveOrDefense,
     aiAlphaAvailable,
+    aiAlphaAsOfDate,
   } = params;
 
   const baseDefs: readonly {
@@ -725,12 +744,29 @@ function buildDailySixStageTimeline(params: {
           tone: 'warning',
         };
       }
-      if (idx === 5 && aiAlphaAvailable) {
+      if (idx === 5) {
+        // Minor 2: 당일 KST 일자와 aiAlpha.asOfDate가 일치할 때만 당일 Shadow 채점 완료로 표기한다.
+        const todayKstDay = getKstIsoDayFromServerNow(validServerNow);
+        const alphaDay = normalizeIsoDay(aiAlphaAsOfDate);
+        const isTodayAlphaDone = Boolean(
+          aiAlphaAvailable && todayKstDay !== null && alphaDay === todayKstDay,
+        );
+        if (isTodayAlphaDone) {
+          return {
+            ...def,
+            status: 'done',
+            statusLabel: 'Shadow 채점 완료',
+            tone: 'active',
+          };
+        }
         return {
           ...def,
-          status: 'done',
-          statusLabel: 'Shadow 채점 완료',
-          tone: 'active',
+          status: 'active',
+          statusLabel:
+            aiAlphaAvailable && alphaDay !== null
+              ? '당일 채점 확인 대기 (직전 기록 기준)'
+              : '당일 채점 확인 대기',
+          tone: 'healthy',
         };
       }
       const label =
@@ -765,17 +801,45 @@ function buildDailySixStageTimeline(params: {
   };
 }
 
-/** 반복 경보(`×23`, `×4` 등)를 `[원인 클러스터 → 현재 자동 방어 결과 → 권장 확인 행동 1가지]` 인과 카드로 압축한다. */
+/** 경보 인과 카드 표시 상한(전체 고유 원인 수는 별도 `totalUniqueCauseCount`에 보존). */
+const MAX_ALERT_CAUSE_CARDS = 6;
+
+/** 경보 인과 압축 시 참조하는 현재 실시간 방어막·연결 상태 스냅샷 (Major 1: 과거 경보와 현재 방어 상태 분리). */
+interface AlertDefenseLiveContext {
+  available: boolean;
+  shieldsById: ReadonlyMap<DashboardShieldStatus['id'], DashboardShieldStatus>;
+  lockedShieldCount: number;
+  isDefenseOnlyRest: boolean;
+  manualSocketDisconnected: boolean;
+  kisConnected: boolean;
+}
+
+/**
+ * 반복 경보(`×23`, `×4` 등)를 `[원인 클러스터 → 현재 자동 방어 결과 → 권장 확인 행동 1가지]` 인과 카드로 압축한다.
+ * - Major 1: 과거 경보 문자열만으로 현재 매수 잠금/REST 전환을 단정하지 않고,
+ *   상단 5중 방어막(`shieldsById`)의 실제 현재 상태와 100% 정합된 현재 방어 결과를 생성한다.
+ */
 function compressAlertsToCauseCards(
   deduped: readonly DedupedImportantAlert[],
   presentationMode: boolean,
+  liveCtx: AlertDefenseLiveContext,
 ): DashboardAlertCauseCard[] {
-  return deduped.slice(0, 6).map((item, idx) => {
+  const shKill = liveCtx.shieldsById.get('kill-switch');
+  const shBuyHalt = liveCtx.shieldsById.get('execution-buy-halt');
+  const shProt = liveCtx.shieldsById.get('protective-only-latch');
+  const shForeign = liveCtx.shieldsById.get('foreign-order-block');
+  const shWsRest = liveCtx.shieldsById.get('ws-rest-reconcile');
+
+  return deduped.slice(0, MAX_ALERT_CAUSE_CARDS).map((item, idx) => {
     const rawTitle = sanitizeDashboardText(item.event.title, '운영 경보');
     const rawDetail = sanitizeDashboardText(item.event.detail, '');
     const combined = `${rawTitle} ${rawDetail}`.toLowerCase();
 
-    let autoDefenseResult = '읽기 전용 관측 유지 · 이상 확대 시 안전 방어막 자동 감시';
+    let autoDefenseResult = !liveCtx.available
+      ? OFFLINE_PENDING_LABEL
+      : liveCtx.lockedShieldCount > 0
+        ? '현재 안전 방어막 잠금 활성 중 · 상단 5중 방어막에서 차단 원인을 확인하세요'
+        : '현재 활성 방어막 잠금 없음 (읽기 전용 관측 유지) · 과거 운영 경보 이력';
     let recommendedAction = '전체 알림 화면에서 최신 경보 이력을 1회 확인하세요.';
     let actionLabel = '전체 알림(/alerts) 확인';
     let actionHref = item.targetPath || '/alerts';
@@ -789,7 +853,17 @@ function compressAlertsToCauseCards(
       combined.includes('ws')
     ) {
       maskedCategory = '실시간 소켓·시세 경보 클러스터';
-      autoDefenseResult = '장중 신규 매수 보류 · 방어 전용 REST 감시 전환(임의 거래 재개 차단)';
+      if (!liveCtx.available) {
+        autoDefenseResult = OFFLINE_PENDING_LABEL;
+      } else if (liveCtx.isDefenseOnlyRest && shWsRest?.status === 'locked') {
+        autoDefenseResult = '현재 방어 전용 REST 전환 활성 · 장중 신규 매수 보류 중 (임의 거래 재개 차단)';
+      } else if (liveCtx.manualSocketDisconnected) {
+        autoDefenseResult = '현재 수동 시세 단절 대기 상태 (자율 방어 REST 전환 비활성) · 소켓 점검 필요';
+      } else if (shWsRest?.status === 'open') {
+        autoDefenseResult = '현재 실시간 WS·원장 정상 열림 (방어 REST 전환 비활성) · 과거 소켓 경보 이력';
+      } else {
+        autoDefenseResult = '현재 대기 상태 (방어 REST 전환 비활성) · 과거 소켓 경보 이력';
+      }
       recommendedAction = '실시간 대조(#paper-realtime)에서 소켓 연결·점유 상태를 확인하세요.';
       actionLabel = '실시간 대조(/paper) 확인';
       actionHref = '/paper#paper-realtime';
@@ -802,8 +876,17 @@ function compressAlertsToCauseCards(
       combined.includes('모순')
     ) {
       maskedCategory = '원장·미확정 주문 경보 클러스터';
-      autoDefenseResult = 'executionBuyHalt 자동 잠금 · 동일 종목 중복 매수 전면 차단';
-      recommendedAction = '재주문하지 말고 원장(#paper-ledger)에서 KIS 당일 주문과 대조·복구하세요.';
+      if (!liveCtx.available) {
+        autoDefenseResult = OFFLINE_PENDING_LABEL;
+      } else if (shBuyHalt?.status === 'locked') {
+        autoDefenseResult = '현재 executionBuyHalt 매수 잠금 활성 · 동일 종목 중복 매수 전면 차단 중';
+      } else {
+        autoDefenseResult = '현재 잠금 해제됨 (정상 열림 · 체결 이상 없음) · 과거 불명/원장 경보 이력';
+      }
+      recommendedAction =
+        shBuyHalt?.status === 'locked'
+          ? '재주문하지 말고 원장(#paper-ledger)에서 KIS 당일 주문과 대조·복구하세요.'
+          : '현재 잠금은 해제되어 있으며 과거 원장 경보 이력은 #paper-ledger에서 확인할 수 있습니다.';
       actionLabel = '원장 복구(/paper) 이동';
       actionHref = '/paper#paper-ledger';
       nodeId = 'db-shield-buy-halt';
@@ -812,7 +895,13 @@ function compressAlertsToCauseCards(
       combined.includes('foreign')
     ) {
       maskedCategory = '외부 주문 충돌 경보 클러스터';
-      autoDefenseResult = 'foreignOrderBuyBlocked 발동 · 수량 불일치 방지를 위해 신규 매수 차단';
+      if (!liveCtx.available) {
+        autoDefenseResult = OFFLINE_PENDING_LABEL;
+      } else if (shForeign?.status === 'locked') {
+        autoDefenseResult = '현재 foreignOrderBuyBlocked 차단 활성 · 수량 불일치 방지를 위해 신규 매수 차단 중';
+      } else {
+        autoDefenseResult = '현재 잠금 해제됨 (정상 열림 · 외부 충돌 없음) · 과거 외부 주문 경보 이력';
+      }
       recommendedAction = '원장(#paper-ledger)에서 앱 밖에서 발생한 외부 주문 내역을 확인하세요.';
       actionLabel = '원장 확인(/paper) 이동';
       actionHref = '/paper#paper-ledger';
@@ -825,18 +914,34 @@ function compressAlertsToCauseCards(
       item.event.target === 'risk'
     ) {
       maskedCategory = '리스크·한도 경보 클러스터';
-      autoDefenseResult = '긴급정지 또는 보호매도 전용 래치로 신규 매수 차단 · 노출 확대 봉쇄';
+      if (!liveCtx.available) {
+        autoDefenseResult = OFFLINE_PENDING_LABEL;
+      } else if (shKill?.status === 'locked') {
+        autoDefenseResult = '현재 긴급정지(Kill Switch) 잠금 활성 · 자동·수동 신규 주문 전면 차단 중';
+      } else if (shProt?.status === 'locked') {
+        autoDefenseResult = '현재 보호매도 전용·손실 래치 잠금 활성 · 신규 매수 차단 및 보유 보호만 유지 중';
+      } else {
+        autoDefenseResult = '현재 긴급정지·보호 래치 해제됨 (정상 열림) · 과거 리스크 경보 이력';
+      }
       recommendedAction = '위험 관리(/risk)에서 긴급정지 여부와 일일 손실 한도를 점검하세요.';
       actionLabel = '위험 관리(/risk) 확인';
       actionHref = '/risk';
-      nodeId = 'db-shield-kill-switch';
+      nodeId = shProt?.status === 'locked' && shKill?.status !== 'locked'
+        ? 'db-shield-protective-only'
+        : 'db-shield-kill-switch';
     } else if (
       combined.includes('전략') ||
       combined.includes('신호') ||
       item.event.target === 'strategies'
     ) {
       maskedCategory = '전략 평가 경보 클러스터';
-      autoDefenseResult = '조건 미충족·차단 전략은 모의 발주를 보류하고 평가 사유만 기록';
+      if (!liveCtx.available) {
+        autoDefenseResult = OFFLINE_PENDING_LABEL;
+      } else if (liveCtx.lockedShieldCount > 0) {
+        autoDefenseResult = '현재 안전 방어막 잠금 활성 중 · 조건 미충족·차단 전략 발주 보류';
+      } else {
+        autoDefenseResult = '현재 활성 방어막 차단 없음 (전략 평가 기록 전용) · 과거 전략 경보 이력';
+      }
       recommendedAction = '쉬운 전략(/strategies-easy)에서 전략 실행 조건과 최근 평가 사유를 확인하세요.';
       actionLabel = '쉬운 전략(/strategies-easy)';
       actionHref = '/strategies-easy';
@@ -848,7 +953,13 @@ function compressAlertsToCauseCards(
       item.event.target === 'settings'
     ) {
       maskedCategory = '연결·인증 경보 클러스터';
-      autoDefenseResult = 'KIS 미인증·오류 구간에서 신규 모의 주문 차단(DEMO 자동 승격 없음)';
+      if (!liveCtx.available) {
+        autoDefenseResult = OFFLINE_PENDING_LABEL;
+      } else if (!liveCtx.kisConnected) {
+        autoDefenseResult = '현재 KIS 미연결 상태 · 신규 모의 발주 차단 유지 (DEMO 자동 승격 없음)';
+      } else {
+        autoDefenseResult = '현재 KIS 연결 복구됨 (정상 연결) · 과거 연결·인증 경보 이력';
+      }
       recommendedAction = '연결·설정(/settings)에서 KIS 모의 자격증명과 토큰 상태를 점검하세요.';
       actionLabel = '연결·설정(/settings) 확인';
       actionHref = '/settings';
@@ -1038,11 +1149,16 @@ export function deriveDashboardLiveDiagnosis(
     hasAnyHardBlock,
     isProtectiveOrDefense,
     aiAlphaAvailable: aux.aiAlpha.available,
+    aiAlphaAsOfDate: aux.aiAlpha.asOfDate,
   });
 
   // ── 3) 5중 안전 방어막 (Hard Gate Shield) — 오프라인 시 5종 전부 '확인 대기 (오프라인)' 통일 ──
   const ordersFresh = evaluateOrdersFreshness(available, paperRisk, validServerNow);
   const realtimeGate = evaluateRealtimeGate(available, realtime, validServerNow);
+  const manualSocketDisconnected =
+    available &&
+    !isDefenseOnlyRest &&
+    (realtime?.phase === 'error' || realtime?.phase === 'disconnected');
 
   const buildFiveShields = (): DashboardShieldStatus[] => {
     if (!available) {
@@ -1118,35 +1234,105 @@ export function deriveDashboardLiveDiagnosis(
     const buyHaltActive = executionBuyHaltLocked || unresolvedCount > 0;
     const protectiveActive = protectiveOnlyLatch || phaseProtectiveOnly || lossLatchLocked || baselineUnverified;
 
-    // 방어막 5 (KIS 실시간 소켓 / REST 원장 대조): 비-live_ws 휴장/개장 전/장후 마감은 '대기' (장애 오인 금지)
-    const wsShieldStatus: DashboardShieldStatus['status'] =
-      isDefenseOnlyRest || realtime?.phase === 'error' || realtime?.phase === 'disconnected'
-        ? 'locked'
-        : autopilot?.phase === 'live_ws' && autopilot.wsMode === 'live_ws'
-          ? 'open'
-          : !hasAutopilotSnapshot && realtimeGate.ready
-            ? 'open'
-            : 'standby';
+    // Major 2: 방어막 5 (KIS 실시간 소켓 / REST 원장 대조)
+    // - 자율 방어 전용 REST 전환은 실제 autopilot phase/wsMode(defense_only_rest)로만 판정한다.
+    // - 수동/비무장 소켓 단절(realtime.phase === 'disconnected' | 'error')은 자율 REST 전환으로 오인하지 않는다.
+    // - phase=live_ws && wsMode=live_ws라도 realtimeGate.ready(시세 신선도·주문허용)와 ordersFresh.ordersKnown(60초 원장 대조)이
+    //   모두 확인된 경우에만 'open'('열림 · 실시간 WS 감시 정상')을 반환하고, 미확인·만료 시 'standby'로 분리한다.
+    let wsShieldStatus: DashboardShieldStatus['status'] = 'standby';
+    let wsShieldBadge = '대기 · 휴장/개장 전 대기';
+    let wsShieldTone: LiveHealthTone = 'healthy';
+    let wsShieldExplanation =
+      '현재 휴장·개장 전 또는 비가동 구간으로 실시간 소켓 대기 상태입니다(장애 아님).';
+    let wsShieldGuide =
+      '실시간 대조·소켓 점유 상태는 /paper#paper-realtime에서 확인할 수 있습니다.';
 
-    const wsShieldBadge =
-      wsShieldStatus === 'locked'
-        ? '잠금 · 방어 전용 REST 전환'
-        : wsShieldStatus === 'open'
-          ? '열림 · 실시간 WS 감시 정상'
-          : !hasAutopilotSnapshot
-            ? '대기 · 스냅샷 확인 대기'
-            : autopilot?.wsMode === 'connecting' || autopilot?.phase === 'arming'
-              ? '대기 · 실시간 구독 중'
-              : autopilot?.phase === 'post_close_done'
-                ? '대기 · 장후 마감 완료'
-                : '대기 · 휴장/개장 전 대기';
-
-    const wsShieldTone: LiveHealthTone =
-      wsShieldStatus === 'locked'
-        ? 'alert'
-        : wsShieldStatus === 'open'
-          ? 'active'
-          : 'healthy';
+    if (isDefenseOnlyRest) {
+      wsShieldStatus = 'locked';
+      wsShieldBadge = '잠금 · 방어 전용 REST 전환';
+      wsShieldTone = 'alert';
+      wsShieldExplanation =
+        '장중 자율 실시간 소켓 단절로 방어 전용 REST 모드로 전환하여 신규 매수를 보류하고 기존 보유 보호 감시만 유지 중입니다.';
+      wsShieldGuide =
+        '/paper#paper-realtime 및 /settings에서 실시간 연결과 REST 원장 대조를 점검하세요.';
+    } else if (manualSocketDisconnected) {
+      wsShieldStatus = 'standby';
+      wsShieldBadge =
+        realtime?.phase === 'error'
+          ? '대기 · 수동 소켓 오류 (자율 미전환)'
+          : '대기 · 수동 시세 단절 (자율 미전환)';
+      wsShieldTone = 'warning';
+      wsShieldExplanation =
+        '수동 실시간 소켓이 단절·오류 상태이나 자율 모의매매는 방어 전용 REST로 전환되지 않았습니다(자율 미가동 또는 별도 세션).';
+      wsShieldGuide =
+        '/paper#paper-realtime에서 수동 실시간 연결 상태와 REST 원장 대조를 점검하세요.';
+    } else if (autopilot?.phase === 'live_ws' && autopilot.wsMode === 'live_ws') {
+      if (realtimeGate.ready && ordersFresh.ordersKnown) {
+        wsShieldStatus = 'open';
+        wsShieldBadge = '열림 · 실시간 WS 감시 정상';
+        wsShieldTone = 'active';
+        wsShieldExplanation =
+          '실시간 WebSocket 시세(신선도·주문허용 확인)와 60초 이내 REST 원장 대조가 모두 정상 연결되어 있습니다.';
+      } else if (!realtimeGate.ready && !ordersFresh.ordersKnown) {
+        wsShieldStatus = 'standby';
+        wsShieldBadge = '대기 · 시세·원장 대조 확인 필요';
+        wsShieldTone = 'warning';
+        wsShieldExplanation =
+          '자율 단계는 live_ws이나 실시간 시세 신선도(또는 주문허용)와 60초 이내 REST 원장 대조가 모두 미확인/만료 상태입니다.';
+        wsShieldGuide =
+          '/paper#paper-realtime 및 /paper#paper-broker에서 시세와 당일 주문을 최신 대조하세요.';
+      } else if (!realtimeGate.ready) {
+        wsShieldStatus = 'standby';
+        wsShieldBadge = '대기 · 시세 신선도 확인 필요';
+        wsShieldTone = 'warning';
+        wsShieldExplanation =
+          '60초 이내 REST 원장 대조는 최신이나 실시간 WebSocket 시세 신선도 또는 주문허용 상태가 미확인/만료되었습니다.';
+        wsShieldGuide =
+          '/paper#paper-realtime에서 실시간 시세 수신 신선도를 확인하세요.';
+      } else {
+        wsShieldStatus = 'standby';
+        wsShieldBadge = '대기 · 원장 대조 갱신 필요';
+        wsShieldTone = 'warning';
+        wsShieldExplanation =
+          '실시간 WebSocket 시세는 신선하나 60초 이내 REST 당일 주문 원장 대조가 미확인/만료 상태입니다.';
+        wsShieldGuide =
+          '/paper#paper-broker에서 계좌·당일 주문 원장을 최신 대조하세요.';
+      }
+    } else if (!hasAutopilotSnapshot) {
+      if (realtimeGate.ready && ordersFresh.ordersKnown) {
+        wsShieldStatus = 'open';
+        wsShieldBadge = '열림 · 실시간 시세·원장 확인';
+        wsShieldTone = 'active';
+        wsShieldExplanation =
+          '실시간 시세 신선도와 60초 이내 REST 원장 대조가 확인되었습니다(자율 스냅샷 별도 확인 대기).';
+      } else if (realtimeGate.ready && !ordersFresh.ordersKnown) {
+        wsShieldStatus = 'standby';
+        wsShieldBadge = '대기 · 원장 대조 갱신 필요';
+        wsShieldTone = 'warning';
+        wsShieldExplanation =
+          '실시간 시세는 확인되었으나 60초 이내 REST 당일 주문 원장 대조와 자율 스냅샷 확인이 필요합니다.';
+        wsShieldGuide =
+          '/paper#paper-broker에서 계좌·당일 주문 원장을 대조하세요.';
+      } else {
+        wsShieldStatus = 'standby';
+        wsShieldBadge = '대기 · 스냅샷 확인 대기';
+        wsShieldTone = 'healthy';
+        wsShieldExplanation =
+          '자율 스냅샷 수신 전으로 실시간 소켓 및 REST 원장 대조 확인 대기 상태입니다.';
+      }
+    } else if (autopilot?.wsMode === 'connecting' || autopilot?.phase === 'arming') {
+      wsShieldStatus = 'standby';
+      wsShieldBadge = '대기 · 실시간 구독 중';
+      wsShieldTone = 'healthy';
+      wsShieldExplanation =
+        '실시간 WebSocket 구독 및 초기 원장 대조를 진행 중입니다(장애 아님).';
+    } else if (autopilot?.phase === 'post_close_done') {
+      wsShieldStatus = 'standby';
+      wsShieldBadge = '대기 · 장후 마감 완료';
+      wsShieldTone = 'healthy';
+      wsShieldExplanation =
+        '장후 마감 완료 구간으로 실시간 소켓 대기 상태입니다(장애 아님).';
+    }
 
     return [
       {
@@ -1238,16 +1424,8 @@ export function deriveDashboardLiveDiagnosis(
         status: wsShieldStatus,
         statusBadge: wsShieldBadge,
         tone: wsShieldTone,
-        plainExplanation:
-          wsShieldStatus === 'locked'
-            ? '장중 실시간 소켓 단절·오류가 감지되어 임의 거래 재개를 차단하고 방어 전용 REST로 전환했습니다.'
-            : wsShieldStatus === 'open'
-              ? '실시간 WebSocket 시세와 REST 원장 대조가 정상 연결되어 있습니다.'
-              : '현재 휴장·개장 전·장후 마감 또는 비가동 구간으로 실시간 소켓 대기 상태입니다(장애 아님).',
-        resolutionGuide:
-          wsShieldStatus === 'locked'
-            ? '/paper#paper-realtime 및 /settings에서 실시간 연결과 REST 원장 대조를 점검하세요.'
-            : '실시간 대조·소켓 점유 상태는 /paper#paper-realtime에서 확인할 수 있습니다.',
+        plainExplanation: wsShieldExplanation,
+        resolutionGuide: wsShieldGuide,
         actionLabel: '실시간 대조(/paper)',
         actionHref: '/paper#paper-realtime',
         nodeId: 'db-shield-ws-rest',
@@ -1410,21 +1588,35 @@ export function deriveDashboardLiveDiagnosis(
   const kisAccount = buildKisAccount();
   const demoAccount = buildDemoAccount();
 
-  // ── 5) 반복 경보 인과 압축기 (실경보 0건 시 임의 더미 날조 금지 · 오프라인 시 확인 대기 통일) ──
+  // ── 5) 반복 경보 인과 압축기 (Major 1: 현재 shields와 100% 정합 · Minor 4: 전체 고유 원인 수 분리 표기) ──
   const dedupedImportant = available ? dedupeImportantAlerts(state.events) : [];
   const totalImportantEventCount = available
     ? state.events.filter(e => e.level !== 'info').length
     : 0;
+  const totalUniqueCauseCount = dedupedImportant.length;
+  const shieldsById = new Map(shields.map(sh => [sh.id, sh]));
   const alertCards = available
-    ? compressAlertsToCauseCards(dedupedImportant, presentationMode)
+    ? compressAlertsToCauseCards(dedupedImportant, presentationMode, {
+        available,
+        shieldsById,
+        lockedShieldCount,
+        isDefenseOnlyRest,
+        manualSocketDisconnected,
+        kisConnected: connection.connected,
+      })
     : [];
 
+  const isAlertListTruncated = totalUniqueCauseCount > alertCards.length;
   const alertSummaryBadge = !available
     ? OFFLINE_PENDING_LABEL
-    : alertCards.length > 0
+    : totalUniqueCauseCount > 0
       ? presentationMode
-        ? `원인 클러스터 ${formatOntologyCount(alertCards.length, '건', true)}`
-        : `반복 경보 ${totalImportantEventCount}건 → 원인 ${alertCards.length}건 압축`
+        ? isAlertListTruncated
+          ? '고유 원인 ••건 중 상위 ••건 표시'
+          : `원인 클러스터 ${formatOntologyCount(totalUniqueCauseCount, '건', true)}`
+        : isAlertListTruncated
+          ? `반복 경보 ${totalImportantEventCount}건 → 고유 원인 ${totalUniqueCauseCount}건 중 상위 ${alertCards.length}건 표시`
+          : `반복 경보 ${totalImportantEventCount}건 → 고유 원인 ${totalUniqueCauseCount}건 압축`
       : presentationMode
         ? '중요 경보 비공개 (••건)'
         : '중요 경보 0건 · 정상';
@@ -1534,7 +1726,9 @@ export function deriveDashboardLiveDiagnosis(
   } else if (alertCards.length > 0) {
     headlineTone = alertSummaryTone;
     headlineBadge = alertSummaryBadge;
-    headlineNow = `반복 경보가 원인 ${formatOntologyCount(alertCards.length, '건', presentationMode)}으로 압축되었습니다. 아래 경보 인과 카드에서 방어 결과와 권장 확인 행동을 점검하세요.`;
+    headlineNow = isAlertListTruncated
+      ? `반복 경보가 고유 원인 ${formatOntologyCount(totalUniqueCauseCount, '건', presentationMode)}으로 압축되어 상위 ${formatOntologyCount(alertCards.length, '건', presentationMode)}을 표시 중입니다. 아래 경보 인과 카드에서 현재 방어 상태와 권장 확인 행동을 점검하세요.`
+      : `반복 경보가 고유 원인 ${formatOntologyCount(totalUniqueCauseCount, '건', presentationMode)}으로 압축되었습니다. 아래 경보 인과 카드에서 현재 방어 상태와 권장 확인 행동을 점검하세요.`;
     headlineNextLabel = alertCards[0].actionLabel;
     headlineNextHref = alertCards[0].actionHref;
   } else {
@@ -1592,6 +1786,7 @@ export function deriveDashboardLiveDiagnosis(
     demoAccount,
     alertCards,
     totalImportantEventCount,
+    totalUniqueCauseCount,
     alertSummaryBadge,
     alertSummaryTone,
     alertEmptyMessage,
