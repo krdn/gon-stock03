@@ -1016,7 +1016,8 @@ export const DASHBOARD_SCENARIOS: readonly DashboardScenario[] = [
         activeNodeIds: ['db-stage-preopen-arm', 'db-shield-kill-switch', 'db-command-hub'],
         wavefrontNodeIds: ['db-stage-preopen-arm'],
         activeEdgePairs: [['db-stage-preopen-arm', 'db-stage-open-eval']],
-        shieldGateIds: ['db-shield-kill-switch'],
+        // R2 Minor 2: 정상 점검 통과 단계는 차단 발동용 shieldGateIds를 비워 locked/'가상 쉴드 발동'으로 오표시하지 않는다.
+        shieldGateIds: [],
         callouts: [
           { id: 'ds-ndc-1', nodeId: 'db-stage-preopen-arm', badge: '① 08:40 무장', title: '장전 점검 통과', tone: 'info' },
         ],
@@ -1029,14 +1030,14 @@ export const DASHBOARD_SCENARIOS: readonly DashboardScenario[] = [
         title: '09:00 장 개시 · 실시간 구독 및 전략 평가',
         narrative:
           '09:00 정규장 개시와 함께 실시간 WebSocket 피드가 연결되고 SignalBook 후보와 활성 전략이 매수·관망·보호 기준을 평가합니다.',
-        activeNodeIds: ['db-ws-rest-feed', 'db-stage-preopen-arm', 'db-stage-open-eval', 'db-stage-intraday-order'],
+        activeNodeIds: ['db-ws-rest-feed', 'db-shield-ws-rest', 'db-stage-preopen-arm', 'db-stage-open-eval', 'db-stage-intraday-order'],
         wavefrontNodeIds: ['db-stage-open-eval'],
         activeEdgePairs: [
           ['db-ws-rest-feed', 'db-stage-open-eval'],
           ['db-stage-preopen-arm', 'db-stage-open-eval'],
           ['db-stage-open-eval', 'db-stage-intraday-order'],
         ],
-        shieldGateIds: ['db-shield-ws-rest'],
+        shieldGateIds: [],
         callouts: [
           { id: 'ds-ndc-2', nodeId: 'db-stage-open-eval', badge: '② 09:00 평가', title: 'WS 구독·전략 평가', tone: 'info' },
         ],
@@ -1054,6 +1055,7 @@ export const DASHBOARD_SCENARIOS: readonly DashboardScenario[] = [
           'db-shield-kill-switch',
           'db-shield-buy-halt',
           'db-shield-protective-only',
+          'db-shield-foreign-order',
           'db-shield-ws-rest',
           'db-order-ledger',
           'db-account-kis',
@@ -1066,7 +1068,7 @@ export const DASHBOARD_SCENARIOS: readonly DashboardScenario[] = [
           ['db-stage-intraday-order', 'db-shield-ws-rest'],
           ['db-order-ledger', 'db-account-kis'],
         ],
-        shieldGateIds: ['db-shield-kill-switch', 'db-shield-ws-rest', 'db-plane-l-lock'],
+        shieldGateIds: [],
         callouts: [
           { id: 'ds-ndc-3', nodeId: 'db-stage-intraday-order', badge: '③ 5중 통과', title: '한도 내 모의 실행', tone: 'recovery' },
           { id: 'ds-ndc-4', nodeId: 'db-account-kis', badge: 'KIS 분리 반영', title: 'DEMO와 엄격 분리', tone: 'info' },
@@ -1095,7 +1097,7 @@ export const DASHBOARD_SCENARIOS: readonly DashboardScenario[] = [
           ['db-stage-close-reconcile', 'db-online-backup'],
           ['db-online-backup', 'db-alpha-scoring'],
         ],
-        shieldGateIds: ['db-plane-l-lock'],
+        shieldGateIds: [],
         callouts: [
           { id: 'ds-ndc-5', nodeId: 'db-stage-close-reconcile', badge: '④ 15:30 대조', title: '원장 최종 마감', tone: 'recovery' },
           { id: 'ds-ndc-6', nodeId: 'db-alpha-scoring', badge: '17:00 채점', title: 'Shadow 알파 완료', tone: 'info' },
@@ -1267,7 +1269,8 @@ export const DASHBOARD_SCENARIOS: readonly DashboardScenario[] = [
           ['db-order-ledger', 'db-account-kis'],
           ['db-account-kis', 'db-command-hub'],
         ],
-        shieldGateIds: ['db-shield-buy-halt'],
+        // R2 Minor 2: 브로커 대조 후 잠금 해제·안전 복구 완료 단계이므로 차단 발동용 shieldGateIds를 비운다.
+        shieldGateIds: [],
         callouts: [
           { id: 'ds-uo-4', nodeId: 'db-order-ledger', badge: '④ 안전 복구', title: '브로커 대조 확정', tone: 'recovery' },
         ],

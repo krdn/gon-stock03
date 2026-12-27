@@ -449,10 +449,15 @@ test('Major 2 반례 A — 비무장·수동 소켓 단절은 자율 방어 전�
     assert.equal(wsShield.statusBadge.includes('방어 전용 REST 전환'), false);
     assert.equal(wsShield.plainExplanation.includes('방어 전용 REST로 전환했습니다'), false);
     assert.ok(wsShield.statusBadge.includes('자율 미전환'));
+    // R2 Major 2: 수동 소켓 단절 경고 대기 시 상단 HUD도 '정상'이 아닌 확인 필요 경고를 반영한다.
+    assert.equal(diag.warningShieldCount, 1);
+    assert.equal(diag.hudShieldTone, 'warning');
+    assert.ok(diag.hudShieldBadge.includes('방어막 확인 필요'));
+    assert.equal(diag.hudShieldBadge.includes('정상'), false);
   }
 });
 
-test('Major 2 반례 B — live_ws 단계에서도 시세 신선도(realtimeGate)·60초 원장 대조(ordersKnown) 4분할 검증', () => {
+test('Major 2 반례 B — live_ws 단계 시세 신선도(realtimeGate)·60초 원장 대조(ordersKnown) 4분할 및 상단 HUD·배너 경고 정합', () => {
   const fixedIso = '2026-12-24T01:30:00.000Z';
   const freshAt = '2026-12-24T01:29:58.000Z';
   const staleOrderAt = '2026-12-24T01:28:00.000Z';
@@ -495,48 +500,98 @@ test('Major 2 반례 B — live_ws 단계에서도 시세 신선도(realtimeGate
     orders: { observedAt: staleOrderAt, rows: [] },
   };
 
-  // 1) 시세 미신선 + 원장 미확인(null) → standby
-  const bothMissing = deriveDashboardLiveDiagnosis(
+  // 1) 시세 미신선 + 원장 미확인(null) → 5번 카드·HUD·배너 모두 경고 확인 필요('정상' 금지)
+  const bothMissingDiag = deriveDashboardLiveDiagnosis(
     createSlice({ autopilot: liveAutopilot, realtime: staleRealtime, paperRisk: nullOrdersPaperRisk, serverNow: Date.parse(fixedIso) }),
     makeReadyAux(),
     false,
-  ).shields.find(s => s.id === 'ws-rest-reconcile')!;
+  );
+  const bothMissing = bothMissingDiag.shields.find(s => s.id === 'ws-rest-reconcile')!;
   assert.equal(bothMissing.status, 'standby');
+  assert.equal(bothMissing.tone, 'warning');
   assert.ok(bothMissing.statusBadge.includes('시세·원장 대조 확인 필요'));
+  assert.equal(bothMissingDiag.warningShieldCount, 1);
+  assert.equal(bothMissingDiag.hudShieldTone, 'warning');
+  assert.equal(bothMissingDiag.hudShieldBadge.includes('정상'), false);
+  assert.ok(bothMissingDiag.hudShieldBadge.includes('방어막 확인 필요'));
+  assert.equal(bothMissingDiag.headlineTone, 'warning');
+  assert.equal(bothMissingDiag.headlineBadge.includes('정상'), false);
+  assert.ok(bothMissingDiag.headlineBadge.includes('확인 필요'));
 
-  // 2) 시세 미신선 + 원장 최신 → standby
-  const quoteMissing = deriveDashboardLiveDiagnosis(
+  // 2) 시세 미신선 + 원장 최신 → 5번 카드·HUD·배너 모두 경고 확인 필요
+  const quoteMissingDiag = deriveDashboardLiveDiagnosis(
     createSlice({ autopilot: liveAutopilot, realtime: staleRealtime, paperRisk: freshPaperRisk, serverNow: Date.parse(fixedIso) }),
     makeReadyAux(),
     false,
-  ).shields.find(s => s.id === 'ws-rest-reconcile')!;
+  );
+  const quoteMissing = quoteMissingDiag.shields.find(s => s.id === 'ws-rest-reconcile')!;
   assert.equal(quoteMissing.status, 'standby');
   assert.ok(quoteMissing.statusBadge.includes('시세 신선도 확인 필요'));
+  assert.equal(quoteMissingDiag.hudShieldTone, 'warning');
+  assert.equal(quoteMissingDiag.hudShieldBadge.includes('정상'), false);
+  assert.equal(quoteMissingDiag.headlineTone, 'warning');
+  assert.equal(quoteMissingDiag.headlineBadge.includes('정상'), false);
 
-  // 3) 시세 신선 + 원장 미확인(null 및 60초 초과 만료) → standby
+  // 3) 시세 신선 + 원장 미확인(null 및 120초 경과 만료) → 5번 카드·HUD·배너 모두 경고 확인 필요
   for (const pr of [nullOrdersPaperRisk, staleOrdersPaperRisk]) {
-    const ordersMissing = deriveDashboardLiveDiagnosis(
+    const ordersMissingDiag = deriveDashboardLiveDiagnosis(
       createSlice({ autopilot: liveAutopilot, realtime: freshRealtime, paperRisk: pr, serverNow: Date.parse(fixedIso) }),
       makeReadyAux(),
       false,
-    ).shields.find(s => s.id === 'ws-rest-reconcile')!;
+    );
+    const ordersMissing = ordersMissingDiag.shields.find(s => s.id === 'ws-rest-reconcile')!;
     assert.equal(ordersMissing.status, 'standby');
+    assert.equal(ordersMissing.tone, 'warning');
     assert.ok(ordersMissing.statusBadge.includes('원장 대조 갱신 필요'));
+    assert.equal(ordersMissingDiag.warningShieldCount, 1);
+    assert.equal(ordersMissingDiag.hudShieldTone, 'warning');
+    assert.equal(ordersMissingDiag.hudShieldBadge.includes('정상'), false);
+    assert.equal(ordersMissingDiag.headlineTone, 'warning');
+    assert.equal(ordersMissingDiag.headlineBadge.includes('정상'), false);
   }
 
-  // 4) 시세 신선 + 원장 최신(60초 내) → 유일하게 open ('열림 · 실시간 WS 감시 정상')
-  const bothReady = deriveDashboardLiveDiagnosis(
+  // 4) 시세 신선 + 원장 최신(60초 내) → 유일하게 open + HUD·배너 '정상'
+  const bothReadyDiag = deriveDashboardLiveDiagnosis(
     createSlice({ autopilot: liveAutopilot, realtime: freshRealtime, paperRisk: freshPaperRisk, serverNow: Date.parse(fixedIso) }),
     makeReadyAux(),
     false,
-  ).shields.find(s => s.id === 'ws-rest-reconcile')!;
+  );
+  const bothReady = bothReadyDiag.shields.find(s => s.id === 'ws-rest-reconcile')!;
   assert.equal(bothReady.status, 'open');
   assert.equal(bothReady.statusBadge, '열림 · 실시간 WS 감시 정상');
+  assert.equal(bothReadyDiag.warningShieldCount, 0);
+  assert.equal(bothReadyDiag.hudShieldTone, 'active');
+  assert.equal(bothReadyDiag.hudShieldBadge, '5중 방어막 경계 정상');
+  assert.equal(bothReadyDiag.headlineTone, 'active');
+  assert.equal(bothReadyDiag.headlineBadge, '장중 실시간 운용 · 5중 방어막 정상');
+
+  // 5) 일반 휴장·개장 전·장후 마감 대기(warningShieldCount === 0)는 기존 정상 대기 표기를 유지한다.
+  for (const phase of ['disarmed', 'pre_open_ready', 'post_close_done'] as const) {
+    const waitDiag = deriveDashboardLiveDiagnosis(
+      createSlice({
+        autopilot: makeAutopilot({ armed: phase !== 'disarmed', phase, wsMode: 'idle' }),
+        serverNow: Date.parse(fixedIso),
+      }),
+      makeReadyAux(),
+      false,
+    );
+    assert.equal(waitDiag.warningShieldCount, 0);
+    assert.equal(waitDiag.lockedShieldCount, 0);
+    assert.equal(waitDiag.hudShieldTone, 'active');
+    assert.equal(waitDiag.hudShieldBadge, '5중 방어막 경계 정상');
+    assert.equal(waitDiag.headlineTone, 'healthy');
+  }
 });
 
-test('Major 3 — 4D 가상 시나리오 3D/2.5D shieldGateIds 및 nodeOverlays(shieldFlare)는 실계좌 잠금 변경에 100% 불변이다', () => {
-  const scenarioState = resolveDashboardScenarioState('normal-day-cycle', 0);
-  assert.deepEqual(scenarioState.shieldGateIds, ['db-shield-kill-switch']);
+test('Major 3 & R2 Minor 2 — 4D 가상 시나리오 정상 점검(shieldGateIds=[]) vs 차단 발동 구분 및 실계좌 잠금 0 누수', () => {
+  // R2 Minor 2: 정상 하루 운용(normal-day-cycle) 전 4단계와 응답 불명 복구 완료(stage 3)는 차단 쉴드 발동이 비어 있어야 한다.
+  for (const idx of [0, 1, 2, 3] as const) {
+    assert.deepEqual(resolveDashboardScenarioState('normal-day-cycle', idx).shieldGateIds, []);
+  }
+  assert.deepEqual(resolveDashboardScenarioState('unknown-order-buy-halt', 3).shieldGateIds, []);
+
+  const normalStep0 = resolveDashboardScenarioState('normal-day-cycle', 0);
+  assert.deepEqual(normalStep0.shieldGateIds, []);
 
   // A: 실계좌 방어막 전부 정상(unresolvedCount = 0)
   const cleanGraph = buildDashboardLensGraph(
@@ -568,43 +623,59 @@ test('Major 3 — 4D 가상 시나리오 3D/2.5D shieldGateIds 및 nodeOverlays(
   const liveLockedCanvas = resolveDashboardCanvasState({
     graph: lockedGraph,
     fourDMode: 'live',
-    scenarioState,
+    scenarioState: normalStep0,
     selectedNodeId: null,
   });
   assert.equal(liveLockedCanvas.shieldGateIds.has('db-shield-buy-halt'), true);
   assert.equal(liveLockedCanvas.canvasNodeOverlays['db-shield-buy-halt'].shieldFlare, true);
 
-  // 핵심 불변식: scenario 모드에서는 cleanGraph와 lockedGraph의 3D/2.5D 강조가 100% 동일해야 한다.
+  // 핵심 불변식 1: Scenario 1 Step 0(정상 점검 통과)에서 db-shield-kill-switch는 locked/shieldFlare가 아니며 실계좌 잠금 0 누수
   const scClean = resolveDashboardCanvasState({
     graph: cleanGraph,
     fourDMode: 'scenario',
-    scenarioState,
+    scenarioState: normalStep0,
     selectedNodeId: null,
   });
   const scLocked = resolveDashboardCanvasState({
     graph: lockedGraph,
     fourDMode: 'scenario',
-    scenarioState,
+    scenarioState: normalStep0,
     selectedNodeId: null,
   });
 
-  assert.deepEqual([...scClean.shieldGateIds].sort(), ['db-shield-kill-switch']);
-  assert.deepEqual([...scLocked.shieldGateIds].sort(), ['db-shield-kill-switch']);
-  assert.equal(scLocked.shieldGateIds.has('db-shield-buy-halt'), false);
-  assert.equal(scLocked.shieldGateIds.has('db-plane-l-lock'), false);
-
-  const flaredClean = Object.entries(scClean.canvasNodeOverlays)
-    .filter(([, ov]) => ov.shieldFlare)
-    .map(([id]) => id)
-    .sort();
-  const flaredLocked = Object.entries(scLocked.canvasNodeOverlays)
-    .filter(([, ov]) => ov.shieldFlare)
-    .map(([id]) => id)
-    .sort();
-  assert.deepEqual(flaredClean, ['db-shield-kill-switch']);
-  assert.deepEqual(flaredLocked, ['db-shield-kill-switch']);
+  assert.deepEqual([...scClean.shieldGateIds], []);
+  assert.deepEqual([...scLocked.shieldGateIds], []);
+  assert.equal(scLocked.canvasNodeOverlays['db-shield-kill-switch'].tone, 'active');
+  assert.equal(scLocked.canvasNodeOverlays['db-shield-kill-switch'].statusBadge, '정상 점검 통과');
+  assert.equal(scLocked.canvasNodeOverlays['db-shield-kill-switch'].shieldFlare, false);
   assert.equal(scLocked.canvasNodeOverlays['db-shield-buy-halt'].shieldFlare, false);
-  assert.deepEqual(scLocked.canvasNodeOverlays, buildDashboardScenarioOverlays(scenarioState));
+  assert.equal(
+    Object.values(scLocked.canvasNodeOverlays).some(ov => ov.shieldFlare),
+    false,
+  );
+  assert.deepEqual(scLocked.canvasNodeOverlays, scClean.canvasNodeOverlays);
+  assert.deepEqual(scLocked.canvasNodeOverlays, buildDashboardScenarioOverlays(normalStep0));
+
+  // 핵심 불변식 2: 차단 쉴드 발동 단계(unknown-order-buy-halt stage 2)는 지정 쉴드만 점등되며 타 실계좌 잠금 미혼입
+  const haltStep2 = resolveDashboardScenarioState('unknown-order-buy-halt', 2);
+  const scHaltClean = resolveDashboardCanvasState({
+    graph: cleanGraph,
+    fourDMode: 'scenario',
+    scenarioState: haltStep2,
+    selectedNodeId: null,
+  });
+  const scHaltLocked = resolveDashboardCanvasState({
+    graph: lockedGraph,
+    fourDMode: 'scenario',
+    scenarioState: haltStep2,
+    selectedNodeId: null,
+  });
+  assert.deepEqual([...scHaltLocked.shieldGateIds].sort(), [...haltStep2.shieldGateIds].sort());
+  assert.equal(scHaltLocked.canvasNodeOverlays['db-shield-buy-halt'].tone, 'locked');
+  assert.equal(scHaltLocked.canvasNodeOverlays['db-shield-buy-halt'].shieldFlare, true);
+  assert.equal(scHaltLocked.canvasNodeOverlays['db-shield-kill-switch'].shieldFlare, false);
+  assert.equal(scHaltLocked.canvasNodeOverlays['db-shield-foreign-order'].shieldFlare, false);
+  assert.deepEqual(scHaltLocked.canvasNodeOverlays, scHaltClean.canvasNodeOverlays);
 });
 
 test('Minor 2 — 17:00 이후 알파 채점 6단계는 당일 KST 일자 일치 근거가 있을 때만 완료로 표기한다', () => {
@@ -854,6 +925,195 @@ test('Major 1 & Minor 4 — 반복 경보 인과 압축기: 복구 완료 과거
   assert.equal(cleanDiag.totalImportantEventCount, 0);
   assert.equal(cleanDiag.totalUniqueCauseCount, 0);
   assert.ok(cleanDiag.alertSummaryBadge.includes('0건'));
+});
+
+test('R2 Major 1 — 실제 외부 브로커 주문 경보("로컬 원장에 없는 외부 브로커 주문...")는 일반 원장보다 우선 분류되어 4번 방어막과 100% 일치한다', () => {
+  const base = initialState();
+  const at = '2026-12-24T01:30:00.000Z';
+  const serverForeignEvents = [
+    {
+      id: 'fo-1',
+      time: at,
+      level: 'error' as const,
+      title: '미확인 외부 브로커 주문 감지',
+      detail: '로컬 원장에 없는 외부 브로커 주문(005930 매수 5주, #990011)이 감지되어 자동 경로 신규 매수를 차단했습니다.',
+      read: false,
+      target: 'orders' as const,
+      environment: 'kis-paper' as const,
+    },
+    {
+      id: 'fo-2',
+      time: '2026-12-24T01:29:00.000Z',
+      level: 'error' as const,
+      title: '유예 외부 브로커 주문 미확인 확정',
+      detail: '복구 매칭 유예(pending_match) 중이던 브로커 주문이 로컬 주문과 연결되지 않아 미확인 외부 주문으로 확정했습니다.',
+      read: false,
+      target: 'orders' as const,
+      environment: 'kis-paper' as const,
+    },
+    {
+      id: 'fo-3',
+      time: '2026-12-24T01:28:00.000Z',
+      level: 'error' as const,
+      title: '확인된 외부 주문 추가 체결 감지(재잠금)',
+      detail: '개별 확인 해제했던 외부 주문에 추가 체결이 감지되어 자동 경로 신규 매수를 재차단했습니다.',
+      read: false,
+      target: 'orders' as const,
+      environment: 'kis-paper' as const,
+    },
+  ];
+
+  // A: foreignOrderBuyBlocked = true, unresolvedCount = 0, executionBuyHalt 열림 → 카드·배너·4번 방어막 모두 외부 차단 활성
+  const lockedDiag = deriveDashboardLiveDiagnosis(
+    createSlice({
+      state: { ...base, events: serverForeignEvents },
+      paperRisk: { day: '20261224', baselineEquity: 10_000_000, unresolvedCount: 0, orders: null },
+      executionBuyHaltLocked: false,
+      foreignOrderBuyBlocked: true,
+      autopilot: makeAutopilot({ armed: false, phase: 'disarmed', wsMode: 'idle' }),
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.equal(lockedDiag.shields.find(s => s.id === 'execution-buy-halt')?.status, 'open');
+  assert.equal(lockedDiag.shields.find(s => s.id === 'foreign-order-block')?.status, 'locked');
+  assert.equal(lockedDiag.headlineBadge, '외부 주문 충돌 · 신규 매수 차단');
+  assert.equal(lockedDiag.alertCards.length, 3);
+  for (const card of lockedDiag.alertCards) {
+    assert.equal(card.nodeId, 'db-shield-foreign-order');
+    assert.ok(card.autoDefenseResult.includes('foreignOrderBuyBlocked 차단 활성'));
+    assert.equal(card.autoDefenseResult.includes('잠금 해제됨'), false);
+    assert.equal(card.autoDefenseResult.includes('정상 열림'), false);
+  }
+
+  // B: foreignOrderBuyBlocked = false → 4번 방어막 정상 열림 + 카드도 외부 주문 정상 열림으로 일치
+  const openDiag = deriveDashboardLiveDiagnosis(
+    createSlice({
+      state: { ...base, events: [serverForeignEvents[0]] },
+      paperRisk: { day: '20261224', baselineEquity: 10_000_000, unresolvedCount: 0, orders: null },
+      executionBuyHaltLocked: false,
+      foreignOrderBuyBlocked: false,
+      autopilot: makeAutopilot({ armed: false, phase: 'disarmed', wsMode: 'idle' }),
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.equal(openDiag.shields.find(s => s.id === 'foreign-order-block')?.status, 'open');
+  assert.equal(openDiag.alertCards.length, 1);
+  assert.equal(openDiag.alertCards[0].nodeId, 'db-shield-foreign-order');
+  assert.ok(openDiag.alertCards[0].autoDefenseResult.includes('잠금 해제됨'));
+  assert.ok(openDiag.alertCards[0].autoDefenseResult.includes('외부 충돌 없음'));
+  assert.equal(openDiag.alertCards[0].autoDefenseResult.includes('불명/원장'), false);
+});
+
+test('R2 Minor 1 — autopilot 스냅샷 부재(standby) 상태에서 과거 손실·위험 경보는 정상 열림이 아닌 확인 대기를 표시한다', () => {
+  const base = initialState();
+  const riskEvent = {
+    id: 'risk-past-1',
+    time: '2026-12-24T01:30:00.000Z',
+    level: 'warning' as const,
+    title: '일일 손실 한도 도달 주의',
+    detail: '위험 한도 점검이 필요합니다.',
+    read: false,
+    target: 'risk' as const,
+    environment: 'kis-paper' as const,
+  };
+
+  // autopilot 부재 → protective-only-latch status === 'standby'
+  const standbyDiag = deriveDashboardLiveDiagnosis(
+    createSlice({
+      state: { ...base, events: [riskEvent] },
+      autopilot: undefined,
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.equal(standbyDiag.shields.find(s => s.id === 'protective-only-latch')?.status, 'standby');
+  assert.equal(standbyDiag.alertCards.length, 1);
+  assert.ok(standbyDiag.alertCards[0].autoDefenseResult.includes('확인 대기'));
+  assert.equal(standbyDiag.alertCards[0].autoDefenseResult.includes('잠금 해제됨'), false);
+  assert.equal(standbyDiag.alertCards[0].autoDefenseResult.includes('정상 열림'), false);
+
+  // 대조: autopilot 스냅샷이 있고 둘 다 명시적 open일 때만 해제됨(정상 열림) 표기
+  const openDiag = deriveDashboardLiveDiagnosis(
+    createSlice({
+      state: { ...base, events: [riskEvent] },
+      autopilot: makeAutopilot({ armed: false, phase: 'disarmed', wsMode: 'idle' }),
+    }),
+    makeReadyAux(),
+    false,
+  );
+  assert.equal(openDiag.shields.find(s => s.id === 'protective-only-latch')?.status, 'open');
+  assert.ok(openDiag.alertCards[0].autoDefenseResult.includes('해제됨 (정상 열림)'));
+});
+
+test('R2 Minor 3 — defense_only_rest 전환 설명은 소켓 단절 실근거 유무에 따라 단절 사유와 중립 모드 안내를 구분한다', () => {
+  const fixedIso = '2026-12-24T06:35:00.000Z';
+  const defenseAutopilot = makeAutopilot({
+    armed: true,
+    phase: 'defense_only_rest',
+    wsMode: 'defense_only_rest',
+  });
+
+  // 1) 소켓 단절·오류 근거 없음 (폐장 직후 대기 구간 또는 정상 realtime) → 단절로 단정 금지, 모드 중심 중립 안내
+  for (const rt of [
+    undefined,
+    {
+      phase: 'ready' as const,
+      required: false,
+      ordersAllowed: false,
+      message: '폐장 직후 대기',
+      code: '005930',
+      lastQuoteAt: fixedIso,
+      lastNoticeAt: fixedIso,
+      reconciledAt: fixedIso,
+      price: 75_000,
+      fresh: true,
+      quoteSeconds: 5,
+    },
+  ]) {
+    const neutralDiag = deriveDashboardLiveDiagnosis(
+      createSlice({ autopilot: defenseAutopilot, realtime: rt, serverNow: Date.parse(fixedIso) }),
+      makeReadyAux(),
+      false,
+    );
+    const wsShield = neutralDiag.shields.find(s => s.id === 'ws-rest-reconcile')!;
+    assert.equal(wsShield.status, 'locked');
+    assert.equal(wsShield.plainExplanation.includes('단절'), false);
+    assert.ok(wsShield.plainExplanation.includes('방어 전용 REST 모드로 운용 중'));
+    assert.equal(neutralDiag.headlineBadge.includes('소켓 단절'), false);
+    assert.equal(neutralDiag.headlineBadge, '방어 전용 REST 전환 · 신규 매수 보류');
+    assert.equal(neutralDiag.headlineNow.includes('단절'), false);
+  }
+
+  // 2) 소켓 단절·오류 실근거 존재 → 소켓 단절 사유 명시
+  for (const rtPhase of ['disconnected', 'error'] as const) {
+    const discDiag = deriveDashboardLiveDiagnosis(
+      createSlice({
+        autopilot: defenseAutopilot,
+        realtime: {
+          phase: rtPhase,
+          required: true,
+          ordersAllowed: false,
+          message: '소켓 단절',
+          code: '005930',
+          lastQuoteAt: null,
+          lastNoticeAt: fixedIso,
+          reconciledAt: null,
+          price: null,
+          fresh: false,
+        },
+        serverNow: Date.parse(fixedIso),
+      }),
+      makeReadyAux(),
+      false,
+    );
+    const wsShield = discDiag.shields.find(s => s.id === 'ws-rest-reconcile')!;
+    assert.equal(wsShield.status, 'locked');
+    assert.ok(wsShield.plainExplanation.includes('실시간 소켓 단절'));
+    assert.ok(discDiag.headlineBadge.includes('소켓 단절'));
+    assert.ok(discDiag.headlineNow.includes('단절'));
+  }
 });
 
 test('불변식 4 — 발표 모드(presentationMode) 완전 비식별화 및 민감 식별자·사설 IP·로컬 경로 차단', () => {

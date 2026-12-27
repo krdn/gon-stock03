@@ -388,7 +388,7 @@ export function buildDashboardScenarioOverlays(
       pulseIntensity = 0.85;
     } else if (isActive) {
       tone = 'active';
-      statusBadge = scenarioState.stage.stepLabel;
+      statusBadge = isNormalCycle ? '정상 점검 통과' : scenarioState.stage.stepLabel;
       pulseIntensity = 0.65;
     }
 

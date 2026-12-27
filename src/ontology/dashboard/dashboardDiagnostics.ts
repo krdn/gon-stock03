@@ -809,7 +809,9 @@ interface AlertDefenseLiveContext {
   available: boolean;
   shieldsById: ReadonlyMap<DashboardShieldStatus['id'], DashboardShieldStatus>;
   lockedShieldCount: number;
+  warningShieldCount: number;
   isDefenseOnlyRest: boolean;
+  hasSocketDisconnectEvidence: boolean;
   manualSocketDisconnected: boolean;
   kisConnected: boolean;
 }
@@ -817,7 +819,10 @@ interface AlertDefenseLiveContext {
 /**
  * 반복 경보(`×23`, `×4` 등)를 `[원인 클러스터 → 현재 자동 방어 결과 → 권장 확인 행동 1가지]` 인과 카드로 압축한다.
  * - Major 1: 과거 경보 문자열만으로 현재 매수 잠금/REST 전환을 단정하지 않고,
+ *   외부 브로커 주문('외부 주문'/'외부 브로커'/'foreign')을 일반 원장·불명 분기보다 먼저 판정해
  *   상단 5중 방어막(`shieldsById`)의 실제 현재 상태와 100% 정합된 현재 방어 결과를 생성한다.
+ * - Minor 1: 모든 경보 원인 분기에서 명시적 `status === 'open'`일 때만 '현재 잠금 해제됨 (정상 열림...)'을 표기하고,
+ *   `status === 'standby'` 또는 미확정 상태일 때는 '현재 상태 확인 대기'로 분기한다.
  */
 function compressAlertsToCauseCards(
   deduped: readonly DedupedImportantAlert[],
@@ -839,28 +844,58 @@ function compressAlertsToCauseCards(
       ? OFFLINE_PENDING_LABEL
       : liveCtx.lockedShieldCount > 0
         ? '현재 안전 방어막 잠금 활성 중 · 상단 5중 방어막에서 차단 원인을 확인하세요'
-        : '현재 활성 방어막 잠금 없음 (읽기 전용 관측 유지) · 과거 운영 경보 이력';
+        : liveCtx.warningShieldCount > 0
+          ? '현재 확인 대기 방어막 있음 · 상단 5중 방어막에서 확인 필요 항목을 점검하세요'
+          : '현재 활성 방어막 잠금 없음 (읽기 전용 관측 유지) · 과거 운영 경보 이력';
     let recommendedAction = '전체 알림 화면에서 최신 경보 이력을 1회 확인하세요.';
     let actionLabel = '전체 알림(/alerts) 확인';
     let actionHref = item.targetPath || '/alerts';
     let nodeId = 'db-alert-compressor';
     let maskedCategory = item.event.level === 'error' ? '운영 오류 클러스터' : '운영 경고 클러스터';
 
+    // Major 1: 실제 외부 브로커 주문 경보("로컬 원장에 없는 외부 브로커 주문..." 등)에 '원장' 문자열이 포함되므로
+    // 외부 주문 분기를 일반 '원장'/'불명' 및 소켓 분기보다 반드시 앞쪽에 배치해 shForeign 상태를 참조한다.
     if (
+      combined.includes('외부 주문') ||
+      combined.includes('외부 브로커') ||
+      combined.includes('foreign')
+    ) {
+      maskedCategory = '외부 주문 충돌 경보 클러스터';
+      if (!liveCtx.available) {
+        autoDefenseResult = OFFLINE_PENDING_LABEL;
+      } else if (shForeign?.status === 'locked') {
+        autoDefenseResult = '현재 foreignOrderBuyBlocked 차단 활성 · 수량 불일치 방지를 위해 신규 매수 차단 중';
+      } else if (shForeign?.status === 'open') {
+        autoDefenseResult = '현재 잠금 해제됨 (정상 열림 · 외부 충돌 없음) · 과거 외부 주문 경보 이력';
+      } else {
+        autoDefenseResult = '현재 상태 확인 대기 (외부 주문 차단 미확정) · 과거 외부 주문 경보 이력';
+      }
+      recommendedAction =
+        shForeign?.status === 'locked'
+          ? '원장(#paper-ledger)에서 앱 밖에서 발생한 외부 주문 내역을 확인·대조한 뒤 해제하세요.'
+          : '원장(#paper-ledger)에서 과거 외부 주문 대조 이력을 확인할 수 있습니다.';
+      actionLabel = '원장 확인(/paper) 이동';
+      actionHref = '/paper#paper-ledger';
+      nodeId = 'db-shield-foreign-order';
+    } else if (
       combined.includes('websocket') ||
       combined.includes('소켓') ||
       combined.includes('실시간') ||
-      combined.includes('ws')
+      /\bws\b/.test(combined)
     ) {
       maskedCategory = '실시간 소켓·시세 경보 클러스터';
       if (!liveCtx.available) {
         autoDefenseResult = OFFLINE_PENDING_LABEL;
       } else if (liveCtx.isDefenseOnlyRest && shWsRest?.status === 'locked') {
-        autoDefenseResult = '현재 방어 전용 REST 전환 활성 · 장중 신규 매수 보류 중 (임의 거래 재개 차단)';
+        autoDefenseResult = liveCtx.hasSocketDisconnectEvidence
+          ? '현재 방어 전용 REST 전환 활성 (소켓 단절 감지) · 장중 신규 매수 보류 중 (임의 거래 재개 차단)'
+          : '현재 방어 전용 REST 전환 활성 · 신규 매수 보류 및 기존 보유 보호 감시 유지 중';
       } else if (liveCtx.manualSocketDisconnected) {
         autoDefenseResult = '현재 수동 시세 단절 대기 상태 (자율 방어 REST 전환 비활성) · 소켓 점검 필요';
       } else if (shWsRest?.status === 'open') {
         autoDefenseResult = '현재 실시간 WS·원장 정상 열림 (방어 REST 전환 비활성) · 과거 소켓 경보 이력';
+      } else if (shWsRest?.status === 'standby' && shWsRest.tone === 'warning') {
+        autoDefenseResult = '현재 시세·원장 대조 확인 대기 (방어 REST 전환 비활성) · 과거 소켓 경보 이력';
       } else {
         autoDefenseResult = '현재 대기 상태 (방어 REST 전환 비활성) · 과거 소켓 경보 이력';
       }
@@ -880,37 +915,28 @@ function compressAlertsToCauseCards(
         autoDefenseResult = OFFLINE_PENDING_LABEL;
       } else if (shBuyHalt?.status === 'locked') {
         autoDefenseResult = '현재 executionBuyHalt 매수 잠금 활성 · 동일 종목 중복 매수 전면 차단 중';
-      } else {
+      } else if (shBuyHalt?.status === 'open') {
         autoDefenseResult = '현재 잠금 해제됨 (정상 열림 · 체결 이상 없음) · 과거 불명/원장 경보 이력';
+      } else {
+        autoDefenseResult = '현재 상태 확인 대기 (매수 차단 미확정) · 과거 불명/원장 경보 이력';
       }
       recommendedAction =
         shBuyHalt?.status === 'locked'
           ? '재주문하지 말고 원장(#paper-ledger)에서 KIS 당일 주문과 대조·복구하세요.'
-          : '현재 잠금은 해제되어 있으며 과거 원장 경보 이력은 #paper-ledger에서 확인할 수 있습니다.';
+          : shBuyHalt?.status === 'open'
+            ? '현재 잠금은 해제되어 있으며 과거 원장 경보 이력은 #paper-ledger에서 확인할 수 있습니다.'
+            : '원장(#paper-ledger)에서 현재 미확정 주문 및 체결 대조 상태를 확인하세요.';
       actionLabel = '원장 복구(/paper) 이동';
       actionHref = '/paper#paper-ledger';
       nodeId = 'db-shield-buy-halt';
-    } else if (
-      combined.includes('외부 주문') ||
-      combined.includes('foreign')
-    ) {
-      maskedCategory = '외부 주문 충돌 경보 클러스터';
-      if (!liveCtx.available) {
-        autoDefenseResult = OFFLINE_PENDING_LABEL;
-      } else if (shForeign?.status === 'locked') {
-        autoDefenseResult = '현재 foreignOrderBuyBlocked 차단 활성 · 수량 불일치 방지를 위해 신규 매수 차단 중';
-      } else {
-        autoDefenseResult = '현재 잠금 해제됨 (정상 열림 · 외부 충돌 없음) · 과거 외부 주문 경보 이력';
-      }
-      recommendedAction = '원장(#paper-ledger)에서 앱 밖에서 발생한 외부 주문 내역을 확인하세요.';
-      actionLabel = '원장 확인(/paper) 이동';
-      actionHref = '/paper#paper-ledger';
-      nodeId = 'db-shield-foreign-order';
     } else if (
       combined.includes('긴급정지') ||
       combined.includes('손실') ||
       combined.includes('한도') ||
       combined.includes('위험') ||
+      combined.includes('보호매도') ||
+      combined.includes('losslatch') ||
+      combined.includes('protective') ||
       item.event.target === 'risk'
     ) {
       maskedCategory = '리스크·한도 경보 클러스터';
@@ -920,15 +946,20 @@ function compressAlertsToCauseCards(
         autoDefenseResult = '현재 긴급정지(Kill Switch) 잠금 활성 · 자동·수동 신규 주문 전면 차단 중';
       } else if (shProt?.status === 'locked') {
         autoDefenseResult = '현재 보호매도 전용·손실 래치 잠금 활성 · 신규 매수 차단 및 보유 보호만 유지 중';
-      } else {
+      } else if (shKill?.status === 'open' && shProt?.status === 'open') {
         autoDefenseResult = '현재 긴급정지·보호 래치 해제됨 (정상 열림) · 과거 리스크 경보 이력';
+      } else {
+        autoDefenseResult = '현재 상태 확인 대기 (보호 래치·자율 스냅샷 미확정) · 과거 리스크·한도 경보 이력';
       }
       recommendedAction = '위험 관리(/risk)에서 긴급정지 여부와 일일 손실 한도를 점검하세요.';
       actionLabel = '위험 관리(/risk) 확인';
       actionHref = '/risk';
-      nodeId = shProt?.status === 'locked' && shKill?.status !== 'locked'
-        ? 'db-shield-protective-only'
-        : 'db-shield-kill-switch';
+      nodeId =
+        (shProt?.status === 'locked' && shKill?.status !== 'locked') ||
+        (shProt?.status === 'standby' &&
+          (combined.includes('손실') || combined.includes('한도') || combined.includes('보호')))
+          ? 'db-shield-protective-only'
+          : 'db-shield-kill-switch';
     } else if (
       combined.includes('전략') ||
       combined.includes('신호') ||
@@ -939,6 +970,8 @@ function compressAlertsToCauseCards(
         autoDefenseResult = OFFLINE_PENDING_LABEL;
       } else if (liveCtx.lockedShieldCount > 0) {
         autoDefenseResult = '현재 안전 방어막 잠금 활성 중 · 조건 미충족·차단 전략 발주 보류';
+      } else if (liveCtx.warningShieldCount > 0) {
+        autoDefenseResult = '현재 방어막 확인 대기 상태 (전략 평가 기록 전용) · 과거 전략 경보 이력';
       } else {
         autoDefenseResult = '현재 활성 방어막 차단 없음 (전략 평가 기록 전용) · 과거 전략 경보 이력';
       }
@@ -1155,10 +1188,11 @@ export function deriveDashboardLiveDiagnosis(
   // ── 3) 5중 안전 방어막 (Hard Gate Shield) — 오프라인 시 5종 전부 '확인 대기 (오프라인)' 통일 ──
   const ordersFresh = evaluateOrdersFreshness(available, paperRisk, validServerNow);
   const realtimeGate = evaluateRealtimeGate(available, realtime, validServerNow);
-  const manualSocketDisconnected =
+  // Minor 3: 실시간 소켓 단절·오류 실근거 여부를 별도로 판정해 폐장 직후 등 비단절 defense_only_rest를 단절로 오표시하지 않는다.
+  const hasSocketDisconnectEvidence =
     available &&
-    !isDefenseOnlyRest &&
     (realtime?.phase === 'error' || realtime?.phase === 'disconnected');
+  const manualSocketDisconnected = !isDefenseOnlyRest && hasSocketDisconnectEvidence;
 
   const buildFiveShields = (): DashboardShieldStatus[] => {
     if (!available) {
@@ -1251,8 +1285,9 @@ export function deriveDashboardLiveDiagnosis(
       wsShieldStatus = 'locked';
       wsShieldBadge = '잠금 · 방어 전용 REST 전환';
       wsShieldTone = 'alert';
-      wsShieldExplanation =
-        '장중 자율 실시간 소켓 단절로 방어 전용 REST 모드로 전환하여 신규 매수를 보류하고 기존 보유 보호 감시만 유지 중입니다.';
+      wsShieldExplanation = hasSocketDisconnectEvidence
+        ? '실시간 소켓 단절·오류가 감지되어 방어 전용 REST 모드로 전환했으며 신규 매수를 보류하고 기존 보유 보호 감시만 유지 중입니다.'
+        : '방어 전용 REST 모드로 운용 중이며 신규 매수를 보류하고 기존 보유 보호 감시만 유지 중입니다.';
       wsShieldGuide =
         '/paper#paper-realtime 및 /settings에서 실시간 연결과 REST 원장 대조를 점검하세요.';
     } else if (manualSocketDisconnected) {
@@ -1435,6 +1470,13 @@ export function deriveDashboardLiveDiagnosis(
 
   const shields = buildFiveShields();
   const lockedShieldCount = shields.filter(s => s.status === 'locked').length;
+  // R2 Major 2: 잠금(locked)은 아니지만 시세·원장·스냅샷·수동 단절 등으로 확인이 필요한 경고 대기 방어막도 함께 집계한다.
+  const warningShieldCount = available
+    ? shields.filter(s => s.status !== 'locked' && s.tone === 'warning').length
+    : 0;
+  const shieldsById = new Map(shields.map(sh => [sh.id, sh]));
+  const wsShield = shieldsById.get('ws-rest-reconcile');
+  const wsWarningStandby = available && wsShield?.status === 'standby' && wsShield.tone === 'warning';
 
   // ── 4) KIS 모의 계좌 요약 vs DEMO 합성 계좌 요약 엄격 분리 (KIS 미조회 시 DEMO 폴백 절대 금지) ──
   const buildKisAccount = (): DashboardKisAccountSummary => {
@@ -1594,13 +1636,14 @@ export function deriveDashboardLiveDiagnosis(
     ? state.events.filter(e => e.level !== 'info').length
     : 0;
   const totalUniqueCauseCount = dedupedImportant.length;
-  const shieldsById = new Map(shields.map(sh => [sh.id, sh]));
   const alertCards = available
     ? compressAlertsToCauseCards(dedupedImportant, presentationMode, {
         available,
         shieldsById,
         lockedShieldCount,
+        warningShieldCount,
         isDefenseOnlyRest,
+        hasSocketDisconnectEvidence,
         manualSocketDisconnected,
         kisConnected: connection.connected,
       })
@@ -1691,9 +1734,12 @@ export function deriveDashboardLiveDiagnosis(
     headlineNextHref = '/paper#paper-ledger';
   } else if (isDefenseOnlyRest) {
     headlineTone = 'warning';
-    headlineBadge = '소켓 단절 · 방어 전용 REST 전환';
-    headlineNow =
-      '장중 실시간 WebSocket이 단절되어 임의 신규 매수를 차단하고 방어 전용 REST 감시로 전환했습니다.';
+    headlineBadge = hasSocketDisconnectEvidence
+      ? '소켓 단절 · 방어 전용 REST 전환'
+      : '방어 전용 REST 전환 · 신규 매수 보류';
+    headlineNow = hasSocketDisconnectEvidence
+      ? '실시간 WebSocket 단절·오류가 감지되어 신규 매수를 차단하고 방어 전용 REST 감시로 전환했습니다.'
+      : '방어 전용 REST 모드로 운용 중이며 신규 매수를 보류하고 기존 보유 보호 감시만 유지 중입니다.';
     headlineNextLabel = '실시간 대조(#paper-realtime)';
     headlineNextHref = '/paper#paper-realtime';
   } else if (isPhaseHalted && autopilot?.haltReason) {
@@ -1705,13 +1751,47 @@ export function deriveDashboardLiveDiagnosis(
     headlineNextHref = haltMeta.actionHref.startsWith('#') ? `/paper${haltMeta.actionHref}` : haltMeta.actionHref;
   } else if (autopilot?.armed) {
     if (operational.isActivelyMonitoringLiveWs) {
-      headlineTone = 'active';
-      headlineBadge = presentationMode
-        ? '장중 실시간 운용 중 (비공개)'
-        : '장중 실시간 운용 · 5중 방어막 정상';
-      headlineNow = presentationMode
-        ? '자율 모의매매가 장중 실시간 운용 중입니다(수치·전략명 비공개). 5중 안전 방어막이 한도 내 주문을 감시하고 있습니다.'
-        : `자율 모의매매가 "${executionModeLabel}" 모드로 장중 실시간 운용 중이며 5중 안전 방어막이 정상 감시하고 있습니다.`;
+      if (warningShieldCount > 0) {
+        // R2 Major 2: live_ws 구간이라도 시세 신선도 만료 또는 60초 원장 대조 미확인 등 경고 대기 방어막이 있으면
+        // 상단 배너가 '5중 방어막 정상'으로 단정되지 않고 확인 필요 경고 상태를 표시한다.
+        headlineTone = 'warning';
+        headlineBadge = presentationMode
+          ? '장중 실시간 운용 · 시세·원장 확인 필요 (비공개)'
+          : wsWarningStandby
+            ? '장중 실시간 운용 · 시세·원장 확인 필요'
+            : `장중 실시간 운용 · 방어막 확인 필요 ${warningShieldCount}건`;
+        if (wsWarningStandby && !realtimeGate.ready && !ordersFresh.ordersKnown) {
+          headlineNow =
+            '자율 단계는 live_ws이나 실시간 시세 신선도(또는 주문허용)와 60초 이내 REST 원장 대조가 모두 확인 대기 상태입니다. 시세와 당일 주문을 최신 대조하세요.';
+        } else if (wsWarningStandby && !realtimeGate.ready) {
+          headlineNow =
+            '자율 단계는 live_ws이나 실시간 WebSocket 시세 신선도 또는 주문허용 상태가 확인 대기 중입니다. 실시간 연결 상태를 점검하세요.';
+        } else if (wsWarningStandby && !ordersFresh.ordersKnown) {
+          headlineNow =
+            '실시간 WebSocket 시세는 수신 중이나 60초 이내 REST 당일 주문 원장 대조가 미확인·만료 상태입니다. 당일 주문을 최신 대조하세요.';
+        } else {
+          headlineNow =
+            '자율 모의매매가 장중 실시간 운용 중이나 확인 대기 중인 방어막이 있습니다. 아래 5중 안전 방어막 상세를 점검하세요.';
+        }
+        headlineNextLabel =
+          wsWarningStandby && realtimeGate.ready && !ordersFresh.ordersKnown
+            ? '원장 대조(#paper-broker)'
+            : '실시간 대조(#paper-realtime)';
+        headlineNextHref =
+          wsWarningStandby && realtimeGate.ready && !ordersFresh.ordersKnown
+            ? '/paper#paper-broker'
+            : '/paper#paper-realtime';
+      } else {
+        headlineTone = 'active';
+        headlineBadge = presentationMode
+          ? '장중 실시간 운용 중 (비공개)'
+          : '장중 실시간 운용 · 5중 방어막 정상';
+        headlineNow = presentationMode
+          ? '자율 모의매매가 장중 실시간 운용 중입니다(수치·전략명 비공개). 5중 안전 방어막이 한도 내 주문을 감시하고 있습니다.'
+          : `자율 모의매매가 "${executionModeLabel}" 모드로 장중 실시간 운용 중이며 5중 안전 방어막이 정상 감시하고 있습니다.`;
+        headlineNextLabel = '자율 관제판(#paper-autopilot)';
+        headlineNextHref = '/paper#paper-autopilot';
+      }
     } else {
       // 이슈 #560 Minor 2 완전 해결: armed=true여도 비-live_ws(post_close_done/pre_open_ready/arming/shadow 등)에서는
       // '실시간 감시 중'으로 단정하지 않고 operational.newBuyStatusLabel과 100% 정합된 중립 문구 사용
@@ -1720,9 +1800,9 @@ export function deriveDashboardLiveDiagnosis(
       headlineNow = presentationMode
         ? `자율 모의매매가 비공개 상태로 "${operational.newBuyStatusLabel}" 단계에 있습니다(장중 실시간 발주 구간 아님).`
         : `현재 상태는 "${operational.newBuyStatusLabel}"입니다(장애가 아니며 장중 실시간 WS 조건 충족 시 자동 진입합니다).`;
+      headlineNextLabel = '자율 관제판(#paper-autopilot)';
+      headlineNextHref = '/paper#paper-autopilot';
     }
-    headlineNextLabel = '자율 관제판(#paper-autopilot)';
-    headlineNextHref = '/paper#paper-autopilot';
   } else if (alertCards.length > 0) {
     headlineTone = alertSummaryTone;
     headlineBadge = alertSummaryBadge;
@@ -1735,7 +1815,9 @@ export function deriveDashboardLiveDiagnosis(
     headlineTone = operational.phasePlainTone;
     headlineBadge = operational.phasePlainBadge;
     headlineNow =
-      '현재 활성 방어막 차단이 없으며 대기·마감 상태입니다. 상단 4D 시나리오 4종으로 하루 운용과 장애 방어 흐름을 가상 재생할 수 있습니다.';
+      warningShieldCount > 0
+        ? '활성 잠금은 없으나 확인 대기 중인 방어막이 있습니다. 아래 5중 방어막 카드에서 확인 필요 항목을 점검하세요.'
+        : '현재 활성 방어막 차단이 없으며 대기·마감 상태입니다. 상단 4D 시나리오 4종으로 하루 운용과 장애 방어 흐름을 가상 재생할 수 있습니다.';
     headlineNextLabel = '대시보드 홈(/dashboard) 열기';
     headlineNextHref = '/dashboard';
   }
@@ -1744,13 +1826,17 @@ export function deriveDashboardLiveDiagnosis(
     ? OFFLINE_PENDING_LABEL
     : lockedShieldCount > 0
       ? `방어막 잠금 ${formatOntologyCount(lockedShieldCount, '건', presentationMode)}`
-      : '5중 방어막 경계 정상';
+      : warningShieldCount > 0
+        ? `방어막 확인 필요 ${formatOntologyCount(warningShieldCount, '건', presentationMode)}`
+        : '5중 방어막 경계 정상';
 
   const hudShieldTone: LiveHealthTone = !available
     ? 'warning'
     : lockedShieldCount > 0
       ? 'alert'
-      : 'active';
+      : warningShieldCount > 0
+        ? 'warning'
+        : 'active';
 
   const hudAccountBadge = !available
     ? OFFLINE_PENDING_LABEL
@@ -1782,6 +1868,7 @@ export function deriveDashboardLiveDiagnosis(
     activeTimelineStageId: timeline.activeId,
     shields,
     lockedShieldCount,
+    warningShieldCount,
     kisAccount,
     demoAccount,
     alertCards,

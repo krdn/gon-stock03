@@ -799,6 +799,8 @@ export interface DashboardLiveDiagnosis {
   activeTimelineStageId: DashboardTimelineStageId | null;
   shields: readonly DashboardShieldStatus[];
   lockedShieldCount: number;
+  /** 잠금(locked)은 아니지만 시세·원장·스냅샷·수동 단절 등으로 확인이 필요한 경고 대기 방어막 수. */
+  warningShieldCount: number;
   kisAccount: DashboardKisAccountSummary;
   demoAccount: DashboardDemoAccountSummary;
   alertCards: readonly DashboardAlertCauseCard[];

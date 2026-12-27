@@ -892,9 +892,11 @@ export default function Ontology() {
                 className={`ontology-pill ${
                   dashboardGraph.diagnosis.phasePlainTone === 'alert'
                     ? 'is-alert'
-                    : dashboardGraph.diagnosis.phasePlainTone === 'active'
-                      ? 'is-active'
-                      : 'is-safe'
+                    : dashboardGraph.diagnosis.phasePlainTone === 'warning'
+                      ? 'is-warning'
+                      : dashboardGraph.diagnosis.phasePlainTone === 'active'
+                        ? 'is-active'
+                        : 'is-safe'
                 }`}
                 data-testid="ontology-dashboard-status-pill"
               >
@@ -905,9 +907,11 @@ export default function Ontology() {
                 className={`ontology-pill ${
                   dashboardGraph.diagnosis.hudShieldTone === 'alert'
                     ? 'is-alert'
-                    : dashboardGraph.diagnosis.hudShieldTone === 'active'
-                      ? 'is-active'
-                      : ''
+                    : dashboardGraph.diagnosis.hudShieldTone === 'warning'
+                      ? 'is-warning'
+                      : dashboardGraph.diagnosis.hudShieldTone === 'active'
+                        ? 'is-active'
+                        : ''
                 }`}
                 data-testid="ontology-dashboard-shield-pill"
               >

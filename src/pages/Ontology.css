@@ -73,6 +73,12 @@
   color: #fda4af;
 }
 
+.ontology-pill.is-warning {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(251, 191, 36, 0.6);
+  color: #fde68a;
+}
+
 .ontology-pill.metric {
   font-variant-numeric: tabular-nums;
   color: #e2e8f0;
