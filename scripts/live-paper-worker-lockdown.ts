@@ -20,6 +20,7 @@ import http from 'node:http';
 import http2 from 'node:http2';
 import https from 'node:https';
 import inspector from 'node:inspector';
+import inspectorPromises from 'node:inspector/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 import tls from 'node:tls';
@@ -122,6 +123,10 @@ export function installLivePaperWorkerOfflineLockdown(): void {
 
   inspector.open = (() =>
     throwWorkerNetworkForbidden('inspector.open')) as unknown as typeof inspector.open;
+  inspector.waitForDebugger = (() =>
+    throwWorkerNetworkForbidden(
+      'inspector.waitForDebugger',
+    )) as unknown as typeof inspector.waitForDebugger;
   if (inspector.Session?.prototype) {
     inspector.Session.prototype.connect = (() =>
       throwWorkerNetworkForbidden(
@@ -131,6 +136,32 @@ export function installLivePaperWorkerOfflineLockdown(): void {
       throwWorkerNetworkForbidden(
         'inspector.Session.prototype.connectToMainThread',
       )) as unknown as typeof inspector.Session.prototype.connectToMainThread;
+    inspector.Session.prototype.post = (() =>
+      throwWorkerNetworkForbidden(
+        'inspector.Session.prototype.post',
+      )) as unknown as typeof inspector.Session.prototype.post;
+  }
+  inspectorPromises.open = (() =>
+    throwWorkerNetworkForbidden(
+      'inspector/promises.open',
+    )) as unknown as typeof inspectorPromises.open;
+  inspectorPromises.waitForDebugger = (() =>
+    throwWorkerNetworkForbidden(
+      'inspector/promises.waitForDebugger',
+    )) as unknown as typeof inspectorPromises.waitForDebugger;
+  if (inspectorPromises.Session?.prototype) {
+    inspectorPromises.Session.prototype.connect = (() =>
+      throwWorkerNetworkForbidden(
+        'inspector/promises.Session.prototype.connect',
+      )) as unknown as typeof inspectorPromises.Session.prototype.connect;
+    inspectorPromises.Session.prototype.connectToMainThread = (() =>
+      throwWorkerNetworkForbidden(
+        'inspector/promises.Session.prototype.connectToMainThread',
+      )) as unknown as typeof inspectorPromises.Session.prototype.connectToMainThread;
+    inspectorPromises.Session.prototype.post = (async () =>
+      throwWorkerNetworkForbidden(
+        'inspector/promises.Session.prototype.post',
+      )) as unknown as typeof inspectorPromises.Session.prototype.post;
   }
 
   // 3) HTTP / HTTPS / HTTP2 / NET / TLS / DGRAM 전면 봉쇄

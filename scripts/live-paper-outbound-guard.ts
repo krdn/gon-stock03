@@ -26,6 +26,8 @@ import { EventEmitter } from 'node:events';
 import { lstatSync, realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import inspector from 'node:inspector';
+import inspectorPromises from 'node:inspector/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import net, { type AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -815,6 +817,46 @@ export function installLivePaperOutboundGuard(
     origWorkerThreadClass.prototype,
     'constructor',
   );
+  const origBroadcastChannelClass = workerThreads.BroadcastChannel;
+  const origBroadcastChannelProtoCtorDesc = origBroadcastChannelClass?.prototype
+    ? Object.getOwnPropertyDescriptor(origBroadcastChannelClass.prototype, 'constructor')
+    : undefined;
+  const origBroadcastChannelProtoPostMessage = origBroadcastChannelClass?.prototype?.postMessage;
+  const globalRecord = globalThis as unknown as Record<string, unknown>;
+  const origGlobalBroadcastChannel = globalRecord.BroadcastChannel;
+  const origSetEnvironmentData = workerThreads.setEnvironmentData;
+  const origGetEnvironmentData = workerThreads.getEnvironmentData;
+  const wtRecord = workerThreads as unknown as Record<string, unknown>;
+  const hasPostMessageToThread = 'postMessageToThread' in wtRecord;
+  const origPostMessageToThread = wtRecord.postMessageToThread;
+
+  const origInspectorOpen = inspector.open;
+  const origInspectorWaitForDebugger = inspector.waitForDebugger;
+  const origInspectorSessionClass = inspector.Session;
+  const origInspectorSessionConnect = origInspectorSessionClass.prototype.connect;
+  const origInspectorSessionConnectMain = origInspectorSessionClass.prototype.connectToMainThread;
+  const origInspectorSessionPost = origInspectorSessionClass.prototype.post;
+  const origInspectorSessionProtoCtorDesc = Object.getOwnPropertyDescriptor(
+    origInspectorSessionClass.prototype,
+    'constructor',
+  );
+
+  const origInspectorPromisesOpen = inspectorPromises.open;
+  const origInspectorPromisesWaitForDebugger = inspectorPromises.waitForDebugger;
+  const origInspectorPromisesSessionClass = inspectorPromises.Session;
+  const origInspectorPromisesSessionConnect = origInspectorPromisesSessionClass.prototype.connect;
+  const origInspectorPromisesSessionConnectMain =
+    origInspectorPromisesSessionClass.prototype.connectToMainThread;
+  const origInspectorPromisesSessionPost = origInspectorPromisesSessionClass.prototype.post;
+  const origInspectorPromisesSessionProtoCtorDesc = Object.getOwnPropertyDescriptor(
+    origInspectorPromisesSessionClass.prototype,
+    'constructor',
+  );
+
+  const procInternalRecord = process as unknown as Record<string, unknown>;
+  const origProcessBinding = procInternalRecord.binding;
+  const origProcessLinkedBinding = procInternalRecord._linkedBinding;
+  const origProcessDlopen = process.dlopen;
 
   let inServerListenInaddrAnyDepth = 0;
 
@@ -2090,6 +2132,93 @@ export function installLivePaperOutboundGuard(
     configurable: true,
   });
 
+  const guardedBroadcastChannelClass = function (this: unknown) {
+    return throwChildProcessForbidden('worker_threads.BroadcastChannel');
+  } as unknown as typeof workerThreads.BroadcastChannel;
+  Object.defineProperty(guardedBroadcastChannelClass.prototype, 'constructor', {
+    value: guardedBroadcastChannelClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const guardedBroadcastChannelPostMessage = (() =>
+    throwChildProcessForbidden(
+      'worker_threads.BroadcastChannel.prototype.postMessage',
+    )) as unknown as typeof workerThreads.BroadcastChannel.prototype.postMessage;
+  const guardedSetEnvironmentData = (() =>
+    throwChildProcessForbidden(
+      'worker_threads.setEnvironmentData',
+    )) as unknown as typeof workerThreads.setEnvironmentData;
+  const guardedGetEnvironmentData = (() =>
+    throwChildProcessForbidden(
+      'worker_threads.getEnvironmentData',
+    )) as unknown as typeof workerThreads.getEnvironmentData;
+  const guardedPostMessageToThread = async () =>
+    throwChildProcessForbidden('worker_threads.postMessageToThread');
+
+  const guardedInspectorOpen = (() =>
+    throwChildProcessForbidden('inspector.open')) as unknown as typeof inspector.open;
+  const guardedInspectorWaitForDebugger = (() =>
+    throwChildProcessForbidden(
+      'inspector.waitForDebugger',
+    )) as unknown as typeof inspector.waitForDebugger;
+  const guardedInspectorSessionClass = function (this: unknown) {
+    return throwChildProcessForbidden('inspector.Session');
+  } as unknown as typeof inspector.Session;
+  Object.defineProperty(guardedInspectorSessionClass.prototype, 'constructor', {
+    value: guardedInspectorSessionClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const guardedInspectorSessionConnect = (() =>
+    throwChildProcessForbidden(
+      'inspector.Session.prototype.connect',
+    )) as unknown as typeof inspector.Session.prototype.connect;
+  const guardedInspectorSessionConnectMain = (() =>
+    throwChildProcessForbidden(
+      'inspector.Session.prototype.connectToMainThread',
+    )) as unknown as typeof inspector.Session.prototype.connectToMainThread;
+  const guardedInspectorSessionPost = (() =>
+    throwChildProcessForbidden(
+      'inspector.Session.prototype.post',
+    )) as unknown as typeof inspector.Session.prototype.post;
+
+  const guardedInspectorPromisesOpen = (() =>
+    throwChildProcessForbidden(
+      'inspector/promises.open',
+    )) as unknown as typeof inspectorPromises.open;
+  const guardedInspectorPromisesWaitForDebugger = (() =>
+    throwChildProcessForbidden(
+      'inspector/promises.waitForDebugger',
+    )) as unknown as typeof inspectorPromises.waitForDebugger;
+  const guardedInspectorPromisesSessionClass = function (this: unknown) {
+    return throwChildProcessForbidden('inspector/promises.Session');
+  } as unknown as typeof inspectorPromises.Session;
+  Object.defineProperty(guardedInspectorPromisesSessionClass.prototype, 'constructor', {
+    value: guardedInspectorPromisesSessionClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const guardedInspectorPromisesSessionConnect = (() =>
+    throwChildProcessForbidden(
+      'inspector/promises.Session.prototype.connect',
+    )) as unknown as typeof inspectorPromises.Session.prototype.connect;
+  const guardedInspectorPromisesSessionConnectMain = (() =>
+    throwChildProcessForbidden(
+      'inspector/promises.Session.prototype.connectToMainThread',
+    )) as unknown as typeof inspectorPromises.Session.prototype.connectToMainThread;
+  const guardedInspectorPromisesSessionPost = (async () =>
+    throwChildProcessForbidden(
+      'inspector/promises.Session.prototype.post',
+    )) as unknown as typeof inspectorPromises.Session.prototype.post;
+
+  const guardedProcessBinding = () => throwChildProcessForbidden('process.binding');
+  const guardedProcessLinkedBinding = () => throwChildProcessForbidden('process._linkedBinding');
+  const guardedProcessDlopen = (() =>
+    throwChildProcessForbidden('process.dlopen')) as unknown as typeof process.dlopen;
+
   const readOwnOnce = (obj: Record<string, unknown>, key: string): unknown =>
     Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
 
@@ -2291,26 +2420,177 @@ export function installLivePaperOutboundGuard(
     ) as InstanceType<typeof origWorkerThreadClass>;
 
     // 원본 rawWorker 및 origWorkerThreadClass.prototype 노출을 차단하는 불투명 파사드 생성
+    // [R2-B1] 모든 EventEmitter 콜백의 this를 facade로 고정해 비화살표 리스너를 통한 rawWorker 탈출을 원천 차단한다.
     const facade = Object.create(guardedWorkerPrototype) as Record<string, unknown>;
-    const bindChainable =
-      (method: 'on' | 'once' | 'off' | 'addListener' | 'removeListener' | 'removeAllListeners') =>
-      (...args: unknown[]) => {
-        (rawWorker[method] as (...a: unknown[]) => unknown)(...args);
+    type AnyListener = (...cbArgs: unknown[]) => unknown;
+    interface WrappedListenerEntry {
+      readonly original: AnyListener;
+      readonly wrapped: AnyListener;
+      readonly once: boolean;
+    }
+    const listenerBuckets = new Map<string | symbol, WrappedListenerEntry[]>();
+
+    const assertListenerFn = (fn: unknown): AnyListener => {
+      if (typeof fn !== 'function') {
+        throw new TypeError('The "listener" argument must be of type function');
+      }
+      return fn as AnyListener;
+    };
+
+    const removeEntryRef = (eventName: string | symbol, target: WrappedListenerEntry): void => {
+      const bucket = listenerBuckets.get(eventName);
+      if (!bucket) return;
+      const idx = bucket.indexOf(target);
+      if (idx !== -1) {
+        bucket.splice(idx, 1);
+      }
+      if (bucket.length === 0) {
+        listenerBuckets.delete(eventName);
+      }
+    };
+
+    const registerWrappedListener = (
+      eventName: string | symbol,
+      rawListener: unknown,
+      opts: { once: boolean; prepend: boolean },
+    ) => {
+      const original = assertListenerFn(rawListener);
+      let entry!: WrappedListenerEntry;
+      const wrapped: AnyListener = opts.once
+        ? (...cbArgs: unknown[]) => {
+            removeEntryRef(eventName, entry);
+            return Reflect.apply(original, facade, cbArgs);
+          }
+        : (...cbArgs: unknown[]) => Reflect.apply(original, facade, cbArgs);
+      entry = { original, wrapped, once: opts.once };
+
+      let bucket = listenerBuckets.get(eventName);
+      if (!bucket) {
+        bucket = [];
+        listenerBuckets.set(eventName, bucket);
+      }
+      if (opts.prepend) {
+        bucket.unshift(entry);
+      } else {
+        bucket.push(entry);
+      }
+
+      if (opts.once) {
+        if (opts.prepend) {
+          rawWorker.prependOnceListener(eventName, wrapped);
+        } else {
+          rawWorker.once(eventName, wrapped);
+        }
+      } else if (opts.prepend) {
+        rawWorker.prependListener(eventName, wrapped);
+      } else {
+        rawWorker.on(eventName, wrapped);
+      }
+      return facade;
+    };
+
+    const unregisterWrappedListener = (eventName: string | symbol, rawListener: unknown) => {
+      const targetFn = assertListenerFn(rawListener);
+      const bucket = listenerBuckets.get(eventName);
+      if (!bucket || bucket.length === 0) {
         return facade;
-      };
+      }
+      for (let i = bucket.length - 1; i >= 0; i -= 1) {
+        const entry = bucket[i]!;
+        if (entry.original === targetFn || entry.wrapped === targetFn) {
+          bucket.splice(i, 1);
+          if (bucket.length === 0) {
+            listenerBuckets.delete(eventName);
+          }
+          rawWorker.removeListener(eventName, entry.wrapped);
+          break;
+        }
+      }
+      return facade;
+    };
 
     Object.defineProperties(facade, {
-      on: { value: bindChainable('on'), enumerable: false },
-      once: { value: bindChainable('once'), enumerable: false },
-      off: { value: bindChainable('off'), enumerable: false },
-      addListener: { value: bindChainable('addListener'), enumerable: false },
-      removeListener: { value: bindChainable('removeListener'), enumerable: false },
-      removeAllListeners: { value: bindChainable('removeAllListeners'), enumerable: false },
-      listenerCount: {
-        value: (eventName: string | symbol) => rawWorker.listenerCount(eventName),
+      on: {
+        value: (eventName: string | symbol, listener: unknown) =>
+          registerWrappedListener(eventName, listener, { once: false, prepend: false }),
         enumerable: false,
       },
-      eventNames: { value: () => rawWorker.eventNames(), enumerable: false },
+      addListener: {
+        value: (eventName: string | symbol, listener: unknown) =>
+          registerWrappedListener(eventName, listener, { once: false, prepend: false }),
+        enumerable: false,
+      },
+      prependListener: {
+        value: (eventName: string | symbol, listener: unknown) =>
+          registerWrappedListener(eventName, listener, { once: false, prepend: true }),
+        enumerable: false,
+      },
+      once: {
+        value: (eventName: string | symbol, listener: unknown) =>
+          registerWrappedListener(eventName, listener, { once: true, prepend: false }),
+        enumerable: false,
+      },
+      prependOnceListener: {
+        value: (eventName: string | symbol, listener: unknown) =>
+          registerWrappedListener(eventName, listener, { once: true, prepend: true }),
+        enumerable: false,
+      },
+      off: { value: unregisterWrappedListener, enumerable: false },
+      removeListener: { value: unregisterWrappedListener, enumerable: false },
+      removeAllListeners: {
+        value: (eventName?: string | symbol) => {
+          if (eventName === undefined) {
+            listenerBuckets.clear();
+            rawWorker.removeAllListeners();
+          } else {
+            listenerBuckets.delete(eventName);
+            rawWorker.removeAllListeners(eventName);
+          }
+          return facade;
+        },
+        enumerable: false,
+      },
+      listeners: {
+        value: (eventName: string | symbol) =>
+          (listenerBuckets.get(eventName) ?? []).map((e) => e.original),
+        enumerable: false,
+      },
+      rawListeners: {
+        value: (eventName: string | symbol) =>
+          (listenerBuckets.get(eventName) ?? []).map((e) => e.wrapped),
+        enumerable: false,
+      },
+      listenerCount: {
+        value: (eventName: string | symbol, listener?: unknown) => {
+          const bucket = listenerBuckets.get(eventName);
+          if (!bucket) return 0;
+          if (typeof listener === 'function') {
+            return bucket.filter((e) => e.original === listener || e.wrapped === listener).length;
+          }
+          return bucket.length;
+        },
+        enumerable: false,
+      },
+      eventNames: { value: () => [...listenerBuckets.keys()], enumerable: false },
+      setMaxListeners: {
+        value: (n: number) => {
+          rawWorker.setMaxListeners(n);
+          return facade;
+        },
+        enumerable: false,
+      },
+      getMaxListeners: { value: () => rawWorker.getMaxListeners(), enumerable: false },
+      emit: {
+        value: (eventName: string | symbol, ...emitArgs: unknown[]) => {
+          const bucket = listenerBuckets.get(eventName);
+          if (!bucket || bucket.length === 0) return false;
+          for (const entry of [...bucket]) {
+            entry.wrapped(...emitArgs);
+          }
+          return true;
+        },
+        enumerable: false,
+      },
       postMessage: {
         value: (value: unknown, transferList?: readonly workerThreads.TransferListItem[]) => {
           if (transferList !== undefined) {
@@ -2469,6 +2749,53 @@ export function installLivePaperOutboundGuard(
     enumerable: false,
     configurable: true,
   });
+  workerThreads.BroadcastChannel = guardedBroadcastChannelClass;
+  globalRecord.BroadcastChannel = guardedBroadcastChannelClass;
+  if (origBroadcastChannelClass?.prototype) {
+    origBroadcastChannelClass.prototype.postMessage = guardedBroadcastChannelPostMessage;
+    Object.defineProperty(origBroadcastChannelClass.prototype, 'constructor', {
+      value: guardedBroadcastChannelClass,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  workerThreads.setEnvironmentData = guardedSetEnvironmentData;
+  workerThreads.getEnvironmentData = guardedGetEnvironmentData;
+  if (hasPostMessageToThread) {
+    wtRecord.postMessageToThread = guardedPostMessageToThread;
+  }
+
+  inspector.open = guardedInspectorOpen;
+  inspector.waitForDebugger = guardedInspectorWaitForDebugger;
+  inspector.Session = guardedInspectorSessionClass;
+  origInspectorSessionClass.prototype.connect = guardedInspectorSessionConnect;
+  origInspectorSessionClass.prototype.connectToMainThread = guardedInspectorSessionConnectMain;
+  origInspectorSessionClass.prototype.post = guardedInspectorSessionPost;
+  Object.defineProperty(origInspectorSessionClass.prototype, 'constructor', {
+    value: guardedInspectorSessionClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  inspectorPromises.open = guardedInspectorPromisesOpen;
+  inspectorPromises.waitForDebugger = guardedInspectorPromisesWaitForDebugger;
+  inspectorPromises.Session = guardedInspectorPromisesSessionClass;
+  origInspectorPromisesSessionClass.prototype.connect = guardedInspectorPromisesSessionConnect;
+  origInspectorPromisesSessionClass.prototype.connectToMainThread =
+    guardedInspectorPromisesSessionConnectMain;
+  origInspectorPromisesSessionClass.prototype.post = guardedInspectorPromisesSessionPost;
+  Object.defineProperty(origInspectorPromisesSessionClass.prototype, 'constructor', {
+    value: guardedInspectorPromisesSessionClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  procInternalRecord.binding = guardedProcessBinding;
+  procInternalRecord._linkedBinding = guardedProcessLinkedBinding;
+  process.dlopen = guardedProcessDlopen;
 
   syncBuiltinESMExports();
 
@@ -2599,6 +2926,108 @@ export function installLivePaperOutboundGuard(
         'constructor',
         origWorkerProtoCtorDesc,
       );
+    }
+    if (workerThreads.BroadcastChannel === guardedBroadcastChannelClass) {
+      workerThreads.BroadcastChannel = origBroadcastChannelClass;
+    }
+    if (globalRecord.BroadcastChannel === guardedBroadcastChannelClass) {
+      globalRecord.BroadcastChannel = origGlobalBroadcastChannel;
+    }
+    if (origBroadcastChannelClass?.prototype) {
+      if (
+        origBroadcastChannelClass.prototype.postMessage === guardedBroadcastChannelPostMessage &&
+        origBroadcastChannelProtoPostMessage
+      ) {
+        origBroadcastChannelClass.prototype.postMessage = origBroadcastChannelProtoPostMessage;
+      }
+      if (origBroadcastChannelProtoCtorDesc) {
+        Object.defineProperty(
+          origBroadcastChannelClass.prototype,
+          'constructor',
+          origBroadcastChannelProtoCtorDesc,
+        );
+      }
+    }
+    if (workerThreads.setEnvironmentData === guardedSetEnvironmentData) {
+      workerThreads.setEnvironmentData = origSetEnvironmentData;
+    }
+    if (workerThreads.getEnvironmentData === guardedGetEnvironmentData) {
+      workerThreads.getEnvironmentData = origGetEnvironmentData;
+    }
+    if (hasPostMessageToThread && wtRecord.postMessageToThread === guardedPostMessageToThread) {
+      wtRecord.postMessageToThread = origPostMessageToThread;
+    }
+
+    if (inspector.open === guardedInspectorOpen) {
+      inspector.open = origInspectorOpen;
+    }
+    if (inspector.waitForDebugger === guardedInspectorWaitForDebugger) {
+      inspector.waitForDebugger = origInspectorWaitForDebugger;
+    }
+    if (inspector.Session === guardedInspectorSessionClass) {
+      inspector.Session = origInspectorSessionClass;
+    }
+    if (origInspectorSessionClass.prototype.connect === guardedInspectorSessionConnect) {
+      origInspectorSessionClass.prototype.connect = origInspectorSessionConnect;
+    }
+    if (
+      origInspectorSessionClass.prototype.connectToMainThread ===
+      guardedInspectorSessionConnectMain
+    ) {
+      origInspectorSessionClass.prototype.connectToMainThread = origInspectorSessionConnectMain;
+    }
+    if (origInspectorSessionClass.prototype.post === guardedInspectorSessionPost) {
+      origInspectorSessionClass.prototype.post = origInspectorSessionPost;
+    }
+    if (origInspectorSessionProtoCtorDesc) {
+      Object.defineProperty(
+        origInspectorSessionClass.prototype,
+        'constructor',
+        origInspectorSessionProtoCtorDesc,
+      );
+    }
+
+    if (inspectorPromises.open === guardedInspectorPromisesOpen) {
+      inspectorPromises.open = origInspectorPromisesOpen;
+    }
+    if (inspectorPromises.waitForDebugger === guardedInspectorPromisesWaitForDebugger) {
+      inspectorPromises.waitForDebugger = origInspectorPromisesWaitForDebugger;
+    }
+    if (inspectorPromises.Session === guardedInspectorPromisesSessionClass) {
+      inspectorPromises.Session = origInspectorPromisesSessionClass;
+    }
+    if (
+      origInspectorPromisesSessionClass.prototype.connect ===
+      guardedInspectorPromisesSessionConnect
+    ) {
+      origInspectorPromisesSessionClass.prototype.connect = origInspectorPromisesSessionConnect;
+    }
+    if (
+      origInspectorPromisesSessionClass.prototype.connectToMainThread ===
+      guardedInspectorPromisesSessionConnectMain
+    ) {
+      origInspectorPromisesSessionClass.prototype.connectToMainThread =
+        origInspectorPromisesSessionConnectMain;
+    }
+    if (origInspectorPromisesSessionClass.prototype.post === guardedInspectorPromisesSessionPost) {
+      origInspectorPromisesSessionClass.prototype.post = origInspectorPromisesSessionPost;
+    }
+    if (origInspectorPromisesSessionProtoCtorDesc) {
+      Object.defineProperty(
+        origInspectorPromisesSessionClass.prototype,
+        'constructor',
+        origInspectorPromisesSessionProtoCtorDesc,
+      );
+    }
+
+    if (procInternalRecord.binding === guardedProcessBinding) {
+      procInternalRecord.binding = origProcessBinding;
+    }
+    if (procInternalRecord._linkedBinding === guardedProcessLinkedBinding) {
+      procInternalRecord._linkedBinding = origProcessLinkedBinding;
+    }
+    if (process.dlopen === guardedProcessDlopen) {
+      process.dlopen = origProcessDlopen;
     }
 
     syncBuiltinESMExports();

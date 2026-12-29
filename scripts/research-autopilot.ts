@@ -118,6 +118,7 @@ export interface AutopilotCliOptions {
   cwd: string;
   pollIntervalMs?: number;
   requestTimeoutMs?: number;
+  lockSkipMutexTimeoutMs?: number;
   readReportFile?: (filePath: string) => Promise<string>;
 }
 
@@ -253,7 +254,10 @@ export type AutopilotEscalationReason =
   | 'NONE'
   | 'HARD_FAILURE_IMMEDIATE'
   | 'OBSERVED_TRADING_DAYS_REGRESSION'
-  | 'TRANSIENT_SKIP_STREAK_THRESHOLD';
+  | 'TRANSIENT_SKIP_STREAK_THRESHOLD'
+  | 'LOCK_SKIP_STATE_CORRUPT'
+  | 'LOCK_SKIP_PERSISTENCE_UNAVAILABLE'
+  | 'LOCK_SKIP_STATE_UNCOMMITTED';
 
 export interface AutopilotOutcomeHistoryEntry {
   weekKey: string;
@@ -1418,11 +1422,26 @@ function extractPriorOutcomeState(
   return { history: [], maxObservedTradingDaysSeen: maxObserved };
 }
 
+const LOCK_SKIP_SIDECAR_SCHEMA_VERSION = 'research-autopilot-lock-skips/1' as const;
+const STALE_FILESYSTEM_MUTEX_MAX_AGE_MS = 120_000;
+
 interface LockSkipSidecarPayload {
-  schemaVersion: 'research-autopilot-lock-skips/1';
+  schemaVersion: typeof LOCK_SKIP_SIDECAR_SCHEMA_VERSION;
   updatedAt: string;
   outcomeHistory: AutopilotOutcomeHistoryEntry[];
 }
+
+interface FilesystemMutexPayload {
+  pid: number;
+  token: string;
+  createdAt: string;
+}
+
+type LockSkipSidecarInspectResult =
+  | { kind: 'missing'; entries: [] }
+  | { kind: 'valid_sidecar'; entries: AutopilotOutcomeHistoryEntry[] }
+  | { kind: 'foreign_json'; entries: [] }
+  | { kind: 'corrupt'; entries: []; message: string };
 
 function deriveLockSkipStatePath(lockPath: string, reportPath: string, cwd: string): string {
   const dir = path.dirname(lockPath);
@@ -1435,19 +1454,106 @@ function deriveLockSkipStatePath(lockPath: string, reportPath: string, cwd: stri
   return assertContainedLocalPath(candidate, cwd, 'lock-skip-state', 'report');
 }
 
-async function readLockSkipHistorySafe(
-  lockSkipStatePath: string,
-): Promise<AutopilotOutcomeHistoryEntry[]> {
-  try {
-    const raw = await readFile(lockSkipStatePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<LockSkipSidecarPayload>;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return [];
-    }
-    return sanitizeOutcomeHistoryArray(parsed.outcomeHistory, { allowLockHeld: true }).entries;
-  } catch {
+function sanitizeStrictLockSkipOnlyEntries(rawList: unknown): AutopilotOutcomeHistoryEntry[] {
+  if (!Array.isArray(rawList)) {
     return [];
   }
+  const filteredOnlyLockHeld = rawList.filter(
+    (item) =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      (item as { status?: unknown }).status === 'SKIPPED_LOCK_HELD',
+  );
+  return sanitizeOutcomeHistoryArray(filteredOnlyLockHeld, { allowLockHeld: true }).entries.map(
+    (entry) => ({
+      ...entry,
+      status: 'SKIPPED_LOCK_HELD',
+      tier: 'tier1_transient_skip',
+    }),
+  );
+}
+
+/**
+ * [R2-M4a · R2-M4d] 락 스킵 사이드카 파일을 엄격 검증한다.
+ * - `ENOENT`: `'missing'`
+ * - 유효한 JSON이나 `schemaVersion !== 'research-autopilot-lock-skips/1'`(예: 다른 프로세스의 `AutopilotReport` 또는 외부 스키마):
+ *   `'foreign_json'`으로 분류해 1건도 수집하지 않고 원본 파일을 절대 덮어쓰지 않는다.
+ * - 손상된 JSON, 심볼릭 링크/비정규 파일, 읽기 오류, 배열이 아닌 `outcomeHistory`:
+ *   `'corrupt'`로 분류해 원본 파일을 인멸 없이 보존하고 `LOCK_SKIP_STATE_CORRUPT` 경보를 유도한다.
+ * - 정식 스키마 내에서도 오직 `status === 'SKIPPED_LOCK_HELD'` 항목만 허용한다.
+ */
+async function inspectLockSkipSidecarFile(
+  lockSkipStatePath: string,
+): Promise<LockSkipSidecarInspectResult> {
+  let st;
+  try {
+    st = await lstat(lockSkipStatePath);
+  } catch (err) {
+    const code = err && typeof err === 'object' ? (err as { code?: string }).code : undefined;
+    if (code === 'ENOENT') {
+      return { kind: 'missing', entries: [] };
+    }
+    return {
+      kind: 'corrupt',
+      entries: [],
+      message: err instanceof Error ? err.message : '락 스킵 사이드카 lstat 실패',
+    };
+  }
+
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return {
+      kind: 'corrupt',
+      entries: [],
+      message: '락 스킵 사이드카 경로가 일반 파일이 아니거나 심볼릭 링크입니다.',
+    };
+  }
+
+  let raw: string;
+  try {
+    raw = await readFile(lockSkipStatePath, 'utf8');
+  } catch (err) {
+    const code = err && typeof err === 'object' ? (err as { code?: string }).code : undefined;
+    if (code === 'ENOENT') {
+      return { kind: 'missing', entries: [] };
+    }
+    return {
+      kind: 'corrupt',
+      entries: [],
+      message: err instanceof Error ? err.message : '락 스킵 사이드카 읽기 실패',
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return {
+      kind: 'corrupt',
+      entries: [],
+      message: err instanceof Error ? err.message : '락 스킵 사이드카 JSON 파싱 실패',
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { kind: 'foreign_json', entries: [] };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  if (record.schemaVersion !== LOCK_SKIP_SIDECAR_SCHEMA_VERSION) {
+    return { kind: 'foreign_json', entries: [] };
+  }
+  if (!Array.isArray(record.outcomeHistory)) {
+    return {
+      kind: 'corrupt',
+      entries: [],
+      message: '락 스킵 사이드카의 outcomeHistory 필드가 배열이 아닙니다.',
+    };
+  }
+
+  return {
+    kind: 'valid_sidecar',
+    entries: sanitizeStrictLockSkipOnlyEntries(record.outcomeHistory),
+  };
 }
 
 async function writeLockSkipHistoryAtomically(
@@ -1456,10 +1562,13 @@ async function writeLockSkipHistoryAtomically(
 ): Promise<void> {
   await mkdir(path.dirname(lockSkipStatePath), { recursive: true });
   const tmpPath = `${lockSkipStatePath}.tmp.${process.pid}.${randomUUID()}`;
+  const onlyLockSkips = sanitizeStrictLockSkipOnlyEntries(entries);
   const payload: LockSkipSidecarPayload = {
-    schemaVersion: 'research-autopilot-lock-skips/1',
+    schemaVersion: LOCK_SKIP_SIDECAR_SCHEMA_VERSION,
     updatedAt: new Date().toISOString(),
-    outcomeHistory: sortOutcomeHistoryChronologically(entries).slice(-MAX_OUTCOME_HISTORY_ENTRIES),
+    outcomeHistory: sortOutcomeHistoryChronologically(onlyLockSkips).slice(
+      -MAX_OUTCOME_HISTORY_ENTRIES,
+    ),
   };
   const serialized = `${JSON.stringify(payload, null, 2)}\n`;
   try {
@@ -1501,18 +1610,99 @@ async function readActiveLockStartedAt(lockPath: string): Promise<string | null>
   }
 }
 
+async function tryAcquireFilesystemMutexOnce(
+  mutexPath: string,
+): Promise<{ release: () => Promise<void> } | null> {
+  await mkdir(path.dirname(mutexPath), { recursive: true });
+  const token = randomUUID();
+  const payload: FilesystemMutexPayload = {
+    pid: process.pid,
+    token,
+    createdAt: new Date().toISOString(),
+  };
+
+  try {
+    const handle = await open(mutexPath, 'wx', 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(payload)}\n`, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    const createdStat = await lstat(mutexPath);
+    const createdIno = createdStat.ino;
+    return {
+      async release() {
+        try {
+          const st = await lstat(mutexPath);
+          if (!st.isSymbolicLink() && st.isFile() && st.ino === createdIno) {
+            const raw = await readFile(mutexPath, 'utf8');
+            const parsed = JSON.parse(raw) as Partial<FilesystemMutexPayload>;
+            if (parsed.token === token) {
+              await unlink(mutexPath).catch(() => {});
+            }
+          }
+        } catch {
+          // 이미 해제된 경우 무시
+        }
+      },
+    };
+  } catch (err) {
+    const code = err && typeof err === 'object' ? (err as { code?: string }).code : undefined;
+    if (code !== 'EEXIST') {
+      return null;
+    }
+
+    try {
+      const existingStat = await lstat(mutexPath);
+      if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+        return null;
+      }
+      const ageMs = Date.now() - existingStat.mtimeMs;
+      let shouldReclaimStale = false;
+      try {
+        const raw = await readFile(mutexPath, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<FilesystemMutexPayload>;
+        if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          if (!isPidAlive(parsed.pid) || ageMs > STALE_FILESYSTEM_MUTEX_MAX_AGE_MS) {
+            shouldReclaimStale = true;
+          }
+        } else if (ageMs > STALE_CORRUPT_LOCK_GRACE_MS) {
+          shouldReclaimStale = true;
+        }
+      } catch {
+        if (ageMs > STALE_CORRUPT_LOCK_GRACE_MS) {
+          shouldReclaimStale = true;
+        }
+      }
+
+      if (shouldReclaimStale) {
+        const recheck = await lstat(mutexPath);
+        if (!recheck.isSymbolicLink() && recheck.isFile() && recheck.ino === existingStat.ino) {
+          await unlink(mutexPath).catch(() => {});
+        }
+      }
+    } catch {
+      // 동시 해제 경합 무시
+    }
+    return null;
+  }
+}
+
 async function withLockSkipStateMutex<T>(
   lockSkipStatePath: string,
   fn: (acquiredMutex: boolean) => Promise<T>,
-  maxWaitMs = 15_000,
+  maxWaitMs = 5_000,
 ): Promise<T> {
-  const deadline = Date.now() + maxWaitMs;
-  let mutex = await acquireKernelSocketMutex(lockSkipStatePath);
+  const mutexPath = `${lockSkipStatePath}.mutex`;
+  const effectiveWaitMs = Math.max(20, maxWaitMs);
+  const deadline = Date.now() + effectiveWaitMs;
+  let mutex = await tryAcquireFilesystemMutexOnce(mutexPath);
   let attempt = 0;
   while (!mutex && Date.now() < deadline) {
     await sleepMs(10 + (attempt % 7) * 3);
     attempt += 1;
-    mutex = await acquireKernelSocketMutex(lockSkipStatePath);
+    mutex = await tryAcquireFilesystemMutexOnce(mutexPath);
   }
   if (!mutex) {
     return await fn(false);
@@ -1520,7 +1710,7 @@ async function withLockSkipStateMutex<T>(
   try {
     return await fn(true);
   } finally {
-    await mutex.close();
+    await mutex.release();
   }
 }
 
@@ -1563,8 +1753,18 @@ export function evaluateAutopilotAlertDecision(params: {
   const sameWeekPrior = sortedPrior.find((h) => h.weekKey === weekKey) ?? null;
   const curWeekIdx = parseIsoWeekEpochIndex(weekKey);
 
-  let priorMaxExcludingCurrent = priorMaxObservedTradingDays;
+  // [R2-M5] 역순·비순차 --week-key 실행 시 미래 주차(entryIdx >= curWeekIdx)를 제외하고
+  // 정확히 curWeekIdx - 1, curWeekIdx - 2, ... 순으로 달력 인접 과거 주차만 조회한다.
+  const priorByWeekIdx = new Map<number, AutopilotOutcomeHistoryEntry>();
   for (const h of priorOtherWeeks) {
+    const idx = parseIsoWeekEpochIndex(h.weekKey);
+    if (idx !== null && (curWeekIdx === null || idx < curWeekIdx)) {
+      priorByWeekIdx.set(idx, h);
+    }
+  }
+
+  let priorMaxExcludingCurrent = priorMaxObservedTradingDays;
+  for (const h of priorByWeekIdx.values()) {
     if (h.observedTradingDays !== null) {
       priorMaxExcludingCurrent = Math.max(priorMaxExcludingCurrent, h.observedTradingDays);
     }
@@ -1572,10 +1772,15 @@ export function evaluateAutopilotAlertDecision(params: {
   if (sameWeekPrior?.observedTradingDays !== null && sameWeekPrior?.observedTradingDays !== undefined) {
     priorMaxExcludingCurrent = Math.max(priorMaxExcludingCurrent, sameWeekPrior.observedTradingDays);
   }
-  const maxObservedTradingDaysSeen =
+  let maxObservedTradingDaysSeen =
     observedTradingDays !== null
       ? Math.max(priorMaxExcludingCurrent, observedTradingDays)
       : priorMaxExcludingCurrent;
+  for (const h of priorOtherWeeks) {
+    if (h.observedTradingDays !== null) {
+      maxObservedTradingDaysSeen = Math.max(maxObservedTradingDaysSeen, h.observedTradingDays);
+    }
+  }
 
   const { tier, observedRegressionDetected } = classifyBaseOutcomeTier(
     status,
@@ -1598,21 +1803,15 @@ export function evaluateAutopilotAlertDecision(params: {
       return 0;
     }
     let trailing = 0;
-    let expectedPrevIdx = curWeekIdx - 1;
-    for (let i = priorOtherWeeks.length - 1; i >= 0; i -= 1) {
-      const entry = priorOtherWeeks[i]!;
-      const entryIdx = parseIsoWeekEpochIndex(entry.weekKey);
-      if (entryIdx === null || entryIdx !== expectedPrevIdx) {
-        break;
-      }
-      if (!predicate(entry)) {
+    for (let expectedPrevIdx = curWeekIdx - 1; ; expectedPrevIdx -= 1) {
+      const entry = priorByWeekIdx.get(expectedPrevIdx);
+      if (!entry || !predicate(entry)) {
         break;
       }
       trailing += 1;
       if (entry.brokePriorStreak) {
         break;
       }
-      expectedPrevIdx -= 1;
     }
     return trailing;
   };
@@ -1652,26 +1851,26 @@ export function evaluateAutopilotAlertDecision(params: {
     sameErrorStreakWeeks = trailingSameSig + 1;
   }
 
-  let immediateContiguousPredecessor: AutopilotOutcomeHistoryEntry | null = null;
-  if (sameWeekPrior !== null) {
-    immediateContiguousPredecessor = sameWeekPrior;
-  } else if (curWeekIdx !== null && priorOtherWeeks.length > 0) {
-    const lastPrior = priorOtherWeeks[priorOtherWeeks.length - 1]!;
-    const lastPriorIdx = parseIsoWeekEpochIndex(lastPrior.weekKey);
-    if (lastPriorIdx !== null && curWeekIdx - lastPriorIdx === 1) {
-      immediateContiguousPredecessor = lastPrior;
-    }
-  }
+  const adjacentPriorWeek =
+    curWeekIdx !== null ? (priorByWeekIdx.get(curWeekIdx - 1) ?? null) : null;
 
   let dedupedRepeatAlert = false;
   let shouldEscalate = false;
   let recordEscalated = false;
 
   if (!dryRun && escalationConditionMet && escalationSignature !== null) {
+    const sameWeekAlreadyEscalated =
+      sameWeekPrior !== null &&
+      sameWeekPrior.escalated &&
+      sameWeekPrior.escalationSignature === escalationSignature;
+    const contiguousPriorStreakAlreadyEscalated =
+      !brokePriorStreak &&
+      adjacentPriorWeek !== null &&
+      adjacentPriorWeek.escalated &&
+      adjacentPriorWeek.escalationSignature === escalationSignature &&
+      (sameWeekPrior === null || (!sameWeekPrior.escalated && sameWeekPrior.tier === tier));
     const alreadyEscalatedInSameActiveOccurrence =
-      immediateContiguousPredecessor !== null &&
-      immediateContiguousPredecessor.escalated &&
-      immediateContiguousPredecessor.escalationSignature === escalationSignature;
+      sameWeekAlreadyEscalated || contiguousPriorStreakAlreadyEscalated;
 
     if (alreadyEscalatedInSameActiveOccurrence) {
       dedupedRepeatAlert = true;
@@ -2001,6 +2200,8 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   let candidateRegistered: AutopilotReport['candidateRegistered'] = null;
   let trackedRegisteredCandidates: RegisteredCandidateCheckpoint[] = [];
   let persistedCampaignCheckpoints: Record<string, CampaignCheckpointRecord> = {};
+  let baseReportOutcomeHistory: AutopilotOutcomeHistoryEntry[] = [];
+  let baseReportMaxObservedDays = 0;
   let persistedOutcomeHistory: AutopilotOutcomeHistoryEntry[] = [];
   let persistedMaxObservedDays = 0;
 
@@ -2147,25 +2348,63 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   };
 
   const lockSkipStatePath = deriveLockSkipStatePath(lockPath, reportPath, opts.cwd);
+  const lockSkipMutexWaitMs = opts.lockSkipMutexTimeoutMs ?? 5_000;
 
   const finalize = async (report: AutopilotReport): Promise<AutopilotReport> => {
     if (!opts.dryRun) {
-      const persisted: AutopilotReport = { ...report, reportWritten: true };
-      await writeReportAtomically(reportPath, persisted);
-      persistedCampaignCheckpoints = persisted.campaignCheckpoints;
-      persistedOutcomeHistory = persisted.outcomeHistory;
-      persistedMaxObservedDays = persisted.alertDecision.maxObservedTradingDaysSeen;
-      if (!NON_PERSISTED_REPORT_OUTCOME_STATUS_SET.has(persisted.status)) {
-        await withLockSkipStateMutex(lockSkipStatePath, async (hasMutex) => {
-          if (!hasMutex) return;
-          const existingSkips = await readLockSkipHistorySafe(lockSkipStatePath);
-          const pruned = existingSkips.filter((e) => e.weekKey !== persisted.weekKey);
-          if (pruned.length !== existingSkips.length) {
-            await writeLockSkipHistoryAtomically(lockSkipStatePath, pruned);
+      // [R2-M4b] 소유자 종료 시 파일시스템 뮤텍스 임계구역 안에서 최신 사이드카를 재조회해
+      // 소유자 실행 도중 동시 패배자가 이미 울린 Tier 1 경보와 중복 에스컬레이션되지 않도록 정합화한다.
+      return await withLockSkipStateMutex(
+        lockSkipStatePath,
+        async (hasMutex) => {
+          const freshSidecar = await inspectLockSkipSidecarFile(lockSkipStatePath);
+          const freshLockSkips =
+            freshSidecar.kind === 'valid_sidecar' ? freshSidecar.entries : [];
+          const freshMergedPrior = mergeOwnerAndLockSkipHistories(
+            baseReportOutcomeHistory,
+            freshLockSkips,
+          );
+          const refreshed = evaluateAutopilotAlertDecision({
+            weekKey: report.weekKey,
+            generatedAt: report.generatedAt,
+            status: report.status,
+            errorCode: report.errorCode,
+            exitCode: report.exitCode,
+            datasetId: report.datasetId,
+            observedTradingDays: report.observedReadiness?.tradingDays ?? null,
+            dryRun: false,
+            priorHistory: freshMergedPrior,
+            priorMaxObservedTradingDays: baseReportMaxObservedDays,
+            allowPersistLockHeld: false,
+          });
+
+          const persisted: AutopilotReport = {
+            ...report,
+            reportWritten: true,
+            outcomeHistory: refreshed.outcomeHistory,
+            alertDecision: refreshed.alertDecision,
+          };
+          await writeReportAtomically(reportPath, persisted);
+          persistedCampaignCheckpoints = persisted.campaignCheckpoints;
+          baseReportOutcomeHistory = persisted.outcomeHistory;
+          persistedOutcomeHistory = persisted.outcomeHistory;
+          baseReportMaxObservedDays = persisted.alertDecision.maxObservedTradingDaysSeen;
+          persistedMaxObservedDays = persisted.alertDecision.maxObservedTradingDaysSeen;
+
+          if (
+            hasMutex &&
+            freshSidecar.kind === 'valid_sidecar' &&
+            !NON_PERSISTED_REPORT_OUTCOME_STATUS_SET.has(persisted.status)
+          ) {
+            const pruned = freshSidecar.entries.filter((e) => e.weekKey !== persisted.weekKey);
+            if (pruned.length !== freshSidecar.entries.length) {
+              await writeLockSkipHistoryAtomically(lockSkipStatePath, pruned);
+            }
           }
-        });
-      }
-      return persisted;
+          return persisted;
+        },
+        lockSkipMutexWaitMs,
+      );
     }
     return { ...report, reportWritten: false };
   };
@@ -2174,58 +2413,121 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   if (!opts.dryRun) {
     const acquired = await acquireLocalFileLock(lockPath, opts.weekKey, opts.timeoutMs);
     if (!acquired.acquired) {
-      // [R1-M4] 락 소유자의 reportPath를 단 1바이트도 덮어쓰지 않고 별도 커널 뮤텍스 보호 하의
+      // [R1-M4 · R2-M4a..M4d] 락 소유자의 reportPath를 단 1바이트도 덮어쓰지 않고 파일시스템 뮤텍스 보호 하의
       // lockSkipStatePath에만 SKIPPED_LOCK_HELD 이력을 집계·저장한다.
-      return await withLockSkipStateMutex(lockSkipStatePath, async (hasMutex) => {
-        const lockSkipEntries = await readLockSkipHistorySafe(lockSkipStatePath);
-        const ownerRead = await readPreviousReport(reportPath, opts.readReportFile);
-        let existingSameWeekOwnerEntry: AutopilotOutcomeHistoryEntry | null = null;
-        if (ownerRead.ok && ownerRead.report) {
-          const ownerCkpts = extractCampaignCheckpoints(ownerRead.report);
-          const ownerOutcome = extractPriorOutcomeState(ownerRead.report, ownerCkpts);
-          existingSameWeekOwnerEntry =
-            ownerOutcome.history.find(
-              (e) => e.weekKey === opts.weekKey && e.status !== 'SKIPPED_LOCK_HELD',
-            ) ?? null;
-          persistedCampaignCheckpoints = ownerCkpts;
-          persistedOutcomeHistory = mergeOwnerAndLockSkipHistories(
-            ownerOutcome.history,
-            lockSkipEntries,
-          );
-          persistedMaxObservedDays = ownerOutcome.maxObservedTradingDaysSeen;
-        } else {
-          persistedOutcomeHistory = lockSkipEntries;
-        }
-
-        const skippedReport = buildReport({
-          status: 'SKIPPED_LOCK_HELD',
-          detail: acquired.reason,
-          notes: [acquired.reason],
-          reportWritten: false,
-          exitCode: 0,
-        });
-
-        let shouldRecordSidecarForWeek = hasMutex;
-        if (shouldRecordSidecarForWeek && existingSameWeekOwnerEntry) {
-          const activeLockStartedAt = await readActiveLockStartedAt(lockPath);
-          const activeLockMs = activeLockStartedAt ? Date.parse(activeLockStartedAt) : Number.NaN;
-          const ownerDoneMs = Date.parse(existingSameWeekOwnerEntry.generatedAt);
-          if (
-            !Number.isFinite(activeLockMs) ||
-            (Number.isFinite(ownerDoneMs) && activeLockMs <= ownerDoneMs)
-          ) {
-            shouldRecordSidecarForWeek = false;
+      return await withLockSkipStateMutex(
+        lockSkipStatePath,
+        async (hasMutex) => {
+          const sidecarInspect = await inspectLockSkipSidecarFile(lockSkipStatePath);
+          const ownerRead = await readPreviousReport(reportPath, opts.readReportFile);
+          let ownerHistory: AutopilotOutcomeHistoryEntry[] = [];
+          let existingSameWeekOwnerEntry: AutopilotOutcomeHistoryEntry | null = null;
+          if (ownerRead.ok && ownerRead.report) {
+            const ownerCkpts = extractCampaignCheckpoints(ownerRead.report);
+            const ownerOutcome = extractPriorOutcomeState(ownerRead.report, ownerCkpts);
+            ownerHistory = ownerOutcome.history;
+            existingSameWeekOwnerEntry =
+              ownerHistory.find(
+                (e) => e.weekKey === opts.weekKey && e.status !== 'SKIPPED_LOCK_HELD',
+              ) ?? null;
+            persistedCampaignCheckpoints = ownerCkpts;
+            persistedMaxObservedDays = ownerOutcome.maxObservedTradingDaysSeen;
           }
-        }
 
-        if (shouldRecordSidecarForWeek) {
-          const updatedLockSkips = skippedReport.outcomeHistory.filter(
-            (entry) => entry.status === 'SKIPPED_LOCK_HELD',
-          );
-          await writeLockSkipHistoryAtomically(lockSkipStatePath, updatedLockSkips);
-        }
-        return skippedReport;
-      });
+          // [R2-M4d] 손상된 JSON 사이드카 발견 시 원본 파일을 덮어쓰지 않고 보존하며 즉시 무결성 경보를 발생시킨다.
+          if (sidecarInspect.kind === 'corrupt') {
+            persistedOutcomeHistory = ownerHistory;
+            const corruptMsg = `락 스킵 사이드카 무결성 손상 감지(원본 보존): ${sidecarInspect.message}`;
+            const corruptReport = buildReport({
+              status: 'SKIPPED_LOCK_HELD',
+              errorCode: 'LOCK_SKIP_STATE_CORRUPT',
+              errorMessage: corruptMsg,
+              detail: `${acquired.reason} · ${corruptMsg}`,
+              notes: [acquired.reason, `LOCK_SKIP_STATE_CORRUPT: ${sidecarInspect.message}`],
+              reportWritten: false,
+              exitCode: 0,
+            });
+            return {
+              ...corruptReport,
+              outcomeHistory: [...ownerHistory],
+              alertDecision: {
+                ...corruptReport.alertDecision,
+                tier: 'tier2_hard_failure',
+                reason: 'LOCK_SKIP_STATE_CORRUPT',
+                escalationConditionMet: true,
+                dedupedRepeatAlert: false,
+                shouldEscalate: !opts.dryRun,
+                escalationSignature: 'tier2_hard_failure::LOCK_SKIP_STATE_CORRUPT',
+              },
+            };
+          }
+
+          const lockSkipEntries =
+            sidecarInspect.kind === 'valid_sidecar' ? sidecarInspect.entries : [];
+          persistedOutcomeHistory = mergeOwnerAndLockSkipHistories(ownerHistory, lockSkipEntries);
+
+          const skippedReport = buildReport({
+            status: 'SKIPPED_LOCK_HELD',
+            detail: acquired.reason,
+            notes: [acquired.reason],
+            reportWritten: false,
+            exitCode: 0,
+          });
+
+          let blockCommitReason:
+            | 'LOCK_SKIP_PERSISTENCE_UNAVAILABLE'
+            | 'LOCK_SKIP_STATE_UNCOMMITTED'
+            | null = null;
+          if (!hasMutex || sidecarInspect.kind === 'foreign_json') {
+            blockCommitReason = 'LOCK_SKIP_PERSISTENCE_UNAVAILABLE';
+          } else if (existingSameWeekOwnerEntry) {
+            const activeLockStartedAt = await readActiveLockStartedAt(lockPath);
+            const activeLockMs = activeLockStartedAt ? Date.parse(activeLockStartedAt) : Number.NaN;
+            const ownerDoneMs = Date.parse(existingSameWeekOwnerEntry.generatedAt);
+            if (
+              !Number.isFinite(activeLockMs) ||
+              (Number.isFinite(ownerDoneMs) && activeLockMs <= ownerDoneMs)
+            ) {
+              blockCommitReason = 'LOCK_SKIP_STATE_UNCOMMITTED';
+            }
+          }
+
+          if (blockCommitReason === null) {
+            try {
+              const updatedLockSkips = skippedReport.outcomeHistory.filter(
+                (entry) => entry.status === 'SKIPPED_LOCK_HELD',
+              );
+              await writeLockSkipHistoryAtomically(lockSkipStatePath, updatedLockSkips);
+            } catch {
+              blockCommitReason = 'LOCK_SKIP_PERSISTENCE_UNAVAILABLE';
+            }
+          }
+
+          // [R2-M4c] 사이드카에 영속 커밋되지 않은 SKIPPED_LOCK_HELD는 절대 미영속 중복 경보를 울리지 않는다.
+          if (blockCommitReason !== null) {
+            const unpersistedNote =
+              blockCommitReason === 'LOCK_SKIP_PERSISTENCE_UNAVAILABLE'
+                ? 'LOCK_SKIP_PERSISTENCE_UNAVAILABLE: 사이드카 뮤텍스 미획득 또는 외부 스키마 경로 충돌로 미영속 중복 경보를 억제했습니다.'
+                : 'LOCK_SKIP_STATE_UNCOMMITTED: 동일 주차 선행 소유자 실행 결과가 이미 정착되어 미영속 중복 경보를 억제했습니다.';
+            return {
+              ...skippedReport,
+              outcomeHistory: [...persistedOutcomeHistory],
+              notes: [...skippedReport.notes, unpersistedNote],
+              alertDecision: {
+                ...skippedReport.alertDecision,
+                reason: skippedReport.alertDecision.escalationConditionMet
+                  ? blockCommitReason
+                  : skippedReport.alertDecision.reason,
+                dedupedRepeatAlert: false,
+                shouldEscalate: false,
+              },
+            };
+          }
+
+          return skippedReport;
+        },
+        lockSkipMutexWaitMs,
+      );
     }
     lockHandle = acquired.handle;
   }
@@ -2247,12 +2549,16 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       }
       persistedCampaignCheckpoints = extractCampaignCheckpoints(prevRead.report);
       const priorOutcome = extractPriorOutcomeState(prevRead.report, persistedCampaignCheckpoints);
-      const priorLockSkips = await readLockSkipHistorySafe(lockSkipStatePath);
+      baseReportOutcomeHistory = priorOutcome.history;
+      baseReportMaxObservedDays = priorOutcome.maxObservedTradingDaysSeen;
+      const initialSidecar = await inspectLockSkipSidecarFile(lockSkipStatePath);
+      const priorLockSkips =
+        initialSidecar.kind === 'valid_sidecar' ? initialSidecar.entries : [];
       persistedOutcomeHistory = mergeOwnerAndLockSkipHistories(
-        priorOutcome.history,
+        baseReportOutcomeHistory,
         priorLockSkips,
       );
-      persistedMaxObservedDays = priorOutcome.maxObservedTradingDaysSeen;
+      persistedMaxObservedDays = baseReportMaxObservedDays;
     }
 
     // 1. 사전 조회: GET /api/research/overview + GET /api/research/datasets

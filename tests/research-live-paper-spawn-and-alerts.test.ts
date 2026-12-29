@@ -6,10 +6,13 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import cluster from 'node:cluster';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import inspector from 'node:inspector';
+import inspectorPromises from 'node:inspector/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import * as workerThreadsNs from 'node:worker_threads';
@@ -1713,4 +1716,739 @@ test('10. [R1-M5] 비인접 주차(W01/W03/W05)는 연속으로 합산하지 않
   const crossYear = stepWeek('2027-W01');
   assert.equal(crossYear.consecutiveTransientSkipWeeks, 3);
   assert.equal(crossYear.shouldEscalate, true);
+});
+
+test('11. [R2-B1] 허용 워커의 비화살표 EventEmitter 리스너(on/once/prependListener/prependOnceListener)에서 this가 절대 rawWorker로 누출되지 않고 항상 파사드에 바인딩되며 off/removeListener/listeners/rawListeners가 정확히 동작한다', async () => {
+  const origWorkerProto = workerThreads.Worker.prototype;
+  const guard = installLivePaperOutboundGuard({
+    infisicalOrigin: 'https://app.infisical.com',
+    allowedLoopbackHttpPorts: [45331],
+  });
+
+  try {
+    const computeWorkerUrl = resolveResearchWorkerScriptUrl('compute-worker');
+    const instance = new Worker(computeWorkerUrl, {
+      env: { NODE_ENV: 'production' },
+      execArgv: ['--no-warnings'],
+      resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 32 },
+      workerData: {
+        kind: 'arena_simulate',
+        universe: { dates: [], assets: [] },
+        initialCapital: 1_000_000,
+        entries: [],
+      },
+    });
+
+    try {
+      const observedThisByEvent: Record<string, unknown[]> = {
+        online: [],
+        prependOnline: [],
+        prependOnceMsg: [],
+        message: [],
+        exit: [],
+      };
+      let removedListenerCalled = false;
+
+      const removableMsgFn = function (this: unknown) {
+        removedListenerCalled = true;
+      };
+      const onlineFn = function (this: unknown) {
+        observedThisByEvent.online!.push(this);
+      };
+      const prependOnlineFn = function (this: unknown) {
+        observedThisByEvent.prependOnline!.push(this);
+      };
+      const prependOnceMsgFn = function (this: unknown) {
+        observedThisByEvent.prependOnceMsg!.push(this);
+      };
+      const messageFn = function (this: unknown) {
+        observedThisByEvent.message!.push(this);
+      };
+
+      assert.equal(instance.on('message', removableMsgFn), instance);
+      assert.equal(instance.listenerCount('message'), 1);
+      assert.equal(instance.off('message', removableMsgFn), instance);
+      assert.equal(instance.listenerCount('message'), 0);
+
+      assert.equal(instance.on('online', onlineFn), instance);
+      assert.equal(instance.prependListener('online', prependOnlineFn), instance);
+      assert.equal(instance.once('message', messageFn), instance);
+      assert.equal(instance.prependOnceListener('message', prependOnceMsgFn), instance);
+
+      const rawMsgListeners = instance.rawListeners('message');
+      assert.equal(rawMsgListeners.length, 2);
+      const userOnlineListeners = instance.listeners('online');
+      assert.deepEqual(userOnlineListeners, [prependOnlineFn, onlineFn]);
+
+      await new Promise<void>((resolve, reject) => {
+        const exitFn = function (this: unknown) {
+          observedThisByEvent.exit!.push(this);
+          resolve();
+        };
+        assert.equal(instance.once('exit', exitFn), instance);
+        instance.once('error', reject);
+      });
+
+      assert.equal(removedListenerCalled, false, 'off로 해제된 리스너는 호출되면 안 됩니다.');
+      for (const [label, list] of Object.entries(observedThisByEvent)) {
+        assert.equal(list.length, 1, `${label} 이벤트가 정확히 1회 발생해야 합니다.`);
+        const receiver = list[0];
+        assert.equal(receiver, instance, `${label} 리스너의 this는 반드시 facade 인스턴스여야 합니다.`);
+        assert.notEqual(
+          receiver && typeof receiver === 'object' ? Object.getPrototypeOf(receiver) : null,
+          origWorkerProto,
+          `${label} 리스너 this의 프로토타입이 원본 Worker.prototype이면 안 됩니다.`,
+        );
+      }
+
+      assert.equal(instance.removeListener('online', onlineFn), instance);
+      assert.equal(instance.removeAllListeners('online'), instance);
+      assert.equal(instance.listenerCount('online'), 0);
+    } finally {
+      await instance.terminate();
+    }
+  } finally {
+    guard.uninstall();
+  }
+});
+
+test('12. [R2-M1] 메인 live_paper 송신 가드가 process.binding/_linkedBinding/dlopen · inspector/inspectorPromises · BroadcastChannel/EnvironmentData/postMessageToThread를 전면 차단하고 SQLite·루프백 HTTP 기동 호환 및 uninstall 원복을 보장한다', async () => {
+  const procInternal = process as unknown as {
+    binding: (name: string) => unknown;
+    _linkedBinding: (name: string) => unknown;
+  };
+  const wtInternal = workerThreads as unknown as {
+    postMessageToThread?: (threadId: number, value: unknown) => Promise<void>;
+  };
+
+  const origBinding = procInternal.binding;
+  const origLinkedBinding = procInternal._linkedBinding;
+  const origDlopen = process.dlopen;
+  const origInspectorOpen = inspector.open;
+  const origInspectorSession = inspector.Session;
+  const origInspectorConnect = inspector.Session.prototype.connect;
+  const origInspectorConnectMain = inspector.Session.prototype.connectToMainThread;
+  const origInspectorPromisesSession = inspectorPromises.Session;
+  const origBroadcastChannel = workerThreads.BroadcastChannel;
+  const origSetEnvData = workerThreads.setEnvironmentData;
+  const origGetEnvData = workerThreads.getEnvironmentData;
+  const origPostMsgToThread = wtInternal.postMessageToThread;
+
+  const tmp = mkdtempSync(path.join(tmpdir(), 'gon-r2-m1-main-'));
+  const probeServer = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const allowedPort = await listenEphemeral(probeServer);
+
+  const guard = installLivePaperOutboundGuard({
+    infisicalOrigin: 'https://app.infisical.com',
+    allowedLoopbackHttpPorts: [allowedPort],
+  });
+
+  try {
+    const expectChildForbiddenSync = (label: string, fn: () => unknown, cleanup?: (v: unknown) => void) => {
+      let created: unknown;
+      let caught: unknown;
+      try {
+        created = fn();
+      } catch (err) {
+        caught = err;
+      } finally {
+        try {
+          cleanup?.(created);
+        } catch {
+          // 정리 예외 무시
+        }
+      }
+      assert.equal(
+        (caught as { code?: string } | undefined)?.code,
+        'LIVE_PAPER_CHILD_PROCESS_FORBIDDEN',
+        `메인 가드 차단 누락(${label}): ${String(caught)}`,
+      );
+    };
+
+    expectChildForbiddenSync('process.binding(process_wrap)', () => procInternal.binding('process_wrap'));
+    expectChildForbiddenSync('process.binding(spawn_sync)', () => procInternal.binding('spawn_sync'));
+    expectChildForbiddenSync('process._linkedBinding', () => procInternal._linkedBinding('process_wrap'));
+    expectChildForbiddenSync('process.dlopen', () =>
+      process.dlopen({ exports: {} } as NodeJS.Module, path.join(tmp, 'evil.node')),
+    );
+    expectChildForbiddenSync(
+      'inspector.open',
+      () => {
+        inspector.open(0, '127.0.0.1', false);
+        return true;
+      },
+      () => inspector.close(),
+    );
+    expectChildForbiddenSync(
+      'inspector.Session.connectToMainThread',
+      () => {
+        const s = new inspector.Session();
+        s.connectToMainThread();
+        return s;
+      },
+      (s) => (s as inspector.Session | undefined)?.disconnect?.(),
+    );
+    expectChildForbiddenSync(
+      'inspectorPromises.Session.connect',
+      () => {
+        const s = new inspectorPromises.Session();
+        s.connect();
+        return s;
+      },
+      (s) => (s as inspectorPromises.Session | undefined)?.disconnect?.(),
+    );
+    expectChildForbiddenSync(
+      'workerThreads.BroadcastChannel',
+      () => new workerThreads.BroadcastChannel('main-guard-bc'),
+      (bc) => (bc as workerThreads.BroadcastChannel | undefined)?.close?.(),
+    );
+    expectChildForbiddenSync('workerThreads.setEnvironmentData', () =>
+      workerThreads.setEnvironmentData('k', 'v'),
+    );
+    expectChildForbiddenSync('workerThreads.getEnvironmentData', () =>
+      workerThreads.getEnvironmentData('k'),
+    );
+
+    if (typeof wtInternal.postMessageToThread === 'function') {
+      await assert.rejects(
+        () => wtInternal.postMessageToThread!(0, 'leak'),
+        (err: unknown) => (err as { code?: string })?.code === 'LIVE_PAPER_CHILD_PROCESS_FORBIDDEN',
+      );
+    }
+
+    // 가드 활성 상태에서도 내장 SQLite(node:sqlite) + 허용 루프백 HTTP + 허용 워커 정상 동작 검증
+    const db = new DatabaseSync(path.join(tmp, 'guard-active.sqlite'));
+    try {
+      db.exec('CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (42);');
+      const row = db.prepare('SELECT v FROM t').get() as { v: number };
+      assert.equal(row.v, 42);
+    } finally {
+      db.close();
+    }
+    const resp = await fetch(`http://127.0.0.1:${allowedPort}/health`);
+    assert.equal(resp.status, 200);
+  } finally {
+    guard.uninstall();
+    await closeServer(probeServer);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  assert.equal(procInternal.binding, origBinding);
+  assert.equal(procInternal._linkedBinding, origLinkedBinding);
+  assert.equal(process.dlopen, origDlopen);
+  assert.equal(inspector.open, origInspectorOpen);
+  assert.equal(inspector.Session, origInspectorSession);
+  assert.equal(inspector.Session.prototype.connect, origInspectorConnect);
+  assert.equal(inspector.Session.prototype.connectToMainThread, origInspectorConnectMain);
+  assert.equal(inspectorPromises.Session, origInspectorPromisesSession);
+  assert.equal(workerThreads.BroadcastChannel, origBroadcastChannel);
+  assert.equal(workerThreads.setEnvironmentData, origSetEnvData);
+  assert.equal(workerThreads.getEnvironmentData, origGetEnvData);
+  assert.equal(wtInternal.postMessageToThread, origPostMsgToThread);
+});
+
+test('13. [R2-M4a] 소유자가 --report-path auto.lock-skips.json을 사용하고 경합 패배자가 다른 --report-path owner.json을 사용할 때 소유자의 auto.lock-skips.json을 1바이트도 덮어쓰거나 오인 수집하지 않는다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'gon-r2-m4a-collision-'));
+  const mount = createResearchMount(
+    {
+      getRiskHalted: () => false,
+      getWorkspaceDbPath: () => path.join(tmp, 'workspace.sqlite'),
+    },
+    {
+      researchDbPath: path.join(tmp, 'research.sqlite'),
+      nodeEnv: 'test',
+    },
+  );
+  const server = createServer(async (req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    await mount.handle(req, res, u.pathname);
+  });
+  const port = await listenEphemeral(server);
+
+  try {
+    const sharedLockPath = path.join(tmp, '.local', 'auto.lock');
+    const collidingOwnerReportPath = path.join(tmp, '.local', 'auto.lock-skips.json');
+    const loserReportPath = path.join(tmp, '.local', 'owner.json');
+
+    const ownerDone = await runResearchAutopilot(
+      makeAutopilotOpts(tmp, port, {
+        weekKey: '2026-W01',
+        lockPath: sharedLockPath,
+        reportPath: collidingOwnerReportPath,
+        registerCandidates: false,
+      }),
+    );
+    assert.equal(ownerDone.status, 'COMPLETED');
+    const ownerSnapshotBefore = readFileSync(collidingOwnerReportPath, 'utf8');
+
+    // 생존 PID 락 고정 후 다른 --report-path(owner.json)를 쓰는 패배자가 W02, W03, W04 실행
+    writeFileSync(
+      sharedLockPath,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'owner-holding-auto-lock',
+        startedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        weekKey: '2026-W02',
+        timeoutMs: 3_600_000,
+      }),
+      'utf8',
+    );
+
+    for (const wk of ['2026-W02', '2026-W03', '2026-W04']) {
+      const loserRep = await runResearchAutopilot(
+        makeAutopilotOpts(tmp, port, {
+          weekKey: wk,
+          lockPath: sharedLockPath,
+          reportPath: loserReportPath,
+          registerCandidates: false,
+        }),
+      );
+      assert.equal(loserRep.status, 'SKIPPED_LOCK_HELD');
+      assert.equal(loserRep.reportWritten, false);
+      assert.equal(
+        readFileSync(collidingOwnerReportPath, 'utf8'),
+        ownerSnapshotBefore,
+        `${wk} 패배자가 소유자의 auto.lock-skips.json을 덮어쓰면 안 됩니다.`,
+      );
+      assert.equal(
+        loserRep.alertDecision.shouldEscalate,
+        false,
+        `${wk} 미영속 충돌 상태에서 중복 경보를 발생시키면 안 됩니다.`,
+      );
+    }
+  } finally {
+    await closeServer(server);
+    await mount.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('14. [R2-M4b] W01·W02 락 스킵 후 W03 소유자 실행 중 동시 W03 패배자가 먼저 3주 경보를 울리고 이어서 W03 소유자 fetch가 실패(SKIPPED_SERVER_UNAVAILABLE)할 때 총 Tier 1 경보는 정확히 1회만 발생한다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'gon-r2-m4b-race-'));
+  const lockPath = path.join(tmp, '.local', 'research-autopilot.lock');
+  mkdirSync(path.join(tmp, '.local'), { recursive: true });
+
+  let triggerLoserAndDropOwner = false;
+  let loserResultFromHook: AutopilotReport | null = null;
+  let port = 0;
+
+  const raceServer = createServer(async (req, res) => {
+    if (triggerLoserAndDropOwner && req.url === '/api/research/overview') {
+      triggerLoserAndDropOwner = false;
+      loserResultFromHook = await runResearchAutopilot(
+        makeAutopilotOpts(tmp, port, {
+          weekKey: '2026-W03',
+          registerCandidates: false,
+        }),
+      );
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  port = await listenEphemeral(raceServer);
+
+  try {
+    // 1) W01, W02 연속 SKIPPED_LOCK_HELD 기록
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'seed-w01-w02-lock',
+        startedAt: '2026-01-01T00:00:00.000Z',
+        expiresAt: '2026-01-01T01:00:00.000Z',
+        weekKey: '2026-W01',
+        timeoutMs: 3_600_000,
+      }),
+      'utf8',
+    );
+    const w01 = await runResearchAutopilot(
+      makeAutopilotOpts(tmp, port, { weekKey: '2026-W01', registerCandidates: false }),
+    );
+    const w02 = await runResearchAutopilot(
+      makeAutopilotOpts(tmp, port, { weekKey: '2026-W02', registerCandidates: false }),
+    );
+    assert.equal(w01.alertDecision.consecutiveTransientSkipWeeks, 1);
+    assert.equal(w02.alertDecision.consecutiveTransientSkipWeeks, 2);
+
+    // 2) 락 해제 후 W03 소유자가 기동해 overview 요청 도중 동시 W03 패배자가 경보(#1)를 울리고 소유자 소켓이 끊겨 SKIPPED_SERVER_UNAVAILABLE로 종료
+    rmSync(lockPath, { force: true });
+    triggerLoserAndDropOwner = true;
+    const ownerW03 = await runResearchAutopilot(
+      makeAutopilotOpts(tmp, port, { weekKey: '2026-W03', registerCandidates: false }),
+    );
+
+    const capturedLoser = loserResultFromHook as AutopilotReport | null;
+    assert.ok(capturedLoser, '동시 W03 패배자가 실행되어야 합니다.');
+    assert.equal(capturedLoser.status, 'SKIPPED_LOCK_HELD');
+    assert.equal(capturedLoser.alertDecision.shouldEscalate, true);
+
+    assert.equal(ownerW03.status, 'SKIPPED_SERVER_UNAVAILABLE');
+    assert.equal(ownerW03.alertDecision.consecutiveTransientSkipWeeks, 3);
+    assert.equal(
+      ownerW03.alertDecision.dedupedRepeatAlert,
+      true,
+      'W03 동시 패배자가 이미 경보했으므로 W03 소유자는 최신 사이드카를 재조회해 dedupe해야 합니다.',
+    );
+    assert.equal(ownerW03.alertDecision.shouldEscalate, false);
+  } finally {
+    await closeServer(raceServer);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('15. [R2-M4c] 파일시스템 뮤텍스 경합 타임아웃 및 W03 FAILED 선행 정착 + 과거 startedAt 생존 PID 조건에서 미영속 중복 경보(shouldEscalate=true)가 절대 발생하지 않는다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'gon-r2-m4c-mutex-'));
+  const lockPath = path.join(tmp, '.local', 'research-autopilot.lock');
+  const sidecarPath = path.join(tmp, '.local', 'research-autopilot.lock-skips.json');
+  const fsMutexPath = `${sidecarPath}.mutex`;
+  mkdirSync(path.join(tmp, '.local'), { recursive: true });
+
+  let failRunsWithSpawnFailed = true;
+  const server = createServer((req, res) => {
+    const url = req.url ?? '/';
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const datasets = [
+      {
+        id: 'synthetic-regime-benchmark',
+        label: 'Synth',
+        datasetKind: 'synthetic_regime_benchmark',
+        available: true,
+        promotable: false,
+        tradingDays: 500,
+        assetCount: 6,
+        datasetSha: 'deadbeef01',
+        sufficiencyStatus: 'SYNTHETIC_BENCHMARK',
+      },
+    ];
+    if (req.method === 'GET' && url === '/api/research/overview') {
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          counts: { genomes: 1, seeds: 1, runs: 0, activeRuns: 0, completedRuns: 0, trialsCumulative: 10, arenaSessions: 0, candidates: 0 },
+          nCumulative: 10,
+          riskHalted: false,
+          datasets,
+          recentRuns: [],
+          topGenomes: [],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'GET' && url === '/api/research/datasets') {
+      res.writeHead(200);
+      res.end(JSON.stringify({ datasets }));
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/research/runs' && failRunsWithSpawnFailed) {
+      res.writeHead(500);
+      res.end(JSON.stringify({ code: 'SPAWN_FAILED', error: 'simulated spawn failed' }));
+      return;
+    }
+    res.writeHead(404).end(JSON.stringify({ error: 'NOT_FOUND' }));
+  });
+  const port = await listenEphemeral(server);
+
+  try {
+    // 1) W01, W02 락 스킵 적재
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'm4c-holder',
+        startedAt: '2026-01-01T00:00:00.000Z',
+        expiresAt: '2026-01-01T01:00:00.000Z',
+        weekKey: '2026-W01',
+        timeoutMs: 3_600_000,
+      }),
+      'utf8',
+    );
+    await runResearchAutopilot(makeAutopilotOpts(tmp, port, { weekKey: '2026-W01', registerCandidates: false }));
+    await runResearchAutopilot(makeAutopilotOpts(tmp, port, { weekKey: '2026-W02', registerCandidates: false }));
+
+    // (15-a) 파일시스템 뮤텍스(.mutex) 생존 PID 점유 중 동시 2건 W03 락 스킵 타임아웃 -> 미영속 중복 경보 0건
+    writeFileSync(
+      fsMutexPath,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'forced-mutex-holder',
+        createdAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+    const [timeoutA, timeoutB] = await Promise.all([
+      runResearchAutopilot(
+        makeAutopilotOpts(tmp, port, {
+          weekKey: '2026-W03',
+          registerCandidates: false,
+          lockSkipMutexTimeoutMs: 120,
+        }),
+      ),
+      runResearchAutopilot(
+        makeAutopilotOpts(tmp, port, {
+          weekKey: '2026-W03',
+          registerCandidates: false,
+          lockSkipMutexTimeoutMs: 120,
+        }),
+      ),
+    ]);
+    assert.equal(timeoutA.alertDecision.shouldEscalate, false, '뮤텍스 미획득 상태에서 미영속 경보 금지');
+    assert.equal(timeoutB.alertDecision.shouldEscalate, false, '뮤텍스 미획득 상태에서 미영속 경보 금지');
+    assert.equal(timeoutA.alertDecision.reason, 'LOCK_SKIP_PERSISTENCE_UNAVAILABLE');
+    assert.equal(timeoutB.alertDecision.reason, 'LOCK_SKIP_PERSISTENCE_UNAVAILABLE');
+
+    // 죽은 PID 스테일 .mutex 파일이 남아 있어도 자동 회수된 뒤 동시 2건 W03 중 정확히 1건만 경보하고 영속 기록됨
+    writeFileSync(
+      fsMutexPath,
+      JSON.stringify({
+        pid: 99_999_999,
+        token: 'dead-stale-mutex-holder',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    const [afterReleaseA, afterReleaseB] = await Promise.all([
+      runResearchAutopilot(makeAutopilotOpts(tmp, port, { weekKey: '2026-W03', registerCandidates: false })),
+      runResearchAutopilot(makeAutopilotOpts(tmp, port, { weekKey: '2026-W03', registerCandidates: false })),
+    ]);
+    assert.equal([afterReleaseA, afterReleaseB].filter((r) => r.alertDecision.shouldEscalate).length, 1);
+    assert.equal([afterReleaseA, afterReleaseB].filter((r) => r.alertDecision.dedupedRepeatAlert).length, 1);
+    assert.equal(existsSync(fsMutexPath), false, '실행 종료 후 .mutex 파일은 정상 해제되어야 합니다.');
+
+    // (15-b) Counterexample 2: W03 소유자가 FAILED(SPAWN_FAILED)로 정착된 뒤 더 이른 startedAt 생존 PID 락이 걸려 있을 때 반복 W03 호출 미영속 중복 경보 0건
+    rmSync(lockPath, { force: true });
+    // 새 격리 서브 경로로 W01, W02 적재 후 W03 FAILED 정착 재현
+    const subTmp = path.join(tmp, 'sub-c2');
+    const subLock = path.join(subTmp, '.local', 'research-autopilot.lock');
+    mkdirSync(path.join(subTmp, '.local'), { recursive: true });
+    writeFileSync(
+      subLock,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'sub-holder',
+        startedAt: '2026-01-01T00:00:00.000Z',
+        expiresAt: '2026-01-01T01:00:00.000Z',
+        weekKey: '2026-W01',
+        timeoutMs: 3_600_000,
+      }),
+      'utf8',
+    );
+    await runResearchAutopilot(makeAutopilotOpts(subTmp, port, { weekKey: '2026-W01', registerCandidates: false }));
+    await runResearchAutopilot(makeAutopilotOpts(subTmp, port, { weekKey: '2026-W02', registerCandidates: false }));
+    rmSync(subLock, { force: true });
+
+    const ownerFailedW03 = await runResearchAutopilot(
+      makeAutopilotOpts(subTmp, port, { weekKey: '2026-W03', registerCandidates: false }),
+    );
+    assert.equal(ownerFailedW03.status, 'FAILED');
+    assert.equal(ownerFailedW03.alertDecision.shouldEscalate, true);
+
+    const earlierStartedAt = new Date(Date.parse(ownerFailedW03.generatedAt) - 10_000).toISOString();
+    writeFileSync(
+      subLock,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'earlier-started-holder',
+        startedAt: earlierStartedAt,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        weekKey: '2026-W03',
+        timeoutMs: 3_600_000,
+      }),
+      'utf8',
+    );
+
+    const repeat1 = await runResearchAutopilot(
+      makeAutopilotOpts(subTmp, port, { weekKey: '2026-W03', registerCandidates: false }),
+    );
+    const repeat2 = await runResearchAutopilot(
+      makeAutopilotOpts(subTmp, port, { weekKey: '2026-W03', registerCandidates: false }),
+    );
+    assert.equal(repeat1.alertDecision.shouldEscalate, false, '미영속 반복 W03 호출 #1 경보 금지');
+    assert.equal(repeat2.alertDecision.shouldEscalate, false, '미영속 반복 W03 호출 #2 경보 금지');
+    assert.equal(repeat1.alertDecision.reason, 'LOCK_SKIP_STATE_UNCOMMITTED');
+    assert.equal(repeat2.alertDecision.reason, 'LOCK_SKIP_STATE_UNCOMMITTED');
+  } finally {
+    await closeServer(server);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('16. [R2-M4d] 사이드카 외부 스키마·비-락스킵 상태 항목을 전수 거부하고, 손상된 JSON 사이드카 발견 시 파일을 덮어쓰지 않고 보존하며 LOCK_SKIP_STATE_CORRUPT 무결성 경보를 발생시킨다', async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'gon-r2-m4d-sidecar-'));
+  const lockPath = path.join(tmp, '.local', 'research-autopilot.lock');
+  const sidecarPath = path.join(tmp, '.local', 'research-autopilot.lock-skips.json');
+  mkdirSync(path.join(tmp, '.local'), { recursive: true });
+
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const port = await listenEphemeral(server);
+
+  try {
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        token: 'm4d-live-holder',
+        startedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        weekKey: '2026-W03',
+        timeoutMs: 3_600_000,
+      }),
+      'utf8',
+    );
+
+    // (16-a1) 외부 스키마(schemaVersion: 'other/1') + SKIPPED_SERVER_UNAVAILABLE 항목 거부 및 원본 보존
+    const foreignPayload = JSON.stringify(
+      {
+        schemaVersion: 'other/1',
+        outcomeHistory: [
+          {
+            weekKey: '2026-W01',
+            generatedAt: '2026-01-03T00:00:00.000Z',
+            status: 'SKIPPED_SERVER_UNAVAILABLE',
+            tier: 'tier1_transient_skip',
+            errorCode: 'SERVER_UNAVAILABLE',
+            exitCode: 75,
+            datasetId: null,
+            observedTradingDays: null,
+            escalated: false,
+            escalationSignature: null,
+          },
+          {
+            weekKey: '2026-W02',
+            generatedAt: '2026-01-10T00:00:00.000Z',
+            status: 'SKIPPED_SERVER_UNAVAILABLE',
+            tier: 'tier1_transient_skip',
+            errorCode: 'SERVER_UNAVAILABLE',
+            exitCode: 75,
+            datasetId: null,
+            observedTradingDays: null,
+            escalated: false,
+            escalationSignature: null,
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    writeFileSync(sidecarPath, foreignPayload, 'utf8');
+
+    const w03Foreign = await runResearchAutopilot(
+      makeAutopilotOpts(tmp, port, { weekKey: '2026-W03', registerCandidates: false }),
+    );
+    assert.equal(w03Foreign.alertDecision.consecutiveTransientSkipWeeks, 1);
+    assert.equal(w03Foreign.alertDecision.shouldEscalate, false);
+    assert.equal(readFileSync(sidecarPath, 'utf8'), foreignPayload);
+
+    // (16-a2) 동일 스키마라도 status !== 'SKIPPED_LOCK_HELD' 항목은 거부
+    writeFileSync(
+      sidecarPath,
+      JSON.stringify({
+        schemaVersion: 'research-autopilot-lock-skips/1',
+        updatedAt: '2026-01-10T00:00:00.000Z',
+        outcomeHistory: [
+          {
+            weekKey: '2026-W01',
+            generatedAt: '2026-01-03T00:00:00.000Z',
+            status: 'SKIPPED_SERVER_UNAVAILABLE',
+            tier: 'tier1_transient_skip',
+            errorCode: 'SERVER_UNAVAILABLE',
+            exitCode: 75,
+            datasetId: null,
+            observedTradingDays: null,
+            escalated: false,
+            escalationSignature: null,
+          },
+          {
+            weekKey: '2026-W02',
+            generatedAt: '2026-01-10T00:00:00.000Z',
+            status: 'SKIPPED_ACTIVE_RUN_EXISTS',
+            tier: 'tier1_transient_skip',
+            errorCode: null,
+            exitCode: 0,
+            datasetId: null,
+            observedTradingDays: null,
+            escalated: false,
+            escalationSignature: null,
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const w03NonLockStatus = await runResearchAutopilot(
+      makeAutopilotOpts(tmp, port, { weekKey: '2026-W03', registerCandidates: false }),
+    );
+    assert.equal(w03NonLockStatus.alertDecision.consecutiveTransientSkipWeeks, 1);
+    assert.equal(w03NonLockStatus.alertDecision.shouldEscalate, false);
+
+    // (16-b) 손상된 JSON 사이드카("{corrupt-json-after-w01-w02"): 절대 덮어쓰지 않고 보존 + LOCK_SKIP_STATE_CORRUPT 무결성 경보
+    const corruptRaw = '{corrupt-json-after-w01-w02';
+    writeFileSync(sidecarPath, corruptRaw, 'utf8');
+    const w03Corrupt = await runResearchAutopilot(
+      makeAutopilotOpts(tmp, port, { weekKey: '2026-W03', registerCandidates: false }),
+    );
+    assert.equal(
+      readFileSync(sidecarPath, 'utf8'),
+      corruptRaw,
+      '손상된 사이드카 파일을 [W03]으로 덮어써 이력을 인멸하면 안 됩니다.',
+    );
+    assert.equal(w03Corrupt.errorCode, 'LOCK_SKIP_STATE_CORRUPT');
+    assert.equal(w03Corrupt.alertDecision.tier, 'tier2_hard_failure');
+    assert.equal(w03Corrupt.alertDecision.shouldEscalate, true);
+  } finally {
+    await closeServer(server);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('17. [R2-M5] 역순·비순차 --week-key 실행(W01, W02, W04, W03) 시 미래 주차(W04)를 무시하고 curWeekIdx-1부터 역방향 탐색해 [1, 2, 1, 3] 연속 카운트와 W03 경보 및 W04 재실행 dedupe를 정확히 판정한다', () => {
+  let history: AutopilotOutcomeHistoryEntry[] = [];
+  const stepWeek = (weekKey: string) => {
+    const res = evaluateAutopilotAlertDecision({
+      weekKey,
+      generatedAt: '2026-06-01T00:00:00.000Z',
+      status: 'SKIPPED_SERVER_UNAVAILABLE',
+      errorCode: 'SERVER_UNAVAILABLE',
+      exitCode: 75,
+      datasetId: null,
+      observedTradingDays: null,
+      dryRun: false,
+      priorHistory: history,
+      priorMaxObservedTradingDays: 0,
+    });
+    history = res.outcomeHistory;
+    return res.alertDecision;
+  };
+
+  const d01 = stepWeek('2026-W01');
+  const d02 = stepWeek('2026-W02');
+  const d04 = stepWeek('2026-W04');
+  const d03 = stepWeek('2026-W03');
+
+  assert.deepEqual(
+    [
+      d01.consecutiveTransientSkipWeeks,
+      d02.consecutiveTransientSkipWeeks,
+      d04.consecutiveTransientSkipWeeks,
+      d03.consecutiveTransientSkipWeeks,
+    ],
+    [1, 2, 1, 3],
+  );
+  assert.deepEqual(
+    [d01.shouldEscalate, d02.shouldEscalate, d04.shouldEscalate, d03.shouldEscalate],
+    [false, false, false, true],
+  );
+
+  // W03 경보 이후 W04를 다시 평가하면 W01..W04 연속 4주차로서 이미 경보된 스트릭으로 dedupe 억제되어야 함
+  const d04Rerun = stepWeek('2026-W04');
+  assert.equal(d04Rerun.consecutiveTransientSkipWeeks, 4);
+  assert.equal(d04Rerun.dedupedRepeatAlert, true);
+  assert.equal(d04Rerun.shouldEscalate, false);
 });
