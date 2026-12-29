@@ -7,16 +7,19 @@
  * 2. 워커 스레드(`!isMainThread`) 진입 즉시 `process.env`에서 `NODE_ENV` 외 모든 키를 인플레이스 소거하여
  *    `KIS_*`, `INFISICAL_*`, `OPENDART_*`, `FRED_*`, `GON_STOCK_ALERT_*` 등 시크릿 상주 가능성을 0건으로 만든다.
  * 3. 연구 워커는 `parentPort` 직렬화 메시지 기반 순수 CPU 계산만 수행하므로, 메인 스레드 허용목록(KIS VTS·Infisical·루프백·내장 DNS)을
- *    포함한 모든 네트워크(`fetch`, `WebSocket`, `http`, `https`, `http2`, `net`, `tls`, `dgram`, `dns`)와
- *    자식 프로세스(`child_process`), 중첩 `worker_threads.Worker`, 네이티브 애드온(`process.dlopen`)을 100% 차단한다.
+ *    포함한 모든 네트워크(`fetch`, `WebSocket`, `http`, `https`, `http2`, `net`, `tls`, `dgram`, `dns`, `BroadcastChannel`, `inspector`)와
+ *    모든 프로세스·스레드·바인딩 생성 경로(`child_process` 7종, `ChildProcess` 생성자·`ChildProcess.prototype.spawn`·`_forkChild`,
+ *    `cluster`, `worker_threads.Worker` 및 `.prototype.constructor`, `process.dlopen`, `process.binding`, `process._linkedBinding`)를 100% 봉쇄한다.
  */
 import childProcess from 'node:child_process';
+import cluster from 'node:cluster';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
 import dnsPromises from 'node:dns/promises';
 import http from 'node:http';
 import http2 from 'node:http2';
 import https from 'node:https';
+import inspector from 'node:inspector';
 import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 import tls from 'node:tls';
@@ -58,14 +61,14 @@ function createLockdownError(code: WorkerLockdownErrorCode, message: string): Er
 function throwWorkerNetworkForbidden(apiName: string): never {
   throw createLockdownError(
     LIVE_PAPER_WORKER_NETWORK_FORBIDDEN,
-    `live_paper 연구 워커 Isolate에서는 모든 네트워크·소켓·DNS API(${apiName}) 호출이 영구 봉쇄되어 있습니다.`,
+    `live_paper 연구 워커 Isolate에서는 모든 네트워크·소켓·DNS·디버거 API(${apiName}) 호출이 영구 봉쇄되어 있습니다.`,
   );
 }
 
 function throwWorkerChildForbidden(apiName: string): never {
   throw createLockdownError(
     LIVE_PAPER_CHILD_PROCESS_FORBIDDEN,
-    `live_paper 연구 워커 Isolate에서는 자식 프로세스 및 중첩 워커 실행(${apiName})이 비활성화되어 있습니다.`,
+    `live_paper 연구 워커 Isolate에서는 자식 프로세스·중첩 워커·내부 바인딩 실행(${apiName})이 비활성화되어 있습니다.`,
   );
 }
 
@@ -93,7 +96,7 @@ export function installLivePaperWorkerOfflineLockdown(): void {
     process.env.NODE_ENV = 'production';
   }
 
-  // 2) 전역 fetch / WebSocket 봉쇄
+  // 2) 전역 fetch / WebSocket / BroadcastChannel / inspector 포트 봉쇄
   globalThis.fetch = (async () =>
     throwWorkerNetworkForbidden('fetch')) as unknown as typeof globalThis.fetch;
 
@@ -101,6 +104,34 @@ export function installLivePaperWorkerOfflineLockdown(): void {
     return throwWorkerNetworkForbidden('WebSocket');
   } as unknown as typeof globalThis.WebSocket;
   (globalThis as Record<string, unknown>).WebSocket = BlockedWebSocket;
+
+  const origBroadcastChannel = workerThreads.BroadcastChannel;
+  const BlockedBroadcastChannel = function (this: unknown) {
+    return throwWorkerNetworkForbidden('worker_threads.BroadcastChannel');
+  } as unknown as typeof workerThreads.BroadcastChannel;
+  if (origBroadcastChannel?.prototype) {
+    Object.defineProperty(origBroadcastChannel.prototype, 'constructor', {
+      value: BlockedBroadcastChannel,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  workerThreads.BroadcastChannel = BlockedBroadcastChannel;
+  (globalThis as Record<string, unknown>).BroadcastChannel = BlockedBroadcastChannel;
+
+  inspector.open = (() =>
+    throwWorkerNetworkForbidden('inspector.open')) as unknown as typeof inspector.open;
+  if (inspector.Session?.prototype) {
+    inspector.Session.prototype.connect = (() =>
+      throwWorkerNetworkForbidden(
+        'inspector.Session.prototype.connect',
+      )) as unknown as typeof inspector.Session.prototype.connect;
+    inspector.Session.prototype.connectToMainThread = (() =>
+      throwWorkerNetworkForbidden(
+        'inspector.Session.prototype.connectToMainThread',
+      )) as unknown as typeof inspector.Session.prototype.connectToMainThread;
+  }
 
   // 3) HTTP / HTTPS / HTTP2 / NET / TLS / DGRAM 전면 봉쇄
   http.ClientRequest = (function (this: unknown) {
@@ -221,7 +252,36 @@ export function installLivePaperWorkerOfflineLockdown(): void {
   promiseResolverProtoTarget.setServers = () =>
     throwWorkerNetworkForbidden('dns.promises.Resolver.prototype.setServers');
 
-  // 5) 자식 프로세스 · 중첩 worker_threads.Worker · 네이티브 dlopen 전면 봉쇄
+  // 5) 자식 프로세스 모든 진입점(ChildProcess 생성자 · prototype.spawn · _forkChild · cluster 포함) 봉쇄
+  const origChildProcessClass = childProcess.ChildProcess;
+  const blockedCpProtoSpawn = () => throwWorkerChildForbidden('ChildProcess.prototype.spawn');
+  const BlockedChildProcess = function (this: unknown) {
+    return throwWorkerChildForbidden('child_process.ChildProcess');
+  } as unknown as typeof childProcess.ChildProcess;
+  if (origChildProcessClass?.prototype) {
+    (
+      origChildProcessClass.prototype as unknown as { spawn?: (...args: unknown[]) => unknown }
+    ).spawn = blockedCpProtoSpawn;
+    Object.defineProperty(origChildProcessClass.prototype, 'constructor', {
+      value: BlockedChildProcess,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  (
+    BlockedChildProcess.prototype as unknown as { spawn?: (...args: unknown[]) => unknown }
+  ).spawn = blockedCpProtoSpawn;
+  Object.defineProperty(BlockedChildProcess.prototype, 'constructor', {
+    value: BlockedChildProcess,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  childProcess.ChildProcess = BlockedChildProcess;
+  (childProcess as unknown as Record<string, unknown>)._forkChild = () =>
+    throwWorkerChildForbidden('child_process._forkChild');
   childProcess.spawn = (() =>
     throwWorkerChildForbidden('child_process.spawn')) as unknown as typeof childProcess.spawn;
   childProcess.exec = (() =>
@@ -241,12 +301,74 @@ export function installLivePaperWorkerOfflineLockdown(): void {
       'child_process.execFileSync',
     )) as unknown as typeof childProcess.execFileSync;
 
-  workerThreads.Worker = (function (this: unknown) {
-    return throwWorkerChildForbidden('worker_threads.Worker');
-  }) as unknown as typeof workerThreads.Worker;
+  cluster.fork = (() => throwWorkerChildForbidden('cluster.fork')) as unknown as typeof cluster.fork;
+  cluster.setupPrimary = (() =>
+    throwWorkerChildForbidden('cluster.setupPrimary')) as unknown as typeof cluster.setupPrimary;
+  cluster.setupMaster = (() =>
+    throwWorkerChildForbidden('cluster.setupMaster')) as unknown as typeof cluster.setupMaster;
+  const clusterInternal = cluster as unknown as {
+    Worker?: new (...args: unknown[]) => unknown;
+  };
+  const origClusterWorker = clusterInternal.Worker;
+  const BlockedClusterWorker = function (this: unknown) {
+    return throwWorkerChildForbidden('cluster.Worker');
+  } as unknown as new (...args: unknown[]) => unknown;
+  if (origClusterWorker?.prototype) {
+    Object.defineProperty(origClusterWorker.prototype, 'constructor', {
+      value: BlockedClusterWorker,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  Object.defineProperty(BlockedClusterWorker.prototype, 'constructor', {
+    value: BlockedClusterWorker,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  clusterInternal.Worker = BlockedClusterWorker;
 
+  // 6) 중첩 worker_threads.Worker 및 원본 Worker.prototype.constructor 탈출 봉쇄
+  const origWorkerClass = workerThreads.Worker;
+  const BlockedWorker = function (this: unknown) {
+    return throwWorkerChildForbidden('worker_threads.Worker');
+  } as unknown as typeof workerThreads.Worker;
+  if (origWorkerClass?.prototype) {
+    Object.defineProperty(origWorkerClass.prototype, 'constructor', {
+      value: BlockedWorker,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  Object.defineProperty(BlockedWorker.prototype, 'constructor', {
+    value: BlockedWorker,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  workerThreads.Worker = BlockedWorker;
+  workerThreads.setEnvironmentData = (() =>
+    throwWorkerChildForbidden(
+      'worker_threads.setEnvironmentData',
+    )) as unknown as typeof workerThreads.setEnvironmentData;
+  workerThreads.getEnvironmentData = (() =>
+    throwWorkerChildForbidden(
+      'worker_threads.getEnvironmentData',
+    )) as unknown as typeof workerThreads.getEnvironmentData;
+  if ('postMessageToThread' in workerThreads) {
+    (workerThreads as unknown as Record<string, unknown>).postMessageToThread = async () =>
+      throwWorkerNetworkForbidden('worker_threads.postMessageToThread');
+  }
+
+  // 7) 저수준 C++ 바인딩(process_wrap / spawn_sync / tcp_wrap 등) 및 dlopen 전면 봉쇄
   process.dlopen = (() =>
     throwWorkerChildForbidden('process.dlopen')) as unknown as typeof process.dlopen;
+  (process as unknown as Record<string, unknown>).binding = () =>
+    throwWorkerChildForbidden('process.binding');
+  (process as unknown as Record<string, unknown>)._linkedBinding = () =>
+    throwWorkerChildForbidden('process._linkedBinding');
 
   syncBuiltinESMExports();
 }

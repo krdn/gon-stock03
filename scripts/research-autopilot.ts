@@ -266,6 +266,8 @@ export interface AutopilotOutcomeHistoryEntry {
   observedTradingDays: number | null;
   escalated: boolean;
   escalationSignature: string | null;
+  /** 동일 주차 내 정상 완료·복구 이후 새로 발생한 장애여서 이전 주차 연속 체인을 끊어야 할 때 true */
+  brokePriorStreak?: boolean;
 }
 
 export interface AutopilotAlertDecision {
@@ -1165,10 +1167,9 @@ const TIER1_TRANSIENT_SKIP_STATUS_SET: ReadonlySet<AutopilotStatus> = new Set<Au
   'SKIPPED_CONCURRENCY_LIMIT',
 ]);
 
-const NON_PERSISTED_OUTCOME_STATUS_SET: ReadonlySet<AutopilotStatus> = new Set<AutopilotStatus>([
+const NON_PERSISTED_REPORT_OUTCOME_STATUS_SET: ReadonlySet<AutopilotStatus> = new Set<AutopilotStatus>([
   'IN_PROGRESS',
   'DRY_RUN_OK',
-  'SKIPPED_LOCK_HELD',
   'FAILED_CHECKPOINT_READ',
 ]);
 
@@ -1178,6 +1179,139 @@ function isAutopilotStatus(value: unknown): value is AutopilotStatus {
 
 function isAutopilotAlertTier(value: unknown): value is AutopilotAlertTier {
   return typeof value === 'string' && KNOWN_ALERT_TIER_SET.has(value);
+}
+
+/**
+ * ISO 8601 주차(`YYYY-Www`)를 Unix epoch 기준 연속 정수 주차 인덱스로 변환한다.
+ * - 52주 연도(`2025-W52 -> 2026-W01`) 및 53주 연도(`2026-W53 -> 2027-W01`) 경계를 정확히 계산하며,
+ *   52주 연도에 존재하지 않는 `W53`은 목요일 연도 일치 검사를 통해 `null`로 거부한다.
+ */
+export function parseIsoWeekEpochIndex(weekKey: string): number | null {
+  const m = /^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$/.exec(weekKey);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const week = Number(m[2]);
+  const jan4 = new Date(Date.UTC(year, 0, 4));
+  const jan4Day = jan4.getUTCDay() || 7;
+  const week1MondayMs = Date.UTC(year, 0, 4 - (jan4Day - 1));
+  const mondayMs = week1MondayMs + (week - 1) * 7 * 86_400_000;
+  const thursday = new Date(mondayMs);
+  thursday.setUTCDate(thursday.getUTCDate() + 3);
+  if (thursday.getUTCFullYear() !== year) {
+    return null;
+  }
+  return Math.round(mondayMs / (7 * 86_400_000));
+}
+
+function sortOutcomeHistoryChronologically(
+  entries: readonly AutopilotOutcomeHistoryEntry[],
+): AutopilotOutcomeHistoryEntry[] {
+  return [...entries].sort((a, b) => {
+    const ia = parseIsoWeekEpochIndex(a.weekKey) ?? Number.MAX_SAFE_INTEGER;
+    const ib = parseIsoWeekEpochIndex(b.weekKey) ?? Number.MAX_SAFE_INTEGER;
+    if (ia !== ib) return ia - ib;
+    return a.weekKey.localeCompare(b.weekKey);
+  });
+}
+
+function sanitizeOutcomeHistoryArray(
+  rawList: unknown,
+  options: { allowLockHeld: boolean },
+): { entries: AutopilotOutcomeHistoryEntry[]; maxObserved: number } {
+  let maxObserved = 0;
+  if (!Array.isArray(rawList)) {
+    return { entries: [], maxObserved };
+  }
+  const byWeek = new Map<string, AutopilotOutcomeHistoryEntry>();
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Partial<AutopilotOutcomeHistoryEntry>;
+    if (
+      typeof item.weekKey !== 'string' ||
+      parseIsoWeekEpochIndex(item.weekKey) === null ||
+      !isAutopilotStatus(item.status) ||
+      NON_PERSISTED_REPORT_OUTCOME_STATUS_SET.has(item.status) ||
+      (!options.allowLockHeld && item.status === 'SKIPPED_LOCK_HELD')
+    ) {
+      continue;
+    }
+    const exitCode =
+      typeof item.exitCode === 'number' && Number.isSafeInteger(item.exitCode) ? item.exitCode : 0;
+    const obsDays =
+      typeof item.observedTradingDays === 'number' &&
+      Number.isSafeInteger(item.observedTradingDays) &&
+      item.observedTradingDays >= 0
+        ? item.observedTradingDays
+        : null;
+    if (obsDays !== null) {
+      maxObserved = Math.max(maxObserved, obsDays);
+    }
+    const fallbackTier = classifyBaseOutcomeTier(item.status, exitCode, 0).tier;
+    const tier = isAutopilotAlertTier(item.tier) ? item.tier : fallbackTier;
+    byWeek.set(item.weekKey, {
+      weekKey: item.weekKey,
+      generatedAt:
+        typeof item.generatedAt === 'string' && item.generatedAt.length > 0
+          ? item.generatedAt
+          : new Date().toISOString(),
+      status: item.status,
+      tier,
+      errorCode:
+        typeof item.errorCode === 'string' && SAFE_ID_RE.test(item.errorCode)
+          ? item.errorCode
+          : null,
+      exitCode,
+      datasetId: isResolvedDatasetId(item.datasetId) ? item.datasetId : null,
+      observedTradingDays: obsDays,
+      escalated: Boolean(item.escalated),
+      escalationSignature:
+        typeof item.escalationSignature === 'string' && item.escalationSignature.length <= 200
+          ? item.escalationSignature
+          : null,
+      ...(item.brokePriorStreak === true ? { brokePriorStreak: true } : {}),
+    });
+  }
+  return {
+    entries: sortOutcomeHistoryChronologically([...byWeek.values()]).slice(
+      -MAX_OUTCOME_HISTORY_ENTRIES,
+    ),
+    maxObserved,
+  };
+}
+
+/**
+ * 소유자 `reportPath` 이력과 별도 `lockSkipStatePath` 이력을 주차별 인과 순서로 병합한다.
+ * - 동일 `weekKey`에 양쪽 기록이 모두 존재하면 더 늦게 기록된(`generatedAt` 최신) 종단 결과를 채택하되,
+ *   선행 소유자 실행이 정상 완료(`normal` / `tier0_dsr_hold`)된 뒤 락 스킵이 뒤따른 경우 `brokePriorStreak: true`를 보존한다.
+ */
+function mergeOwnerAndLockSkipHistories(
+  ownerHistory: readonly AutopilotOutcomeHistoryEntry[],
+  lockSkipHistory: readonly AutopilotOutcomeHistoryEntry[],
+): AutopilotOutcomeHistoryEntry[] {
+  const byWeek = new Map<string, AutopilotOutcomeHistoryEntry>();
+  for (const entry of ownerHistory) {
+    byWeek.set(entry.weekKey, { ...entry });
+  }
+  for (const lockEntry of lockSkipHistory) {
+    const existing = byWeek.get(lockEntry.weekKey);
+    if (!existing) {
+      byWeek.set(lockEntry.weekKey, { ...lockEntry });
+      continue;
+    }
+    const existingMs = Date.parse(existing.generatedAt);
+    const lockMs = Date.parse(lockEntry.generatedAt);
+    if (Number.isFinite(lockMs) && (!Number.isFinite(existingMs) || lockMs > existingMs)) {
+      const recoveredEarlier =
+        existing.tier === 'normal' || existing.tier === 'tier0_dsr_hold';
+      byWeek.set(lockEntry.weekKey, {
+        ...lockEntry,
+        ...(recoveredEarlier || lockEntry.brokePriorStreak ? { brokePriorStreak: true } : {}),
+      });
+    }
+  }
+  return sortOutcomeHistoryChronologically([...byWeek.values()]).slice(
+    -MAX_OUTCOME_HISTORY_ENTRIES,
+  );
 }
 
 function classifyBaseOutcomeTier(
@@ -1232,59 +1366,20 @@ function extractPriorOutcomeState(
     maxObserved = Math.max(maxObserved, prevObsDays);
   }
 
-  const byWeek = new Map<string, AutopilotOutcomeHistoryEntry>();
   if (Array.isArray(prevReport.outcomeHistory)) {
-    for (const rawItem of prevReport.outcomeHistory) {
-      if (!rawItem || typeof rawItem !== 'object') continue;
-      const item = rawItem as Partial<AutopilotOutcomeHistoryEntry>;
-      if (
-        typeof item.weekKey !== 'string' ||
-        !WEEK_KEY_RE.test(item.weekKey) ||
-        !isAutopilotStatus(item.status) ||
-        NON_PERSISTED_OUTCOME_STATUS_SET.has(item.status)
-      ) {
-        continue;
-      }
-      const exitCode =
-        typeof item.exitCode === 'number' && Number.isSafeInteger(item.exitCode) ? item.exitCode : 0;
-      const obsDays =
-        typeof item.observedTradingDays === 'number' &&
-        Number.isSafeInteger(item.observedTradingDays) &&
-        item.observedTradingDays >= 0
-          ? item.observedTradingDays
-          : null;
-      if (obsDays !== null) {
-        maxObserved = Math.max(maxObserved, obsDays);
-      }
-      const fallbackTier = classifyBaseOutcomeTier(item.status, exitCode, 0).tier;
-      const tier = isAutopilotAlertTier(item.tier) ? item.tier : fallbackTier;
-      byWeek.set(item.weekKey, {
-        weekKey: item.weekKey,
-        generatedAt:
-          typeof item.generatedAt === 'string' && item.generatedAt.length > 0
-            ? item.generatedAt
-            : new Date().toISOString(),
-        status: item.status,
-        tier,
-        errorCode:
-          typeof item.errorCode === 'string' && SAFE_ID_RE.test(item.errorCode)
-            ? item.errorCode
-            : null,
-        exitCode,
-        datasetId: isResolvedDatasetId(item.datasetId) ? item.datasetId : null,
-        observedTradingDays: obsDays,
-        escalated: Boolean(item.escalated),
-        escalationSignature:
-          typeof item.escalationSignature === 'string' && item.escalationSignature.length <= 200
-            ? item.escalationSignature
-            : null,
-      });
-    }
-  } else if (
+    const sanitized = sanitizeOutcomeHistoryArray(prevReport.outcomeHistory, {
+      allowLockHeld: true,
+    });
+    maxObserved = Math.max(maxObserved, sanitized.maxObserved);
+    return { history: sanitized.entries, maxObservedTradingDaysSeen: maxObserved };
+  }
+
+  if (
     typeof prevReport.weekKey === 'string' &&
-    WEEK_KEY_RE.test(prevReport.weekKey) &&
+    parseIsoWeekEpochIndex(prevReport.weekKey) !== null &&
     isAutopilotStatus(prevReport.status) &&
-    !NON_PERSISTED_OUTCOME_STATUS_SET.has(prevReport.status)
+    !NON_PERSISTED_REPORT_OUTCOME_STATUS_SET.has(prevReport.status) &&
+    prevReport.status !== 'SKIPPED_LOCK_HELD'
   ) {
     const legacyExit =
       typeof prevReport.exitCode === 'number' && Number.isSafeInteger(prevReport.exitCode)
@@ -1295,33 +1390,143 @@ function extractPriorOutcomeState(
         ? prevObsDays
         : null;
     const legacyTier = classifyBaseOutcomeTier(prevReport.status, legacyExit, 0).tier;
-    byWeek.set(prevReport.weekKey, {
-      weekKey: prevReport.weekKey,
-      generatedAt:
-        typeof prevReport.generatedAt === 'string' && prevReport.generatedAt.length > 0
-          ? prevReport.generatedAt
-          : new Date().toISOString(),
-      status: prevReport.status,
-      tier: legacyTier,
-      errorCode:
-        typeof prevReport.errorCode === 'string' && SAFE_ID_RE.test(prevReport.errorCode)
-          ? prevReport.errorCode
-          : null,
-      exitCode: legacyExit,
-      datasetId: isResolvedDatasetId(prevReport.datasetId) ? prevReport.datasetId : null,
-      observedTradingDays: legacyObs,
-      escalated: false,
-      escalationSignature: null,
-    });
+    return {
+      history: [
+        {
+          weekKey: prevReport.weekKey,
+          generatedAt:
+            typeof prevReport.generatedAt === 'string' && prevReport.generatedAt.length > 0
+              ? prevReport.generatedAt
+              : new Date().toISOString(),
+          status: prevReport.status,
+          tier: legacyTier,
+          errorCode:
+            typeof prevReport.errorCode === 'string' && SAFE_ID_RE.test(prevReport.errorCode)
+              ? prevReport.errorCode
+              : null,
+          exitCode: legacyExit,
+          datasetId: isResolvedDatasetId(prevReport.datasetId) ? prevReport.datasetId : null,
+          observedTradingDays: legacyObs,
+          escalated: false,
+          escalationSignature: null,
+        },
+      ],
+      maxObservedTradingDaysSeen: maxObserved,
+    };
   }
 
-  const history = [...byWeek.values()].slice(-MAX_OUTCOME_HISTORY_ENTRIES);
-  return { history, maxObservedTradingDaysSeen: maxObserved };
+  return { history: [], maxObservedTradingDaysSeen: maxObserved };
+}
+
+interface LockSkipSidecarPayload {
+  schemaVersion: 'research-autopilot-lock-skips/1';
+  updatedAt: string;
+  outcomeHistory: AutopilotOutcomeHistoryEntry[];
+}
+
+function deriveLockSkipStatePath(lockPath: string, reportPath: string, cwd: string): string {
+  const dir = path.dirname(lockPath);
+  const stem = path.basename(lockPath, '.lock');
+  const primary = path.join(dir, `${stem}.lock-skips.json`);
+  const candidate =
+    path.resolve(primary) === path.resolve(reportPath)
+      ? path.join(dir, `${stem}.lock-skips-state.json`)
+      : primary;
+  return assertContainedLocalPath(candidate, cwd, 'lock-skip-state', 'report');
+}
+
+async function readLockSkipHistorySafe(
+  lockSkipStatePath: string,
+): Promise<AutopilotOutcomeHistoryEntry[]> {
+  try {
+    const raw = await readFile(lockSkipStatePath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<LockSkipSidecarPayload>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return [];
+    }
+    return sanitizeOutcomeHistoryArray(parsed.outcomeHistory, { allowLockHeld: true }).entries;
+  } catch {
+    return [];
+  }
+}
+
+async function writeLockSkipHistoryAtomically(
+  lockSkipStatePath: string,
+  entries: readonly AutopilotOutcomeHistoryEntry[],
+): Promise<void> {
+  await mkdir(path.dirname(lockSkipStatePath), { recursive: true });
+  const tmpPath = `${lockSkipStatePath}.tmp.${process.pid}.${randomUUID()}`;
+  const payload: LockSkipSidecarPayload = {
+    schemaVersion: 'research-autopilot-lock-skips/1',
+    updatedAt: new Date().toISOString(),
+    outcomeHistory: sortOutcomeHistoryChronologically(entries).slice(-MAX_OUTCOME_HISTORY_ENTRIES),
+  };
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  try {
+    const handle = await open(tmpPath, 'wx', 0o600);
+    try {
+      await handle.writeFile(serialized, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tmpPath, lockSkipStatePath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+async function readActiveLockStartedAt(lockPath: string): Promise<string | null> {
+  try {
+    const st = await lstat(lockPath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      return null;
+    }
+    const raw = await readFile(lockPath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<LockFilePayload>;
+    if (
+      typeof parsed.pid === 'number' &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0 &&
+      isPidAlive(parsed.pid) &&
+      typeof parsed.startedAt === 'string' &&
+      parsed.startedAt.length > 0
+    ) {
+      return parsed.startedAt;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function withLockSkipStateMutex<T>(
+  lockSkipStatePath: string,
+  fn: (acquiredMutex: boolean) => Promise<T>,
+  maxWaitMs = 15_000,
+): Promise<T> {
+  const deadline = Date.now() + maxWaitMs;
+  let mutex = await acquireKernelSocketMutex(lockSkipStatePath);
+  let attempt = 0;
+  while (!mutex && Date.now() < deadline) {
+    await sleepMs(10 + (attempt % 7) * 3);
+    attempt += 1;
+    mutex = await acquireKernelSocketMutex(lockSkipStatePath);
+  }
+  if (!mutex) {
+    return await fn(false);
+  }
+  try {
+    return await fn(true);
+  } finally {
+    await mutex.close();
+  }
 }
 
 /**
- * Tier 0(정상 DSR 보류) / Tier 1(일시 스킵 3주 기준) / Tier 2(하드 실패·관측 회귀 최초 1회 즉시 경보) 및
- * 동일 장애 시그니처 중복 억제(dedupe)를 결정론적으로 평가한다.
+ * Tier 0(정상 DSR 보류) / Tier 1(달력 인접 연속 일시 스킵 3주 기준) / Tier 2(하드 실패·관측 회귀 최초 1회 즉시 경보) 및
+ * 활성 연속 발생 단위 중복 억제(dedupe · 복구 후 재발 및 오류 종류 변경 시 즉시 재경보)를 결정론적으로 평가한다.
  */
 export function evaluateAutopilotAlertDecision(params: {
   weekKey: string;
@@ -1334,6 +1539,7 @@ export function evaluateAutopilotAlertDecision(params: {
   dryRun: boolean;
   priorHistory: readonly AutopilotOutcomeHistoryEntry[];
   priorMaxObservedTradingDays: number;
+  allowPersistLockHeld?: boolean;
 }): {
   alertDecision: AutopilotAlertDecision;
   outcomeHistory: AutopilotOutcomeHistoryEntry[];
@@ -1349,18 +1555,22 @@ export function evaluateAutopilotAlertDecision(params: {
     dryRun,
     priorHistory,
     priorMaxObservedTradingDays,
+    allowPersistLockHeld = false,
   } = params;
 
-  const priorOtherWeeks = priorHistory.filter((h) => h.weekKey !== weekKey);
-  const sameWeekPrior = priorHistory.find((h) => h.weekKey === weekKey) ?? null;
-  const lastPriorWeek =
-    priorOtherWeeks.length > 0 ? priorOtherWeeks[priorOtherWeeks.length - 1]! : null;
+  const sortedPrior = sortOutcomeHistoryChronologically(priorHistory);
+  const priorOtherWeeks = sortedPrior.filter((h) => h.weekKey !== weekKey);
+  const sameWeekPrior = sortedPrior.find((h) => h.weekKey === weekKey) ?? null;
+  const curWeekIdx = parseIsoWeekEpochIndex(weekKey);
 
   let priorMaxExcludingCurrent = priorMaxObservedTradingDays;
   for (const h of priorOtherWeeks) {
     if (h.observedTradingDays !== null) {
       priorMaxExcludingCurrent = Math.max(priorMaxExcludingCurrent, h.observedTradingDays);
     }
+  }
+  if (sameWeekPrior?.observedTradingDays !== null && sameWeekPrior?.observedTradingDays !== undefined) {
+    priorMaxExcludingCurrent = Math.max(priorMaxExcludingCurrent, sameWeekPrior.observedTradingDays);
   }
   const maxObservedTradingDaysSeen =
     observedTradingDays !== null
@@ -1373,6 +1583,40 @@ export function evaluateAutopilotAlertDecision(params: {
     priorMaxExcludingCurrent,
   );
 
+  // 동일 주차에 이미 정상 완료(normal) 또는 정상 DSR 보류(tier0)가 기록된 뒤 새로운 스킵/실패가 발생하면 이전 주차 체인을 끊는다.
+  const sameWeekRecoveryOccurred =
+    sameWeekPrior !== null &&
+    (sameWeekPrior.tier === 'normal' || sameWeekPrior.tier === 'tier0_dsr_hold');
+  const brokePriorStreak =
+    (tier === 'tier1_transient_skip' || tier === 'tier2_hard_failure') &&
+    (sameWeekRecoveryOccurred || Boolean(sameWeekPrior?.brokePriorStreak));
+
+  const countCalendarContiguousPriorWeeks = (
+    predicate: (entry: AutopilotOutcomeHistoryEntry) => boolean,
+  ): number => {
+    if (curWeekIdx === null || brokePriorStreak) {
+      return 0;
+    }
+    let trailing = 0;
+    let expectedPrevIdx = curWeekIdx - 1;
+    for (let i = priorOtherWeeks.length - 1; i >= 0; i -= 1) {
+      const entry = priorOtherWeeks[i]!;
+      const entryIdx = parseIsoWeekEpochIndex(entry.weekKey);
+      if (entryIdx === null || entryIdx !== expectedPrevIdx) {
+        break;
+      }
+      if (!predicate(entry)) {
+        break;
+      }
+      trailing += 1;
+      if (entry.brokePriorStreak) {
+        break;
+      }
+      expectedPrevIdx -= 1;
+    }
+    return trailing;
+  };
+
   let consecutiveTransientSkipWeeks = 0;
   let consecutiveHardFailureWeeks = 0;
   let sameErrorStreakWeeks = 0;
@@ -1381,14 +1625,7 @@ export function evaluateAutopilotAlertDecision(params: {
   let escalationSignature: string | null = null;
 
   if (tier === 'tier1_transient_skip') {
-    let trailing = 0;
-    for (let i = priorOtherWeeks.length - 1; i >= 0; i -= 1) {
-      if (priorOtherWeeks[i]!.tier === 'tier1_transient_skip') {
-        trailing += 1;
-      } else {
-        break;
-      }
-    }
+    const trailing = countCalendarContiguousPriorWeeks((e) => e.tier === 'tier1_transient_skip');
     consecutiveTransientSkipWeeks = trailing + 1;
     if (consecutiveTransientSkipWeeks >= TRANSIENT_SKIP_ESCALATION_THRESHOLD_WEEKS) {
       escalationConditionMet = true;
@@ -1396,14 +1633,7 @@ export function evaluateAutopilotAlertDecision(params: {
       escalationSignature = `tier1_transient_skip::STREAK_${TRANSIENT_SKIP_ESCALATION_THRESHOLD_WEEKS}`;
     }
   } else if (tier === 'tier2_hard_failure') {
-    let trailingHard = 0;
-    for (let i = priorOtherWeeks.length - 1; i >= 0; i -= 1) {
-      if (priorOtherWeeks[i]!.tier === 'tier2_hard_failure') {
-        trailingHard += 1;
-      } else {
-        break;
-      }
-    }
+    const trailingHard = countCalendarContiguousPriorWeeks((e) => e.tier === 'tier2_hard_failure');
     consecutiveHardFailureWeeks = trailingHard + 1;
     escalationConditionMet = true;
 
@@ -1416,15 +1646,21 @@ export function evaluateAutopilotAlertDecision(params: {
       escalationSignature = `tier2_hard_failure::${status}::${normCode}`;
     }
 
-    let trailingSameSig = 0;
-    for (let i = priorOtherWeeks.length - 1; i >= 0; i -= 1) {
-      if (priorOtherWeeks[i]!.escalationSignature === escalationSignature) {
-        trailingSameSig += 1;
-      } else {
-        break;
-      }
-    }
+    const trailingSameSig = countCalendarContiguousPriorWeeks(
+      (e) => e.escalationSignature === escalationSignature,
+    );
     sameErrorStreakWeeks = trailingSameSig + 1;
+  }
+
+  let immediateContiguousPredecessor: AutopilotOutcomeHistoryEntry | null = null;
+  if (sameWeekPrior !== null) {
+    immediateContiguousPredecessor = sameWeekPrior;
+  } else if (curWeekIdx !== null && priorOtherWeeks.length > 0) {
+    const lastPrior = priorOtherWeeks[priorOtherWeeks.length - 1]!;
+    const lastPriorIdx = parseIsoWeekEpochIndex(lastPrior.weekKey);
+    if (lastPriorIdx !== null && curWeekIdx - lastPriorIdx === 1) {
+      immediateContiguousPredecessor = lastPrior;
+    }
   }
 
   let dedupedRepeatAlert = false;
@@ -1432,16 +1668,12 @@ export function evaluateAutopilotAlertDecision(params: {
   let recordEscalated = false;
 
   if (!dryRun && escalationConditionMet && escalationSignature !== null) {
-    const alreadyEscalatedInSameWeek =
-      sameWeekPrior !== null &&
-      sameWeekPrior.escalated &&
-      sameWeekPrior.escalationSignature === escalationSignature;
-    const alreadyEscalatedInPrevWeek =
-      lastPriorWeek !== null &&
-      lastPriorWeek.escalated &&
-      lastPriorWeek.escalationSignature === escalationSignature;
+    const alreadyEscalatedInSameActiveOccurrence =
+      immediateContiguousPredecessor !== null &&
+      immediateContiguousPredecessor.escalated &&
+      immediateContiguousPredecessor.escalationSignature === escalationSignature;
 
-    if (alreadyEscalatedInSameWeek || alreadyEscalatedInPrevWeek) {
+    if (alreadyEscalatedInSameActiveOccurrence) {
       dedupedRepeatAlert = true;
       shouldEscalate = false;
     } else {
@@ -1451,7 +1683,11 @@ export function evaluateAutopilotAlertDecision(params: {
     recordEscalated = true;
   }
 
-  const shouldAppendToHistory = !dryRun && !NON_PERSISTED_OUTCOME_STATUS_SET.has(status);
+  const shouldAppendToHistory =
+    !dryRun &&
+    !NON_PERSISTED_REPORT_OUTCOME_STATUS_SET.has(status) &&
+    (status !== 'SKIPPED_LOCK_HELD' || allowPersistLockHeld);
+
   let nextHistory: AutopilotOutcomeHistoryEntry[];
   if (shouldAppendToHistory) {
     const currentEntry: AutopilotOutcomeHistoryEntry = {
@@ -1465,10 +1701,13 @@ export function evaluateAutopilotAlertDecision(params: {
       observedTradingDays,
       escalated: recordEscalated,
       escalationSignature: recordEscalated ? escalationSignature : null,
+      ...(brokePriorStreak ? { brokePriorStreak: true } : {}),
     };
-    nextHistory = [...priorOtherWeeks, currentEntry].slice(-MAX_OUTCOME_HISTORY_ENTRIES);
+    nextHistory = sortOutcomeHistoryChronologically([...priorOtherWeeks, currentEntry]).slice(
+      -MAX_OUTCOME_HISTORY_ENTRIES,
+    );
   } else {
-    nextHistory = [...priorHistory].slice(-MAX_OUTCOME_HISTORY_ENTRIES);
+    nextHistory = [...sortedPrior].slice(-MAX_OUTCOME_HISTORY_ENTRIES);
   }
 
   return {
@@ -1857,6 +2096,7 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       dryRun: opts.dryRun,
       priorHistory: persistedOutcomeHistory,
       priorMaxObservedTradingDays: persistedMaxObservedDays,
+      allowPersistLockHeld: overrides.status === 'SKIPPED_LOCK_HELD',
     });
 
     return {
@@ -1906,6 +2146,8 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
     };
   };
 
+  const lockSkipStatePath = deriveLockSkipStatePath(lockPath, reportPath, opts.cwd);
+
   const finalize = async (report: AutopilotReport): Promise<AutopilotReport> => {
     if (!opts.dryRun) {
       const persisted: AutopilotReport = { ...report, reportWritten: true };
@@ -1913,6 +2155,16 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       persistedCampaignCheckpoints = persisted.campaignCheckpoints;
       persistedOutcomeHistory = persisted.outcomeHistory;
       persistedMaxObservedDays = persisted.alertDecision.maxObservedTradingDaysSeen;
+      if (!NON_PERSISTED_REPORT_OUTCOME_STATUS_SET.has(persisted.status)) {
+        await withLockSkipStateMutex(lockSkipStatePath, async (hasMutex) => {
+          if (!hasMutex) return;
+          const existingSkips = await readLockSkipHistorySafe(lockSkipStatePath);
+          const pruned = existingSkips.filter((e) => e.weekKey !== persisted.weekKey);
+          if (pruned.length !== existingSkips.length) {
+            await writeLockSkipHistoryAtomically(lockSkipStatePath, pruned);
+          }
+        });
+      }
       return persisted;
     }
     return { ...report, reportWritten: false };
@@ -1922,12 +2174,57 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   if (!opts.dryRun) {
     const acquired = await acquireLocalFileLock(lockPath, opts.weekKey, opts.timeoutMs);
     if (!acquired.acquired) {
-      return buildReport({
-        status: 'SKIPPED_LOCK_HELD',
-        detail: acquired.reason,
-        notes: [acquired.reason],
-        reportWritten: false,
-        exitCode: 0,
+      // [R1-M4] 락 소유자의 reportPath를 단 1바이트도 덮어쓰지 않고 별도 커널 뮤텍스 보호 하의
+      // lockSkipStatePath에만 SKIPPED_LOCK_HELD 이력을 집계·저장한다.
+      return await withLockSkipStateMutex(lockSkipStatePath, async (hasMutex) => {
+        const lockSkipEntries = await readLockSkipHistorySafe(lockSkipStatePath);
+        const ownerRead = await readPreviousReport(reportPath, opts.readReportFile);
+        let existingSameWeekOwnerEntry: AutopilotOutcomeHistoryEntry | null = null;
+        if (ownerRead.ok && ownerRead.report) {
+          const ownerCkpts = extractCampaignCheckpoints(ownerRead.report);
+          const ownerOutcome = extractPriorOutcomeState(ownerRead.report, ownerCkpts);
+          existingSameWeekOwnerEntry =
+            ownerOutcome.history.find(
+              (e) => e.weekKey === opts.weekKey && e.status !== 'SKIPPED_LOCK_HELD',
+            ) ?? null;
+          persistedCampaignCheckpoints = ownerCkpts;
+          persistedOutcomeHistory = mergeOwnerAndLockSkipHistories(
+            ownerOutcome.history,
+            lockSkipEntries,
+          );
+          persistedMaxObservedDays = ownerOutcome.maxObservedTradingDaysSeen;
+        } else {
+          persistedOutcomeHistory = lockSkipEntries;
+        }
+
+        const skippedReport = buildReport({
+          status: 'SKIPPED_LOCK_HELD',
+          detail: acquired.reason,
+          notes: [acquired.reason],
+          reportWritten: false,
+          exitCode: 0,
+        });
+
+        let shouldRecordSidecarForWeek = hasMutex;
+        if (shouldRecordSidecarForWeek && existingSameWeekOwnerEntry) {
+          const activeLockStartedAt = await readActiveLockStartedAt(lockPath);
+          const activeLockMs = activeLockStartedAt ? Date.parse(activeLockStartedAt) : Number.NaN;
+          const ownerDoneMs = Date.parse(existingSameWeekOwnerEntry.generatedAt);
+          if (
+            !Number.isFinite(activeLockMs) ||
+            (Number.isFinite(ownerDoneMs) && activeLockMs <= ownerDoneMs)
+          ) {
+            shouldRecordSidecarForWeek = false;
+          }
+        }
+
+        if (shouldRecordSidecarForWeek) {
+          const updatedLockSkips = skippedReport.outcomeHistory.filter(
+            (entry) => entry.status === 'SKIPPED_LOCK_HELD',
+          );
+          await writeLockSkipHistoryAtomically(lockSkipStatePath, updatedLockSkips);
+        }
+        return skippedReport;
       });
     }
     lockHandle = acquired.handle;
@@ -1950,7 +2247,11 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       }
       persistedCampaignCheckpoints = extractCampaignCheckpoints(prevRead.report);
       const priorOutcome = extractPriorOutcomeState(prevRead.report, persistedCampaignCheckpoints);
-      persistedOutcomeHistory = priorOutcome.history;
+      const priorLockSkips = await readLockSkipHistorySafe(lockSkipStatePath);
+      persistedOutcomeHistory = mergeOwnerAndLockSkipHistories(
+        priorOutcome.history,
+        priorLockSkips,
+      );
       persistedMaxObservedDays = priorOutcome.maxObservedTradingDaysSeen;
     }
 

@@ -18,9 +18,11 @@
  *    `net.Socket.prototype.connect` 수준 DNS 해석 결과-연결 IP+포트 일치 핀닝 + Unix 소켓·HTTP 프록시(`CONNECT`/절대 URI)·비인가 자식 프로세스 차단.
  */
 import childProcess from 'node:child_process';
+import cluster from 'node:cluster';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
 import dnsPromises from 'node:dns/promises';
+import { EventEmitter } from 'node:events';
 import { lstatSync, realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -790,7 +792,29 @@ export function installLivePaperOutboundGuard(
   const origCpSpawnSync = childProcess.spawnSync;
   const origCpExecSync = childProcess.execSync;
   const origCpExecFileSync = childProcess.execFileSync;
+  const origCpClass = childProcess.ChildProcess;
+  const origCpProto = origCpClass.prototype as unknown as {
+    spawn?: (...args: unknown[]) => unknown;
+  };
+  const origCpProtoSpawn = origCpProto.spawn;
+  const origCpProtoCtorDesc = Object.getOwnPropertyDescriptor(origCpClass.prototype, 'constructor');
+  const cpRecord = childProcess as unknown as Record<string, unknown>;
+  const origCpForkChild = cpRecord._forkChild;
+  const origClusterFork = cluster.fork;
+  const origClusterSetupPrimary = cluster.setupPrimary;
+  const origClusterSetupMaster = cluster.setupMaster;
+  const clusterInternal = cluster as unknown as {
+    Worker?: new (...args: unknown[]) => unknown;
+  };
+  const origClusterWorkerClass = clusterInternal.Worker;
+  const origClusterWorkerProtoCtorDesc = origClusterWorkerClass?.prototype
+    ? Object.getOwnPropertyDescriptor(origClusterWorkerClass.prototype, 'constructor')
+    : undefined;
   const origWorkerThreadClass = workerThreads.Worker;
+  const origWorkerProtoCtorDesc = Object.getOwnPropertyDescriptor(
+    origWorkerThreadClass.prototype,
+    'constructor',
+  );
 
   let inServerListenInaddrAnyDepth = 0;
 
@@ -2035,20 +2059,56 @@ export function installLivePaperOutboundGuard(
     throwChildProcessForbidden(
       'child_process.execFileSync',
     )) as unknown as typeof childProcess.execFileSync;
+  const guardedCpProtoSpawn = (..._args: unknown[]): never =>
+    throwChildProcessForbidden('ChildProcess.prototype.spawn');
+  const guardedCpClass = function (this: unknown) {
+    return throwChildProcessForbidden('child_process.ChildProcess');
+  } as unknown as typeof childProcess.ChildProcess;
+  (
+    guardedCpClass.prototype as unknown as { spawn?: (...args: unknown[]) => unknown }
+  ).spawn = guardedCpProtoSpawn;
+  Object.defineProperty(guardedCpClass.prototype, 'constructor', {
+    value: guardedCpClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const guardedCpForkChild = () => throwChildProcessForbidden('child_process._forkChild');
+  const guardedClusterFork = (() =>
+    throwChildProcessForbidden('cluster.fork')) as unknown as typeof cluster.fork;
+  const guardedClusterSetupPrimary = (() =>
+    throwChildProcessForbidden('cluster.setupPrimary')) as unknown as typeof cluster.setupPrimary;
+  const guardedClusterSetupMaster = (() =>
+    throwChildProcessForbidden('cluster.setupMaster')) as unknown as typeof cluster.setupMaster;
+  const guardedClusterWorkerClass = function (this: unknown) {
+    return throwChildProcessForbidden('cluster.Worker');
+  } as unknown as new (...args: unknown[]) => unknown;
+  Object.defineProperty(guardedClusterWorkerClass.prototype, 'constructor', {
+    value: guardedClusterWorkerClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  const readOwnOnce = (obj: Record<string, unknown>, key: string): unknown =>
+    Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+
+  const guardedWorkerPrototype = Object.create(EventEmitter.prototype) as object;
 
   /**
    * `worker_threads.Worker` Caller Gate:
    * - 임의 `eval: true`, 문자열 코드/경로, 비허용 파일, 심볼릭 링크, `SHARE_ENV`/부모 `process.env` 상속,
    *   `NODE_ENV` 외 환경변수, 비허용 `execArgv`, 메모리 상한 초과는 모두 `LIVE_PAPER_CHILD_PROCESS_FORBIDDEN`으로 거부한다.
    * - 오직 고정된 2종 오프라인 연구 워커(`server/research/research-worker.{ts,js}`, `compute-worker.{ts,js}`)만
-   *   `env: { NODE_ENV }` 강제 격리 + `live-paper-worker-lockdown` 오프라인 프리로드 강제 주입 상태로 허용한다.
+   *   `env: { NODE_ENV }` 강제 격리 + `live-paper-worker-lockdown` 오프라인 프리로드 강제 주입 상태로 허용하며,
+   *   원본 `origWorkerThreadClass` 생성자와 프로토타입이 호출자에게 절대 노출되지 않도록 불투명 파사드만 반환한다.
    */
-  const guardedWorkerThreadClass = function (
+  const guardedWorkerThreadClass = function GuardedWorker(
     this: unknown,
     filename: unknown,
     rawOptions?: unknown,
   ) {
-    if (!new.target || !pinnedPreloadIdentity) {
+    if ((new.target as unknown) !== (GuardedWorker as unknown) || !pinnedPreloadIdentity) {
       return throwChildProcessForbidden('worker_threads.Worker');
     }
 
@@ -2104,15 +2164,14 @@ export function installLivePaperOutboundGuard(
       }
     }
 
-    // Getter TOCTOU 방어를 위해 각 필드를 정확히 1회만 로컬 상수로 스냅샷한 뒤 새 옵션 객체를 조립한다.
-    const optsRecord = rawOptions as Record<string, unknown>;
-    const snapEval = optsRecord.eval;
-    const snapStdin = optsRecord.stdin;
-    const snapEnv = optsRecord.env;
-    const snapExecArgv = optsRecord.execArgv;
-    const snapLimits = optsRecord.resourceLimits;
-    const snapWorkerData = optsRecord.workerData;
-    const snapName = optsRecord.name;
+    // Getter TOCTOU 방어를 위해 각 필드를 정확히 1회만 로컬 상수로 스냅샷한 뒤 새 불변 옵션 객체를 조립한다.
+    const snapEval = readOwnOnce(rawOptions, 'eval');
+    const snapStdin = readOwnOnce(rawOptions, 'stdin');
+    const snapEnv = readOwnOnce(rawOptions, 'env');
+    const snapExecArgv = readOwnOnce(rawOptions, 'execArgv');
+    const snapLimits = readOwnOnce(rawOptions, 'resourceLimits');
+    const snapWorkerData = readOwnOnce(rawOptions, 'workerData');
+    const snapName = readOwnOnce(rawOptions, 'name');
 
     if (snapEval !== undefined && snapEval !== false) {
       return throwChildProcessForbidden('worker_threads.Worker');
@@ -2124,7 +2183,7 @@ export function installLivePaperOutboundGuard(
       return throwChildProcessForbidden('worker_threads.Worker');
     }
 
-    // env 검증: SHARE_ENV, 비순수 프로토타입 체인 및 undefined 거부, 오직 NODE_ENV 단일 안전 키만 허용
+    // env 검증: SHARE_ENV, 비순수 프로토타입 체인 및 undefined 거부, 오직 NODE_ENV 단일 안전 키만 1회 스냅샷 검증
     if (
       snapEnv === (workerThreads.SHARE_ENV as unknown) ||
       !isStrictPlainObject(snapEnv) ||
@@ -2138,28 +2197,36 @@ export function installLivePaperOutboundGuard(
         return throwChildProcessForbidden('worker_threads.Worker');
       }
     }
-    const rawNodeEnv = (snapEnv as Record<string, unknown>).NODE_ENV;
+    const rawNodeEnv = readOwnOnce(snapEnv, 'NODE_ENV');
     let safeNodeEnv = 'production';
     if (rawNodeEnv !== undefined) {
-      if (typeof rawNodeEnv !== 'string' || !SAFE_WORKER_NODE_ENV_RE.test(rawNodeEnv.trim())) {
+      if (typeof rawNodeEnv !== 'string') {
         return throwChildProcessForbidden('worker_threads.Worker');
       }
-      safeNodeEnv = rawNodeEnv.trim();
+      const trimmedNodeEnv = rawNodeEnv.trim();
+      if (!SAFE_WORKER_NODE_ENV_RE.test(trimmedNodeEnv)) {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+      safeNodeEnv = trimmedNodeEnv;
     }
 
-    // execArgv 검증: 호출자는 비어 있거나 '--no-warnings'만 전달 가능하며, 프리로드 '--import'는 가드가 직접 강제 주입
+    // execArgv 검증: 각 원소를 인덱스 기준 정확히 1회만 읽어 '--no-warnings'만 허용
     if (snapExecArgv !== undefined) {
-      if (
-        !Array.isArray(snapExecArgv) ||
-        snapExecArgv.some((arg) => typeof arg !== 'string' || arg !== '--no-warnings')
-      ) {
+      if (!Array.isArray(snapExecArgv)) {
         return throwChildProcessForbidden('worker_threads.Worker');
+      }
+      const argLen = snapExecArgv.length;
+      for (let i = 0; i < argLen; i += 1) {
+        const argItem = snapExecArgv[i];
+        if (typeof argItem !== 'string' || argItem !== '--no-warnings') {
+          return throwChildProcessForbidden('worker_threads.Worker');
+        }
       }
     }
 
-    // resourceLimits 검증: 컨테이너 메모리 보호 상한(512MB / 64MB) 초과 및 비정상 값 거부
-    let maxOldGenMb = MAX_WORKER_OLD_GEN_MB;
-    let maxYoungGenMb = MAX_WORKER_YOUNG_GEN_MB;
+    // resourceLimits 검증: 각 속성을 정확히 1회만 원시 상수로 읽고 512MB / 64MB 상한을 강제
+    let safeOldGenMb = MAX_WORKER_OLD_GEN_MB;
+    let safeYoungGenMb = MAX_WORKER_YOUNG_GEN_MB;
     if (snapLimits !== undefined) {
       if (
         !isStrictPlainObject(snapLimits) ||
@@ -2172,49 +2239,119 @@ export function installLivePaperOutboundGuard(
           return throwChildProcessForbidden('worker_threads.Worker');
         }
       }
-      const limRec = snapLimits as Record<string, unknown>;
-      if (limRec.maxOldGenerationSizeMb !== undefined) {
+      const rawOldMb = readOwnOnce(snapLimits, 'maxOldGenerationSizeMb');
+      if (rawOldMb !== undefined) {
         if (
-          typeof limRec.maxOldGenerationSizeMb !== 'number' ||
-          !Number.isInteger(limRec.maxOldGenerationSizeMb) ||
-          limRec.maxOldGenerationSizeMb < MIN_WORKER_OLD_GEN_MB ||
-          limRec.maxOldGenerationSizeMb > MAX_WORKER_OLD_GEN_MB
+          typeof rawOldMb !== 'number' ||
+          !Number.isInteger(rawOldMb) ||
+          rawOldMb < MIN_WORKER_OLD_GEN_MB ||
+          rawOldMb > MAX_WORKER_OLD_GEN_MB
         ) {
           return throwChildProcessForbidden('worker_threads.Worker');
         }
-        maxOldGenMb = limRec.maxOldGenerationSizeMb;
+        safeOldGenMb = Math.min(MAX_WORKER_OLD_GEN_MB, Math.max(MIN_WORKER_OLD_GEN_MB, rawOldMb));
       }
-      if (limRec.maxYoungGenerationSizeMb !== undefined) {
+      const rawYoungMb = readOwnOnce(snapLimits, 'maxYoungGenerationSizeMb');
+      if (rawYoungMb !== undefined) {
         if (
-          typeof limRec.maxYoungGenerationSizeMb !== 'number' ||
-          !Number.isInteger(limRec.maxYoungGenerationSizeMb) ||
-          limRec.maxYoungGenerationSizeMb < MIN_WORKER_YOUNG_GEN_MB ||
-          limRec.maxYoungGenerationSizeMb > MAX_WORKER_YOUNG_GEN_MB
+          typeof rawYoungMb !== 'number' ||
+          !Number.isInteger(rawYoungMb) ||
+          rawYoungMb < MIN_WORKER_YOUNG_GEN_MB ||
+          rawYoungMb > MAX_WORKER_YOUNG_GEN_MB
         ) {
           return throwChildProcessForbidden('worker_threads.Worker');
         }
-        maxYoungGenMb = limRec.maxYoungGenerationSizeMb;
+        safeYoungGenMb = Math.min(
+          MAX_WORKER_YOUNG_GEN_MB,
+          Math.max(MIN_WORKER_YOUNG_GEN_MB, rawYoungMb),
+        );
       }
     }
 
-    const sanitizedOptions: WorkerOptions = {
-      env: { NODE_ENV: safeNodeEnv },
-      execArgv: ['--no-warnings', '--import', pinnedPreloadIdentity.canonicalUrlHref],
-      resourceLimits: {
-        maxOldGenerationSizeMb: maxOldGenMb,
-        maxYoungGenerationSizeMb: maxYoungGenMb,
-      },
+    const frozenResourceLimits = Object.freeze({
+      maxOldGenerationSizeMb: safeOldGenMb,
+      maxYoungGenerationSizeMb: safeYoungGenMb,
+    });
+    const sanitizedOptions: WorkerOptions = Object.freeze({
+      env: Object.freeze({ NODE_ENV: safeNodeEnv }),
+      execArgv: [
+        '--no-warnings',
+        '--import',
+        pinnedPreloadIdentity.canonicalUrlHref,
+      ],
+      resourceLimits: frozenResourceLimits,
       workerData: snapWorkerData,
       ...(typeof snapName === 'string' ? { name: snapName } : {}),
-    };
+    });
 
-    return Reflect.construct(
+    const rawWorker = Reflect.construct(
       origWorkerThreadClass,
       [new URL(pinnedWorker.canonicalUrlHref), sanitizedOptions],
       origWorkerThreadClass,
-    );
+    ) as InstanceType<typeof origWorkerThreadClass>;
+
+    // 원본 rawWorker 및 origWorkerThreadClass.prototype 노출을 차단하는 불투명 파사드 생성
+    const facade = Object.create(guardedWorkerPrototype) as Record<string, unknown>;
+    const bindChainable =
+      (method: 'on' | 'once' | 'off' | 'addListener' | 'removeListener' | 'removeAllListeners') =>
+      (...args: unknown[]) => {
+        (rawWorker[method] as (...a: unknown[]) => unknown)(...args);
+        return facade;
+      };
+
+    Object.defineProperties(facade, {
+      on: { value: bindChainable('on'), enumerable: false },
+      once: { value: bindChainable('once'), enumerable: false },
+      off: { value: bindChainable('off'), enumerable: false },
+      addListener: { value: bindChainable('addListener'), enumerable: false },
+      removeListener: { value: bindChainable('removeListener'), enumerable: false },
+      removeAllListeners: { value: bindChainable('removeAllListeners'), enumerable: false },
+      listenerCount: {
+        value: (eventName: string | symbol) => rawWorker.listenerCount(eventName),
+        enumerable: false,
+      },
+      eventNames: { value: () => rawWorker.eventNames(), enumerable: false },
+      postMessage: {
+        value: (value: unknown, transferList?: readonly workerThreads.TransferListItem[]) => {
+          if (transferList !== undefined) {
+            rawWorker.postMessage(value, transferList);
+          } else {
+            rawWorker.postMessage(value);
+          }
+        },
+        enumerable: false,
+      },
+      terminate: { value: () => rawWorker.terminate(), enumerable: false },
+      ref: {
+        value: () => {
+          rawWorker.ref();
+          return facade;
+        },
+        enumerable: false,
+      },
+      unref: {
+        value: () => {
+          rawWorker.unref();
+          return facade;
+        },
+        enumerable: false,
+      },
+      threadId: { get: () => rawWorker.threadId, enumerable: false },
+      resourceLimits: { get: () => frozenResourceLimits, enumerable: false },
+    });
+
+    return facade as unknown as InstanceType<typeof origWorkerThreadClass>;
   } as unknown as typeof workerThreads.Worker;
-  guardedWorkerThreadClass.prototype = origWorkerThreadClass.prototype;
+
+  Object.defineProperty(guardedWorkerPrototype, 'constructor', {
+    value: guardedWorkerThreadClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.freeze(guardedWorkerPrototype);
+  guardedWorkerThreadClass.prototype =
+    guardedWorkerPrototype as typeof origWorkerThreadClass.prototype;
 
   const guardedDnsLookupService = (() =>
     throwDnsApiForbidden('dns.lookupService')) as unknown as typeof dns.lookupService;
@@ -2304,7 +2441,34 @@ export function installLivePaperOutboundGuard(
   childProcess.spawnSync = guardedCpSpawnSync;
   childProcess.execSync = guardedCpExecSync;
   childProcess.execFileSync = guardedCpExecFileSync;
+  childProcess.ChildProcess = guardedCpClass;
+  origCpProto.spawn = guardedCpProtoSpawn;
+  Object.defineProperty(origCpClass.prototype, 'constructor', {
+    value: guardedCpClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  cpRecord._forkChild = guardedCpForkChild;
+  cluster.fork = guardedClusterFork;
+  cluster.setupPrimary = guardedClusterSetupPrimary;
+  cluster.setupMaster = guardedClusterSetupMaster;
+  clusterInternal.Worker = guardedClusterWorkerClass;
+  if (origClusterWorkerClass?.prototype) {
+    Object.defineProperty(origClusterWorkerClass.prototype, 'constructor', {
+      value: guardedClusterWorkerClass,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
   workerThreads.Worker = guardedWorkerThreadClass;
+  Object.defineProperty(origWorkerThreadClass.prototype, 'constructor', {
+    value: guardedWorkerThreadClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
 
   syncBuiltinESMExports();
 
@@ -2397,8 +2561,44 @@ export function installLivePaperOutboundGuard(
     if (childProcess.execFileSync === guardedCpExecFileSync) {
       childProcess.execFileSync = origCpExecFileSync;
     }
+    if (childProcess.ChildProcess === guardedCpClass) {
+      childProcess.ChildProcess = origCpClass;
+    }
+    if (origCpProto.spawn === guardedCpProtoSpawn) {
+      origCpProto.spawn = origCpProtoSpawn;
+    }
+    if (origCpProtoCtorDesc) {
+      Object.defineProperty(origCpClass.prototype, 'constructor', origCpProtoCtorDesc);
+    }
+    if (cpRecord._forkChild === guardedCpForkChild) {
+      cpRecord._forkChild = origCpForkChild;
+    }
+    if (cluster.fork === guardedClusterFork) cluster.fork = origClusterFork;
+    if (cluster.setupPrimary === guardedClusterSetupPrimary) {
+      cluster.setupPrimary = origClusterSetupPrimary;
+    }
+    if (cluster.setupMaster === guardedClusterSetupMaster) {
+      cluster.setupMaster = origClusterSetupMaster;
+    }
+    if (clusterInternal.Worker === guardedClusterWorkerClass) {
+      clusterInternal.Worker = origClusterWorkerClass;
+    }
+    if (origClusterWorkerClass?.prototype && origClusterWorkerProtoCtorDesc) {
+      Object.defineProperty(
+        origClusterWorkerClass.prototype,
+        'constructor',
+        origClusterWorkerProtoCtorDesc,
+      );
+    }
     if (workerThreads.Worker === guardedWorkerThreadClass) {
       workerThreads.Worker = origWorkerThreadClass;
+    }
+    if (origWorkerProtoCtorDesc) {
+      Object.defineProperty(
+        origWorkerThreadClass.prototype,
+        'constructor',
+        origWorkerProtoCtorDesc,
+      );
     }
 
     syncBuiltinESMExports();
