@@ -14,6 +14,66 @@ async function maybeCapture(page: Page, filename: string) {
   await page.screenshot({ path: path.join(CAPTURE_DIR, filename), fullPage: false });
 }
 
+const PINNED_KRX_DAY = '2026-12-24';
+
+/**
+ * M3: 브라우저 시계 및 `GET /api/state` 평면 스냅샷의 기준일자(`updatedAt`·`autopilot.day` 등)를
+ * 결정적 KRX 거래일로 고정해 거래일·연도 롤오버 플레이크를 제거한다.
+ * - `GET /api/state`는 `{ state }` 래퍼가 없는 평면 `StateSnapshot`이며,
+ *   `buildStrategyLensGraph`는 `autopilot?.day ?? toKstIsoDay(state.updatedAt)` 순으로 타임라인 기준일을 해석한다.
+ * - `status.observedAt`·`status.lastSuccessAt`는 `App.tsx`의 HTTP `Date` 헤더 기반 단조 시계 검증을 위해 원본을 보존한다.
+ */
+async function pinStrategyLensClockAndState(
+  page: Page,
+  options?: { isoDay?: string; timestamp?: string },
+) {
+  const isoDay = options?.isoDay ?? PINNED_KRX_DAY;
+  const compactDay = isoDay.replaceAll('-', '');
+  const timestamp = options?.timestamp ?? `${isoDay}T06:00:00.000Z`;
+  let pinnedResponses = 0;
+
+  await page.clock.setFixedTime(new Date(timestamp));
+  await page.route('**/api/state', async route => {
+    const response = await route.fetch();
+    if (!response.ok()) {
+      await route.fulfill({ response });
+      return;
+    }
+    const body = await response.json();
+    if (body && typeof body === 'object') {
+      const hasFlatUpdatedAt = typeof body.updatedAt === 'string';
+      const hasAutopilotDay =
+        Boolean(body.autopilot) &&
+        typeof body.autopilot === 'object' &&
+        typeof body.autopilot.day === 'string';
+
+      body.updatedAt = timestamp;
+      if (body.paperRisk && typeof body.paperRisk === 'object') {
+        body.paperRisk.day = compactDay;
+      }
+      if (body.autopilot && typeof body.autopilot === 'object') {
+        body.autopilot.day = isoDay;
+        body.autopilot.calendarFresh = true;
+        body.autopilot.calendarWarning = null;
+        if (body.autopilot.lossLatch && typeof body.autopilot.lossLatch === 'object') {
+          body.autopilot.lossLatch.day = isoDay;
+        }
+        if (body.autopilot.signalBook && typeof body.autopilot.signalBook === 'object') {
+          body.autopilot.signalBook.day = isoDay;
+        }
+      }
+      if (hasFlatUpdatedAt && hasAutopilotDay) {
+        pinnedResponses += 1;
+      }
+    }
+    await route.fulfill({ response, json: body });
+  });
+
+  return () => {
+    expect(pinnedResponses).toBeGreaterThan(0);
+  };
+}
+
 function attachStrategyLensGuards(page: Page) {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
@@ -118,16 +178,8 @@ test('전략 렌즈(/ontology): 4D 최근 5거래일 신호 타임라인(결정�
 }) => {
   const assertClean = attachStrategyLensGuards(page);
 
-  // M3: 브라우저 시계 및 /api/state 기준 시각을 결정적 KRX 거래일(2026-12-24 15:00 KST)로 고정해 자정/휴일 플레이크 제거
-  await page.clock.setFixedTime(new Date('2026-12-24T06:00:00.000Z'));
-  await page.route('**/api/state', async route => {
-    const response = await route.fetch();
-    const body = await response.json();
-    if (body && typeof body === 'object' && body.state && typeof body.state === 'object') {
-      body.state.updatedAt = '2026-12-24T06:00:00.000Z';
-    }
-    await route.fulfill({ response, json: body });
-  });
+  // M3: 브라우저 시계 및 /api/state 기준일자(updatedAt·autopilot.day)를 결정적 KRX 거래일(2026-12-24 15:00 KST)로 고정해 롤오버 플레이크 제거
+  const assertPinned = await pinStrategyLensClockAndState(page);
 
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto('/ontology?lens=strategy');
@@ -168,6 +220,33 @@ test('전략 렌즈(/ontology): 4D 최근 5거래일 신호 타임라인(결정�
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('ontology-page')).not.toHaveClass(/is-fullscreen/);
 
+  assertPinned();
+  assertClean();
+});
+
+test('전략 렌즈(/ontology): 연말·연초 롤오버(2027-01-04) KRX 휴장일 제외 5거래일 타임라인 결정성 검증', async ({
+  page,
+}) => {
+  const assertClean = attachStrategyLensGuards(page);
+  const assertPinned = await pinStrategyLensClockAndState(page, { isoDay: '2027-01-04' });
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto('/ontology?lens=strategy');
+
+  await expect(page.getByTestId('ontology-page')).toBeVisible();
+  await expect(page.locator('.ontology-canvas-el')).toBeVisible({ timeout: 15000 });
+
+  // 2026-12-25(성탄절)·12-31(연말휴장)·2027-01-01(신정)·주말을 건너뛴 5거래일(12-24 ~ 01-04) 검증
+  await page.getByTestId('ontology-strategy-mode-timeline').click();
+  await expect(page.getByTestId('ontology-strategy-timeline-panel')).toBeVisible();
+  await expect(page.getByTestId('ontology-timeline-day-0')).toContainText('12-24');
+  await expect(page.getByTestId('ontology-timeline-day-1')).toContainText('12-28');
+  await expect(page.getByTestId('ontology-timeline-day-2')).toContainText('12-29');
+  await expect(page.getByTestId('ontology-timeline-day-3')).toContainText('12-30');
+  await expect(page.getByTestId('ontology-timeline-day-4')).toContainText('01-04');
+  await expect(page.getByTestId('ontology-strategy-timeline-date')).toContainText('2027-01-04 KRX');
+
+  assertPinned();
   assertClean();
 });
 
@@ -175,16 +254,7 @@ test('전략 렌즈(/ontology): 전략 탐색 필터·Micro 2D SVG 정밀 회로
   page,
 }) => {
   const assertClean = attachStrategyLensGuards(page);
-
-  await page.clock.setFixedTime(new Date('2026-12-24T06:00:00.000Z'));
-  await page.route('**/api/state', async route => {
-    const response = await route.fetch();
-    const body = await response.json();
-    if (body && typeof body === 'object' && body.state && typeof body.state === 'object') {
-      body.state.updatedAt = '2026-12-24T06:00:00.000Z';
-    }
-    await route.fulfill({ response, json: body });
-  });
+  const assertPinned = await pinStrategyLensClockAndState(page);
 
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto('/ontology?lens=strategy');
@@ -209,6 +279,9 @@ test('전략 렌즈(/ontology): 전략 탐색 필터·Micro 2D SVG 정밀 회로
   await expect(microSvg).toContainText('L3 전략 코어·파라미터');
   await expect(microSvg).toContainText('Plane L 실거래');
   await expect(microSvg).toContainText('추세를 따라가는');
+  await expect(page.getByTestId('ontology-micro-day-0')).toContainText('12-18');
+  await expect(page.getByTestId('ontology-micro-day-4')).toContainText('12-24');
+  await expect(microSvg).toContainText('KRX 타임라인 · 2026-12-24');
 
   const desktopOverflow2d = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -243,6 +316,7 @@ test('전략 렌즈(/ontology): 전략 탐색 필터·Micro 2D SVG 정밀 회로
   await page.getByTestId('ontology-micro-back-3d').click();
   await expect(page.locator('.ontology-canvas-el')).toBeVisible({ timeout: 15000 });
 
+  assertPinned();
   assertClean();
 });
 
