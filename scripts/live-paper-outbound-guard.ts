@@ -21,13 +21,16 @@ import childProcess from 'node:child_process';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
 import dnsPromises from 'node:dns/promises';
+import { lstatSync, realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { syncBuiltinESMExports } from 'node:module';
 import net, { type AddressInfo } from 'node:net';
+import path from 'node:path';
 import tls from 'node:tls';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import workerThreads from 'node:worker_threads';
+import workerThreads, { type WorkerOptions } from 'node:worker_threads';
 
 export const KIS_VTS_REST_HOST = 'openapivts.koreainvestment.com' as const;
 export const KIS_VTS_REST_PORT = 29443 as const;
@@ -1924,6 +1927,96 @@ export function installLivePaperOutboundGuard(
     );
   };
 
+  interface PinnedRegularFileIdentity {
+    readonly canonicalPath: string;
+    readonly canonicalUrlHref: string;
+    readonly dev: bigint;
+    readonly ino: bigint;
+  }
+
+  /**
+   * 루트(`/`)부터 대상 파일까지의 전 경로 체인에 심볼릭 링크가 0건이고 일반 파일임을 검증한다.
+   */
+  const inspectRegularFileNoSymlink = (targetPath: string): PinnedRegularFileIdentity | null => {
+    try {
+      const abs = path.resolve(targetPath);
+      const parsed = path.parse(abs);
+      const rel = abs.slice(parsed.root.length);
+      const segments = rel.split(path.sep).filter((s) => s.length > 0);
+
+      let cur = parsed.root;
+      const rootStat = lstatSync(cur, { bigint: true, throwIfNoEntry: false });
+      if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        return null;
+      }
+
+      for (let i = 0; i < segments.length; i += 1) {
+        cur = path.join(cur, segments[i]!);
+        const st = lstatSync(cur, { bigint: true, throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink()) {
+          return null;
+        }
+        const isLeaf = i === segments.length - 1;
+        if (isLeaf) {
+          if (!st.isFile()) return null;
+          if (realpathSync(abs) !== abs) return null;
+          return {
+            canonicalPath: abs,
+            canonicalUrlHref: pathToFileURL(abs).href,
+            dev: st.dev,
+            ino: st.ino,
+          };
+        }
+        if (!st.isDirectory()) {
+          return null;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const guardModulePath = fileURLToPath(import.meta.url);
+  const guardScriptsDir = path.dirname(guardModulePath);
+  const pinnedResearchDir = path.resolve(guardScriptsDir, '..', 'server', 'research');
+  const pinnedPreloadIdentity =
+    inspectRegularFileNoSymlink(path.resolve(guardScriptsDir, 'live-paper-worker-lockdown.js')) ??
+    inspectRegularFileNoSymlink(path.resolve(guardScriptsDir, 'live-paper-worker-lockdown.ts'));
+
+  const pinnedAllowedWorkersByPath = new Map<string, PinnedRegularFileIdentity>();
+  for (const baseName of ['research-worker', 'compute-worker'] as const) {
+    for (const ext of ['.js', '.ts'] as const) {
+      const candidate = inspectRegularFileNoSymlink(path.join(pinnedResearchDir, `${baseName}${ext}`));
+      if (candidate) {
+        pinnedAllowedWorkersByPath.set(candidate.canonicalPath, candidate);
+      }
+    }
+  }
+
+  const isStrictPlainObject = (val: unknown): val is Record<string, unknown> => {
+    if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+      return false;
+    }
+    const proto = Object.getPrototypeOf(val);
+    return proto === Object.prototype || proto === null;
+  };
+
+  const ALLOWED_WORKER_OPTION_KEYS = new Set([
+    'env',
+    'execArgv',
+    'resourceLimits',
+    'workerData',
+    'name',
+    'eval',
+    'stdin',
+  ]);
+  const SAFE_WORKER_NODE_ENV_RE = /^[A-Za-z0-9._-]{1,32}$/;
+  const MAX_WORKER_OLD_GEN_MB = 512;
+  const MIN_WORKER_OLD_GEN_MB = 16;
+  const MAX_WORKER_YOUNG_GEN_MB = 64;
+  const MIN_WORKER_YOUNG_GEN_MB = 8;
+
   const guardedCpSpawn = (() =>
     throwChildProcessForbidden('child_process.spawn')) as unknown as typeof childProcess.spawn;
   const guardedCpExec = (() =>
@@ -1942,9 +2035,186 @@ export function installLivePaperOutboundGuard(
     throwChildProcessForbidden(
       'child_process.execFileSync',
     )) as unknown as typeof childProcess.execFileSync;
-  const guardedWorkerThreadClass = function (this: unknown) {
-    return throwChildProcessForbidden('worker_threads.Worker');
+
+  /**
+   * `worker_threads.Worker` Caller Gate:
+   * - 임의 `eval: true`, 문자열 코드/경로, 비허용 파일, 심볼릭 링크, `SHARE_ENV`/부모 `process.env` 상속,
+   *   `NODE_ENV` 외 환경변수, 비허용 `execArgv`, 메모리 상한 초과는 모두 `LIVE_PAPER_CHILD_PROCESS_FORBIDDEN`으로 거부한다.
+   * - 오직 고정된 2종 오프라인 연구 워커(`server/research/research-worker.{ts,js}`, `compute-worker.{ts,js}`)만
+   *   `env: { NODE_ENV }` 강제 격리 + `live-paper-worker-lockdown` 오프라인 프리로드 강제 주입 상태로 허용한다.
+   */
+  const guardedWorkerThreadClass = function (
+    this: unknown,
+    filename: unknown,
+    rawOptions?: unknown,
+  ) {
+    if (!new.target || !pinnedPreloadIdentity) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    if (
+      !(filename instanceof URL) ||
+      filename.protocol !== 'file:' ||
+      filename.username !== '' ||
+      filename.password !== '' ||
+      filename.search !== '' ||
+      filename.hash !== ''
+    ) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    let resolvedCandidatePath: string;
+    try {
+      resolvedCandidatePath = path.resolve(fileURLToPath(filename));
+    } catch {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    const pinnedWorker = pinnedAllowedWorkersByPath.get(resolvedCandidatePath);
+    if (!pinnedWorker) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    // 스폰 직전 워커 스크립트 및 오프라인 프리로드 파일의 비-심볼릭 일반 파일·(dev, ino) 불변성 재검증(TOCTOU 차단)
+    const verifiedWorkerNow = inspectRegularFileNoSymlink(pinnedWorker.canonicalPath);
+    const verifiedPreloadNow = inspectRegularFileNoSymlink(pinnedPreloadIdentity.canonicalPath);
+    if (
+      !verifiedWorkerNow ||
+      verifiedWorkerNow.dev !== pinnedWorker.dev ||
+      verifiedWorkerNow.ino !== pinnedWorker.ino ||
+      !verifiedPreloadNow ||
+      verifiedPreloadNow.dev !== pinnedPreloadIdentity.dev ||
+      verifiedPreloadNow.ino !== pinnedPreloadIdentity.ino
+    ) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    // options 미전달 시 Node 기본 동작(부모 process.env 상속)이 발동하므로 명시적 순수 객체가 없으면 즉시 거부
+    if (
+      !isStrictPlainObject(rawOptions) ||
+      Object.getOwnPropertySymbols(rawOptions).length > 0
+    ) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    const optionKeys = Object.getOwnPropertyNames(rawOptions);
+    for (const key of optionKeys) {
+      if (!ALLOWED_WORKER_OPTION_KEYS.has(key)) {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+    }
+
+    // Getter TOCTOU 방어를 위해 각 필드를 정확히 1회만 로컬 상수로 스냅샷한 뒤 새 옵션 객체를 조립한다.
+    const optsRecord = rawOptions as Record<string, unknown>;
+    const snapEval = optsRecord.eval;
+    const snapStdin = optsRecord.stdin;
+    const snapEnv = optsRecord.env;
+    const snapExecArgv = optsRecord.execArgv;
+    const snapLimits = optsRecord.resourceLimits;
+    const snapWorkerData = optsRecord.workerData;
+    const snapName = optsRecord.name;
+
+    if (snapEval !== undefined && snapEval !== false) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+    if (snapStdin !== undefined && snapStdin !== false) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+    if (snapName !== undefined && (typeof snapName !== 'string' || snapName.length > 120)) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    // env 검증: SHARE_ENV, 비순수 프로토타입 체인 및 undefined 거부, 오직 NODE_ENV 단일 안전 키만 허용
+    if (
+      snapEnv === (workerThreads.SHARE_ENV as unknown) ||
+      !isStrictPlainObject(snapEnv) ||
+      Object.getOwnPropertySymbols(snapEnv).length > 0
+    ) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+    const envKeys = Object.getOwnPropertyNames(snapEnv);
+    for (const k of envKeys) {
+      if (k !== 'NODE_ENV') {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+    }
+    const rawNodeEnv = (snapEnv as Record<string, unknown>).NODE_ENV;
+    let safeNodeEnv = 'production';
+    if (rawNodeEnv !== undefined) {
+      if (typeof rawNodeEnv !== 'string' || !SAFE_WORKER_NODE_ENV_RE.test(rawNodeEnv.trim())) {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+      safeNodeEnv = rawNodeEnv.trim();
+    }
+
+    // execArgv 검증: 호출자는 비어 있거나 '--no-warnings'만 전달 가능하며, 프리로드 '--import'는 가드가 직접 강제 주입
+    if (snapExecArgv !== undefined) {
+      if (
+        !Array.isArray(snapExecArgv) ||
+        snapExecArgv.some((arg) => typeof arg !== 'string' || arg !== '--no-warnings')
+      ) {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+    }
+
+    // resourceLimits 검증: 컨테이너 메모리 보호 상한(512MB / 64MB) 초과 및 비정상 값 거부
+    let maxOldGenMb = MAX_WORKER_OLD_GEN_MB;
+    let maxYoungGenMb = MAX_WORKER_YOUNG_GEN_MB;
+    if (snapLimits !== undefined) {
+      if (
+        !isStrictPlainObject(snapLimits) ||
+        Object.getOwnPropertySymbols(snapLimits).length > 0
+      ) {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+      for (const limitKey of Object.getOwnPropertyNames(snapLimits)) {
+        if (limitKey !== 'maxOldGenerationSizeMb' && limitKey !== 'maxYoungGenerationSizeMb') {
+          return throwChildProcessForbidden('worker_threads.Worker');
+        }
+      }
+      const limRec = snapLimits as Record<string, unknown>;
+      if (limRec.maxOldGenerationSizeMb !== undefined) {
+        if (
+          typeof limRec.maxOldGenerationSizeMb !== 'number' ||
+          !Number.isInteger(limRec.maxOldGenerationSizeMb) ||
+          limRec.maxOldGenerationSizeMb < MIN_WORKER_OLD_GEN_MB ||
+          limRec.maxOldGenerationSizeMb > MAX_WORKER_OLD_GEN_MB
+        ) {
+          return throwChildProcessForbidden('worker_threads.Worker');
+        }
+        maxOldGenMb = limRec.maxOldGenerationSizeMb;
+      }
+      if (limRec.maxYoungGenerationSizeMb !== undefined) {
+        if (
+          typeof limRec.maxYoungGenerationSizeMb !== 'number' ||
+          !Number.isInteger(limRec.maxYoungGenerationSizeMb) ||
+          limRec.maxYoungGenerationSizeMb < MIN_WORKER_YOUNG_GEN_MB ||
+          limRec.maxYoungGenerationSizeMb > MAX_WORKER_YOUNG_GEN_MB
+        ) {
+          return throwChildProcessForbidden('worker_threads.Worker');
+        }
+        maxYoungGenMb = limRec.maxYoungGenerationSizeMb;
+      }
+    }
+
+    const sanitizedOptions: WorkerOptions = {
+      env: { NODE_ENV: safeNodeEnv },
+      execArgv: ['--no-warnings', '--import', pinnedPreloadIdentity.canonicalUrlHref],
+      resourceLimits: {
+        maxOldGenerationSizeMb: maxOldGenMb,
+        maxYoungGenerationSizeMb: maxYoungGenMb,
+      },
+      workerData: snapWorkerData,
+      ...(typeof snapName === 'string' ? { name: snapName } : {}),
+    };
+
+    return Reflect.construct(
+      origWorkerThreadClass,
+      [new URL(pinnedWorker.canonicalUrlHref), sanitizedOptions],
+      origWorkerThreadClass,
+    );
   } as unknown as typeof workerThreads.Worker;
+  guardedWorkerThreadClass.prototype = origWorkerThreadClass.prototype;
 
   const guardedDnsLookupService = (() =>
     throwDnsApiForbidden('dns.lookupService')) as unknown as typeof dns.lookupService;
