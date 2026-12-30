@@ -678,6 +678,58 @@ test('#572-3: 부분매도·신규진입·비자율 외부주문(foreign_order) 
   } finally {
     h.cleanup();
   }
+
+  // (B) 기보유 종목 보유 상태에서 당일 무거래(체결 0건) + 종가 변동(70,000 -> 72,500) 시 holdEquity === closingEquity 및 tradingContribution === 0 정확 일치
+  const hNoTrade = createIssue572Harness({
+    t,
+    initialNowMs: Date.parse('2026-12-21T08:45:00+09:00'),
+  });
+  try {
+    seedUniverseAndPriorBars(
+      hNoTrade.store,
+      [{ code: '005930', name: '삼성전자', priorCloses: { '20261218': 70_000 } }],
+      '20261218',
+    );
+    hNoTrade.mockState.cash = 9_300_000;
+    hNoTrade.mockState.settlementCash = 9_300_000;
+    hNoTrade.mockState.totalEquity = 10_000_000; // 9,300,000 + 10 * 70,000
+    hNoTrade.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '10',
+        ord_psbl_qty: '10',
+        pchs_avg_pric: '69000',
+        prpr: '70000',
+      },
+    ];
+    await hNoTrade.autopilot.arm({ adoptExistingHoldings: ['005930'] });
+
+    hNoTrade.setNow(Date.parse('2026-12-21T15:43:00+09:00'));
+    hNoTrade.mockState.cash = 9_300_000;
+    hNoTrade.mockState.settlementCash = 9_300_000;
+    hNoTrade.mockState.totalEquity = 10_025_000; // 9,300,000 + 10 * 72,500 (당일 거래 0건)
+    hNoTrade.mockState.positions = [
+      {
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        hldg_qty: '10',
+        ord_psbl_qty: '10',
+        pchs_avg_pric: '69000',
+        prpr: '72500',
+      },
+    ];
+    hNoTrade.mockState.brokerOrders = [];
+
+    const noTradeClose = await hNoTrade.autopilot.runPostCloseIfDue('2026-12-21');
+    assert.ok(noTradeClose);
+    assert.equal(noTradeClose.pnlAmount, 25_000);
+    assert.equal(noTradeClose.holdEquity, 10_025_000);
+    assert.equal(noTradeClose.holdEquity, noTradeClose.closingEquity);
+    assert.equal(noTradeClose.tradingContribution, 0);
+  } finally {
+    hNoTrade.cleanup();
+  }
 });
 
 test('#572-4: 저장소 당일 확정 원시 일봉 우선 사용(1단계) vs 애프터마켓 임시창(after_market_provisional)·dailyPage 실패·종가 결측 시 Fail-Closed null 및 마감 저장 보존', async (t) => {
@@ -1163,7 +1215,15 @@ test('#572-5: 인메모리 스냅샷 소실(프로세스 재기동) 후 2순위 
     { holdEquity: null, tradingContribution: null },
   );
 
-  // (d) 미해결 로컬 주문(unknown/sending) 또는 rangeQueryFailed 또는 quantityInconsistent -> null
+  // (d) 미해결 로컬 주문(unknown/sending) · rangeQueryFailed · quantityInconsistent 각각 개별 Fail-Closed null 검증
+  const validPreOpenSnapForGate = {
+    preOpenVerified: true,
+    heldByCode: new Map<string, number>(),
+    armBuyFilledByCode: new Map<string, number>(),
+    armSellFilledByCode: new Map<string, number>(),
+    openingSettlementCash: 10_000_000,
+    openingTotalEquity: 10_000_000,
+  };
   assert.deepEqual(
     await computeDailyCloseHoldBenchmark({
       day: '2026-12-30',
@@ -1177,7 +1237,53 @@ test('#572-5: 인메모리 스냅샷 소실(프로세스 재기동) 후 2순위 
       rangeQueryFailed: false,
       todayAccountBrokerOrders: [],
       hasUnresolvedLocalOrders: true,
-      preOpenSnapshot: null,
+      preOpenSnapshot: validPreOpenSnapForGate,
+      signalBook: null,
+      priorCompleteDailyClose: null,
+      priorConfirmedCloseByCode: new Map(),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => null,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_000_000,
+      balance: { cash: 10_000_000, totalEquity: 10_000_000, positions: [] },
+      balanceConfirmed: true,
+      rangeQueryFailed: true,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: validPreOpenSnapForGate,
+      signalBook: null,
+      priorCompleteDailyClose: null,
+      priorConfirmedCloseByCode: new Map(),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => null,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_000_000,
+      balance: { cash: 10_000_000, totalEquity: 10_000_000, positions: [] },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [
+        { ...baseOrder, filled: 2, remaining: 3, qty: 4, quantityInconsistent: true },
+      ],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: validPreOpenSnapForGate,
       signalBook: null,
       priorCompleteDailyClose: null,
       priorConfirmedCloseByCode: new Map(),
@@ -1520,6 +1626,90 @@ test('#572-7: 독립 리뷰 보강 — preOpenSnapshot·baselineEquity 괴리 �
         },
       ],
       hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: {
+        preOpenVerified: true,
+        heldByCode: new Map(),
+        armBuyFilledByCode: new Map(),
+        armSellFilledByCode: new Map(),
+        openingSettlementCash: 10_000_000,
+        openingTotalEquity: 10_000_000,
+      },
+      signalBook: null,
+      priorCompleteDailyClose: null,
+      priorConfirmedCloseByCode: new Map(),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => null,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+});
+
+test('#572-8: PR #573 1R 감사 보완 — 장중 재기동(preOpenVerified=true && preOpenSnapshot=null) Fail-Closed 강제, 당일 아카이브 선필터링·hasUnreflectedLocalFill, 종가 conflict·시간창 경계·비정상 row.qty 방어', async (t) => {
+  const validPreOpenHeld10 = {
+    day: '2026-12-29',
+    completedAt: '2026-12-29T06:41:00.000Z',
+    completeness: 'complete' as const,
+    completenessNote: null,
+    baselineEquity: 9_950_000,
+    closingEquity: 10_000_000,
+    closingCash: 8_560_000,
+    closingSettlementCash: 8_560_000,
+    pnlAmount: 50_000,
+    pnlPct: 0.5025,
+    ordersCount: 0,
+    filledBuyCount: 0,
+    filledSellCount: 0,
+    carriedPositions: [
+      { code: '105560', qty: 10, highestPrice: 145_000, effectiveStopPrice: 138_000 },
+    ],
+    syncTriggered: false,
+    syncStatus: 'skipped',
+    journalId: null,
+  };
+
+  // 1) [Major-1] 재기동(preOpenVerified=true, preOpenSnapshot=null) + priorCompleteDailyClose === null -> 보유 유무와 무관하게 null
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_010_000,
+      balance: {
+        cash: 8_560_000,
+        settlementCash: 8_560_000,
+        totalEquity: 10_010_000,
+        positions: [
+          { code: '105560', name: 'KB금융', qty: 10, sellable: 10, average: 144_000, price: 145_000 },
+        ],
+      },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: null,
+      signalBook: null,
+      priorCompleteDailyClose: null,
+      priorConfirmedCloseByCode: new Map([['105560', 144_000]]),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => 145_000,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_000_000,
+      balance: { cash: 10_000_000, settlementCash: 10_000_000, totalEquity: 10_000_000, positions: [] },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
       preOpenSnapshot: null,
       signalBook: null,
       priorCompleteDailyClose: null,
@@ -1529,4 +1719,434 @@ test('#572-7: 독립 리뷰 보강 — preOpenSnapshot·baselineEquity 괴리 �
     }),
     { holdEquity: null, tradingContribution: null },
   );
+
+  // 2) [Major-1] 재기동(preOpenVerified=true, preOpenSnapshot=null) + closingSettlementCash === null -> 보유 유무와 무관하게 null
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_010_000,
+      balance: {
+        cash: 8_560_000,
+        settlementCash: 8_560_000,
+        totalEquity: 10_010_000,
+        positions: [
+          { code: '105560', name: 'KB금융', qty: 10, sellable: 10, average: 144_000, price: 145_000 },
+        ],
+      },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: null,
+      signalBook: null,
+      priorCompleteDailyClose: { ...validPreOpenHeld10, closingSettlementCash: null },
+      priorConfirmedCloseByCode: new Map([['105560', 144_000]]),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => 145_000,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_000_000,
+      balance: { cash: 10_000_000, settlementCash: 10_000_000, totalEquity: 10_000_000, positions: [] },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: null,
+      signalBook: null,
+      priorCompleteDailyClose: {
+        ...validPreOpenHeld10,
+        carriedPositions: [],
+        closingSettlementCash: null,
+      },
+      priorConfirmedCloseByCode: new Map(),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => null,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+
+  // 3) [Major-1] 재기동(preOpenVerified=true, preOpenSnapshot=null) + 보수 상향 baselineEquity 괴리 또는 야간 1:2 액면분할 오염 -> null
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_050_000, // morning_report 등으로 보수 상향된 baseline (priorSettlement 8,560,000 + 1,440,000 = 10,000,000과 50,000원 괴리)
+      closingEquity: 10_010_000,
+      balance: {
+        cash: 8_560_000,
+        settlementCash: 8_560_000,
+        totalEquity: 10_010_000,
+        positions: [
+          { code: '105560', name: 'KB금융', qty: 10, sellable: 10, average: 144_000, price: 145_000 },
+        ],
+      },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: null,
+      signalBook: null,
+      priorCompleteDailyClose: validPreOpenHeld10,
+      priorConfirmedCloseByCode: new Map([['105560', 144_000]]),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => 145_000,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_000_000,
+      balance: {
+        cash: 8_560_000,
+        settlementCash: 8_560_000,
+        totalEquity: 10_000_000,
+        // 야간 1:2 액면분할로 수량이 10주 -> 20주(@72,000)로 증가했으나 D-1 원시 종가는 144,000인 경우 -> implied = 10,000,000 - 20*144,000 = 7,120,000 (!== 8,560,000)
+        positions: [
+          { code: '105560', name: 'KB금융', qty: 20, sellable: 20, average: 72_000, price: 72_000 },
+        ],
+      },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: null,
+      signalBook: null,
+      priorCompleteDailyClose: validPreOpenHeld10,
+      priorConfirmedCloseByCode: new Map([['105560', 144_000]]),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => 72_000,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+  // 기보유 0종목 재기동(preOpenVerified=true, preOpenSnapshot=null) + 보수 상향 baselineEquity 괴리 -> null
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_050_000,
+      closingEquity: 10_050_000,
+      balance: { cash: 10_050_000, settlementCash: 10_050_000, totalEquity: 10_050_000, positions: [] },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: null,
+      signalBook: null,
+      priorCompleteDailyClose: {
+        ...validPreOpenHeld10,
+        carriedPositions: [],
+        closingSettlementCash: 10_000_000,
+      },
+      priorConfirmedCloseByCode: new Map(),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => null,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+
+  // 4) [Major-1 정상 유지] 재기동(preOpenVerified=true, preOpenSnapshot=null) + priorSettlement 정합 시(보유 1종목 및 기보유 0종목 모두) 정상 산출
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_010_000,
+      balance: {
+        cash: 8_560_000,
+        settlementCash: 8_560_000,
+        totalEquity: 10_010_000,
+        positions: [
+          { code: '105560', name: 'KB금융', qty: 10, sellable: 10, average: 144_000, price: 145_000 },
+        ],
+      },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: null,
+      signalBook: null,
+      priorCompleteDailyClose: validPreOpenHeld10,
+      priorConfirmedCloseByCode: new Map([['105560', 144_000]]),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => 145_000,
+    }),
+    { holdEquity: 10_010_000, tradingContribution: 0 },
+  );
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_025_000,
+      balance: { cash: 10_025_000, settlementCash: 10_025_000, totalEquity: 10_025_000, positions: [] },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: null,
+      signalBook: null,
+      priorCompleteDailyClose: {
+        ...validPreOpenHeld10,
+        carriedPositions: [],
+        closingSettlementCash: 10_000_000,
+      },
+      priorConfirmedCloseByCode: new Map(),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => null,
+    }),
+    { holdEquity: 10_000_000, tradingContribution: 25_000 },
+  );
+
+  // 5) [Minor-1 #4] sameDayConfirmedCloseByCode 원천 간 'conflict' 충돌 -> null
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_010_000,
+      balance: {
+        cash: 8_560_000,
+        settlementCash: 8_560_000,
+        totalEquity: 10_010_000,
+        positions: [
+          { code: '105560', name: 'KB금융', qty: 10, sellable: 10, average: 144_000, price: 145_000 },
+        ],
+      },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: {
+        preOpenVerified: true,
+        heldByCode: new Map([['105560', 10]]),
+        armBuyFilledByCode: new Map(),
+        armSellFilledByCode: new Map(),
+        openingSettlementCash: 8_560_000,
+        openingTotalEquity: 10_000_000,
+      },
+      signalBook: null,
+      priorCompleteDailyClose: null,
+      priorConfirmedCloseByCode: new Map(),
+      sameDayConfirmedCloseByCode: new Map([['105560', 'conflict']]),
+      fetchSameDayRawBarClose: async () => 145_000,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+
+  // 6) [Minor-1 #5] fetchSameDayRawBarClose 응답 직후 확정창 경계 초과(15:54:59.5 -> 15:55:00.1) 재검증(readNowMs 2회 호출) -> null
+  let readNowCallCount = 0;
+  const clockSamples = [
+    Date.parse('2026-12-30T15:54:59.500+09:00'),
+    Date.parse('2026-12-30T15:55:00.100+09:00'),
+  ];
+  assert.deepEqual(
+    await computeDailyCloseHoldBenchmark({
+      day: '2026-12-30',
+      nowMs: clockSamples[0]!,
+      readNowMs: () => {
+        const idx = Math.min(readNowCallCount, clockSamples.length - 1);
+        readNowCallCount += 1;
+        return clockSamples[idx]!;
+      },
+      baselineUnverified: false,
+      preOpenVerified: true,
+      baselineEquity: 10_000_000,
+      closingEquity: 10_010_000,
+      balance: { cash: 10_010_000, settlementCash: 10_010_000, totalEquity: 10_010_000, positions: [] },
+      balanceConfirmed: true,
+      rangeQueryFailed: false,
+      todayAccountBrokerOrders: [
+        {
+          brokerId: '3001',
+          organization: '09125',
+          date: '20261230',
+          code: '105560',
+          name: 'KB금융',
+          side: 'sell',
+          qty: 10,
+          price: 145_000,
+          filled: 10,
+          remaining: 0,
+          cancelled: false,
+        },
+      ],
+      hasUnresolvedLocalOrders: false,
+      preOpenSnapshot: {
+        preOpenVerified: true,
+        heldByCode: new Map([['105560', 10]]),
+        armBuyFilledByCode: new Map(),
+        armSellFilledByCode: new Map(),
+        openingSettlementCash: 8_560_000,
+        openingTotalEquity: 10_000_000,
+      },
+      signalBook: null,
+      priorCompleteDailyClose: null,
+      priorConfirmedCloseByCode: new Map(),
+      sameDayConfirmedCloseByCode: new Map(),
+      fetchSameDayRawBarClose: async () => 145_000,
+    }),
+    { holdEquity: null, tradingContribution: null },
+  );
+  assert.equal(readNowCallCount, 2, 'fetchSameDayRawBarClose 전후로 readNowMs가 정확히 2회 호출되어야 한다');
+
+  // 7) [Minor-2 / Minor-1 #7] 비정상 row.qty(NaN / -1 / 1.5) 입력 방어 -> null
+  for (const invalidQty of [Number.NaN, -1, 1.5]) {
+    assert.deepEqual(
+      await computeDailyCloseHoldBenchmark({
+        day: '2026-12-30',
+        nowMs: Date.parse('2026-12-30T15:42:00+09:00'),
+        baselineUnverified: false,
+        preOpenVerified: true,
+        baselineEquity: 10_000_000,
+        closingEquity: 10_000_000,
+        balance: { cash: 10_000_000, settlementCash: 10_000_000, totalEquity: 10_000_000, positions: [] },
+        balanceConfirmed: true,
+        rangeQueryFailed: false,
+        todayAccountBrokerOrders: [
+          {
+            brokerId: '4001',
+            organization: '09125',
+            date: '20261230',
+            code: '105560',
+            name: 'KB금융',
+            side: 'buy',
+            qty: invalidQty,
+            price: 145_000,
+            filled: 0,
+            remaining: 0,
+            cancelled: true,
+          },
+        ],
+        hasUnresolvedLocalOrders: false,
+        preOpenSnapshot: {
+          preOpenVerified: true,
+          heldByCode: new Map(),
+          armBuyFilledByCode: new Map(),
+          armSellFilledByCode: new Map(),
+          openingSettlementCash: 10_000_000,
+          openingTotalEquity: 10_000_000,
+        },
+        signalBook: null,
+        priorCompleteDailyClose: null,
+        priorConfirmedCloseByCode: new Map(),
+        sameDayConfirmedCloseByCode: new Map(),
+        fetchSameDayRawBarClose: async () => null,
+      }),
+      { holdEquity: null, tradingContribution: null },
+      `비정상 row.qty(${String(invalidQty)})는 Fail-Closed null이어야 한다`,
+    );
+  }
+
+  // 8) [Minor-2 / Minor-1 #6] runPostCloseIfDue 통합: 당일 회전 아카이브(archivedPaperOrdersByTradeDate) 선필터링 사용 및 hasUnreflectedLocalFill(로컬 체결 > 브로커 체결) 시 null
+  const hArchive = createIssue572Harness({
+    t,
+    initialNowMs: Date.parse('2026-12-30T08:50:00+09:00'),
+  });
+  try {
+    seedUniverseAndPriorBars(
+      hArchive.store,
+      [{ code: '005930', name: '삼성전자', priorCloses: { '20261229': 70_000 } }],
+      '20261229',
+    );
+    hArchive.mockState.cash = 10_000_000;
+    hArchive.mockState.settlementCash = 10_000_000;
+    hArchive.mockState.totalEquity = 10_000_000;
+    hArchive.mockState.positions = [];
+    await hArchive.autopilot.arm();
+
+    // 당일 체결 완료 후 아카이브 테이블(paper_orders_archive)로 회전된 로컬 주문 주입(브로커 응답에는 tot_ccld_qty=4 < local filled=10으로 지연/불일치 시뮬레이션)
+    hArchive.store.savePaper({
+      requestId: '99999999-8888-4777-8666-555555555555',
+      code: '005930',
+      side: 'buy',
+      qty: 10,
+      price: 70_000,
+      createdAt: '2026-12-30T01:10:00.000Z',
+      tradeDate: '20261230',
+      status: 'filled',
+      brokerId: '0077001',
+      organization: '09125',
+      filled: 10,
+      remaining: 0,
+      message: '체결',
+    });
+    const rawArchiveDb = new DatabaseSync(hArchive.dbPath);
+    try {
+      const activeRow = rawArchiveDb
+        .prepare('SELECT body FROM paper_orders WHERE request_id = ?')
+        .get('99999999-8888-4777-8666-555555555555') as { body: string } | undefined;
+      assert.ok(activeRow);
+      rawArchiveDb
+        .prepare(
+          'INSERT INTO paper_orders_archive (request_id, body, archived_at) VALUES (?, ?, ?)',
+        )
+        .run('99999999-8888-4777-8666-555555555555', activeRow.body, '2026-12-30T02:00:00.000Z');
+      rawArchiveDb
+        .prepare('DELETE FROM paper_orders WHERE request_id = ?')
+        .run('99999999-8888-4777-8666-555555555555');
+    } finally {
+      rawArchiveDb.close();
+    }
+
+    const archivedDateArgs: string[] = [];
+    const origArchivedByDate = hArchive.store.archivedPaperOrdersByTradeDate.bind(hArchive.store);
+    hArchive.store.archivedPaperOrdersByTradeDate = (tradeDateCompact: string) => {
+      archivedDateArgs.push(tradeDateCompact);
+      return origArchivedByDate(tradeDateCompact);
+    };
+
+    hArchive.setNow(Date.parse('2026-12-30T15:42:00+09:00'));
+    hArchive.mockState.brokerOrders = [
+      {
+        odno: '0077001',
+        ord_dt: '20261230',
+        pdno: '005930',
+        prdt_name: '삼성전자',
+        sll_buy_dvsn_cd: '02',
+        ord_qty: '10',
+        ord_unpr: '70000',
+        tot_ccld_qty: '4', // 아카이브된 로컬 체결(10주)보다 브로커 체결(4주)이 적은 미반영 경계
+        tot_ccld_amt: '280000',
+        rmn_qty: '6',
+        cncl_yn: 'N',
+        ord_gno_brno: '09125',
+      },
+    ];
+
+    const archiveLagClose = await hArchive.autopilot.runPostCloseIfDue('2026-12-30');
+    assert.ok(archiveLagClose);
+    assert.equal(archivedDateArgs.length >= 1, true, 'archivedPaperOrdersByTradeDate 당일 선필터링이 호출되어야 한다');
+    assert.deepEqual([...new Set(archivedDateArgs)], ['20261230']);
+    assert.equal(archiveLagClose.holdEquity, null);
+    assert.equal(archiveLagClose.tradingContribution, null);
+  } finally {
+    hArchive.cleanup();
+  }
 });

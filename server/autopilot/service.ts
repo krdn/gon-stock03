@@ -9739,15 +9739,25 @@ export class PaperAutopilot {
         effectivePostCloseNotice,
       );
       const activeLocalOrders = this.store.paperOrders();
-      const allLocalOrders =
-        typeof this.store.paperOrdersAll === 'function'
-          ? this.store.paperOrdersAll()
-          : activeLocalOrders;
-      const hasUnresolvedLocalOrders = allLocalOrders.some(
+      const archivedTodayLocalOrders =
+        typeof this.store.archivedPaperOrdersByTradeDate === 'function'
+          ? this.store.archivedPaperOrdersByTradeDate(dayCompact)
+          : [];
+      const localOrdersByRequestId = new Map<string, PaperOrder>();
+      for (const o of activeLocalOrders) {
+        localOrdersByRequestId.set(o.requestId, o);
+      }
+      for (const o of archivedTodayLocalOrders) {
+        if (!localOrdersByRequestId.has(o.requestId)) {
+          localOrdersByRequestId.set(o.requestId, o);
+        }
+      }
+      const candidateLocalOrders = [...localOrdersByRequestId.values()];
+      const hasUnresolvedLocalOrders = candidateLocalOrders.some(
         (o) => !o.notSent && (o.status === 'unknown' || o.status === 'sending'),
       );
       const normalizeOrderId = (raw?: string): string => (raw ?? '').trim().replace(/^0+(?=\d)/, '');
-      const hasUnreflectedLocalFill = allLocalOrders.some((o) => {
+      const hasUnreflectedLocalFill = candidateLocalOrders.some((o) => {
         if (o.notSent || o.tradeDate !== dayCompact || o.filled <= 0) return false;
         const localBrokerId = normalizeOrderId(o.brokerId);
         if (!localBrokerId) return true;
@@ -11420,6 +11430,8 @@ function resolveConfirmedSameDayBarCloses(
  * Fail-Closed 원칙에 따라 읽기 전용으로 산출한다(`#572`).
  * - `closingEquity`(`tot_evlu_amt`)의 D+2 가수도정산금(`prvs_rcdl_excc_amt`)에는 KIS 실정산 수수료·거래세가 이미 차감되어 있으므로,
  *   `tradingContribution = closingEquity - holdEquity`에서 `estimatedCostWon`을 절대 이중 차감하지 않는다.
+ * - 장전 인메모리 확정 스냅샷(`preOpenSnapshot.openingSettlementCash`)이 없는 재기동·폴백 경로에서는 `preOpenVerified` 영속 플래그와 무관하게
+ *   직전 `complete` 마감의 유한 `closingSettlementCash` 존재 및 `<= 1원` 정합성을 필수로 강제한다.
  * - 불변식: `(tradingContribution !== null) === (closingEquity !== null && holdEquity !== null)`.
  */
 export async function computeDailyCloseHoldBenchmark(
@@ -11434,7 +11446,6 @@ export async function computeDailyCloseHoldBenchmark(
     nowMs,
     notice,
     baselineUnverified,
-    preOpenVerified,
     baselineEquity,
     closingEquity,
     balance,
@@ -11506,7 +11517,9 @@ export async function computeDailyCloseHoldBenchmark(
       (row.side !== 'buy' && row.side !== 'sell') ||
       !Number.isSafeInteger(row.filled) ||
       row.filled < 0 ||
-      (Number.isSafeInteger(row.qty) && row.qty >= 0 && row.filled > row.qty)
+      !Number.isSafeInteger(row.qty) ||
+      row.qty < 0 ||
+      row.filled > row.qty
     ) {
       return NULL_RESULT;
     }
@@ -11628,31 +11641,26 @@ export async function computeDailyCloseHoldBenchmark(
   // 3) 기보유 0종목(전액 현금 출발): 시세 조회 없이 정산금 일관성 검증 후 확정
   if (openingHoldings.length === 0) {
     let holdEquity: number;
-    if (hasPreOpenSnap) {
-      if (preOpenSnapshot.openingSettlementCash !== null) {
-        if (
-          !Number.isFinite(preOpenSnapshot.openingSettlementCash) ||
-          Math.abs(baselineEquity - preOpenSnapshot.openingSettlementCash) > 1
-        ) {
-          return NULL_RESULT;
-        }
-        holdEquity = preOpenSnapshot.openingSettlementCash;
-      } else {
-        holdEquity = baselineEquity;
-      }
-    } else {
-      if (!preOpenVerified && !hasValidPriorCompleteClose) {
+    if (hasPreOpenSnap && preOpenSnapshot.openingSettlementCash !== null) {
+      if (
+        !Number.isFinite(preOpenSnapshot.openingSettlementCash) ||
+        Math.abs(baselineEquity - preOpenSnapshot.openingSettlementCash) > 1
+      ) {
         return NULL_RESULT;
       }
-      if (hasValidPriorCompleteClose) {
-        const priorSettlement = priorCompleteDailyClose.closingSettlementCash;
-        if (priorSettlement !== null && priorSettlement !== undefined) {
-          if (!Number.isFinite(priorSettlement) || Math.abs(baselineEquity - priorSettlement) > 1) {
-            return NULL_RESULT;
-          }
-        } else if (!preOpenVerified && priorCompleteDailyClose.closingEquity !== baselineEquity) {
-          return NULL_RESULT;
-        }
+      holdEquity = preOpenSnapshot.openingSettlementCash;
+    } else {
+      if (!hasValidPriorCompleteClose) {
+        return NULL_RESULT;
+      }
+      const priorSettlement = priorCompleteDailyClose.closingSettlementCash;
+      if (
+        priorSettlement === null ||
+        priorSettlement === undefined ||
+        !Number.isFinite(priorSettlement) ||
+        Math.abs(baselineEquity - priorSettlement) > 1
+      ) {
+        return NULL_RESULT;
       }
       holdEquity = baselineEquity;
     }
@@ -11671,7 +11679,15 @@ export async function computeDailyCloseHoldBenchmark(
     }
     openingSettlementCash = preOpenSnapshot.openingSettlementCash;
   } else {
-    if (!preOpenVerified && !hasValidPriorCompleteClose) {
+    if (!hasValidPriorCompleteClose) {
+      return NULL_RESULT;
+    }
+    const priorSettlement = priorCompleteDailyClose.closingSettlementCash;
+    if (
+      priorSettlement === null ||
+      priorSettlement === undefined ||
+      !Number.isFinite(priorSettlement)
+    ) {
       return NULL_RESULT;
     }
     let openingPositionsValueAtPriorClose = 0;
@@ -11687,21 +11703,11 @@ export async function computeDailyCloseHoldBenchmark(
       openingPositionsValueAtPriorClose += item.qty * priorClosePrice;
     }
     const impliedOpeningSettlementCash = baselineEquity - openingPositionsValueAtPriorClose;
-    if (!Number.isFinite(impliedOpeningSettlementCash)) {
+    if (
+      !Number.isFinite(impliedOpeningSettlementCash) ||
+      Math.abs(impliedOpeningSettlementCash - priorSettlement) > 1
+    ) {
       return NULL_RESULT;
-    }
-    if (hasValidPriorCompleteClose) {
-      const priorSettlement = priorCompleteDailyClose.closingSettlementCash;
-      if (priorSettlement !== null && priorSettlement !== undefined) {
-        if (
-          !Number.isFinite(priorSettlement) ||
-          Math.abs(impliedOpeningSettlementCash - priorSettlement) > 1
-        ) {
-          return NULL_RESULT;
-        }
-      } else if (!preOpenVerified && priorCompleteDailyClose.closingEquity !== baselineEquity) {
-        return NULL_RESULT;
-      }
     }
     openingSettlementCash = impliedOpeningSettlementCash;
   }
