@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type APIResponse, type Page, type Route } from '@playwright/test';
 
 const CAPTURE_DIR = process.env.STRATEGY_LENS_CAPTURE_DIR?.trim() || '';
 
@@ -16,12 +16,44 @@ async function maybeCapture(page: Page, filename: string) {
 
 const PINNED_KRX_DAY = '2026-12-24';
 
+const TEARDOWN_ROUTE_ERROR_PATTERN =
+  /Response has been disposed|Target page, context or browser has been closed|Target .*closed|has been closed|Request context disposed/i;
+
+const DISPOSED_ROUTE_ERROR_PATTERN = /Route is already handled|ERR_ABORTED|aborted|Test ended/i;
+
+/** teardown 중 페이지·컨텍스트·응답 종료 경합으로 발생하는 Playwright 라우트 오류인지 판별한다. */
+function isTeardownRouteError(error: unknown, disposed = false): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  if (TEARDOWN_ROUTE_ERROR_PATTERN.test(message)) {
+    return true;
+  }
+  return disposed && DISPOSED_ROUTE_ERROR_PATTERN.test(message);
+}
+
+const activeRouteCleanups = new WeakMap<Page, Array<() => Promise<void>>>();
+
+test.afterEach(async ({ page }) => {
+  const cleanups = activeRouteCleanups.get(page);
+  if (!cleanups || cleanups.length === 0) return;
+  activeRouteCleanups.delete(page);
+  let firstError: unknown;
+  for (const cleanup of cleanups) {
+    try {
+      await cleanup();
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (firstError !== undefined) throw firstError;
+});
+
 /**
  * M3: 브라우저 시계 및 `GET /api/state` 평면 스냅샷의 기준일자(`updatedAt`·`autopilot.day` 등)를
  * 결정적 KRX 거래일로 고정해 거래일·연도 롤오버 플레이크를 제거한다.
  * - `GET /api/state`는 `{ state }` 래퍼가 없는 평면 `StateSnapshot`이며,
  *   `buildStrategyLensGraph`는 `autopilot?.day ?? toKstIsoDay(state.updatedAt)` 순으로 타임라인 기준일을 해석한다.
  * - `status.observedAt`·`status.lastSuccessAt`는 `App.tsx`의 HTTP `Date` 헤더 기반 단조 시계 검증을 위해 원본을 보존한다.
+ * - 테스트 종료 시 활성 `/api/state` 라우트를 명시 해제하고 teardown 경합 오류만 제한적으로 무시(fail-closed)한다.
  */
 async function pinStrategyLensClockAndState(
   page: Page,
@@ -31,43 +63,122 @@ async function pinStrategyLensClockAndState(
   const compactDay = isoDay.replaceAll('-', '');
   const timestamp = options?.timestamp ?? `${isoDay}T06:00:00.000Z`;
   let pinnedResponses = 0;
+  let disposed = false;
+  const inFlight = new Set<Promise<void>>();
+
+  const isClosing = () => disposed || page.isClosed();
+  const markDisposed = () => {
+    disposed = true;
+  };
+  const abortIfOpen = async (route: Route, response?: APIResponse) => {
+    if (page.isClosed()) return;
+    if (response) {
+      await response.dispose().catch(() => {});
+    }
+    await route.abort().catch(() => {});
+  };
 
   await page.clock.setFixedTime(new Date(timestamp));
-  await page.route('**/api/state', async route => {
-    const response = await route.fetch();
-    if (!response.ok()) {
-      await route.fulfill({ response });
-      return;
-    }
-    const body = await response.json();
-    if (body && typeof body === 'object') {
-      const hasFlatUpdatedAt = typeof body.updatedAt === 'string';
-      const hasAutopilotDay =
-        Boolean(body.autopilot) &&
-        typeof body.autopilot === 'object' &&
-        typeof body.autopilot.day === 'string';
 
-      body.updatedAt = timestamp;
-      if (body.paperRisk && typeof body.paperRisk === 'object') {
-        body.paperRisk.day = compactDay;
+  const stateRouteHandler = (route: Route) => {
+    let tracked!: Promise<void>;
+    tracked = (async () => {
+      if (isClosing()) {
+        await abortIfOpen(route);
+        return;
       }
-      if (body.autopilot && typeof body.autopilot === 'object') {
-        body.autopilot.day = isoDay;
-        body.autopilot.calendarFresh = true;
-        body.autopilot.calendarWarning = null;
-        if (body.autopilot.lossLatch && typeof body.autopilot.lossLatch === 'object') {
-          body.autopilot.lossLatch.day = isoDay;
+      try {
+        const response = await route.fetch();
+        if (isClosing()) {
+          await abortIfOpen(route, response);
+          return;
         }
-        if (body.autopilot.signalBook && typeof body.autopilot.signalBook === 'object') {
-          body.autopilot.signalBook.day = isoDay;
+        if (!response.ok()) {
+          await route.fulfill({ response });
+          return;
         }
+        const body = await response.json();
+        if (isClosing()) {
+          await abortIfOpen(route, response);
+          return;
+        }
+        let isFlatPinned = false;
+        if (body && typeof body === 'object') {
+          const hasFlatUpdatedAt = typeof body.updatedAt === 'string';
+          const hasAutopilotDay =
+            Boolean(body.autopilot) &&
+            typeof body.autopilot === 'object' &&
+            typeof body.autopilot.day === 'string';
+
+          body.updatedAt = timestamp;
+          if (body.paperRisk && typeof body.paperRisk === 'object') {
+            body.paperRisk.day = compactDay;
+          }
+          if (body.autopilot && typeof body.autopilot === 'object') {
+            body.autopilot.day = isoDay;
+            body.autopilot.calendarFresh = true;
+            body.autopilot.calendarWarning = null;
+            if (body.autopilot.lossLatch && typeof body.autopilot.lossLatch === 'object') {
+              body.autopilot.lossLatch.day = isoDay;
+            }
+            if (body.autopilot.signalBook && typeof body.autopilot.signalBook === 'object') {
+              body.autopilot.signalBook.day = isoDay;
+            }
+          }
+          isFlatPinned = hasFlatUpdatedAt && hasAutopilotDay;
+        }
+        await route.fulfill({ response, json: body });
+        if (isFlatPinned) {
+          pinnedResponses += 1;
+        }
+      } catch (error) {
+        if (page.isClosed() || isTeardownRouteError(error, disposed)) {
+          await abortIfOpen(route);
+          return;
+        }
+        throw error;
       }
-      if (hasFlatUpdatedAt && hasAutopilotDay) {
-        pinnedResponses += 1;
+    })().finally(() => {
+      inFlight.delete(tracked);
+    });
+    inFlight.add(tracked);
+    return tracked;
+  };
+
+  page.on('close', markDisposed);
+  try {
+    await page.route('**/api/state', stateRouteHandler);
+  } catch (error) {
+    page.off('close', markDisposed);
+    throw error;
+  }
+
+  const cleanup = async () => {
+    disposed = true;
+    page.off('close', markDisposed);
+    if (!page.isClosed()) {
+      await page.unroute('**/api/state', stateRouteHandler).catch(error => {
+        if (!isTeardownRouteError(error, true)) throw error;
+      });
+    }
+    if (inFlight.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([...inFlight]),
+          new Promise<void>(resolve => {
+            timer = setTimeout(resolve, 1000);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
       }
     }
-    await route.fulfill({ response, json: body });
-  });
+  };
+
+  const pageCleanups = activeRouteCleanups.get(page) ?? [];
+  pageCleanups.push(cleanup);
+  activeRouteCleanups.set(page, pageCleanups);
 
   return () => {
     expect(pinnedResponses).toBeGreaterThan(0);
