@@ -1173,12 +1173,13 @@ test('#434-4: [15:00:01 KST 정각 단절 재현] Priority 2 일반 청산(take_
       }
     };
 
-    // 백오프 직전(500ms): 직전 시세가 신선(<=5s)하면 #491 1차 양보로 방어 폴링을 생략하며,
-    // 시세가 노후(>5s)하면 즉시 runDefensePollOnce 내부 paper.refresh(/inquire-balance)에 진입(supervisorRunning=true)해 pendingReconnect를 검증한다.
+    // 백오프 직전(500ms): 직전 시세가 생존 범위(<=30s, #527 조건 4)이면 1차 재연결에 양보하며,
+    // 시세가 노후(>30s)하고 2차 이상 재연결(또는 비차단 제외 조건)이면 runDefensePollOnce 내부 paper.refresh(/inquire-balance) 실행 중
+    // pendingReconnect 핸드오프로 유실 없이 재연결됨을 검증한다.
     h.advanceMs(500);
     await h.autopilot.runSupervisorTick();
     await flushMicrotasks(10);
-    assert.equal(interceptDefenseBalance, true, '#491: 신선 보유 시세(500ms)에서는 1차 재연결에 양보해야 한다');
+    assert.equal(interceptDefenseBalance, true, '#491/#527: 생존 범위 내 보유 시세(500ms)에서는 1차 재연결에 양보해야 한다');
 
     const heldBeforePending = h.store.autopilotPosition(accountFp, '000660')!;
     h.store.saveAutopilotPosition(
@@ -1190,16 +1191,37 @@ test('#434-4: [15:00:01 KST 정각 단절 재현] Priority 2 일반 청산(take_
       },
       { syncOwners: false, bumpPriceObsSeq: false },
     );
+    await h.autopilot.runSupervisorTick();
+    await flushMicrotasks(10);
+    assert.equal(
+      interceptDefenseBalance,
+      true,
+      '#527 조건 4: 손절 여유(>1.0%)가 충분한 6,000ms(<=30,000ms) 보유 시세도 fresh_yield로 양보해야 한다',
+    );
+
+    h.store.saveAutopilotPosition(
+      accountFp,
+      {
+        ...heldBeforePending,
+        lastPriceObservedAt: new Date(h.now() - 31_000).toISOString(),
+        lastWsExchangeAtMs: h.now() - 31_000,
+      },
+      { syncOwners: false, bumpPriceObsSeq: false },
+    );
+    // 단일-비행(wsEstablishInFlight) 진행 중에는 수퍼바이저 실행 중 wsReconnectTimer가 발화해도 중복 진입하지 않고 pendingReconnect로 위임됨(#527 조건 2)
+    const establishGuard = h.autopilot as unknown as { wsEstablishInFlight: boolean };
+    establishGuard.wsEstablishInFlight = true;
     const inFlightTick = h.autopilot.runSupervisorTick();
     await flushMicrotasks(10);
-    assert.equal(interceptDefenseBalance, false, '노후 시세 전환 시 runDefensePollOnce가 실행 중이어야 한다');
+    assert.equal(interceptDefenseBalance, false, '30초 초과 노후 시세 전환 시 runDefensePollOnce가 실행 중이어야 한다');
 
-    // 남은 500ms 경과(총 1,000ms) → supervisorRunning=true 상태에서 wsReconnectTimer 발화 → pendingReconnect 예약
+    // 남은 500ms 경과(총 1,000ms) → supervisorRunning=true & wsEstablishInFlight=true 상태에서 wsReconnectTimer 발화 → pendingReconnect 예약
     h.advanceMs(500);
     await flushMicrotasks(10);
-    assert.equal(h.sockets.length, 3, '수퍼바이저 실행 중에는 중복 진입하지 않고 대기');
+    assert.equal(h.sockets.length, 3, '단일-비행 잠금 중에는 중복 진입하지 않고 pendingReconnect로 대기');
 
     // 진행 중이던 수퍼바이저 틱 완료 시 pendingReconnect 마이크로태스크가 즉시 1회 재실행하여 ws3 재연결!
+    establishGuard.wsEstablishInFlight = false;
     h.mockState.beforeEndpoint = null;
     releaseDefenseBalance();
     await inFlightTick;
@@ -2222,7 +2244,7 @@ test('#460-2: [heldCount=0 · 활성 미체결 > 0건] 1차 1초 창에서는 �
     }
   }
 
-  // (3) #434-4 / #491 정렬: heldCount > 0이고 보유 종목 시세가 노후(> 5,000ms)하면 미체결 주문이 0건이고 1차 창 내부(+500ms)여도 즉시 runDefensePollOnce 실행
+  // (3) #434-4 / #491 / #527 정렬: heldCount > 0이고 보유 종목 시세가 생존 한도(> 30,000ms)를 초과해 노후하면 미체결 주문이 0건이고 1차 창 내부(+500ms)여도 즉시 runDefensePollOnce 실행
   {
     const h = createIssue434Harness({
       t,
@@ -2258,7 +2280,7 @@ test('#460-2: [heldCount=0 · 활성 미체결 > 0건] 1차 1초 창에서는 �
       assert.equal(h.store.autopilotPositions(h.kis.accountFingerprint()).length, 1);
       assert.equal(h.store.paperOrders().length, 0);
 
-      h.advanceMs(10_000);
+      h.advanceMs(31_000);
       ws1.terminate();
       assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
 
@@ -2271,7 +2293,7 @@ test('#460-2: [heldCount=0 · 활성 미체결 > 0건] 1차 1초 창에서는 �
       assert.equal(
         h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length,
         balanceBeforeHeldPoll + 1,
-        'heldCount > 0이고 직전 시세가 노후(>5s)할 때는 1차 창 내부여도 방어 폴링이 즉시 실행되어야 한다',
+        'heldCount > 0이고 직전 시세가 노후(>30s)할 때는 1차 창 내부여도 방어 폴링이 즉시 실행되어야 한다',
       );
     } finally {
       await h.cleanup();

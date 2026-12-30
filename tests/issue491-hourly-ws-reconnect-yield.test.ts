@@ -774,7 +774,7 @@ test('#491-2: heldCount>0 신선 시세 1차 양보(fresh_yield) 시 0ms DEFENSE
   }
 });
 
-test('#491-3: 보유 관리 종목 전수 검사 — 5,000ms 경계·updatedAt 단독·미래 시각·당일 lastWsExchangeAtMs 노후 착시·미구독(18종목 초과)·손절 근접/이탈(<=1.0%)·익절 근접 허용을 정밀 판별한다', async (t) => {
+test('#491-3: 보유 관리 종목 전수 검사 — 30,000ms 생존 경계(#527 조건 4)·updatedAt 단독·미래 시각·당일 lastWsExchangeAtMs 노후 착시·미구독(18종목 초과)·손절 근접/이탈(<=1.0%)·익절 근접 허용을 정밀 판별한다', async (t) => {
   const h = createIssue491Harness({
     t,
     initialNowMs: Date.parse('2026-12-10T10:30:00+09:00'),
@@ -837,7 +837,7 @@ test('#491-3: 보유 관리 종목 전수 검사 — 5,000ms 경계·updatedAt �
 
     const basePos = () => h.store.autopilotPosition(account, '000660')!;
 
-    // (a) 정확히 5,000ms 경계 + 익절선 돌파(currentPrice=108,000 >= takeProfitPrice=105,000, effectiveStop=100,000 대비 +8.0%) -> fresh_yield 허용!
+    // (a) 정확히 5,000ms 및 30,000ms 상한 경계 + 익절선 돌파(currentPrice=108,000 >= takeProfitPrice=105,000, effectiveStop=100,000 대비 +8.0%) -> fresh_yield 허용(#527 조건 4)!
     let cursorMs = Date.parse('2026-12-10T10:31:00.000+09:00');
     resetDisconnectedCycle(cursorMs);
     h.store.saveAutopilotPosition(
@@ -860,10 +860,35 @@ test('#491-3: 보유 관리 종목 전수 검사 — 5,000ms 경계·updatedAt �
     assert.equal(
       countBalance(),
       beforeExact5s,
-      '정확히 5,000ms 경계 및 take_profit 근접/돌파 상태에서는 fresh_yield로 양보해야 한다',
+      '5,000ms 및 take_profit 근접/돌파 상태에서는 fresh_yield로 양보해야 한다',
     );
 
-    // (b) 5,001ms 노후 시세 -> stale_no_yield 즉시 폴링
+    cursorMs = Date.parse('2026-12-10T10:31:30.000+09:00');
+    resetDisconnectedCycle(cursorMs);
+    h.store.saveAutopilotPosition(
+      account,
+      {
+        ...basePos(),
+        currentPrice: 108_000,
+        effectiveStopPrice: 100_000,
+        takeProfitPrice: 105_000,
+        lastPriceObservedAt: new Date(cursorMs - 29_500).toISOString(), // +500ms 틱 시 정확히 30,000ms!
+        lastWsExchangeAtMs: cursorMs - 29_500,
+        lastWsExchangeDay: '2026-12-10',
+      },
+      { syncOwners: false, bumpPriceObsSeq: false },
+    );
+    const beforeExact30s = countBalance();
+    h.setNow(cursorMs + 500);
+    await h.autopilot.runSupervisorTick();
+    await h.autopilot.flushQueue();
+    assert.equal(
+      countBalance(),
+      beforeExact30s,
+      '정확히 30,000ms 상한 경계(손절 여유 > 1.0%)에서는 fresh_yield로 양보해야 한다',
+    );
+
+    // (b) 30,001ms 노후 시세 -> stale_no_yield 즉시 폴링
     cursorMs = Date.parse('2026-12-10T10:32:00.000+09:00');
     resetDisconnectedCycle(cursorMs);
     h.store.saveAutopilotPosition(
@@ -872,17 +897,17 @@ test('#491-3: 보유 관리 종목 전수 검사 — 5,000ms 경계·updatedAt �
         ...basePos(),
         currentPrice: 105_000,
         effectiveStopPrice: 100_000,
-        lastPriceObservedAt: new Date(cursorMs - 4_501).toISOString(), // +500ms 시 5,001ms
-        lastWsExchangeAtMs: cursorMs - 4_501,
+        lastPriceObservedAt: new Date(cursorMs - 29_501).toISOString(), // +500ms 시 30,001ms
+        lastWsExchangeAtMs: cursorMs - 29_501,
         lastWsExchangeDay: '2026-12-10',
       },
       { syncOwners: false, bumpPriceObsSeq: false },
     );
-    const before5001 = countBalance();
+    const before30001 = countBalance();
     h.setNow(cursorMs + 500);
     await h.autopilot.runSupervisorTick();
     await h.autopilot.flushQueue();
-    assert.equal(countBalance(), before5001 + 1, '5,001ms 노후 시세는 즉시 방어 폴링해야 한다');
+    assert.equal(countBalance(), before30001 + 1, '30,001ms 노후 시세는 즉시 방어 폴링해야 한다');
     assert.ok(
       h.autopilot
         .snapshot()
@@ -929,7 +954,7 @@ test('#491-3: 보유 관리 종목 전수 검사 — 5,000ms 경계·updatedAt �
     await h.autopilot.flushQueue();
     assert.equal(countBalance(), beforeFutureObs + 1, '미래 관측 시각은 양보를 거부해야 한다');
 
-    // (e) 잔고 동기화로 lastPriceObservedAt은 신선하나 동일 거래일 lastWsExchangeAtMs가 maxWsQuoteAgeMs(5,000ms) 초과 -> stale_no_yield
+    // (e) 잔고 동기화로 lastPriceObservedAt은 신선하나 동일 거래일 lastWsExchangeAtMs가 허용 상한(30,000ms) 초과 또는 미래 시각(<0) -> stale_no_yield
     cursorMs = Date.parse('2026-12-10T10:35:00.000+09:00');
     resetDisconnectedCycle(cursorMs);
     h.store.saveAutopilotPosition(
@@ -939,7 +964,7 @@ test('#491-3: 보유 관리 종목 전수 검사 — 5,000ms 경계·updatedAt �
         currentPrice: 105_000,
         effectiveStopPrice: 100_000,
         lastPriceObservedAt: new Date(cursorMs).toISOString(),
-        lastWsExchangeAtMs: cursorMs - 6_500,
+        lastWsExchangeAtMs: cursorMs - 29_501, // +500ms 시 30,001ms > 30,000ms
         lastWsExchangeDay: '2026-12-10',
       },
       { syncOwners: false, bumpPriceObsSeq: false },
@@ -951,7 +976,7 @@ test('#491-3: 보유 관리 종목 전수 검사 — 5,000ms 경계·updatedAt �
     assert.equal(
       countBalance(),
       beforeStaleExch + 1,
-      '당일 lastWsExchangeAtMs가 maxWsQuoteAgeMs를 초과하면 nowIso 덮어쓰기 착시를 차단해야 한다',
+      '당일 lastWsExchangeAtMs가 30,000ms를 초과하면 nowIso 덮어쓰기 착시를 차단해야 한다',
     );
 
     // (f) 손절 근접·이탈 경계: +1.0% 이하(101,000 / 100,000 / 99,500)는 near_stop_no_yield, +1.1%(101,100)는 fresh_yield
