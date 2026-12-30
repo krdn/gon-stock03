@@ -80,7 +80,6 @@ import {
   type ResolvedProtectiveMarketSellAudit,
 } from './autopilot/execution-planner.ts';
 import {
-  computeFilledBuyAmount,
   resolveAutopilotTradableCash,
   resolveAutopilotTradableCashSource,
 } from './autopilot/tradable-cash.ts';
@@ -1319,11 +1318,23 @@ export const BUY_ORDERBOOK_RTT_MARGIN_MS = 1_500;
 export const BUY_ENTRY_QUOTE_PAIR_REFRESH_MARGIN_MS = 1_500;
 
 /**
+ * 구매력 프리페치 재사용 판정 전용 당일 매수 체결 확정 스냅샷.
+ * 추정 체결액(`claim.reservedAmount`, 지정가×수량, 평균체결가×수량)에 의존하는 체결 주문이 1건이라도 존재하면
+ * 스냅샷을 생성하지 않고 `null`을 반환해 실시간 `kis.buyingPower` 폴백을 강제한다.
+ */
+export interface TodayFilledBuySnapshot {
+  /** 확정 `fillAmount` 기준 당일 매수 체결 누적액(체결 0건이면 `0`). */
+  readonly totalAmount: number;
+  /** 정렬된 주문별 정규화 체결 지문(`canonicalKey:code:filled:fillAmount`를 `;`로 결합, 체결 0건이면 `""`). */
+  readonly fingerprint: string;
+}
+
+/**
  * `service.ts` 매수 계획(`planAutopilotBuyOrder`) 단계에서 선행 조회한 KIS 매수 가능 수량·현금(`VTTC8908R`) 스냅샷.
- * `PaperBroker.submit` 내부 `refreshInsideQueue(true)` 이후 확정 D+2 정산현금(`settlement`) 출처 유지,
- * 가용현금·원천 현금·미체결 매수 예약금·당일 매수 체결 누적액 불변, 동일 종목,
- * 보수적 조회 단가(`queriedPrice >= requiredUnitPrice`), 단기 TTL(`<= MAX_BUY_QUOTE_AGE_MS`), 미해결 로컬 주문 0건을
- * 모두 충족할 때만 중복 REST 호출을 생략하며, `dnca_fallback` 구간이나 1건이라도 조건 미충족 시 실시간 `kis.buyingPower`로 즉시 폴백한다.
+ * `PaperBroker.submit` 내부 `refreshInsideQueue(true)` 이후 추가 잔고 재조회 미발생(`postOrderBalanceRefetched === false`),
+ * 확정 D+2 정산현금(`settlement`) 출처 유지, 가용현금·원천 현금·미체결 매수 예약금·확정 매수 체결 누적액 및 주문별 지문 불변,
+ * 동일 종목, 보수적 조회 단가(`queriedPrice >= requiredUnitPrice`), 응답 수신 직후 기준 단기 TTL(`<= MAX_BUY_QUOTE_AGE_MS`),
+ * 미해결 로컬 주문 0건을 모두 충족할 때만 중복 REST 호출을 생략하며, 1건이라도 미충족 시 실시간 `kis.buyingPower`로 즉시 폴백한다.
  */
 export interface AutopilotPrefetchedBuyingPower {
   /** 조회 대상 종목코드. */
@@ -1334,7 +1345,7 @@ export interface AutopilotPrefetchedBuyingPower {
   readonly qty: number;
   /** KIS 응답 `Math.min(nrcvb_buy_amt, ord_psbl_cash)` (미수 없는 매수 가능 현금). */
   readonly cash: number;
-  /** 응답 수신 시각(epoch ms, `kis.currentTimeMs()` 기준). */
+  /** `kis.buyingPower` 응답 수신 직후 캡처한 시각(epoch ms, `kis.currentTimeMs()` 기준). */
   readonly observedAtMs: number;
   /** 프리페치 시점 로컬 잔고의 자율 가용현금(`resolveAutopilotTradableCash(balance)`). */
   readonly snapshotTradableCash: number;
@@ -1346,107 +1357,135 @@ export interface AutopilotPrefetchedBuyingPower {
   readonly snapshotSettlementCash: number;
   /** 프리페치 시점 계좌 전체 미체결 매수 예약금 합계(원). */
   readonly snapshotOpenBuyReserve: number;
-  /** 프리페치 시점 `computeFilledBuyAmount` 기반 당일 매수 체결 누적액(원, 필수). */
+  /** 프리페치 시점 확정 `fillAmount` 기반 당일 매수 체결 누적액(원, 필수). */
   readonly snapshotFilledBuyAmount: number;
+  /** 프리페치 시점 정렬된 주문별 정규화 매수 체결 지문(필수). */
+  readonly snapshotFilledBuyFingerprint: string;
 }
 
 /**
- * 당일(`dayCompact`) 브로커 주문 스냅샷과 로컬 주문·자율 예약(`claimsByReq`)으로부터
- * `computeFilledBuyAmount` 기반 당일 매수 체결 누적액을 결정론적으로 산출한다.
- * - 당일 브로커 주문 스냅샷이 미관측(`brokerOrders === undefined`)이거나, 수량 손상(`quantityInconsistent`) 매수 주문이 있거나,
- *   체결 금액을 확정할 수 없는 시장가 매수 체결이 1건이라도 존재하면 `null`(Fail-Closed)을 반환한다.
- * - 브로커 주문 기준 체결액(`brokerFilled`)과 로컬·외부 중복제거 체결액(`dedupFilled`)을 모두 계산하여
- *   둘 중 하나라도 확정 불가면 `null`, 모두 확정되면 `Math.max(dedupFilled, brokerFilled)`를 반환해 양방향 read-skew를 모두 감지한다.
+ * 당일(`dayCompact`) 브로커 주문 스냅샷과 로컬 주문으로부터 확정 `fillAmount` 전용 매수 체결 스냅샷(총액 + 주문별 지문)을 산출한다.
+ * - 당일 브로커 주문 스냅샷이 미관측(`brokerOrders === undefined`)이거나, 수량 손상(`quantityInconsistent`)·0원 금액 모순 매수 주문이 있거나,
+ *   로컬·브로커 간 체결 수량·확정 금액이 수렴하지 않았거나,
+ *   확정 `fillAmount` 없이 추정액(`claim.reservedAmount`, 지정가×수량, 평균가×수량)에 의존하는 체결 매수(`filled > 0`)가 1건이라도 있으면
+ *   즉시 `null`(Fail-Closed)을 반환해 프리페치 재사용에서 제외한다.
  */
 export function computeTodayFilledBuyAmountSnapshot(params: {
   readonly dayCompact: string;
   readonly brokerOrders: readonly BrokerOrder[] | undefined;
   readonly localOrders: readonly PaperOrder[];
-  readonly claimsByReq: ReadonlyMap<string, { readonly reservedAmount: number }>;
-}): number | null {
-  const { dayCompact, brokerOrders, localOrders, claimsByReq } = params;
+  readonly claimsByReq?: ReadonlyMap<string, { readonly reservedAmount: number }>;
+}): TodayFilledBuySnapshot | null {
+  const { dayCompact, brokerOrders, localOrders } = params;
   if (!brokerOrders) return null;
   const todayBrokerOrders = brokerOrders.filter((row) => row.date === dayCompact);
-  if (todayBrokerOrders.some((row) => row.side === 'buy' && row.quantityInconsistent === true)) {
-    return null;
-  }
   const todayLocalOrders = localOrders.filter((o) => !o.notSent && o.tradeDate === dayCompact);
+
+  for (const row of todayBrokerOrders) {
+    if (row.side !== 'buy') continue;
+    if (row.quantityInconsistent === true || row.fillAmountProvidedZero === true) {
+      return null;
+    }
+    if (!Number.isSafeInteger(row.filled) || row.filled < 0) {
+      return null;
+    }
+    if (row.filled === 0) {
+      if (row.fillAmount !== undefined && row.fillAmount !== 0) {
+        return null;
+      }
+      continue;
+    }
+    if (
+      typeof row.fillAmount !== 'number' ||
+      !Number.isSafeInteger(row.fillAmount) ||
+      row.fillAmount <= 0
+    ) {
+      return null;
+    }
+  }
+
   const localLinkedByComposite = resolveLocalLinkedBrokerOrderMap(
     todayLocalOrders,
     todayBrokerOrders,
   );
-  const brokerFillInputs = todayBrokerOrders
-    .filter((row) => row.side === 'buy' && row.filled > 0)
-    .map((row) => {
-      const linked = localLinkedByComposite.get(brokerOrderCompositeKey(row));
-      const claim = linked ? claimsByReq.get(linked.requestId) : undefined;
-      const marketFallback =
-        row.price <= 0 &&
-        row.fillAmount === undefined &&
-        row.avgFillPrice === undefined &&
-        claim &&
-        Number.isFinite(claim.reservedAmount) &&
-        claim.reservedAmount > 0 &&
-        linked
-          ? Math.ceil(claim.reservedAmount * (row.filled / Math.max(1, linked.qty)))
-          : undefined;
-      return {
-        side: row.side,
-        filled: row.filled,
-        price: row.price,
-        ...(row.fillAmount !== undefined
-          ? { fillAmount: row.fillAmount }
-          : marketFallback !== undefined
-            ? { fillAmount: marketFallback }
-            : {}),
-        ...(row.avgFillPrice !== undefined ? { avgFillPrice: row.avgFillPrice } : {}),
-      };
-    });
-  const dedupFillInputs = [
-    ...todayLocalOrders
-      .filter((o) => o.side === 'buy' && o.filled > 0)
-      .map((o) => {
-        const claim = claimsByReq.get(o.requestId);
-        const marketFallback =
-          o.price <= 0 &&
-          o.fillAmount === undefined &&
-          claim &&
-          Number.isFinite(claim.reservedAmount) &&
-          claim.reservedAmount > 0
-            ? Math.ceil(claim.reservedAmount * (o.filled / Math.max(1, o.qty)))
-            : undefined;
-        return {
-          side: o.side,
-          filled: o.filled,
-          price: o.price,
-          ...(o.fillAmount !== undefined
-            ? { fillAmount: o.fillAmount }
-            : marketFallback !== undefined
-              ? { fillAmount: marketFallback }
-              : {}),
-        };
-      }),
-    ...todayBrokerOrders
-      .filter(
-        (row) =>
-          row.side === 'buy' &&
-          row.filled > 0 &&
-          !localLinkedByComposite.has(brokerOrderCompositeKey(row)),
-      )
-      .map((row) => ({
-        side: row.side,
-        filled: row.filled,
-        price: row.price,
-        ...(row.fillAmount !== undefined ? { fillAmount: row.fillAmount } : {}),
-        ...(row.avgFillPrice !== undefined ? { avgFillPrice: row.avgFillPrice } : {}),
-      })),
-  ];
-  const brokerFilled = computeFilledBuyAmount(brokerFillInputs);
-  const dedupFilled = computeFilledBuyAmount(dedupFillInputs);
-  if (brokerFilled === null || dedupFilled === null) {
-    return null;
+  const linkedBrokerRowsByReq = new Map<string, BrokerOrder[]>();
+  for (const row of todayBrokerOrders) {
+    const linked = localLinkedByComposite.get(brokerOrderCompositeKey(row));
+    if (!linked) continue;
+    const list = linkedBrokerRowsByReq.get(linked.requestId) ?? [];
+    list.push(row);
+    linkedBrokerRowsByReq.set(linked.requestId, list);
   }
-  return Math.max(dedupFilled, brokerFilled);
+
+  const entries: string[] = [];
+  let totalAmount = 0;
+
+  for (const row of todayBrokerOrders) {
+    if (row.side !== 'buy' || row.filled <= 0) continue;
+    const confirmedAmt = row.fillAmount!;
+    const compKey = brokerOrderCompositeKey(row);
+    const linked = localLinkedByComposite.get(compKey);
+    const canonicalKey = linked ? `req:${linked.requestId}|brk:${compKey}` : `brk:${compKey}`;
+    entries.push(`${canonicalKey}:${row.code}:${row.filled}:${confirmedAmt}`);
+    totalAmount += confirmedAmt;
+    if (!Number.isSafeInteger(totalAmount)) {
+      return null;
+    }
+  }
+
+  for (const o of todayLocalOrders) {
+    if (o.side !== 'buy') continue;
+    if (o.status === 'unknown' || !Number.isSafeInteger(o.filled) || o.filled < 0) {
+      return null;
+    }
+    const linkedRows = linkedBrokerRowsByReq.get(o.requestId);
+    if (linkedRows && linkedRows.length > 0) {
+      const linkedFilled = linkedRows.reduce((sum, r) => sum + r.filled, 0);
+      const linkedAmt = linkedRows.reduce((sum, r) => sum + (r.fillAmount ?? 0), 0);
+      if (o.filled !== linkedFilled) {
+        return null;
+      }
+      if (o.filled === 0) {
+        if (o.fillAmount !== undefined && o.fillAmount !== 0) {
+          return null;
+        }
+        continue;
+      }
+      if (
+        typeof o.fillAmount !== 'number' ||
+        !Number.isSafeInteger(o.fillAmount) ||
+        o.fillAmount <= 0 ||
+        o.fillAmount !== linkedAmt
+      ) {
+        return null;
+      }
+      continue;
+    }
+    if (o.filled === 0) {
+      if (o.fillAmount !== undefined && o.fillAmount !== 0) {
+        return null;
+      }
+      continue;
+    }
+    if (
+      typeof o.fillAmount !== 'number' ||
+      !Number.isSafeInteger(o.fillAmount) ||
+      o.fillAmount <= 0
+    ) {
+      return null;
+    }
+    entries.push(`req:${o.requestId}:${o.code}:${o.filled}:${o.fillAmount}`);
+    totalAmount += o.fillAmount;
+    if (!Number.isSafeInteger(totalAmount)) {
+      return null;
+    }
+  }
+
+  entries.sort();
+  return {
+    totalAmount,
+    fingerprint: entries.join(';'),
+  };
 }
 
 /**
@@ -1487,12 +1526,12 @@ export function shouldRefreshEntryQuoteOrderbookPair(params: {
 
 /**
  * `PaperBroker.submit`에서 계획 단계의 `prefetchedBuyingPower`를 중복 REST 호출 없이 재사용할 수 있는지 판정한다.
- * `refreshInsideQueue(true)` 이후 확정 `settlement` 출처 유지(`dnca_fallback` 전면 차단), 가용현금·원천 현금·미체결 매수 예약금·
- * 당일 매수 체결 누적액(`refreshedFilledBuyAmount`) 불변, 동일 종목, 보수적 단가(`queriedPrice >= requiredUnitPrice`),
- * 단기 TTL(`<= MAX_BUY_QUOTE_AGE_MS`), 미해결 로컬 주문(`unknown`/`sending`) 0건 중 1건이라도 위반하면 `false`를 반환해
+ * `refreshInsideQueue(true)` 이후 추가 잔고 재조회 미발생(`!postOrderBalanceRefetched`), 확정 `settlement` 출처 유지(`dnca_fallback` 전면 차단),
+ * 가용현금·원천 현금·미체결 매수 예약금·확정 매수 체결 스냅샷(총액 및 주문별 지문) 불변, 동일 종목, 보수적 단가(`queriedPrice >= requiredUnitPrice`),
+ * 응답 수신 시각 기준 단기 TTL(`<= MAX_BUY_QUOTE_AGE_MS`), 미해결 로컬 주문(`unknown`/`sending`) 0건 중 1건이라도 위반하면 `false`를 반환해
  * 브로커 직전 실시간 `kis.buyingPower` 폴백을 강제한다.
  *
- * @param params 프리페치 스냅샷 및 최신 대조 잔고·예약금·체결 누적액·주문 조건
+ * @param params 프리페치 스냅샷 및 최신 대조 잔고·예약금·확정 체결 스냅샷·주문 조건
  * @returns 안전하게 재사용 가능하면 `true`
  */
 export function canReusePrefetchedBuyingPower(params: {
@@ -1503,8 +1542,9 @@ export function canReusePrefetchedBuyingPower(params: {
   readonly orderAmount: number;
   readonly nowMs: number;
   readonly refreshedBalance: ConnectionState['balance'];
+  readonly postOrderBalanceRefetched: boolean;
   readonly refreshedOpenBuyReserve: number;
-  readonly refreshedFilledBuyAmount: number | null;
+  readonly refreshedFilledBuySnapshot: TodayFilledBuySnapshot | null;
   readonly hasUnresolvedLocalOrder: boolean;
 }): params is typeof params & { readonly prefetched: AutopilotPrefetchedBuyingPower } {
   const {
@@ -1515,11 +1555,14 @@ export function canReusePrefetchedBuyingPower(params: {
     orderAmount,
     nowMs,
     refreshedBalance,
+    postOrderBalanceRefetched,
     refreshedOpenBuyReserve,
-    refreshedFilledBuyAmount,
+    refreshedFilledBuySnapshot,
     hasUnresolvedLocalOrder,
   } = params;
-  if (!prefetched || !refreshedBalance || hasUnresolvedLocalOrder) return false;
+  if (!prefetched || !refreshedBalance || hasUnresolvedLocalOrder || postOrderBalanceRefetched) {
+    return false;
+  }
   if (
     !Number.isSafeInteger(orderQty) ||
     orderQty <= 0 ||
@@ -1589,13 +1632,18 @@ export function canReusePrefetchedBuyingPower(params: {
     return false;
   }
   if (
-    refreshedFilledBuyAmount === null ||
-    !Number.isFinite(refreshedFilledBuyAmount) ||
-    refreshedFilledBuyAmount < 0 ||
+    refreshedFilledBuySnapshot === null ||
+    !Number.isSafeInteger(refreshedFilledBuySnapshot.totalAmount) ||
+    refreshedFilledBuySnapshot.totalAmount < 0 ||
+    typeof refreshedFilledBuySnapshot.fingerprint !== 'string' ||
     typeof prefetched.snapshotFilledBuyAmount !== 'number' ||
-    !Number.isFinite(prefetched.snapshotFilledBuyAmount) ||
+    !Number.isSafeInteger(prefetched.snapshotFilledBuyAmount) ||
     prefetched.snapshotFilledBuyAmount < 0 ||
-    refreshedFilledBuyAmount !== prefetched.snapshotFilledBuyAmount
+    typeof prefetched.snapshotFilledBuyFingerprint !== 'string' ||
+    (prefetched.snapshotFilledBuyAmount === 0) !== (prefetched.snapshotFilledBuyFingerprint === '') ||
+    (refreshedFilledBuySnapshot.totalAmount === 0) !== (refreshedFilledBuySnapshot.fingerprint === '') ||
+    refreshedFilledBuySnapshot.totalAmount !== prefetched.snapshotFilledBuyAmount ||
+    refreshedFilledBuySnapshot.fingerprint !== prefetched.snapshotFilledBuyFingerprint
   ) {
     return false;
   }
@@ -2318,6 +2366,7 @@ export class PaperBroker {
     // 기존 정상 보유 타 종목(S_existing)은 첫 번째 dailyOrders와 시점 쌍이 일치하는 초기 connection.balance.positions를 100% 그대로 유지한다.
     // 재조회 실패·불완전 응답 시에는 초기 스냅샷을 유지한 채 워터마크 보류·모순 잠금(Fail-Closed) 방향으로 동작한다.
     let balanceVerifiedAfterOrders = false;
+    let postOrderBalanceRefetched = false;
     let verifiedAfterOrdersCodes: Set<string> | undefined = undefined;
     let ownerReconcileConnection: ConnectionState = connection;
     if (
@@ -2332,6 +2381,7 @@ export class PaperBroker {
         autopilotBrokerOrders,
       );
       if (postOrderVerificationCodes.size > 0) {
+        postOrderBalanceRefetched = true;
         try {
           const postOrderConnection = await this.kis.balance(true);
           if (
@@ -3303,6 +3353,7 @@ export class PaperBroker {
     };
     return {
       connection: ownerReconcileConnection,
+      postOrderBalanceRefetched,
       brokerOrders: orders,
       autopilotBrokerOrders,
       autopilotRangeMeta,
@@ -4840,6 +4891,7 @@ export class PaperBroker {
       const preflightRefreshStartedMs = this.kis.currentTimeMs();
       const {
         connection,
+        postOrderBalanceRefetched,
         brokerOrders,
         autopilotRangeMeta,
         priorForeignQueryFailed,
@@ -5318,7 +5370,7 @@ export class PaperBroker {
       let verifiedBuyPower: { qty: number; cash: number } | undefined;
       let verifiedBuyUnitPrice: number | undefined;
       let verifiedAutopilotOpenBuyReserve = 0;
-      let verifiedAutopilotFilledBuyAmount: number | null = null;
+      let verifiedAutopilotFilledBuySnapshot: TodayFilledBuySnapshot | null = null;
       let verifiedAutopilotMinCashReserve = 0;
       if (input.side === 'buy') {
         if ((policy?.allowPending || this.contract?.policy) && brokerOrders.some(o => o.code === input.code && o.side === 'buy' && o.remaining > 0 && (o.price <= 0 || o.cancelled))) throw new PaperLocalRejectedError('기존 미체결 매수의 예약 금액을 확정할 수 없습니다.');
@@ -5374,7 +5426,7 @@ export class PaperBroker {
           );
           const minCashReserve = Math.ceil(refBaseline * (effectiveMinCashReservePct / 100));
           verifiedAutopilotOpenBuyReserve = totalOpenBuyReserve;
-          verifiedAutopilotFilledBuyAmount = computeTodayFilledBuyAmountSnapshot({
+          verifiedAutopilotFilledBuySnapshot = computeTodayFilledBuyAmountSnapshot({
             dayCompact: todayCompact,
             brokerOrders,
             localOrders: this.store.paperOrdersAll(),
@@ -5407,8 +5459,9 @@ export class PaperBroker {
             orderAmount: amount,
             nowMs: this.kis.currentTimeMs(),
             refreshedBalance: balance,
+            postOrderBalanceRefetched,
             refreshedOpenBuyReserve: verifiedAutopilotOpenBuyReserve,
-            refreshedFilledBuyAmount: verifiedAutopilotFilledBuyAmount,
+            refreshedFilledBuySnapshot: verifiedAutopilotFilledBuySnapshot,
             hasUnresolvedLocalOrder: hasUnresolvedLocalOrderNow,
           });
         const power = canReusePower
@@ -5976,6 +6029,18 @@ export class PaperBroker {
             const bookAgeAtDispatch = this.kis.currentTimeMs() - Date.parse(freshAutopilotBook.observedAt);
             if (!Number.isFinite(bookAgeAtDispatch) || bookAgeAtDispatch < -500 || bookAgeAtDispatch > MAX_ORDERBOOK_AGE_MS) {
               throw new KisNotSent('전송 직전 호가창 유효기간(2초)이 만료되어 자율 주문을 미전송 종결합니다.');
+            }
+          }
+          if (autopilot && input.side === 'buy') {
+            const buyQuoteAgeAtDispatch = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
+            if (
+              !Number.isFinite(buyQuoteAgeAtDispatch) ||
+              buyQuoteAgeAtDispatch < -500 ||
+              buyQuoteAgeAtDispatch > MAX_BUY_QUOTE_AGE_MS
+            ) {
+              throw new KisNotSent(
+                `전송 직전 현재가 유효기간(${MAX_BUY_QUOTE_AGE_MS / 1_000}초)이 만료되어 자율 신규 매수를 미전송 종결합니다.`,
+              );
             }
           }
           if (isProtectiveMarketSell && autopilot) {

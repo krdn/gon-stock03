@@ -76,6 +76,7 @@ import {
   type AutopilotSignalCheckContext,
   type AutopilotSubmitContext,
   type PaperBroker,
+  type TodayFilledBuySnapshot,
 } from '../paper.ts';
 import type { AutopilotRealtimeTick, Realtime } from '../realtime.ts';
 import {
@@ -8441,16 +8442,15 @@ export class PaperAutopilot {
         });
       return computeOpenBuyReserve(currentOpenOrders, currentReserves);
     };
-    const computeCurrentTodayFilledBuyAmount = (): number | null =>
+    const computeCurrentTodayFilledBuySnapshot = (): TodayFilledBuySnapshot | null =>
       computeTodayFilledBuyAmountSnapshot({
         dayCompact: dayCompactForPower,
         brokerOrders: this.paper.peekLatestDayBrokerOrders(dayCompactForPower),
         localOrders: this.store.paperOrdersAll(),
-        claimsByReq: this.store.autopilotClaimsByRequestId(account),
       });
 
     const prePlanOpenBuyReserve = computeLocalOpenBuyReserveIfClean();
-    const prePlanFilledBuyAmount = computeCurrentTodayFilledBuyAmount();
+    const prePlanFilledBuySnapshot = computeCurrentTodayFilledBuySnapshot();
     const prePlanTradableCash = resolveAutopilotTradableCash(balance);
     const prePlanTradableCashSource = resolveAutopilotTradableCashSource(balance);
     const prePlanSettlementCash = balance.settlementCash;
@@ -8476,9 +8476,11 @@ export class PaperAutopilot {
       knownMarketBuyReserves,
       fetchBuyingPower: async (c, p) => {
         const power = await this.kis.buyingPower(c, p);
+        // R2 Major-4: 동기 원장 조회·JSON 파싱 이전에 buyingPower 응답 수신 시각을 즉시 캡처하여 8초 TTL 연장을 원천 차단한다.
+        const buyingPowerObservedAtMs = this.kis.currentTimeMs();
         const postPowerBalance = this.kis.connection().balance;
         const postPowerOpenBuyReserve = computeLocalOpenBuyReserveIfClean();
-        const postPowerFilledBuyAmount = computeCurrentTodayFilledBuyAmount();
+        const postPowerFilledBuySnapshot = computeCurrentTodayFilledBuySnapshot();
         if (
           c === code &&
           prePlanTradableCashSource === 'settlement' &&
@@ -8487,9 +8489,10 @@ export class PaperAutopilot {
           prePlanOpenBuyReserve !== null &&
           postPowerOpenBuyReserve !== null &&
           postPowerOpenBuyReserve === prePlanOpenBuyReserve &&
-          prePlanFilledBuyAmount !== null &&
-          postPowerFilledBuyAmount !== null &&
-          postPowerFilledBuyAmount === prePlanFilledBuyAmount &&
+          prePlanFilledBuySnapshot !== null &&
+          postPowerFilledBuySnapshot !== null &&
+          postPowerFilledBuySnapshot.totalAmount === prePlanFilledBuySnapshot.totalAmount &&
+          postPowerFilledBuySnapshot.fingerprint === prePlanFilledBuySnapshot.fingerprint &&
           postPowerBalance &&
           resolveAutopilotTradableCashSource(postPowerBalance) === 'settlement' &&
           typeof postPowerBalance.settlementCash === 'number' &&
@@ -8504,13 +8507,14 @@ export class PaperAutopilot {
             queriedPrice: p,
             qty: power.qty,
             cash: power.cash,
-            observedAtMs: this.kis.currentTimeMs(),
+            observedAtMs: buyingPowerObservedAtMs,
             snapshotTradableCash: prePlanTradableCash,
             snapshotTradableCashSource: 'settlement',
             snapshotBalanceCash: postPowerBalance.cash,
             snapshotSettlementCash: postPowerBalance.settlementCash,
             snapshotOpenBuyReserve: postPowerOpenBuyReserve,
-            snapshotFilledBuyAmount: postPowerFilledBuyAmount,
+            snapshotFilledBuyAmount: postPowerFilledBuySnapshot.totalAmount,
+            snapshotFilledBuyFingerprint: postPowerFilledBuySnapshot.fingerprint,
           };
         } else {
           prefetchedBuyingPower = undefined;

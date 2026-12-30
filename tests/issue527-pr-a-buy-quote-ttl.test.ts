@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { test, type TestContext } from 'node:test';
 import { isKrxTradingDay } from '../shared/krx-calendar.ts';
 import type { StoredBar } from '../shared/market-data.ts';
-import type { KisQuote, PaperOrder } from '../shared/model.ts';
+import type { BrokerOrder, KisQuote, PaperOrder } from '../shared/model.ts';
 import {
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   krxTickSize,
@@ -34,6 +34,7 @@ import {
   type AutopilotPrefetchedBuyingPower,
   type AutopilotSignalCheckContext,
   type AutopilotSubmitContext,
+  type TodayFilledBuySnapshot,
 } from '../server/paper.ts';
 import {
   Realtime,
@@ -729,6 +730,47 @@ test('이슈 #527 PR-A [2]: 1회 복구 재조회 후에도 quote 8초 초과 �
     assert.equal(h.mockState.quoteCallCount, 2, '사전+사후 합산 복구 재조회는 최대 1회(초기 1 + 복구 1)');
     assert.equal(h.mockState.orderbookCallCount, 1);
     assert.equal(h.submittedOrders.length, 0);
+
+    // 2-D) [R2 Major-1 회귀] 1회 복구 직후 2차 orderbook이 7,900ms에 도착해 validateOrderbookForExecution을 통과한 뒤
+    //      pre_reserve/savePaper 구간에서 시계가 +200ms 전진해 quote가 8,100ms(> 8,000ms, orderbook은 200ms <= 2,000ms)가 되었을 때:
+    //      beforeDispatch에서 추가 복구 재조회 없이 즉시 KisNotSent로 미전송 종결(POST 0건 · 로컬 청구 해제 · 쿼터 환불)!
+    h.advanceMs(15_000);
+    h.mockState.quoteCallCount = 0;
+    h.mockState.orderbookCallCount = 0;
+    h.mockState.buyingPowerDelayMs = 4_500;
+    h.mockState.onOrderbookCall = (callIndex) => {
+      h.mockState.orderbookDelayMs = callIndex === 1 ? 4_000 : 7_900;
+    };
+    const dispatchExpireCtx = h.makeBuyContext('fail-closed-dispatch-quote-over-8s-after-recovery');
+    const expiredAtDispatch = await h.paper.submit(
+      {
+        requestId: randomUUID(),
+        code: '005930',
+        side: 'buy',
+        qty: 1,
+        price: 70_100,
+      },
+      (_waitMs?: number, signalCtx?: AutopilotSignalCheckContext) => {
+        if (signalCtx?.stage === 'pre_reserve') {
+          h.advanceMs(200);
+        }
+      },
+      undefined,
+      undefined,
+      dispatchExpireCtx,
+    );
+    assert.equal(expiredAtDispatch.status, 'rejected');
+    assert.equal(expiredAtDispatch.notSent, true);
+    assert.equal(expiredAtDispatch.quotaRefunded, true);
+    assert.match(expiredAtDispatch.message, /전송 직전 현재가 유효기간\(8초\)이 만료/);
+    assert.equal(h.mockState.quoteCallCount, 2, 'beforeDispatch 만료 시 추가 quote 복구 재조회 없이 종결');
+    assert.equal(h.mockState.orderbookCallCount, 2);
+    assert.equal(h.submittedOrders.length, 0, '브로커 /order-cash POST 0건 보장');
+    assert.equal(
+      h.store.hasAutopilotClaim(dispatchExpireCtx.signalKey),
+      false,
+      '전송 직전 시세 만료 미전송 종결 시 예약된 autopilot claim이 반드시 해제되어야 한다',
+    );
   } finally {
     h.cleanup();
   }
@@ -1064,24 +1106,45 @@ test('이슈 #527 PR-A [5]: service.ts executeEntrySignal에서 1차 orderbook �
 test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 조건 일치 시 중복 호출 0회, 가용현금·미체결·단가·종목·TTL·미해결 주문 중 1건이라도 위반 시 실시간 kis.buyingPower 폴백', async (t) => {
   const h = createIssue527PrAHarness(t);
   try {
+    await h.paper.refresh(true);
     const settleLastOrder = async () => {
       const last = h.mockState.brokerOrders.at(-1);
       if (last) {
         last.tot_ccld_qty = last.ord_qty;
+        last.tot_ccld_amt = String(Number(last.ord_qty) * Number(last.ord_unpr || '91000'));
         last.rmn_qty = '0';
+        if (last.sll_buy_dvsn_cd === '02') {
+          const addedQty = Number(last.ord_qty);
+          const existing = h.mockState.positions.find((p) => p.pdno === last.pdno);
+          if (existing) {
+            const nextQty = Number(existing.hldg_qty) + addedQty;
+            existing.hldg_qty = String(nextQty);
+            existing.ord_psbl_qty = String(nextQty);
+          } else {
+            h.mockState.positions.push({
+              pdno: last.pdno,
+              prdt_name: last.prdt_name,
+              hldg_qty: String(addedQty),
+              ord_psbl_qty: String(addedQty),
+              pchs_avg_pric: last.ord_unpr || '70100',
+              prpr: last.ord_unpr || '70100',
+            });
+          }
+        }
       }
       await h.paper.refresh(true);
       h.advanceMs(2_000);
     };
 
-    const computeCurrentFilledBuy = (): number => {
-      const val = computeTodayFilledBuyAmountSnapshot({
+    const requireConfirmedFilledBuySnapshot = (): TodayFilledBuySnapshot => {
+      const snap = computeTodayFilledBuyAmountSnapshot({
         dayCompact: TEST_DAY_COMPACT,
-        brokerOrders: h.paper.peekLatestDayBrokerOrders(TEST_DAY_COMPACT) ?? [],
+        brokerOrders: h.paper.peekLatestDayBrokerOrders(TEST_DAY_COMPACT),
         localOrders: h.store.paperOrdersAll(),
         claimsByReq: h.store.autopilotClaimsByRequestId(h.account),
       });
-      return val ?? 0;
+      assert.notEqual(snap, null, '선행 refresh 이후 확정 체결 스냅샷은 null이 아니어야 한다');
+      return snap!;
     };
 
     const makeSnapshot = (
@@ -1089,6 +1152,7 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
     ): AutopilotPrefetchedBuyingPower => {
       const settlement = h.mockState.settlementCash ?? h.mockState.cash;
       const bal = { cash: h.mockState.cash, settlementCash: settlement };
+      const filledSnap = requireConfirmedFilledBuySnapshot();
       return {
         code: '005930',
         queriedPrice: 70_100,
@@ -1100,7 +1164,8 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
         snapshotBalanceCash: h.mockState.cash,
         snapshotSettlementCash: settlement,
         snapshotOpenBuyReserve: 0,
-        snapshotFilledBuyAmount: computeCurrentFilledBuy(),
+        snapshotFilledBuyAmount: filledSnap.totalAmount,
+        snapshotFilledBuyFingerprint: filledSnap.fingerprint,
         ...overrides,
       };
     };
@@ -1205,6 +1270,10 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
 
     // 6-G) 미해결 로컬 주문(unknown / sending) 존재 및 타 종목 스냅샷 시 canReusePrefetchedBuyingPower === false 검증
     const validSnap = makeSnapshot();
+    const validFilledSnap: TodayFilledBuySnapshot = {
+      totalAmount: validSnap.snapshotFilledBuyAmount,
+      fingerprint: validSnap.snapshotFilledBuyFingerprint,
+    };
     assert.equal(
       canReusePrefetchedBuyingPower({
         prefetched: validSnap,
@@ -1221,8 +1290,9 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
             ? { settlementCash: h.mockState.settlementCash }
             : {}),
         },
+        postOrderBalanceRefetched: false,
         refreshedOpenBuyReserve: 0,
-        refreshedFilledBuyAmount: validSnap.snapshotFilledBuyAmount,
+        refreshedFilledBuySnapshot: validFilledSnap,
         hasUnresolvedLocalOrder: true,
       }),
       false,
@@ -1244,8 +1314,9 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
             ? { settlementCash: h.mockState.settlementCash }
             : {}),
         },
+        postOrderBalanceRefetched: false,
         refreshedOpenBuyReserve: 0,
-        refreshedFilledBuyAmount: validSnap.snapshotFilledBuyAmount,
+        refreshedFilledBuySnapshot: validFilledSnap,
         hasUnresolvedLocalOrder: false,
       }),
       false,
@@ -1267,8 +1338,9 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
             ? { settlementCash: h.mockState.settlementCash }
             : {}),
         },
+        postOrderBalanceRefetched: false,
         refreshedOpenBuyReserve: 0,
-        refreshedFilledBuyAmount: validSnap.snapshotFilledBuyAmount,
+        refreshedFilledBuySnapshot: validFilledSnap,
         hasUnresolvedLocalOrder: false,
       }),
       true,
@@ -1290,8 +1362,9 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
             ? { settlementCash: h.mockState.settlementCash }
             : {}),
         },
+        postOrderBalanceRefetched: false,
         refreshedOpenBuyReserve: 0,
-        refreshedFilledBuyAmount: validSnap.snapshotFilledBuyAmount,
+        refreshedFilledBuySnapshot: validFilledSnap,
         hasUnresolvedLocalOrder: false,
       }),
       false,
@@ -1625,6 +1698,7 @@ test('이슈 #527 PR-A [7]: 시장가 매수 복구 재조회 시 quote.upper �
 
     // 체결 정리
     h.mockState.brokerOrders[0]!.tot_ccld_qty = '2';
+    h.mockState.brokerOrders[0]!.tot_ccld_amt = '182000';
     h.mockState.brokerOrders[0]!.rmn_qty = '0';
     await h.paper.refresh(true);
     h.advanceMs(5_000);
@@ -1667,6 +1741,478 @@ test('이슈 #527 PR-A [7]: 시장가 매수 복구 재조회 시 quote.upper �
     assert.equal(h.submittedOrders.length, submittedBefore);
   } finally {
     h.cleanup();
+  }
+});
+
+test('이슈 #527 PR-A [8 — R2 Major-2 · Major-3 · Major-4 · Minor-1]: 2차 잔고 조회 Fail-Closed · 추정액 제외 및 상쇄 반례 차단 · buyingPower 응답 직후 시각 캡처 · 체결 스냅샷 경계 검증', async (t) => {
+  // 8-A) [R2 Minor-1] computeTodayFilledBuyAmountSnapshot 경계 단위 검증:
+  //      미관측(undefined), 수량손상, 근거없는 시장가, 지정가/평균가/claim 추정치 의존 -> 전부 null;
+  //      매도만 체결 -> 0원/""; 부분체결 후 취소 및 취소 후 추가 체결 -> 확정 fillAmount 및 지문 정밀 변화
+  const makeBrokerRow = (overrides: Partial<BrokerOrder> & { brokerId: string }): BrokerOrder => ({
+    date: TEST_DAY_COMPACT,
+    code: '005930',
+    name: '삼성전자',
+    side: 'buy',
+    qty: 10,
+    price: 70_000,
+    filled: 0,
+    remaining: 10,
+    cancelled: false,
+    organization: '01234',
+    ...overrides,
+  });
+
+  assert.equal(
+    computeTodayFilledBuyAmountSnapshot({
+      dayCompact: TEST_DAY_COMPACT,
+      brokerOrders: undefined,
+      localOrders: [],
+    }),
+    null,
+    '당일 브로커 주문 미관측(undefined) 시 null 반환',
+  );
+  assert.equal(
+    computeTodayFilledBuyAmountSnapshot({
+      dayCompact: TEST_DAY_COMPACT,
+      brokerOrders: [
+        makeBrokerRow({
+          brokerId: '00001001',
+          filled: 5,
+          remaining: 5,
+          fillAmount: 350_000,
+          quantityInconsistent: true,
+        }),
+      ],
+      localOrders: [],
+    }),
+    null,
+    '수량 손상(quantityInconsistent=true) 매수 주문 존재 시 null 반환',
+  );
+  assert.equal(
+    computeTodayFilledBuyAmountSnapshot({
+      dayCompact: TEST_DAY_COMPACT,
+      brokerOrders: [
+        makeBrokerRow({
+          brokerId: '00001002',
+          price: 0,
+          orderType: 'market',
+          filled: 2,
+          remaining: 0,
+        }),
+      ],
+      localOrders: [],
+    }),
+    null,
+    '금액·평균가·claim이 모두 없는 시장가 체결 시 null 반환',
+  );
+  assert.equal(
+    computeTodayFilledBuyAmountSnapshot({
+      dayCompact: TEST_DAY_COMPACT,
+      brokerOrders: [
+        makeBrokerRow({
+          brokerId: '00001003',
+          price: 100_000,
+          filled: 10,
+          remaining: 0,
+          avgFillPrice: 100_000,
+        }),
+      ],
+      localOrders: [],
+      claimsByReq: new Map([['req-est', { reservedAmount: 1_000_000 }]]),
+    }),
+    null,
+    '지정가·평균체결가·claim이 있어도 확정 fillAmount가 누락된 추정 체결은 null 반환',
+  );
+  assert.deepEqual(
+    computeTodayFilledBuyAmountSnapshot({
+      dayCompact: TEST_DAY_COMPACT,
+      brokerOrders: [
+        makeBrokerRow({
+          brokerId: '00001004',
+          side: 'sell',
+          filled: 10,
+          remaining: 0,
+          fillAmount: 700_000,
+        }),
+      ],
+      localOrders: [],
+    }),
+    { totalAmount: 0, fingerprint: '' },
+    '매도 체결만 존재할 때 매수 체결 스냅샷은 0원 및 빈 지문 반환',
+  );
+  const partialCancelledSnap = computeTodayFilledBuyAmountSnapshot({
+    dayCompact: TEST_DAY_COMPACT,
+    brokerOrders: [
+      makeBrokerRow({
+        brokerId: '00001005',
+        qty: 10,
+        filled: 4,
+        remaining: 0,
+        cancelled: true,
+        confirmedCancelQty: 6,
+        fillAmount: 280_000,
+      }),
+    ],
+    localOrders: [],
+  });
+  assert.deepEqual(partialCancelledSnap, {
+    totalAmount: 280_000,
+    fingerprint: `brk:${TEST_DAY_COMPACT}:1234:1005:005930:4:280000`,
+  });
+  const lateFillAfterCancelSnap = computeTodayFilledBuyAmountSnapshot({
+    dayCompact: TEST_DAY_COMPACT,
+    brokerOrders: [
+      makeBrokerRow({
+        brokerId: '00001005',
+        qty: 10,
+        filled: 6,
+        remaining: 0,
+        cancelled: true,
+        confirmedCancelQty: 4,
+        fillAmount: 420_000,
+      }),
+    ],
+    localOrders: [],
+  });
+  assert.deepEqual(lateFillAfterCancelSnap, {
+    totalAmount: 420_000,
+    fingerprint: `brk:${TEST_DAY_COMPACT}:1234:1005:005930:6:420000`,
+  });
+  assert.notEqual(partialCancelledSnap?.fingerprint, lateFillAfterCancelSnap?.fingerprint);
+
+  // 8-B) [R2 Major-3 반례 회귀] 주문 A(지정가 100,000원 × 10주 = 추정 1,000,000원, 초기 fillAmount 누락)가
+  //      실체결액 900,000원으로 보강되는 동시에 신규 매수 B(100,000원 × 1주 전량 체결, fillAmount 100,000원)가 발생하여
+  //      스칼라 총액이 1,000,000원으로 정확히 상쇄되더라도:
+  //      (1) 초기 추정 상태 자체가 null로 제외되고, (2) 스칼라 총액 1,000,000원 스냅샷이 주입되더라도 주문별 지문 불일치로
+  //      재사용이 차단되어 실시간 kis.buyingPower(1회) 호출 및 한도 초과 시 POST 0건 차단!
+  const hCancel = createIssue527PrAHarness(t);
+  try {
+    const orderAReqId = randomUUID();
+    const orderABrokerId = '00110001';
+    hCancel.store.savePaper(
+      {
+        requestId: orderAReqId,
+        code: '000660',
+        side: 'buy',
+        qty: 10,
+        price: 100_000,
+        createdAt: new Date(hCancel.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: orderABrokerId,
+        organization: '01234',
+        filled: 10,
+        remaining: 0,
+        signalSource: 'manual',
+        message: '수동 지정가 매수 A 전량 체결(초기 체결금액 미수신)',
+      },
+      { actor: 'local-user', action: 'response', before: 'sending' },
+    );
+    hCancel.mockState.brokerOrders.push({
+      odno: orderABrokerId,
+      ord_gno_brno: '01234',
+      ord_dt: TEST_DAY_COMPACT,
+      pdno: '000660',
+      prdt_name: 'SK하이닉스',
+      sll_buy_dvsn_cd: '02',
+      ord_qty: '10',
+      ord_unpr: '100000',
+      ord_dvsn_cd: '00',
+      tot_ccld_qty: '10',
+      rmn_qty: '0',
+      cncl_yn: 'N',
+    });
+    await hCancel.paper.refresh(true);
+
+    // (1) 초기 A가 fillAmount 미수신(지정가 추정) 상태이면 스냅샷은 반드시 null이어야 한다.
+    assert.equal(
+      computeTodayFilledBuyAmountSnapshot({
+        dayCompact: TEST_DAY_COMPACT,
+        brokerOrders: hCancel.paper.peekLatestDayBrokerOrders(TEST_DAY_COMPACT),
+        localOrders: hCancel.store.paperOrdersAll(),
+      }),
+      null,
+      '확정 fillAmount가 없는 주문 A가 존재하면 프리페치 스냅샷 생성 자체가 차단(null)되어야 한다',
+    );
+
+    // (2) 설령 주문 A 단독 1,000,000원 스냅샷이 존재했다고 가정하더라도,
+    //     A에 실체결액 900,000원이 보강되고 신규 수동 매수 B(100,000원 1주 전량 체결)가 추가되어 합계가 1,000,000원으로 동일할 때
+    //     주문별 지문 불일치로 재사용을 거부하고 실조회(1회) 하드 캡으로 차단해야 한다.
+    const forgedScalarMatchedPrefetch: AutopilotPrefetchedBuyingPower = {
+      code: '005930',
+      queriedPrice: 70_100,
+      qty: 3,
+      cash: 200_000,
+      observedAtMs: hCancel.now() - 500,
+      snapshotTradableCash: 10_000_000,
+      snapshotTradableCashSource: 'settlement',
+      snapshotBalanceCash: 10_000_000,
+      snapshotSettlementCash: 10_000_000,
+      snapshotOpenBuyReserve: 0,
+      snapshotFilledBuyAmount: 1_000_000,
+      snapshotFilledBuyFingerprint: `req:${orderAReqId}|brk:${TEST_DAY_COMPACT}:1234:110001:000660:10:1000000`,
+    };
+
+    hCancel.mockState.brokerOrders[0]!.tot_ccld_amt = '900000';
+    hCancel.mockState.brokerOrders[0]!.avg_prvs = '90000';
+    const orderBReqId = randomUUID();
+    const orderBBrokerId = '00110002';
+    hCancel.store.savePaper(
+      {
+        requestId: orderBReqId,
+        code: '035720',
+        side: 'buy',
+        qty: 1,
+        price: 100_000,
+        createdAt: new Date(hCancel.now()).toISOString(),
+        tradeDate: TEST_DAY_COMPACT,
+        status: 'filled',
+        brokerId: orderBBrokerId,
+        organization: '01234',
+        filled: 1,
+        remaining: 0,
+        fillAmount: 100_000,
+        signalSource: 'manual',
+        message: '수동 매수 B 1주 전량 체결',
+      },
+      { actor: 'local-user', action: 'response', before: 'sending' },
+    );
+    hCancel.mockState.brokerOrders.push({
+      odno: orderBBrokerId,
+      ord_gno_brno: '01234',
+      ord_dt: TEST_DAY_COMPACT,
+      pdno: '035720',
+      prdt_name: '카카오',
+      sll_buy_dvsn_cd: '02',
+      ord_qty: '1',
+      ord_unpr: '100000',
+      ord_dvsn_cd: '00',
+      tot_ccld_qty: '1',
+      tot_ccld_amt: '100000',
+      avg_prvs: '100000',
+      rmn_qty: '0',
+      cncl_yn: 'N',
+    });
+    hCancel.mockState.buyingPowerQty = 1;
+    hCancel.mockState.buyingPowerCash = 100_000;
+    hCancel.mockState.buyingPowerCallCount = 0;
+
+    await assert.rejects(
+      () =>
+        hCancel.paper.submit(
+          { requestId: randomUUID(), code: '005930', side: 'buy', qty: 2, price: 70_100 },
+          () => {},
+          undefined,
+          undefined,
+          hCancel.makeBuyContext('major3-cancelling-sum-must-fallback', {
+            prefetchedBuyingPower: forgedScalarMatchedPrefetch,
+          }),
+        ),
+      (err: unknown) =>
+        err instanceof KisNotSent && /매수 가능 수량 또는 현금이 부족/.test(err.message),
+    );
+    assert.equal(hCancel.mockState.buyingPowerCallCount, 1, '스칼라 합계 상쇄 시에도 주문 지문 불일치로 실조회 1회 필수');
+    assert.equal(hCancel.submittedOrders.length, 0, '실조회 하드 캡 초과로 POST 0건 보장');
+  } finally {
+    hCancel.cleanup();
+  }
+
+  // 8-C) [R2 Major-2 반례 회귀] 타 종목(000660) 최초 시드 + 로컬 매도 1주 체결로 refreshInsideQueue가
+  //      2차 잔고 조회(postOrderConnection)를 실행할 때, 1차 응답은 settlement=10,000,000원이나
+  //      2차 응답에서 settlementCash가 누락(dnca_fallback)되거나 감소한 경우 재사용을 차단하고 실조회(1회)·POST 0건 보장!
+  for (const secondBalanceMode of ['drop_settlement', 'decrease_settlement'] as const) {
+    const hPostBal = createIssue527PrAHarness(t);
+    try {
+      hPostBal.mockState.positions = [
+        {
+          pdno: '000660',
+          prdt_name: 'SK하이닉스',
+          hldg_qty: '5',
+          ord_psbl_qty: '5',
+          pchs_avg_pric: '95000',
+          prpr: '100000',
+        },
+      ];
+      const sellReqId = randomUUID();
+      const sellBrokerId = '00220001';
+      hPostBal.store.savePaper(
+        {
+          requestId: sellReqId,
+          code: '000660',
+          side: 'sell',
+          qty: 1,
+          price: 100_000,
+          createdAt: new Date(hPostBal.now()).toISOString(),
+          tradeDate: TEST_DAY_COMPACT,
+          status: 'filled',
+          brokerId: sellBrokerId,
+          organization: '01234',
+          filled: 1,
+          remaining: 0,
+          fillAmount: 100_000,
+          signalSource: 'manual',
+          message: '타 종목 수동 매도 1주 체결',
+        },
+        { actor: 'local-user', action: 'response', before: 'sending' },
+      );
+      hPostBal.mockState.brokerOrders.push({
+        odno: sellBrokerId,
+        ord_gno_brno: '01234',
+        ord_dt: TEST_DAY_COMPACT,
+        pdno: '000660',
+        prdt_name: 'SK하이닉스',
+        sll_buy_dvsn_cd: '01',
+        ord_qty: '1',
+        ord_unpr: '100000',
+        ord_dvsn_cd: '00',
+        tot_ccld_qty: '1',
+        tot_ccld_amt: '100000',
+        rmn_qty: '0',
+        cncl_yn: 'N',
+      });
+
+      let localBalanceCalls = 0;
+      hPostBal.mockState.onBalanceCall = () => {
+        localBalanceCalls += 1;
+        if (localBalanceCalls === 1) {
+          hPostBal.mockState.cash = 10_000_000;
+          hPostBal.mockState.settlementCash = 10_000_000;
+        } else if (secondBalanceMode === 'drop_settlement') {
+          hPostBal.mockState.settlementCash = undefined;
+        } else {
+          hPostBal.mockState.settlementCash = 100_000;
+        }
+      };
+      hPostBal.mockState.buyingPowerQty = 1;
+      hPostBal.mockState.buyingPowerCash = 100_000;
+      hPostBal.mockState.buyingPowerCallCount = 0;
+
+      const prefetchedFromFirstBalance: AutopilotPrefetchedBuyingPower = {
+        code: '005930',
+        queriedPrice: 70_100,
+        qty: 100,
+        cash: 10_000_000,
+        observedAtMs: hPostBal.now() - 500,
+        snapshotTradableCash: 10_000_000,
+        snapshotTradableCashSource: 'settlement',
+        snapshotBalanceCash: 10_000_000,
+        snapshotSettlementCash: 10_000_000,
+        snapshotOpenBuyReserve: 0,
+        snapshotFilledBuyAmount: 0,
+        snapshotFilledBuyFingerprint: '',
+      };
+
+      await assert.rejects(
+        () =>
+          hPostBal.paper.submit(
+            { requestId: randomUUID(), code: '005930', side: 'buy', qty: 2, price: 70_100 },
+            () => {},
+            undefined,
+            undefined,
+            hPostBal.makeBuyContext(`major2-post-order-balance-${secondBalanceMode}`, {
+              prefetchedBuyingPower: prefetchedFromFirstBalance,
+            }),
+          ),
+        (err: unknown) =>
+          err instanceof KisNotSent && /매수 가능 수량 또는 현금이 부족/.test(err.message),
+      );
+      assert.equal(localBalanceCalls, 2, 'postOrderVerificationCodes 경로에서 실제로 2차 잔고 조회가 발생해야 한다');
+      assert.equal(
+        hPostBal.mockState.buyingPowerCallCount,
+        1,
+        `2차 잔고 조회(${secondBalanceMode}) 발생 시 1차 잔고 스냅샷을 재사용하지 않고 실시간 kis.buyingPower로 폴백해야 한다`,
+      );
+      assert.equal(hPostBal.submittedOrders.length, 0);
+    } finally {
+      hPostBal.cleanup();
+    }
+  }
+
+  // 8-D) [R2 Major-4 반례 통합 회귀] kis.buyingPower 응답 직후(0ms) 동기 원장 조회 도중 시계가 +150ms 전진하고,
+  //      이후 PaperBroker.submit의 balance/dailyOrders에서 +7,900ms가 경과해 실제 응답 경과가 8,050ms(> 8,000ms)가 되었을 때:
+  //      응답 직후 캡처한 observedAtMs 기준으로 정확히 TTL 만료 판정되어 실시간 kis.buyingPower(총 2회)로 폴백!
+  const hTtl = createIssue527PrAHarness(t);
+  store.seedBarsFor527(hTtl);
+  const autopilotTtl = new PaperAutopilot({
+    store: hTtl.store,
+    kis: hTtl.kis,
+    paper: hTtl.paper,
+    realtime: hTtl.realtime,
+    sync: hTtl.sync,
+    dedicatedRun: false,
+    now: hTtl.now,
+    notice: KRX_NOTICE,
+  });
+  try {
+    await autopilotTtl.arm({});
+    const sockTtl = hTtl.sockets.at(-1)!;
+    sockTtl.emit('open');
+    sockTtl.acknowledgeAll(autopilotTtl.snapshot().signalBook!.subscribedCodes, TEST_HTS_ID);
+    await new Promise((r) => setImmediate(r));
+    await autopilotTtl.flushQueue();
+    assert.equal(autopilotTtl.snapshot().phase, 'live_ws');
+
+    const bookRowTtl = hTtl.store.autopilotSignalBook(hTtl.account, TEST_DAY_ISO)!;
+    hTtl.store.saveAutopilotSignalBook(
+      hTtl.account,
+      TEST_DAY_ISO,
+      bookRowTtl.inputsHash,
+      {
+        ...bookRowTtl.book,
+        subscribedCodes: ['005930'],
+        candidates: [
+          makeCandidate({
+            code: '005930',
+            lastClose: 70_000,
+            entryTriggerPrice: 69_500,
+            stopPrice: 67_500,
+            allocatedBudget: 500_000,
+            originalAllocatedBudget: 500_000,
+            exposureRoom: 2_000_000,
+          }),
+        ],
+      },
+      new Date(hTtl.now()).toISOString(),
+    );
+
+    let streamVolTtl = 2_000_000;
+    const origPeekLatestDay = hTtl.paper.peekLatestDayBrokerOrders.bind(hTtl.paper);
+    let injectedLedgerLagAfterPower = false;
+    hTtl.paper.peekLatestDayBrokerOrders = (dayArg?: string) => {
+      // 1차 buyingPower 응답이 방금 도착한 직후 실행되는 동기 원장 조회에서만 +150ms 지연을 주입
+      if (!injectedLedgerLagAfterPower && hTtl.mockState.buyingPowerCallCount === 1) {
+        injectedLedgerLagAfterPower = true;
+        hTtl.advanceMs(150);
+      }
+      return origPeekLatestDay(dayArg);
+    };
+    hTtl.mockState.balanceDelayMs = 4_000;
+    hTtl.mockState.dailyOrdersDelayMs = 3_900;
+    hTtl.mockState.onBeforeEndpoint = () => {
+      streamVolTtl += 10;
+      sockTtl.frame(
+        buildWsPriceFrame('005930', 70_000, streamVolTtl, kstHmsFromMs(hTtl.now()), TEST_DAY_COMPACT),
+      );
+    };
+
+    hTtl.mockState.buyingPowerCallCount = 0;
+    streamVolTtl += 10;
+    sockTtl.frame(
+      buildWsPriceFrame('005930', 70_000, streamVolTtl, kstHmsFromMs(hTtl.now()), TEST_DAY_COMPACT),
+    );
+    await autopilotTtl.flushQueue();
+
+    assert.equal(injectedLedgerLagAfterPower, true);
+    assert.equal(hTtl.submittedOrders.length, 1);
+    assert.equal(
+      hTtl.mockState.buyingPowerCallCount,
+      2,
+      'buyingPower 응답 직후 캡처 시각 기준 150ms + 7,900ms = 8,050ms(> 8,000ms) 경과로 TTL 만료 폴백(총 2회 호출)되어야 한다',
+    );
+  } finally {
+    hTtl.mockState.onBeforeEndpoint = undefined;
+    autopilotTtl.close();
+    hTtl.cleanup();
   }
 });
 
