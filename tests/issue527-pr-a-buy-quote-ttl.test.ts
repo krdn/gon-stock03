@@ -29,6 +29,7 @@ import {
   AUTOPILOT_SUBMIT_CAPABILITY,
   PaperBroker,
   canReusePrefetchedBuyingPower,
+  computeTodayFilledBuyAmountSnapshot,
   shouldRefreshEntryQuoteOrderbookPair,
   type AutopilotPrefetchedBuyingPower,
   type AutopilotSignalCheckContext,
@@ -1073,10 +1074,21 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
       h.advanceMs(2_000);
     };
 
+    const computeCurrentFilledBuy = (): number => {
+      const val = computeTodayFilledBuyAmountSnapshot({
+        dayCompact: TEST_DAY_COMPACT,
+        brokerOrders: h.paper.peekLatestDayBrokerOrders(TEST_DAY_COMPACT) ?? [],
+        localOrders: h.store.paperOrdersAll(),
+        claimsByReq: h.store.autopilotClaimsByRequestId(h.account),
+      });
+      return val ?? 0;
+    };
+
     const makeSnapshot = (
       overrides?: Partial<AutopilotPrefetchedBuyingPower>,
     ): AutopilotPrefetchedBuyingPower => {
-      const bal = { cash: h.mockState.cash, settlementCash: h.mockState.settlementCash };
+      const settlement = h.mockState.settlementCash ?? h.mockState.cash;
+      const bal = { cash: h.mockState.cash, settlementCash: settlement };
       return {
         code: '005930',
         queriedPrice: 70_100,
@@ -1084,12 +1096,11 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
         cash: 10_000_000,
         observedAtMs: h.now() - 1_000,
         snapshotTradableCash: resolveAutopilotTradableCash(bal),
-        snapshotTradableCashSource: resolveAutopilotTradableCashSource(bal),
+        snapshotTradableCashSource: 'settlement',
         snapshotBalanceCash: h.mockState.cash,
-        ...(h.mockState.settlementCash !== undefined
-          ? { snapshotSettlementCash: h.mockState.settlementCash }
-          : {}),
+        snapshotSettlementCash: settlement,
         snapshotOpenBuyReserve: 0,
+        snapshotFilledBuyAmount: computeCurrentFilledBuy(),
         ...overrides,
       };
     };
@@ -1211,6 +1222,7 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
             : {}),
         },
         refreshedOpenBuyReserve: 0,
+        refreshedFilledBuyAmount: validSnap.snapshotFilledBuyAmount,
         hasUnresolvedLocalOrder: true,
       }),
       false,
@@ -1233,6 +1245,7 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
             : {}),
         },
         refreshedOpenBuyReserve: 0,
+        refreshedFilledBuyAmount: validSnap.snapshotFilledBuyAmount,
         hasUnresolvedLocalOrder: false,
       }),
       false,
@@ -1255,6 +1268,7 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
             : {}),
         },
         refreshedOpenBuyReserve: 0,
+        refreshedFilledBuyAmount: validSnap.snapshotFilledBuyAmount,
         hasUnresolvedLocalOrder: false,
       }),
       true,
@@ -1277,13 +1291,278 @@ test('이슈 #527 PR-A [6]: 조건부 prefetchedBuyingPower 재사용 — 전 �
             : {}),
         },
         refreshedOpenBuyReserve: 0,
+        refreshedFilledBuyAmount: validSnap.snapshotFilledBuyAmount,
         hasUnresolvedLocalOrder: false,
       }),
       false,
       '상단 단가 조회 스냅샷 수량을 초과하면 오거절 방지를 위해 실시간 buyingPower 폴백(false) 반환',
     );
+
+    // 6-H) [1R Major-1 회귀 1] dnca_fallback(settlementCash 미확정/undefined) 출처일 때:
+    //      가용현금 수치(10,000,000원)·종목·단가·TTL·잔고 cash·미체결 0·체결액이 100% 동일해도
+    //      출처가 dnca_fallback으로 강등된 것만으로 재사용을 차단하고 실시간 kis.buyingPower로 폴백!
+    h.mockState.settlementCash = h.mockState.cash;
+    await h.paper.refresh(true);
+    const snapBeforeDncaFallback = makeSnapshot();
+    const prevSettlement = h.mockState.settlementCash;
+    h.mockState.settlementCash = undefined;
+    h.mockState.buyingPowerQty = 1;
+    h.mockState.buyingPowerCash = 80_000;
+    h.mockState.buyingPowerCallCount = 0;
+    const submittedBeforeDncaBlock = h.submittedOrders.length;
+    await assert.rejects(
+      () =>
+        h.paper.submit(
+          { requestId: randomUUID(), code: '005930', side: 'buy', qty: 2, price: 70_100 },
+          () => {},
+          undefined,
+          undefined,
+          h.makeBuyContext('prefetch-bp-dnca-fallback-must-query-live', {
+            prefetchedBuyingPower: snapBeforeDncaFallback,
+          }),
+        ),
+      (err: unknown) =>
+        err instanceof KisNotSent && /매수 가능 수량 또는 현금이 부족/.test(err.message),
+    );
+    assert.equal(
+      h.mockState.buyingPowerCallCount,
+      1,
+      'dnca_fallback(settlementCash undefined) 구간은 항상 실시간 kis.buyingPower로 Fail-Closed 폴백해야 한다',
+    );
+    assert.equal(h.submittedOrders.length, submittedBeforeDncaBlock);
+
+    h.mockState.settlementCash = prevSettlement;
+    h.mockState.buyingPowerQty = 100;
+    h.mockState.buyingPowerCash = 10_000_000;
+    await h.paper.refresh(true);
+    h.advanceMs(12_000);
+
+    // 6-I) [1R Major-1 회귀 2] 프리페치 직후 8초 내 다른 매수 주문이 전량 체결(filled > 0, remaining === 0)되고
+    //      balance -> dailyOrders read-skew / settlementStale로 balance.cash·settlementCash·openBuyReserve가 모두 불변으로 보이는 상황:
+    //      refreshedFilledBuyAmount !== snapshotFilledBuyAmount 불일치로 즉시 실시간 kis.buyingPower 폴백 후 하드 캡 차단!
+    const snapBeforeInterveningFill = makeSnapshot();
+    const manualFilledReqId = randomUUID();
+    const manualBrokerId = '00998877';
+    const manualFilledLocal: PaperOrder = {
+      requestId: manualFilledReqId,
+      code: '000660',
+      side: 'buy',
+      qty: 90,
+      price: 100_000,
+      createdAt: new Date(h.now()).toISOString(),
+      tradeDate: TEST_DAY_COMPACT,
+      status: 'filled',
+      brokerId: manualBrokerId,
+      organization: '01234',
+      filled: 90,
+      remaining: 0,
+      fillAmount: 9_000_000,
+      signalSource: 'manual',
+      message: '수동 지정가 매수 전량 체결',
+    };
+    h.store.savePaper(manualFilledLocal, { actor: 'local-user', action: 'response', before: 'sending' });
+    h.mockState.brokerOrders.push({
+      odno: manualBrokerId,
+      ord_gno_brno: '01234',
+      ord_dt: TEST_DAY_COMPACT,
+      pdno: '000660',
+      prdt_name: 'SK하이닉스',
+      sll_buy_dvsn_cd: '02',
+      ord_qty: '90',
+      ord_unpr: '100000',
+      ord_dvsn_cd: '00',
+      tot_ccld_qty: '90',
+      tot_ccld_amt: '9000000',
+      avg_prvs: '100000',
+      rmn_qty: '0',
+      cncl_yn: 'N',
+    });
+    // read-skew 가정: inquire-balance의 cash·settlementCash는 프리페치 시점과 1원도 바뀌지 않았고 openBuyReserve도 0이나,
+    // 실제 KIS VTTC8908R(buyingPower)은 직전 9,000,000원 체결을 반영해 100,000원(1주)만 가능!
+    h.mockState.buyingPowerQty = 1;
+    h.mockState.buyingPowerCash = 100_000;
+    h.mockState.buyingPowerCallCount = 0;
+    const submittedBeforeReadSkewBlock = h.submittedOrders.length;
+
+    await assert.rejects(
+      () =>
+        h.paper.submit(
+          { requestId: randomUUID(), code: '005930', side: 'buy', qty: 2, price: 70_100 },
+          () => {},
+          undefined,
+          undefined,
+          h.makeBuyContext('prefetch-bp-readskew-intervening-fill-must-fallback', {
+            prefetchedBuyingPower: snapBeforeInterveningFill,
+          }),
+        ),
+      (err: unknown) =>
+        err instanceof KisNotSent && /매수 가능 수량 또는 현금이 부족/.test(err.message),
+    );
+    assert.equal(
+      h.mockState.buyingPowerCallCount,
+      1,
+      '전량 체결(remaining=0) read-skew 구간에서도 refreshedFilledBuyAmount 불일치로 즉시 실시간 kis.buyingPower를 호출해야 한다',
+    );
+    assert.equal(h.submittedOrders.length, submittedBeforeReadSkewBlock);
   } finally {
     h.cleanup();
+  }
+});
+
+test('이슈 #527 PR-A [6-J]: service.ts executeEntrySignal 통합 경로 — marketable_limit 다단계 호가 수량 축소(chosenPrice > finalPrice) 시 보수적 재사용(1회) 및 dnca_fallback 시 실조회 폴백(2회)', async (t) => {
+  // 1) 확정 settlement 출처 + 다단계 호가(ask1=70,100원 3주, ask2=70,200원 10주):
+  //    예산 500,000원으로는 7주(chosenPrice=70,200원) 계획 진입 후 kis.buyingPower('005930', 70200)가
+  //    { qty: 3, cash: 250_000 }을 반환해 3주로 축소 & finalPrice=70,100원으로 재정렬!
+  //    PaperBroker.submit에서는 queriedPrice(70,200) >= requiredUnitPrice(70,100) 및 한도 이내이므로 중복 호출 0회(총 1회)로 통과!
+  const h = createIssue527PrAHarness(t);
+  store.seedBarsFor527(h);
+  h.store.updateAutopilotPolicy(h.store.autopilotConfig().revision, {
+    executionMode: 'live_paper',
+    buyOrderMode: 'marketable_limit',
+    maxSlippageTicks: 3,
+  });
+  const autopilot = new PaperAutopilot({
+    store: h.store,
+    kis: h.kis,
+    paper: h.paper,
+    realtime: h.realtime,
+    sync: h.sync,
+    dedicatedRun: false,
+    now: h.now,
+    notice: KRX_NOTICE,
+  });
+
+  try {
+    await autopilot.arm({});
+    const sock = h.sockets.at(-1)!;
+    sock.emit('open');
+    sock.acknowledgeAll(autopilot.snapshot().signalBook!.subscribedCodes, TEST_HTS_ID);
+    await new Promise((r) => setImmediate(r));
+    await autopilot.flushQueue();
+    assert.equal(autopilot.snapshot().phase, 'live_ws');
+
+    const bookRow = h.store.autopilotSignalBook(h.account, TEST_DAY_ISO)!;
+    h.store.saveAutopilotSignalBook(
+      h.account,
+      TEST_DAY_ISO,
+      bookRow.inputsHash,
+      {
+        ...bookRow.book,
+        subscribedCodes: ['005930'],
+        candidates: [
+          makeCandidate({
+            code: '005930',
+            lastClose: 70_000,
+            entryTriggerPrice: 69_500,
+            stopPrice: 67_500,
+            allocatedBudget: 500_000,
+            originalAllocatedBudget: 500_000,
+            exposureRoom: 2_000_000,
+          }),
+        ],
+      },
+      new Date(h.now()).toISOString(),
+    );
+
+    h.mockState.booksByCode.set('005930', {
+      asks: [
+        { price: 70_100, qty: 3 },
+        { price: 70_200, qty: 10 },
+      ],
+      bids: [
+        { price: 70_000, qty: 20 },
+        { price: 69_900, qty: 20 },
+      ],
+    });
+    h.mockState.buyingPowerQty = 3;
+    h.mockState.buyingPowerCash = 250_000;
+    h.mockState.buyingPowerCallCount = 0;
+    h.restTrace.length = 0;
+
+    sock.frame(
+      buildWsPriceFrame('005930', 70_000, 1_000_100, kstHmsFromMs(h.now()), TEST_DAY_COMPACT),
+    );
+    await autopilot.flushQueue();
+
+    assert.equal(h.submittedOrders.length, 1);
+    assert.equal(h.submittedOrders[0]!.body.ORD_QTY, '3');
+    assert.equal(h.submittedOrders[0]!.body.ORD_UNPR, '70100');
+    assert.equal(
+      h.mockState.buyingPowerCallCount,
+      1,
+      '다단계 호가 수량 축소(chosenPrice 70,200 > finalPrice 70,100) 시 보수적 단가 재사용으로 buyingPower 총 1회만 호출',
+    );
+    const bpCalls1 = h.restTrace.filter((r) => r.endpoint.endsWith('/inquire-psbl-order'));
+    assert.equal(bpCalls1.length, 1);
+    assert.equal(bpCalls1[0]!.ordUnpr, '70200');
+  } finally {
+    autopilot.close();
+    h.cleanup();
+  }
+
+  // 2) dnca_fallback(settlementCash = undefined) 격리 통합 경로:
+  //    executeEntrySignal 계획 1회 + PaperBroker.submit 실시간 폴백 1회 = 총 2회 호출 확인
+  const h2 = createIssue527PrAHarness(t);
+  h2.mockState.settlementCash = undefined;
+  store.seedBarsFor527(h2);
+  const autopilot2 = new PaperAutopilot({
+    store: h2.store,
+    kis: h2.kis,
+    paper: h2.paper,
+    realtime: h2.realtime,
+    sync: h2.sync,
+    dedicatedRun: false,
+    now: h2.now,
+    notice: KRX_NOTICE,
+  });
+
+  try {
+    await autopilot2.arm({});
+    const sock2 = h2.sockets.at(-1)!;
+    sock2.emit('open');
+    sock2.acknowledgeAll(autopilot2.snapshot().signalBook!.subscribedCodes, TEST_HTS_ID);
+    await new Promise((r) => setImmediate(r));
+    await autopilot2.flushQueue();
+    assert.equal(autopilot2.snapshot().phase, 'live_ws');
+
+    const bookRow2 = h2.store.autopilotSignalBook(h2.account, TEST_DAY_ISO)!;
+    h2.store.saveAutopilotSignalBook(
+      h2.account,
+      TEST_DAY_ISO,
+      bookRow2.inputsHash,
+      {
+        ...bookRow2.book,
+        subscribedCodes: ['005930'],
+        candidates: [
+          makeCandidate({
+            code: '005930',
+            lastClose: 70_000,
+            entryTriggerPrice: 69_500,
+            stopPrice: 67_500,
+            allocatedBudget: 500_000,
+            originalAllocatedBudget: 500_000,
+            exposureRoom: 2_000_000,
+          }),
+        ],
+      },
+      new Date(h2.now()).toISOString(),
+    );
+
+    h2.mockState.buyingPowerCallCount = 0;
+    sock2.frame(
+      buildWsPriceFrame('005930', 70_000, 1_000_200, kstHmsFromMs(h2.now()), TEST_DAY_COMPACT),
+    );
+    await autopilot2.flushQueue();
+
+    assert.equal(h2.submittedOrders.length, 1);
+    assert.equal(
+      h2.mockState.buyingPowerCallCount,
+      2,
+      'dnca_fallback 구간에서는 executeEntrySignal 계획 1회 + PaperBroker.submit 실시간 폴백 1회 총 2회 호출',
+    );
+  } finally {
+    autopilot2.close();
+    h2.cleanup();
   }
 });
 

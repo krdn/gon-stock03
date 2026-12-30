@@ -80,9 +80,9 @@ import {
   type ResolvedProtectiveMarketSellAudit,
 } from './autopilot/execution-planner.ts';
 import {
+  computeFilledBuyAmount,
   resolveAutopilotTradableCash,
   resolveAutopilotTradableCashSource,
-  type AutopilotTradableCashSource,
 } from './autopilot/tradable-cash.ts';
 import {
   AccountLeaseBusyError,
@@ -1320,9 +1320,10 @@ export const BUY_ENTRY_QUOTE_PAIR_REFRESH_MARGIN_MS = 1_500;
 
 /**
  * `service.ts` 매수 계획(`planAutopilotBuyOrder`) 단계에서 선행 조회한 KIS 매수 가능 수량·현금(`VTTC8908R`) 스냅샷.
- * `PaperBroker.submit` 내부 `refreshInsideQueue(true)` 이후 가용현금·미체결 매수 예약금 불변, 동일 종목,
+ * `PaperBroker.submit` 내부 `refreshInsideQueue(true)` 이후 확정 D+2 정산현금(`settlement`) 출처 유지,
+ * 가용현금·원천 현금·미체결 매수 예약금·당일 매수 체결 누적액 불변, 동일 종목,
  * 보수적 조회 단가(`queriedPrice >= requiredUnitPrice`), 단기 TTL(`<= MAX_BUY_QUOTE_AGE_MS`), 미해결 로컬 주문 0건을
- * 모두 충족할 때만 중복 REST 호출을 생략하며, 1건이라도 미충족 시 실시간 `kis.buyingPower`로 즉시 폴백한다.
+ * 모두 충족할 때만 중복 REST 호출을 생략하며, `dnca_fallback` 구간이나 1건이라도 조건 미충족 시 실시간 `kis.buyingPower`로 즉시 폴백한다.
  */
 export interface AutopilotPrefetchedBuyingPower {
   /** 조회 대상 종목코드. */
@@ -1337,14 +1338,115 @@ export interface AutopilotPrefetchedBuyingPower {
   readonly observedAtMs: number;
   /** 프리페치 시점 로컬 잔고의 자율 가용현금(`resolveAutopilotTradableCash(balance)`). */
   readonly snapshotTradableCash: number;
-  /** 프리페치 시점 자율 가용현금 출처(`settlement` | `dnca_fallback`). */
-  readonly snapshotTradableCashSource: AutopilotTradableCashSource;
-  /** 프리페치 시점 `balance.cash`(`dnca_tot_amt`) 원천값(선택). */
-  readonly snapshotBalanceCash?: number;
-  /** 프리페치 시점 `balance.settlementCash`(`prvs_rcdl_excc_amt`) 원천값(선택). */
-  readonly snapshotSettlementCash?: number;
+  /** 프리페치 시점 자율 가용현금 출처(`'settlement'` 확정 시에만 재사용 허용). */
+  readonly snapshotTradableCashSource: 'settlement';
+  /** 프리페치 시점 `balance.cash`(`dnca_tot_amt`) 유한 원천값(필수). */
+  readonly snapshotBalanceCash: number;
+  /** 프리페치 시점 `balance.settlementCash`(`prvs_rcdl_excc_amt`) 유한 확정 원천값(필수). */
+  readonly snapshotSettlementCash: number;
   /** 프리페치 시점 계좌 전체 미체결 매수 예약금 합계(원). */
   readonly snapshotOpenBuyReserve: number;
+  /** 프리페치 시점 `computeFilledBuyAmount` 기반 당일 매수 체결 누적액(원, 필수). */
+  readonly snapshotFilledBuyAmount: number;
+}
+
+/**
+ * 당일(`dayCompact`) 브로커 주문 스냅샷과 로컬 주문·자율 예약(`claimsByReq`)으로부터
+ * `computeFilledBuyAmount` 기반 당일 매수 체결 누적액을 결정론적으로 산출한다.
+ * - 당일 브로커 주문 스냅샷이 미관측(`brokerOrders === undefined`)이거나, 수량 손상(`quantityInconsistent`) 매수 주문이 있거나,
+ *   체결 금액을 확정할 수 없는 시장가 매수 체결이 1건이라도 존재하면 `null`(Fail-Closed)을 반환한다.
+ * - 브로커 주문 기준 체결액(`brokerFilled`)과 로컬·외부 중복제거 체결액(`dedupFilled`)을 모두 계산하여
+ *   둘 중 하나라도 확정 불가면 `null`, 모두 확정되면 `Math.max(dedupFilled, brokerFilled)`를 반환해 양방향 read-skew를 모두 감지한다.
+ */
+export function computeTodayFilledBuyAmountSnapshot(params: {
+  readonly dayCompact: string;
+  readonly brokerOrders: readonly BrokerOrder[] | undefined;
+  readonly localOrders: readonly PaperOrder[];
+  readonly claimsByReq: ReadonlyMap<string, { readonly reservedAmount: number }>;
+}): number | null {
+  const { dayCompact, brokerOrders, localOrders, claimsByReq } = params;
+  if (!brokerOrders) return null;
+  const todayBrokerOrders = brokerOrders.filter((row) => row.date === dayCompact);
+  if (todayBrokerOrders.some((row) => row.side === 'buy' && row.quantityInconsistent === true)) {
+    return null;
+  }
+  const todayLocalOrders = localOrders.filter((o) => !o.notSent && o.tradeDate === dayCompact);
+  const localLinkedByComposite = resolveLocalLinkedBrokerOrderMap(
+    todayLocalOrders,
+    todayBrokerOrders,
+  );
+  const brokerFillInputs = todayBrokerOrders
+    .filter((row) => row.side === 'buy' && row.filled > 0)
+    .map((row) => {
+      const linked = localLinkedByComposite.get(brokerOrderCompositeKey(row));
+      const claim = linked ? claimsByReq.get(linked.requestId) : undefined;
+      const marketFallback =
+        row.price <= 0 &&
+        row.fillAmount === undefined &&
+        row.avgFillPrice === undefined &&
+        claim &&
+        Number.isFinite(claim.reservedAmount) &&
+        claim.reservedAmount > 0 &&
+        linked
+          ? Math.ceil(claim.reservedAmount * (row.filled / Math.max(1, linked.qty)))
+          : undefined;
+      return {
+        side: row.side,
+        filled: row.filled,
+        price: row.price,
+        ...(row.fillAmount !== undefined
+          ? { fillAmount: row.fillAmount }
+          : marketFallback !== undefined
+            ? { fillAmount: marketFallback }
+            : {}),
+        ...(row.avgFillPrice !== undefined ? { avgFillPrice: row.avgFillPrice } : {}),
+      };
+    });
+  const dedupFillInputs = [
+    ...todayLocalOrders
+      .filter((o) => o.side === 'buy' && o.filled > 0)
+      .map((o) => {
+        const claim = claimsByReq.get(o.requestId);
+        const marketFallback =
+          o.price <= 0 &&
+          o.fillAmount === undefined &&
+          claim &&
+          Number.isFinite(claim.reservedAmount) &&
+          claim.reservedAmount > 0
+            ? Math.ceil(claim.reservedAmount * (o.filled / Math.max(1, o.qty)))
+            : undefined;
+        return {
+          side: o.side,
+          filled: o.filled,
+          price: o.price,
+          ...(o.fillAmount !== undefined
+            ? { fillAmount: o.fillAmount }
+            : marketFallback !== undefined
+              ? { fillAmount: marketFallback }
+              : {}),
+        };
+      }),
+    ...todayBrokerOrders
+      .filter(
+        (row) =>
+          row.side === 'buy' &&
+          row.filled > 0 &&
+          !localLinkedByComposite.has(brokerOrderCompositeKey(row)),
+      )
+      .map((row) => ({
+        side: row.side,
+        filled: row.filled,
+        price: row.price,
+        ...(row.fillAmount !== undefined ? { fillAmount: row.fillAmount } : {}),
+        ...(row.avgFillPrice !== undefined ? { avgFillPrice: row.avgFillPrice } : {}),
+      })),
+  ];
+  const brokerFilled = computeFilledBuyAmount(brokerFillInputs);
+  const dedupFilled = computeFilledBuyAmount(dedupFillInputs);
+  if (brokerFilled === null || dedupFilled === null) {
+    return null;
+  }
+  return Math.max(dedupFilled, brokerFilled);
 }
 
 /**
@@ -1385,11 +1487,12 @@ export function shouldRefreshEntryQuoteOrderbookPair(params: {
 
 /**
  * `PaperBroker.submit`에서 계획 단계의 `prefetchedBuyingPower`를 중복 REST 호출 없이 재사용할 수 있는지 판정한다.
- * `refreshInsideQueue(true)` 이후 잔고 가용현금·미체결 매수 예약금 불변, 동일 종목, 보수적 단가(`queriedPrice >= requiredUnitPrice`),
+ * `refreshInsideQueue(true)` 이후 확정 `settlement` 출처 유지(`dnca_fallback` 전면 차단), 가용현금·원천 현금·미체결 매수 예약금·
+ * 당일 매수 체결 누적액(`refreshedFilledBuyAmount`) 불변, 동일 종목, 보수적 단가(`queriedPrice >= requiredUnitPrice`),
  * 단기 TTL(`<= MAX_BUY_QUOTE_AGE_MS`), 미해결 로컬 주문(`unknown`/`sending`) 0건 중 1건이라도 위반하면 `false`를 반환해
  * 브로커 직전 실시간 `kis.buyingPower` 폴백을 강제한다.
  *
- * @param params 프리페치 스냅샷 및 최신 대조 잔고·예약금·주문 조건
+ * @param params 프리페치 스냅샷 및 최신 대조 잔고·예약금·체결 누적액·주문 조건
  * @returns 안전하게 재사용 가능하면 `true`
  */
 export function canReusePrefetchedBuyingPower(params: {
@@ -1401,6 +1504,7 @@ export function canReusePrefetchedBuyingPower(params: {
   readonly nowMs: number;
   readonly refreshedBalance: ConnectionState['balance'];
   readonly refreshedOpenBuyReserve: number;
+  readonly refreshedFilledBuyAmount: number | null;
   readonly hasUnresolvedLocalOrder: boolean;
 }): params is typeof params & { readonly prefetched: AutopilotPrefetchedBuyingPower } {
   const {
@@ -1412,6 +1516,7 @@ export function canReusePrefetchedBuyingPower(params: {
     nowMs,
     refreshedBalance,
     refreshedOpenBuyReserve,
+    refreshedFilledBuyAmount,
     hasUnresolvedLocalOrder,
   } = params;
   if (!prefetched || !refreshedBalance || hasUnresolvedLocalOrder) return false;
@@ -1448,21 +1553,31 @@ export function canReusePrefetchedBuyingPower(params: {
   const refreshedTradableCash = resolveAutopilotTradableCash(refreshedBalance);
   const refreshedTradableCashSource = resolveAutopilotTradableCashSource(refreshedBalance);
   if (
-    !Number.isFinite(prefetched.snapshotTradableCash) ||
-    refreshedTradableCash !== prefetched.snapshotTradableCash ||
-    refreshedTradableCashSource !== prefetched.snapshotTradableCashSource
+    prefetched.snapshotTradableCashSource !== 'settlement' ||
+    refreshedTradableCashSource !== 'settlement'
   ) {
     return false;
   }
   if (
-    prefetched.snapshotBalanceCash !== undefined &&
+    typeof prefetched.snapshotSettlementCash !== 'number' ||
+    !Number.isFinite(prefetched.snapshotSettlementCash) ||
+    typeof refreshedBalance.settlementCash !== 'number' ||
+    !Number.isFinite(refreshedBalance.settlementCash) ||
+    refreshedBalance.settlementCash !== prefetched.snapshotSettlementCash
+  ) {
+    return false;
+  }
+  if (
+    typeof prefetched.snapshotBalanceCash !== 'number' ||
+    !Number.isFinite(prefetched.snapshotBalanceCash) ||
+    !Number.isFinite(refreshedBalance.cash) ||
     refreshedBalance.cash !== prefetched.snapshotBalanceCash
   ) {
     return false;
   }
   if (
-    prefetched.snapshotSettlementCash !== undefined &&
-    refreshedBalance.settlementCash !== prefetched.snapshotSettlementCash
+    !Number.isFinite(prefetched.snapshotTradableCash) ||
+    refreshedTradableCash !== prefetched.snapshotTradableCash
   ) {
     return false;
   }
@@ -1470,6 +1585,17 @@ export function canReusePrefetchedBuyingPower(params: {
     !Number.isSafeInteger(prefetched.snapshotOpenBuyReserve) ||
     prefetched.snapshotOpenBuyReserve < 0 ||
     refreshedOpenBuyReserve !== prefetched.snapshotOpenBuyReserve
+  ) {
+    return false;
+  }
+  if (
+    refreshedFilledBuyAmount === null ||
+    !Number.isFinite(refreshedFilledBuyAmount) ||
+    refreshedFilledBuyAmount < 0 ||
+    typeof prefetched.snapshotFilledBuyAmount !== 'number' ||
+    !Number.isFinite(prefetched.snapshotFilledBuyAmount) ||
+    prefetched.snapshotFilledBuyAmount < 0 ||
+    refreshedFilledBuyAmount !== prefetched.snapshotFilledBuyAmount
   ) {
     return false;
   }
@@ -1732,6 +1858,18 @@ export class PaperBroker {
       );
     }
     return this.store.openForeignSellQty(this.ledgerAccountFingerprint(), dayCompact, code);
+  }
+  /**
+   * 지정 거래일(`dayCompact`)에 마지막으로 대조·확정된 당일 브로커 주문 목록을 읽기 전용으로 반환한다.
+   * 당일 관측 이력이 없으면 `undefined`를 반환해 호출자가 Fail-Closed 폴백하도록 한다.
+   */
+  peekLatestDayBrokerOrders(
+    dayCompact = this.kis.currentKstDate(),
+  ): readonly BrokerOrder[] | undefined {
+    if (this.latestDayBrokerOrders && this.latestDayBrokerOrders.day === dayCompact) {
+      return this.latestDayBrokerOrders.rows;
+    }
+    return undefined;
   }
   /**
    * `POST /api/kis/foreign-orders/acknowledge`:
@@ -5180,6 +5318,7 @@ export class PaperBroker {
       let verifiedBuyPower: { qty: number; cash: number } | undefined;
       let verifiedBuyUnitPrice: number | undefined;
       let verifiedAutopilotOpenBuyReserve = 0;
+      let verifiedAutopilotFilledBuyAmount: number | null = null;
       let verifiedAutopilotMinCashReserve = 0;
       if (input.side === 'buy') {
         if ((policy?.allowPending || this.contract?.policy) && brokerOrders.some(o => o.code === input.code && o.side === 'buy' && o.remaining > 0 && (o.price <= 0 || o.cancelled))) throw new PaperLocalRejectedError('기존 미체결 매수의 예약 금액을 확정할 수 없습니다.');
@@ -5235,6 +5374,12 @@ export class PaperBroker {
           );
           const minCashReserve = Math.ceil(refBaseline * (effectiveMinCashReservePct / 100));
           verifiedAutopilotOpenBuyReserve = totalOpenBuyReserve;
+          verifiedAutopilotFilledBuyAmount = computeTodayFilledBuyAmountSnapshot({
+            dayCompact: todayCompact,
+            brokerOrders,
+            localOrders: this.store.paperOrdersAll(),
+            claimsByReq,
+          });
           verifiedAutopilotMinCashReserve = minCashReserve;
           // item:570 PR-A2 설계 B: 자율 사전검사 예비현금도 단일 가용현금 헬퍼(D+2 settlementCash 우선)로 정합화
           if (resolveAutopilotTradableCash(balance) - totalOpenBuyReserve - amount < minCashReserve) {
@@ -5263,6 +5408,7 @@ export class PaperBroker {
             nowMs: this.kis.currentTimeMs(),
             refreshedBalance: balance,
             refreshedOpenBuyReserve: verifiedAutopilotOpenBuyReserve,
+            refreshedFilledBuyAmount: verifiedAutopilotFilledBuyAmount,
             hasUnresolvedLocalOrder: hasUnresolvedLocalOrderNow,
           });
         const power = canReusePower

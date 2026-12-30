@@ -2344,6 +2344,7 @@ test('R2-2 & R2-3 (B2 & Opus M-2 / Astra M5 & Astra M3): 구매력 조회 중 sh
     t,
     initialNow: Date.parse('2026-12-03T10:10:00+09:00'),
   });
+  h.mockState.settlementCash = h.mockState.cash;
   seedMasterAndBars(h.store, [
     { code: '005930', name: '삼성전자', sector: '반도체' },
     { code: '000660', name: 'SK하이닉스', sector: '반도체' },
@@ -3272,6 +3273,7 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
     const ordersBeforeSlipBlock = h.submittedOrders.length;
     const firstSym = nineteenSymbols[0].code;
     h.mockState.quotes.set(firstSym, { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    h.mockState.settlementCash = h.mockState.cash;
     h.setNow(Date.parse('2026-12-03T10:05:00+09:00'));
     await autopilot.arm({});
     const wsBuy = h.sockets.at(-1)!;
@@ -3327,7 +3329,7 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
     h.mockState.onBeforePath = undefined;
     assert.equal(secondPsblCount, 1);
     assert.equal(secondAskBookCount, 2);
-    assert.equal(h.submittedOrders.length, ordersBeforeSlipBlock, '구매력 조회 중 돌파선 아래로 이탈하면 매수가 차단되어야 한다');
+    assert.equal(h.submittedOrders.length, ordersBeforeSlipBlock, '프리플라이트 호가창 조회 중 돌파선 아래로 이탈하면 매수가 차단되어야 한다');
   } finally {
     autopilot.close();
     h.cleanup();

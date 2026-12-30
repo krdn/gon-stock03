@@ -67,6 +67,7 @@ import {
   computeAutopilotProtectiveSellQty,
   computeOpenExternalSellQty,
   computeOpenLocalSellQty,
+  computeTodayFilledBuyAmountSnapshot,
   mergeBrokerOrderSnapshots,
   normalizeBrokerExecutionLookupKey,
   resolveLocalLinkedBrokerOrderMap,
@@ -8411,6 +8412,7 @@ export class PaperAutopilot {
         };
       });
 
+    const dayCompactForPower = day.replaceAll('-', '');
     const computeLocalOpenBuyReserveIfClean = (): number | null => {
       const currentOrders = this.store.paperOrders();
       if (currentOrders.some((o) => o.status === 'unknown' || o.status === 'sending')) {
@@ -8419,7 +8421,7 @@ export class PaperAutopilot {
       const currentClaims = this.store.autopilotClaimsByRequestId(account);
       const currentReserves = new Map<string, number>();
       const currentOpenOrders = currentOrders
-        .filter((o) => ['accepted', 'partial', 'sending'].includes(o.status) && o.remaining > 0)
+        .filter((o) => (o.status === 'accepted' || o.status === 'partial') && o.remaining > 0)
         .map((o) => {
           const syntheticKey = `req:${o.requestId}`;
           const claim = currentClaims.get(o.requestId);
@@ -8439,10 +8441,19 @@ export class PaperAutopilot {
         });
       return computeOpenBuyReserve(currentOpenOrders, currentReserves);
     };
+    const computeCurrentTodayFilledBuyAmount = (): number | null =>
+      computeTodayFilledBuyAmountSnapshot({
+        dayCompact: dayCompactForPower,
+        brokerOrders: this.paper.peekLatestDayBrokerOrders(dayCompactForPower),
+        localOrders: this.store.paperOrdersAll(),
+        claimsByReq: this.store.autopilotClaimsByRequestId(account),
+      });
 
     const prePlanOpenBuyReserve = computeLocalOpenBuyReserveIfClean();
+    const prePlanFilledBuyAmount = computeCurrentTodayFilledBuyAmount();
     const prePlanTradableCash = resolveAutopilotTradableCash(balance);
     const prePlanTradableCashSource = resolveAutopilotTradableCashSource(balance);
+    const prePlanSettlementCash = balance.settlementCash;
     let prefetchedBuyingPower: AutopilotPrefetchedBuyingPower | undefined;
 
     const plan = await planAutopilotBuyOrder({
@@ -8467,16 +8478,26 @@ export class PaperAutopilot {
         const power = await this.kis.buyingPower(c, p);
         const postPowerBalance = this.kis.connection().balance;
         const postPowerOpenBuyReserve = computeLocalOpenBuyReserveIfClean();
+        const postPowerFilledBuyAmount = computeCurrentTodayFilledBuyAmount();
         if (
           c === code &&
+          prePlanTradableCashSource === 'settlement' &&
+          typeof prePlanSettlementCash === 'number' &&
+          Number.isFinite(prePlanSettlementCash) &&
           prePlanOpenBuyReserve !== null &&
           postPowerOpenBuyReserve !== null &&
           postPowerOpenBuyReserve === prePlanOpenBuyReserve &&
+          prePlanFilledBuyAmount !== null &&
+          postPowerFilledBuyAmount !== null &&
+          postPowerFilledBuyAmount === prePlanFilledBuyAmount &&
           postPowerBalance &&
-          resolveAutopilotTradableCash(postPowerBalance) === prePlanTradableCash &&
-          resolveAutopilotTradableCashSource(postPowerBalance) === prePlanTradableCashSource &&
+          resolveAutopilotTradableCashSource(postPowerBalance) === 'settlement' &&
+          typeof postPowerBalance.settlementCash === 'number' &&
+          Number.isFinite(postPowerBalance.settlementCash) &&
+          postPowerBalance.settlementCash === prePlanSettlementCash &&
+          Number.isFinite(postPowerBalance.cash) &&
           postPowerBalance.cash === balance.cash &&
-          postPowerBalance.settlementCash === balance.settlementCash
+          resolveAutopilotTradableCash(postPowerBalance) === prePlanTradableCash
         ) {
           prefetchedBuyingPower = {
             code: c,
@@ -8485,12 +8506,11 @@ export class PaperAutopilot {
             cash: power.cash,
             observedAtMs: this.kis.currentTimeMs(),
             snapshotTradableCash: prePlanTradableCash,
-            snapshotTradableCashSource: prePlanTradableCashSource,
+            snapshotTradableCashSource: 'settlement',
             snapshotBalanceCash: postPowerBalance.cash,
-            ...(postPowerBalance.settlementCash !== undefined
-              ? { snapshotSettlementCash: postPowerBalance.settlementCash }
-              : {}),
+            snapshotSettlementCash: postPowerBalance.settlementCash,
             snapshotOpenBuyReserve: postPowerOpenBuyReserve,
+            snapshotFilledBuyAmount: postPowerFilledBuyAmount,
           };
         } else {
           prefetchedBuyingPower = undefined;
