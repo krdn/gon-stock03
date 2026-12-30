@@ -16,7 +16,11 @@ import {
   paperAutopilotSnapshotSchema,
 } from '../shared/paper-autopilot.ts';
 import { runPreOpenAutoArm } from '../scripts/pre-open-auto-arm.ts';
-import { AutopilotHttpError, PaperAutopilot } from '../server/autopilot/service.ts';
+import {
+  AutopilotHttpError,
+  PaperAutopilot,
+  type PaperAutopilotOptions,
+} from '../server/autopilot/service.ts';
 import { makeServer } from '../server/http.ts';
 import { KisClient, KisFailure } from '../server/kis.ts';
 import { MarketData } from '../server/market-data.ts';
@@ -61,6 +65,7 @@ function makeAutopilotBundle(params: {
   paper?: PaperBroker;
   now?: () => number;
   notifier?: P0AlertNotifier;
+  readPromotedStudioCandidates?: PaperAutopilotOptions['readPromotedStudioCandidates'];
 }) {
   const readNow = params.now ?? (() => Date.now());
   const paper = params.paper ?? new PaperBroker(params.store, params.kis);
@@ -82,6 +87,7 @@ function makeAutopilotBundle(params: {
     dedicatedRun: false,
     now: readNow,
     notifier: params.notifier,
+    readPromotedStudioCandidates: params.readPromotedStudioCandidates,
   });
   const closeBundle = () => {
     autopilot.close();
@@ -1934,6 +1940,11 @@ test('1R M2·M3·M4·Minor 2 회귀: 1차 0건 뒤 2차 실패 감사 분리(M2)
     const m4AfterZero = store.findPaperOrder(m4Id)?.unknownObservation;
     assert.equal(m4AfterZero?.observedCandidateCount, 0);
     assert.equal(
+      m4AfterZero?.observedStatusHint,
+      'ambiguous',
+      '선행 양수 체결 지문(firstUniqueExecution)이 있는 주문이 2차 재조회에서 0건으로 관측되면 절대 unreceived_suspected로 기록하면 안 된다',
+    );
+    assert.equal(
       m4AfterZero?.firstUniqueExecution?.executionObservedAt,
       m4FirstObsIso,
       '2차 0건 관측 후에도 1차 유일 양수 체결 기준점(firstUniqueExecution)이 보존되어야 한다',
@@ -2079,8 +2090,20 @@ test('1R M5·Minor 1 회귀: 다수 unknown 주문의 긴 retrying·cancelled �
     assert.ok((retryingSnap.autoReconcileStatus?.summary.length ?? 0) <= 400);
     assert.match(retryingSnap.autoReconcileStatus?.summary ?? '', /2차 자동 대조 예약됨 \(\+25초\)$/);
 
-    // arm 재시도 거부로 취소 접미사(' (취소됨)')가 추가될 때도 <= 400자 유지 및 스냅샷 파싱 성공
+    // 정지 중 거부되는 arm() 호출은 기존 정지 회차의 잔여 2차 대조(retrying)를 조기 취소하지 않고 그대로 보존해야 함
+    await assert.rejects(
+      bundleMain.autopilot.arm({ requirePreOpenWindow: true }),
+      AutopilotHttpError,
+    );
     await assert.rejects(bundleMain.autopilot.arm(), AutopilotHttpError);
+    assert.equal(
+      bundleMain.autopilot.snapshot().autoReconcileStatus?.state,
+      'retrying',
+      '거부된 arm() 요청이 기존 정지 회차의 잔여 2차 대조를 조기 폐기하면 안 된다',
+    );
+
+    // 종료(close) 등으로 취소 접미사(' (취소됨)')가 추가될 때도 <= 400자 유지 및 스냅샷 파싱 성공
+    bundleMain.autopilot.close();
     const cancelledSnap = paperAutopilotSnapshotSchema.parse(bundleMain.autopilot.snapshot());
     assert.equal(cancelledSnap.autoReconcileStatus?.state, 'cancelled');
     assert.ok((cancelledSnap.autoReconcileStatus?.summary.length ?? 0) <= 400);
@@ -2169,6 +2192,532 @@ test('1R M5·Minor 1 회귀: 다수 unknown 주문의 긴 retrying·cancelled �
 
     rawDb.close();
     store.close();
+  } finally {
+    console.error = origError;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Track A 심사 보완 회귀: (1) 선행 양수 체결(부분·전량) 후 2차 0건 반환 시 ambiguous 분류 및 요약·P0 알림 미접수 의심 오표시 차단, (2) queriedRequestIds 고정으로 조회 중 신규 sending->unknown 전이 주문 오염 차단, (3) 2-연결 최종 DB 쓰기 직전 동시 정지 주입 409 차단 및 arm 실패 시 잔여 2차 대조 보존', async (t) => {
+  t.mock.timers.enable({
+    apis: ['Date', 'setTimeout', 'setInterval'],
+    now: new Date('2026-12-23T09:30:00.000+09:00'),
+  });
+
+  const root = mkdtempSync(join(tmpdir(), 'gon-531-track-a-'));
+  const origError = console.error;
+  const capturedStderr: string[] = [];
+  console.error = (...args: unknown[]) => {
+    capturedStderr.push(args.map((v) => String(v)).join(' '));
+  };
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const store1 = new Store(dbPath);
+    const store2 = new Store(dbPath);
+    const rawDb = new DatabaseSync(dbPath);
+
+    // -------------------------------------------------------------------------
+    // [1] Panelist B Major + Panelist A arm 실패 비취소 검증:
+    //     1차(+5s)에서 주문 P(유일 부분체결 1/2주) + 주문 F(유일 전량체결 2/2주)가 관측되어 firstUniqueExecution이 저장된 뒤,
+    //     중간에 arm({ requirePreOpenWindow: true }) 및 arm()이 409로 거부되어도 잔여 2차(+25s) 대조가 취소·리셋되지 않고 정상 실행되며,
+    //     2차(+25s)에서 브로커가 0건(빈 배열)을 반환할 때 두 주문 모두 firstUniqueExecution을 보존하고
+    //     observedStatusHint === 'ambiguous'(!== 'unreceived_suspected') 및 요약·장기 정지 저널·P0 알림에 '미접수 의심'이 0건이어야 한다.
+    // -------------------------------------------------------------------------
+    let phase1DailyCallSeq = 0;
+    const sentP0Alerts: P0AlertInput[] = [];
+    const webhookPayloads: string[] = [];
+    const notifier = new P0AlertNotifier({
+      webhookUrl: 'https://hooks.example.test/track-a-p0',
+      now: () => Date.now(),
+      fetchImpl: async (_url, init) => {
+        webhookPayloads.push(String(init?.body ?? ''));
+        return new Response('ok', { status: 200 });
+      },
+    });
+    const origNotifyP0 = notifier.notifyP0.bind(notifier);
+    notifier.notifyP0 = ((input: P0AlertInput) => {
+      const res = origNotifyP0(input);
+      if (res.queued) {
+        sentP0Alerts.push(input);
+      }
+      return res;
+    }) as typeof notifier.notifyP0;
+
+    const kis1 = new KisClient(
+      TEST_CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/oauth2/tokenP')) {
+          return Response.json({ access_token: 'tok-track-a', expires_in: 86_400 });
+        }
+        if (u.includes('/inquire-balance')) {
+          return Response.json(buildBalanceJson());
+        }
+        if (u.includes('/inquire-daily-ccld')) {
+          phase1DailyCallSeq += 1;
+          if (phase1DailyCallSeq === 1) {
+            // 1차(+5s): P는 유일 부분체결(1/2주, 70,000원), F는 유일 전량체결(2/2주, 360,000원)
+            // P가 미종결(부분체결)이므로 allUniqueTerminal=false가 되어 2차(+25s)가 예약됨!
+            return Response.json({
+              rt_cd: '0',
+              output1: [
+                {
+                  odno: '0000007101',
+                  ord_dt: '20261223',
+                  ord_tmd: '093001',
+                  pdno: '005930',
+                  prdt_name: '삼성전자',
+                  sll_buy_dvsn_cd: '02',
+                  ord_qty: '2',
+                  ord_unpr: '70000',
+                  ord_dvsn_cd: '00',
+                  tot_ccld_qty: '1',
+                  tot_ccld_amt: '70000',
+                  avg_prvs: '70000',
+                  rmn_qty: '1',
+                  cncl_yn: 'N',
+                  ord_gno_brno: '91252',
+                },
+                {
+                  odno: '0000007102',
+                  ord_dt: '20261223',
+                  ord_tmd: '093002',
+                  pdno: '000660',
+                  prdt_name: 'SK하이닉스',
+                  sll_buy_dvsn_cd: '02',
+                  ord_qty: '2',
+                  ord_unpr: '180000',
+                  ord_dvsn_cd: '00',
+                  tot_ccld_qty: '2',
+                  tot_ccld_amt: '360000',
+                  avg_prvs: '180000',
+                  rmn_qty: '0',
+                  cncl_yn: 'N',
+                  ord_gno_brno: '91252',
+                },
+              ],
+            });
+          }
+          // 2차(+25s): 브로커 일시 지연·누락으로 0건(빈 배열) 반환
+          return Response.json({ rt_cd: '0', output1: [] });
+        }
+        throw new Error(`unexpected ${u}`);
+      },
+      0,
+      undefined,
+      () => Date.now(),
+    );
+
+    const bundle1 = makeAutopilotBundle({ store: store1, kis: kis1, notifier });
+    bundle1.autopilot.startProlongedHaltWatchdogTimer();
+
+    const createdAtIso = new Date().toISOString();
+    const partialId = randomUUID();
+    const fullFillId = randomUUID();
+    store1.savePaper({
+      requestId: partialId,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: createdAtIso,
+      tradeDate: '20261223',
+      status: 'unknown',
+      filled: 0,
+      remaining: 2,
+      message: 'Track A 부분체결 선행 주문',
+    });
+    store1.savePaper({
+      requestId: fullFillId,
+      code: '000660',
+      side: 'buy',
+      qty: 2,
+      price: 180_000,
+      createdAt: createdAtIso,
+      tradeDate: '20261223',
+      status: 'unknown',
+      filled: 0,
+      remaining: 2,
+      message: 'Track A 전량체결 선행 주문',
+    });
+
+    await assert.rejects(bundle1.autopilot.arm(), AutopilotHttpError);
+    assert.equal(bundle1.autopilot.snapshot().autoReconcileStatus?.state, 'scheduled');
+
+    // +5s: 1차 관측 완료 -> firstUniqueExecution 저장 및 retrying 상태 전환
+    t.mock.timers.tick(5_000);
+    await bundle1.paper.drain(1_000);
+    await new Promise((r) => setImmediate(r));
+    const firstObsIso = new Date().toISOString();
+
+    assert.equal(phase1DailyCallSeq, 1);
+    assert.equal(
+      store1.findPaperOrder(partialId)?.unknownObservation?.firstUniqueExecution?.executionObservedAt,
+      firstObsIso,
+    );
+    assert.equal(
+      store1.findPaperOrder(fullFillId)?.unknownObservation?.firstUniqueExecution?.executionObservedAt,
+      firstObsIso,
+    );
+    assert.equal(bundle1.autopilot.snapshot().autoReconcileStatus?.state, 'retrying');
+
+    // +10s 지점에서 arm()이 실패(409)해도 남은 2차 대조 타이머가 조기 취소되거나 횟수가 리셋되지 않아야 함!
+    t.mock.timers.tick(5_000);
+    await assert.rejects(
+      bundle1.autopilot.arm({ requirePreOpenWindow: true }),
+      AutopilotHttpError,
+    );
+    await assert.rejects(bundle1.autopilot.arm(), AutopilotHttpError);
+    assert.equal(bundle1.autopilot.snapshot().autoReconcileStatus?.state, 'retrying');
+
+    // +25s(추가 15s 경과): 2차 자동 대조가 정상 발사되어 0건 응답 수신
+    t.mock.timers.tick(15_000);
+    await bundle1.paper.drain(1_000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(phase1DailyCallSeq, 2, '거부된 arm() 이후에도 예정된 2차 자동 대조가 실행되어야 한다');
+
+    // 추가 +60s 경과해도 횟수 리셋 없이 총 2회 상한 엄수
+    t.mock.timers.tick(60_000);
+    await bundle1.paper.drain(1_000);
+    assert.equal(phase1DailyCallSeq, 2, '2회 상한이 리셋되어 3차 호출이 발생하면 절대 안 된다');
+
+    for (const targetId of [partialId, fullFillId]) {
+      const ordAfter2 = store1.findPaperOrder(targetId)!;
+      assert.equal(ordAfter2.unknownObservation?.attempt, 2);
+      assert.equal(ordAfter2.unknownObservation?.observedCandidateCount, 0);
+      assert.equal(
+        ordAfter2.unknownObservation?.observedStatusHint,
+        'ambiguous',
+        '선행 체결 지문이 있는 주문은 2차 0건 응답 시 ambiguous로 분류되어야 하며 unreceived_suspected이면 안 된다',
+      );
+      assert.notEqual(ordAfter2.unknownObservation?.observedStatusHint, 'unreceived_suspected');
+      assert.equal(
+        ordAfter2.unknownObservation?.firstUniqueExecution?.executionObservedAt,
+        firstObsIso,
+        '2차 0건 응답 후에도 선행 체결 지문(firstUniqueExecution)이 그대로 보존되어야 한다',
+      );
+      const audits = store1
+        .paperAudit(targetId)
+        .filter((a) => a.actor === 'system' && a.action === 'recovery-inspect');
+      assert.equal(audits.length, 2);
+      assert.equal(audits[1]?.autoObservation?.observedStatusHint, 'ambiguous');
+      assert.notEqual(audits[1]?.autoObservation?.observedStatusHint, 'unreceived_suspected');
+    }
+
+    const snapAfter2 = paperAutopilotSnapshotSchema.parse(bundle1.autopilot.snapshot());
+    const summaryAfter2 = snapAfter2.autoReconcileStatus?.summary ?? '';
+    assert.ok(summaryAfter2.length > 0 && summaryAfter2.length <= 400);
+    assert.equal(
+      summaryAfter2.includes('미접수 의심'),
+      false,
+      `요약 문구에 '미접수 의심' 오표시가 포함되면 안 된다: ${summaryAfter2}`,
+    );
+    assert.equal(
+      summaryAfter2.includes('선행 체결 관측 후 재조회 불일치'),
+      true,
+      `요약 문구에 선행 체결 상충 안내가 포함되어야 한다: ${summaryAfter2}`,
+    );
+
+    // 정규장 +5분 경과 시 장기 정지 저널(autopilot_halt_prolonged) 및 P0 웹훅 알림 문구에도 '미접수 의심'이 0건이어야 함
+    t.mock.timers.tick(5 * 60_000);
+    await new Promise((r) => setImmediate(r));
+
+    const prolongedAlerts = sentP0Alerts.filter(
+      (a) => a.eventType === 'autopilot_halt_prolonged',
+    );
+    assert.equal(prolongedAlerts.length >= 1, true);
+    assert.equal(prolongedAlerts[0]!.detail.includes('미접수 의심'), false);
+    assert.equal(prolongedAlerts[0]!.detail.includes('선행 체결 관측 후 재조회 불일치'), true);
+    assert.equal(
+      webhookPayloads.some((body) => body.includes('미접수 의심')),
+      false,
+    );
+    const prolongedJournals = capturedStderr
+      .filter((line) => line.includes('"autopilot_halt_prolonged"'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(prolongedJournals.length >= 1, true);
+    assert.equal(
+      String(prolongedJournals[0]!.observedSummary ?? '').includes('미접수 의심'),
+      false,
+    );
+    assert.equal(
+      String(prolongedJournals[0]!.observedSummary ?? '').includes(
+        '선행 체결 관측 후 재조회 불일치',
+      ),
+      true,
+    );
+
+    bundle1.closeBundle();
+    await notifier.close();
+    rawDb.prepare('DELETE FROM paper_orders').run();
+
+    // -------------------------------------------------------------------------
+    // [2] Panelist B 경합 방어 (queriedRequestIds):
+    //     조회 시작 시점에는 주문 A만 unknown이고 주문 B는 sending 상태였다가,
+    //     dailyOrders 비동기 왕복 도중 별도 연결(store2)에서 주문 B가 sending -> unknown으로 전이되더라도
+    //     주문 B는 이전 스냅샷의 0건 결과로 오염되지 않아야 하며 allUniqueTerminal=false가 유지되어야 한다.
+    // -------------------------------------------------------------------------
+    const queriedOrderId = randomUUID();
+    const concurrentSendingOrderId = randomUUID();
+    store1.savePaper({
+      requestId: queriedOrderId,
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      price: 70_000,
+      createdAt: new Date().toISOString(),
+      tradeDate: '20261223',
+      status: 'unknown',
+      filled: 0,
+      remaining: 1,
+      message: '조회 시작 전 기존 unknown 주문',
+    });
+    store1.savePaper({
+      requestId: concurrentSendingOrderId,
+      code: '035420',
+      side: 'buy',
+      qty: 1,
+      price: 200_000,
+      createdAt: new Date().toISOString(),
+      tradeDate: '20261223',
+      status: 'sending',
+      filled: 0,
+      remaining: 1,
+      message: '조회 도중 unknown으로 전이될 주문',
+    });
+
+    let raceMode: 'empty_zero' | 'terminal_first' = 'empty_zero';
+    let targetTransitionId = concurrentSendingOrderId;
+    const kisRace = new KisClient(
+      TEST_CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/oauth2/tokenP')) {
+          return Response.json({ access_token: 'tok-race', expires_in: 86_400 });
+        }
+        if (u.includes('/inquire-balance')) {
+          return Response.json(buildBalanceJson());
+        }
+        if (u.includes('/inquire-daily-ccld')) {
+          // 비동기 KIS 조회 도중 별도 SQLite 연결(store2)이 sending 주문을 unknown으로 전이시킴!
+          const currentTarget = store2.findPaperOrder(targetTransitionId)!;
+          store2.savePaper({
+            ...currentTarget,
+            status: 'unknown',
+            message: 'KIS 조회 진행 중 타임아웃으로 unknown 전이',
+          });
+          if (raceMode === 'empty_zero') {
+            // [2-a] KIS가 0건(빈 배열) 스냅샷을 반환할 때 신규 전이 주문이 0건 결과로 오염되지 않는지 직접 검증
+            return Response.json({ rt_cd: '0', output1: [] });
+          }
+          // [2-b] KIS가 기존 주문 A만 전량 체결된 1건을 반환할 때 신규 전이 주문 때문에 allUniqueTerminal=false가 유지되는지 검증
+          return Response.json({
+            rt_cd: '0',
+            output1: [
+              {
+                odno: '0000008801',
+                ord_dt: '20261223',
+                ord_tmd: '093510',
+                pdno: '005930',
+                prdt_name: '삼성전자',
+                sll_buy_dvsn_cd: '02',
+                ord_qty: '1',
+                ord_unpr: '70000',
+                ord_dvsn_cd: '00',
+                tot_ccld_qty: '1',
+                tot_ccld_amt: '70000',
+                avg_prvs: '70000',
+                rmn_qty: '0',
+                cncl_yn: 'N',
+                ord_gno_brno: '91252',
+              },
+            ],
+          });
+        }
+        throw new Error(`unexpected ${u}`);
+      },
+      0,
+      undefined,
+      () => Date.now(),
+    );
+    const paperRace = new PaperBroker(store1, kisRace);
+
+    // [2-a] 0건 응답 스냅샷 오염 차단 검증
+    const raceZeroRes = await paperRace.observeUnknownOrdersReadOnly({
+      attempt: 1,
+      expectedAccountFingerprint: kisRace.accountFingerprint(),
+      isStillValid: () => true,
+    });
+    assert.equal(raceZeroRes.querySucceeded, true);
+    assert.equal(raceZeroRes.allUniqueTerminal, false);
+    assert.equal(
+      store1.findPaperOrder(queriedOrderId)?.unknownObservation?.observedCandidateCount,
+      0,
+      '조회 시작 시점에 고정된 기존 unknown 주문은 정상적으로 0건 관측이 기록되어야 한다',
+    );
+    assert.equal(
+      store1.findPaperOrder(concurrentSendingOrderId)?.unknownObservation,
+      undefined,
+      '조회 도중 sending->unknown으로 전이된 주문은 이전 스냅샷의 0건 결과로 오염되면 절대 안 된다',
+    );
+    assert.equal(
+      store1
+        .paperAudit(concurrentSendingOrderId)
+        .filter((a) => a.actor === 'system' && a.action === 'recovery-inspect').length,
+      0,
+      '조회 대상 집합(queriedRequestIds) 밖의 신규 unknown 주문에는 자동 관측 감사가 기록되면 안 된다',
+    );
+
+    // [2-b] 기존 주문 유일 종결 + 조회 중 신규 unknown 전이 공존 시 2차 조기 생략 차단 검증
+    rawDb.prepare('DELETE FROM paper_orders WHERE request_id = ?').run(concurrentSendingOrderId);
+    const concurrentSendingOrderId2 = randomUUID();
+    store1.savePaper({
+      requestId: concurrentSendingOrderId2,
+      code: '035720',
+      side: 'buy',
+      qty: 1,
+      price: 50_000,
+      createdAt: new Date().toISOString(),
+      tradeDate: '20261223',
+      status: 'sending',
+      filled: 0,
+      remaining: 1,
+      message: '2번째 조회 도중 unknown으로 전이될 주문',
+    });
+    raceMode = 'terminal_first';
+    targetTransitionId = concurrentSendingOrderId2;
+    const raceRes = await paperRace.observeUnknownOrdersReadOnly({
+      attempt: 1,
+      expectedAccountFingerprint: kisRace.accountFingerprint(),
+      isStillValid: () => true,
+    });
+
+    assert.equal(raceRes.querySucceeded, true);
+    assert.equal(
+      raceRes.allUniqueTerminal,
+      false,
+      '조회 중 신규 unknown 전이 주문이 있으면 기존 주문이 유일 종결이어도 2차 대조를 조기 생략하면 안 된다',
+    );
+    assert.equal(
+      store1.findPaperOrder(queriedOrderId)?.unknownObservation?.observedCandidateCount,
+      1,
+      '조회 시작 시점에 고정된 기존 unknown 주문은 정상 갱신되어야 한다',
+    );
+    assert.equal(
+      store1.findPaperOrder(concurrentSendingOrderId2)?.unknownObservation,
+      undefined,
+      '조회 도중 sending->unknown으로 전이된 주문은 이전 스냅샷으로 오염되면 절대 안 된다',
+    );
+    rawDb.prepare('DELETE FROM paper_orders').run();
+
+    // -------------------------------------------------------------------------
+    // [3] Panelist A / R2 Minor 1:
+    //     2개 독립 SQLite 연결(store1, store2)에서 장전 자동 무장(requirePreOpenWindow:true)이
+    //     1차 초기 대조(paper.refresh) 및 post-refresh 검사(service.ts:6076)까지 모두 통과한 뒤,
+    //     최종 DB 저장 트랜잭션(setAutopilotArmedStateInTx / forbidClearHaltIfHalted) 진입 직전에
+    //     2번째 연결(store2)이 reconcile_failed 정지를 주입했을 때 409 AUTOPILOT_HALTED로 덮어쓰기를 원자 차단!
+    // -------------------------------------------------------------------------
+    t.mock.timers.setTime(new Date('2026-12-24T08:40:00.000+09:00').getTime());
+    store1.setAutopilotArmedState(false, null, { clearHalt: true });
+    store1.updateAutopilotPolicy(store1.autopilotConfig().revision, {
+      useStudioCandidates: true,
+    });
+
+    const lateConn2HaltIso = '2026-12-23T23:40:04.000Z';
+    let injectedBeforeFinalTx = false;
+    let finalArmedTxEntered = 0;
+    let finalArmedTxRejectedByHalt = false;
+
+    const origSetArmed = store1.setAutopilotArmedState.bind(store1);
+    store1.setAutopilotArmedState = ((armed, armedAt, extra) => {
+      if (armed && extra?.forbidClearHaltIfHalted) {
+        finalArmedTxEntered += 1;
+      }
+      try {
+        return origSetArmed(armed, armedAt, extra);
+      } catch (err) {
+        if (err instanceof AutopilotHaltedConflictError) {
+          finalArmedTxRejectedByHalt = true;
+        }
+        throw err;
+      }
+    }) as typeof store1.setAutopilotArmedState;
+
+    const kisConn1 = new KisClient(
+      TEST_CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/oauth2/tokenP')) {
+          return Response.json({ access_token: 'tok-2conn', expires_in: 86_400 });
+        }
+        if (u.includes('/inquire-balance')) {
+          return Response.json(buildBalanceJson());
+        }
+        if (u.includes('/inquire-daily-ccld')) {
+          return Response.json({ rt_cd: '0', output1: [] });
+        }
+        throw new Error(`unexpected ${u}`);
+      },
+      0,
+      undefined,
+      () => Date.now(),
+    );
+
+    const bundle2Conn = makeAutopilotBundle({
+      store: store1,
+      kis: kisConn1,
+      readPromotedStudioCandidates: () => {
+        // 이 콜백(service.ts:6155)은 초기 paper.refresh(true) 및 post-refresh latestCfg.halted 검사(6076)를
+        // 이미 통과한 뒤 최종 setAutopilotArmedState(6282) 직전 구간에서 실행된다!
+        assert.equal(
+          store2.autopilotConfig().halted,
+          false,
+          '주입 직전까지는 초기 대조 및 중간 정지 검사를 정상 통과한 비정지 상태여야 한다',
+        );
+        store2.setAutopilotHaltedState(true, 'reconcile_failed', {
+          haltedAt: lateConn2HaltIso,
+          haltedAccount: kisConn1.accountFingerprint(),
+        });
+        injectedBeforeFinalTx = true;
+        return [];
+      },
+    });
+
+    await assert.rejects(
+      bundle2Conn.autopilot.arm({ requirePreOpenWindow: true }),
+      (err: unknown) => {
+        assert.ok(err instanceof AutopilotHttpError);
+        assert.equal(err.status, 409);
+        assert.equal(err.reasonCode, 'AUTOPILOT_HALTED');
+        return true;
+      },
+    );
+
+    assert.equal(injectedBeforeFinalTx, true, '2번째 SQLite 연결 정지 주입이 실행되어야 한다');
+    assert.equal(
+      finalArmedTxEntered,
+      1,
+      '중간 검사가 아니라 최종 setAutopilotArmedStateInTx(forbidClearHaltIfHalted:true)까지 실제로 도달해 검증되어야 한다',
+    );
+    assert.equal(
+      finalArmedTxRejectedByHalt,
+      true,
+      '최종 쓰기 트랜잭션 내부에서 AutopilotHaltedConflictError로 원자 거부되어야 한다',
+    );
+
+    const persistedViaConn2 = store2.autopilotConfig();
+    assert.equal(persistedViaConn2.armed, false);
+    assert.equal(persistedViaConn2.halted, true);
+    assert.equal(persistedViaConn2.haltReason, 'reconcile_failed');
+    assert.equal(persistedViaConn2.haltedAt, lateConn2HaltIso);
+    assert.equal(bundle2Conn.autopilot.snapshot().phase, 'halted');
+    assert.equal(bundle2Conn.autopilot.snapshot().haltReason, 'reconcile_failed');
+    assert.equal(bundle2Conn.autopilot.snapshot().haltedSince, lateConn2HaltIso);
+
+    bundle2Conn.closeBundle();
+    rawDb.close();
+    store2.close();
+    store1.close();
   } finally {
     console.error = origError;
     rmSync(root, { recursive: true, force: true });

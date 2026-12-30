@@ -5609,7 +5609,6 @@ export class PaperAutopilot {
       }
       const parsed = paperAutopilotArmInputSchema.parse(rawInput ?? {});
       this.closed = false;
-      this.cancelUnknownAutoReconcile('arm_requested');
       this.tryFlushPendingPersistence();
       const cfg = this.store.autopilotConfig();
       this.lastKnownConfig = { revision: cfg.revision, policy: cfg.policy };
@@ -5848,6 +5847,9 @@ export class PaperAutopilot {
         );
       }
 
+      // Track A Panelist A 보완: 모든 사전 가드(AUTOPILOT_HALTED, UNKNOWN_ORDER 등)를 통과해 실제로 arming 전환에 성공한 시점에만
+      // 예약된 자동 대조를 취소하여, 정지 중 거부된 arm() 요청이 기존 정지 회차의 잔여 2차 대조를 조기 폐기하지 못하도록 보호한다.
+      this.cancelUnknownAutoReconcile('arm_requested');
       ++this.controlGeneration;
       const myGen = ++this.armGeneration;
       if (!rearmingFromProtectiveOnly) {

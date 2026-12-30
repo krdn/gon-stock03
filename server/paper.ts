@@ -3189,6 +3189,10 @@ export class PaperBroker {
         };
       }
 
+      // Track A 경합 방어: KIS 조회(balance / dailyOrders) 착수 직전에 확인된 활성 unknown 주문 집합(queriedRequestIds)만 고정하여,
+      // 비동기 HTTP 왕복 도중 다른 연결·요청에서 새로 sending -> unknown으로 전이된 주문이 조회 이전 스냅샷(0건 등)으로 오염되지 않도록 차단한다.
+      const queriedRequestIds = new Set(initialUnknowns.map((o) => o.requestId));
+
       const rowsByDate = new Map<string, BrokerOrder[]>();
       try {
         const connection = await this.kis.balance(true, { signal: options.signal });
@@ -3206,9 +3210,24 @@ export class PaperBroker {
         }
 
         const postBalanceOrders = this.store.paperOrders();
-        const postBalanceUnknowns = postBalanceOrders.filter((o) => o.status === 'unknown');
+        const postBalanceAllUnknowns = postBalanceOrders.filter((o) => o.status === 'unknown');
+        const postBalanceUnknowns = postBalanceAllUnknowns.filter((o) =>
+          queriedRequestIds.has(o.requestId),
+        );
+        const postBalanceUnqueriedCount =
+          postBalanceAllUnknowns.length - postBalanceUnknowns.length;
         const postBalanceSendingCount = postBalanceOrders.filter((o) => o.status === 'sending').length;
         if (postBalanceUnknowns.length === 0) {
+          if (postBalanceUnqueriedCount > 0) {
+            return {
+              aborted: false,
+              querySucceeded: true,
+              activeUnknownCount: postBalanceUnqueriedCount,
+              allUniqueTerminal: false,
+              summary: `조회 시작 후 신규 전환된 응답 불명 주문 ${postBalanceUnqueriedCount}건 잔존 · 후속 대조 필요`,
+              observedOrders: [],
+            };
+          }
           if (postBalanceSendingCount > 0) {
             return {
               aborted: false,
@@ -3255,7 +3274,8 @@ export class PaperBroker {
           if (!checkStillActive()) {
             return null;
           }
-          const txUnknowns = this.store.paperOrders().filter((o) => o.status === 'unknown');
+          const allTxUnknowns = this.store.paperOrders().filter((o) => o.status === 'unknown');
+          const txUnknowns = allTxUnknowns.filter((o) => queriedRequestIds.has(o.requestId));
           const out: ObserveUnknownOrdersResult['observedOrders'] = [];
           for (const ord of txUnknowns) {
             // M2 & M4: 현재 시도의 실패 감사 레코드(auditObs)는 항상 순수한 실패 결과(attempt, outcome='error', 후보수 없음)로 기록하고,
@@ -3286,7 +3306,7 @@ export class PaperBroker {
               });
             }
           }
-          return { count: txUnknowns.length, out };
+          return { count: allTxUnknowns.length, out };
         });
 
         if (errorObserved === null) {
@@ -3310,20 +3330,24 @@ export class PaperBroker {
         }
         const allLocalOrders = this.store.paperOrdersAll();
         const txActiveOrders = this.store.paperOrders();
-        const txUnknowns = txActiveOrders.filter((o) => o.status === 'unknown');
+        const allTxUnknowns = txActiveOrders.filter((o) => o.status === 'unknown');
+        const txUnknowns = allTxUnknowns.filter((o) => queriedRequestIds.has(o.requestId));
+        const txUnqueriedUnknownCount = allTxUnknowns.length - txUnknowns.length;
         const txSendingCount = txActiveOrders.filter((o) => o.status === 'sending').length;
         if (txUnknowns.length === 0) {
           return {
-            activeUnknownCount: 0,
+            activeUnknownCount: allTxUnknowns.length,
+            unqueriedUnknownCount: txUnqueriedUnknownCount,
             sendingCount: txSendingCount,
-            allUniqueTerminal: txSendingCount === 0,
+            allUniqueTerminal: txSendingCount === 0 && txUnqueriedUnknownCount === 0,
             missingDate: false,
             observedOrders: [] as ObserveUnknownOrdersResult['observedOrders'],
           };
         }
         if (txUnknowns.some((o) => !rowsByDate.has(o.tradeDate))) {
           return {
-            activeUnknownCount: txUnknowns.length,
+            activeUnknownCount: allTxUnknowns.length,
+            unqueriedUnknownCount: txUnqueriedUnknownCount,
             sendingCount: txSendingCount,
             allUniqueTerminal: false,
             missingDate: true,
@@ -3430,7 +3454,7 @@ export class PaperBroker {
           }
         }
 
-        let allUniqueTerminal = txSendingCount === 0;
+        let allUniqueTerminal = txSendingCount === 0 && txUnqueriedUnknownCount === 0;
         const observedOrders: ObserveUnknownOrdersResult['observedOrders'] = [];
 
         for (const item of preMatches) {
@@ -3525,12 +3549,20 @@ export class PaperBroker {
             orderObs = priorAnchor ? { ...auditObs, firstUniqueExecution: priorAnchor } : auditObs;
           } else if (item.kind === 'zero') {
             allUniqueTerminal = false;
+            const hadPriorPositiveFill =
+              priorAnchor !== undefined ||
+              (item.order.unknownObservation?.outcome === 'observed' &&
+                item.order.unknownObservation.observedCandidateCount === 1 &&
+                (item.order.unknownObservation.observedFilledQty ?? 0) > 0);
             auditObs = {
               observedAt: observedAtIso,
               attempt: options.attempt,
               outcome: 'observed',
               observedCandidateCount: 0,
-              observedStatusHint: 'unreceived_suspected',
+              observedStatusHint: hadPriorPositiveFill ? 'ambiguous' : 'unreceived_suspected',
+              ...(hadPriorPositiveFill
+                ? { errorSummary: '선행 체결 관측 후 재조회 불일치 · 수동 확인 필요' }
+                : {}),
             };
             orderObs = priorAnchor ? { ...auditObs, firstUniqueExecution: priorAnchor } : auditObs;
           } else {
@@ -3562,7 +3594,8 @@ export class PaperBroker {
         }
 
         return {
-          activeUnknownCount: txUnknowns.length,
+          activeUnknownCount: allTxUnknowns.length,
+          unqueriedUnknownCount: txUnqueriedUnknownCount,
           sendingCount: txSendingCount,
           allUniqueTerminal: observedOrders.length > 0 && allUniqueTerminal,
           missingDate: false,
@@ -3584,7 +3617,17 @@ export class PaperBroker {
           observedOrders: [],
         };
       }
-      if (txOutcome.activeUnknownCount === 0) {
+      if (txOutcome.observedOrders.length === 0) {
+        if (txOutcome.unqueriedUnknownCount > 0) {
+          return {
+            aborted: false,
+            querySucceeded: true,
+            activeUnknownCount: txOutcome.activeUnknownCount,
+            allUniqueTerminal: false,
+            summary: `조회 시작 후 신규 전환된 응답 불명 주문 ${txOutcome.unqueriedUnknownCount}건 잔존 · 후속 대조 필요`,
+            observedOrders: [],
+          };
+        }
         if (txOutcome.sendingCount > 0) {
           return {
             aborted: false,
@@ -3622,6 +3665,9 @@ export class PaperBroker {
           return `${entry.code} ${sideKo} ${entry.qty}주 → 유일 후보 1건(${hintKo})`;
         }
         if (o.observedCandidateCount === 0) {
+          if (o.firstUniqueExecution !== undefined || o.observedStatusHint === 'ambiguous') {
+            return `${entry.code} ${sideKo} ${entry.qty}주 → 선행 체결 관측 후 재조회 불일치 · 수동 확인 필요`;
+          }
           return `${entry.code} ${sideKo} ${entry.qty}주 → 브로커 일치 후보 0건(미접수 의심·추가 확인 필요)`;
         }
         if (o.errorSummary) {
@@ -3629,9 +3675,13 @@ export class PaperBroker {
         }
         return `${entry.code} ${sideKo} ${entry.qty}주 → 다중/모호 후보(${o.observedCandidateCount ?? '모호'}건)`;
       });
+      const unqueriedNote =
+        txOutcome.unqueriedUnknownCount > 0
+          ? ` · 조회 중 신규 불명 주문 ${txOutcome.unqueriedUnknownCount}건 후속 확인 필요`
+          : '';
       const sendingNote =
         txOutcome.sendingCount > 0 ? ` · 전송 중(sending) ${txOutcome.sendingCount}건 잔존` : '';
-      const summary = `${options.attempt}차 자동 읽기 전용 대조 완료 (${detailParts.join('; ')}${sendingNote}) · 수동 복구 확정 필요`;
+      const summary = `${options.attempt}차 자동 읽기 전용 대조 완료 (${detailParts.join('; ')}${unqueriedNote}${sendingNote}) · 수동 복구 확정 필요`;
       return {
         aborted: false,
         querySucceeded: true,
