@@ -16,7 +16,6 @@ import {
   AUTOPILOT_WS_INITIAL_RECONNECT_MS,
   AUTOPILOT_WS_INITIAL_YIELD_MAX_MS,
   AUTOPILOT_WS_RETRY_BASE_MS,
-  AUTOPILOT_WS_YIELD_QUOTE_FRESH_MS,
   AUTOPILOT_WS_YIELD_STOP_BUFFER_PCT,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   MAX_AUTOPILOT_EVENTS,
@@ -456,6 +455,8 @@ const SUPERVISOR_BACKOFF_MAX_EXPONENT = 6;
 const SUPERVISOR_BACKOFF_JITTER_RATIO = 0.2;
 const POST_CLOSE_JITTER_MIN_MS = 1_000;
 const POST_CLOSE_JITTER_MAX_MS = 4_000;
+const OPENING_WS_SWEEP_JITTER_MIN_MS = 7_000;
+const OPENING_WS_SWEEP_JITTER_MAX_MS = 8_500;
 const MAX_OPEN_UNIT_RANDOM = 1 - Number.EPSILON;
 
 /**
@@ -492,6 +493,25 @@ export function computePostCloseJitterOffsetMs(rawRandom: number): number {
   const spanMs = POST_CLOSE_JITTER_MAX_MS - POST_CLOSE_JITTER_MIN_MS;
   const candidateMs = POST_CLOSE_JITTER_MIN_MS + Math.round(u * spanMs);
   return Math.min(POST_CLOSE_JITTER_MAX_MS, Math.max(POST_CLOSE_JITTER_MIN_MS, candidateMs));
+}
+
+/**
+ * `pre_open_ready`에서 정규장 정각 개장(`09:00:00 KST` 등 `HH:00:00`) 첫 연결 진입 시
+ * KIS VTS 벽시계 정각 TCP 스윕(`HH:00:01~06`)에 의한 이중 단절·`EGW00215` 대조 충돌을 회피하기 위한
+ * 거래일별 개장 지터 오프셋(`7_000..8_500ms`)을 계산한다(`#527` 조건 4).
+ * - 비수치·`NaN`·`±Infinity` 또는 `[0, 1]` 범위 외 입력은 `7_000ms` 하한으로 폴백한다.
+ */
+export function computeOpeningWsSweepJitterOffsetMs(rawRandom: number): number {
+  if (typeof rawRandom !== 'number' || !Number.isFinite(rawRandom) || rawRandom < 0 || rawRandom > 1) {
+    return OPENING_WS_SWEEP_JITTER_MIN_MS;
+  }
+  const u = clampAutopilotUnitRandom(rawRandom);
+  const spanMs = OPENING_WS_SWEEP_JITTER_MAX_MS - OPENING_WS_SWEEP_JITTER_MIN_MS;
+  const candidateMs = OPENING_WS_SWEEP_JITTER_MIN_MS + Math.round(u * spanMs);
+  return Math.min(
+    OPENING_WS_SWEEP_JITTER_MAX_MS,
+    Math.max(OPENING_WS_SWEEP_JITTER_MIN_MS, candidateMs),
+  );
 }
 
 /**
@@ -672,6 +692,9 @@ export class PaperAutopilot {
   private postCloseJitterTimer?: ReturnType<typeof setTimeout>;
   private pendingPostCloseWakeup = false;
   private postCloseJitterSample: { day: string; offsetMs: number } | null = null;
+  private openingWsJitterTimer?: ReturnType<typeof setTimeout>;
+  private pendingOpeningWsWakeup = false;
+  private openingWsJitterSample: { day: string; offsetMs: number } | null = null;
   private pendingPersistenceTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
   private supervisorRunning = false;
@@ -680,10 +703,14 @@ export class PaperAutopilot {
   private blockedAlertCooldownUntil = new Map<string, number>();
   private lastBlockedAlertPruneDay: string | null = null;
   private readonly settlementReallocHoldWarnUntil = new Map<string, number>();
+  private wsEstablishInFlight = false;
   private wsResubscribeInFlight = false;
   private pendingWsResubscribe: { day: string; codes: string[]; expectedGen: number } | null = null;
   private wsEstablishSeq = 0;
   private wsInitialFastReconnectPending = false;
+  private yieldedToAutoReconcile = false;
+  private lastAutoReconcileUrgentPollMs = -Infinity;
+  private lastOpeningSweepUrgentPollMs = -Infinity;
   private inMemoryUnverifiedKeys = new Set<string>();
   private pendingBaselinePersist = new Map<
     string,
@@ -854,6 +881,7 @@ export class PaperAutopilot {
       onReady: () => {
         if (!this.armed || this.realtime.socketOwner() !== 'autopilot') return;
         this.clearWsReconnectTimer();
+        this.clearOpeningWsJitterTimer();
         this.wsMode = 'live_ws';
         // Sticky Mode Latch: protectiveOnlyLatch가 활성화된 동안에는 WS 복구(onReady)가 절대 일반 매수 가능 상태(live_ws)로 캡을 덮어쓰지 못한다.
         this.phase = this.protectiveOnlyLatch ? 'protective_only' : 'live_ws';
@@ -864,6 +892,9 @@ export class PaperAutopilot {
         this.wsInitialReconnectDelayMs = AUTOPILOT_WS_INITIAL_RECONNECT_MS;
         this.wsYieldedInCurrentDisconnect = false;
         this.lastRecordedWsYieldOutcome = null;
+        this.yieldedToAutoReconcile = false;
+        this.lastAutoReconcileUrgentPollMs = -Infinity;
+        this.lastOpeningSweepUrgentPollMs = -Infinity;
         this.liveWsEstablishedAtMs = this.now();
         this.recordEvent(
           'info',
@@ -905,7 +936,36 @@ export class PaperAutopilot {
       },
       onReconcileFailed: () => {
         if (!this.armed) return;
+        const hadAutoReconcileYield = this.yieldedToAutoReconcile;
+        this.yieldedToAutoReconcile = false;
         this.enterDefenseOnly('실시간 대조 미완료 · REST 방어 모드로 보호 감시 전환');
+        if (
+          hadAutoReconcileYield &&
+          !this.closed &&
+          this.armed &&
+          this.phase !== 'halted' &&
+          !(Number.isFinite(this.nextSupervisorRetryAtMs) && this.now() < this.nextSupervisorRetryAtMs)
+        ) {
+          const expectedGen = this.armGeneration;
+          if (this.supervisorRunning) {
+            this.pendingReconnect = true;
+          } else {
+            queueMicrotask(() => {
+              if (
+                this.closed ||
+                !this.armed ||
+                this.phase === 'halted' ||
+                expectedGen !== this.armGeneration ||
+                this.supervisorRunning
+              ) {
+                return;
+              }
+              void this.runSupervisorTick().catch((err) => {
+                this.handleSupervisorError(err);
+              });
+            });
+          }
+        }
       },
     });
   }
@@ -1802,6 +1862,7 @@ export class PaperAutopilot {
     // 1) 어떠한 DB 읽기·쓰기보다 먼저 최우선으로 세대 증가 · 메모리 정지 전환 · 타이머/큐 정리 · 실시간 소켓 소유권 해제
     ++this.controlGeneration;
     ++this.armGeneration;
+    ++this.wsEstablishSeq;
     this.armInFlight = null;
     this.armed = false;
     this.armedAt = null;
@@ -1817,6 +1878,9 @@ export class PaperAutopilot {
     this.wsInitialReconnectDelayMs = AUTOPILOT_WS_INITIAL_RECONNECT_MS;
     this.wsYieldedInCurrentDisconnect = false;
     this.lastRecordedWsYieldOutcome = null;
+    this.yieldedToAutoReconcile = false;
+    this.lastAutoReconcileUrgentPollMs = -Infinity;
+    this.lastOpeningSweepUrgentPollMs = -Infinity;
     this.pendingWsResubscribe = null;
     this.haltReason = reason;
     this.stopSupervisorTimer();
@@ -2012,6 +2076,7 @@ export class PaperAutopilot {
 
     ++this.controlGeneration;
     ++this.armGeneration;
+    ++this.wsEstablishSeq;
     this.armInFlight = null;
     this.armed = false;
     this.armedAt = null;
@@ -2026,6 +2091,9 @@ export class PaperAutopilot {
     this.wsInitialReconnectDelayMs = AUTOPILOT_WS_INITIAL_RECONNECT_MS;
     this.wsYieldedInCurrentDisconnect = false;
     this.lastRecordedWsYieldOutcome = null;
+    this.yieldedToAutoReconcile = false;
+    this.lastAutoReconcileUrgentPollMs = -Infinity;
+    this.lastOpeningSweepUrgentPollMs = -Infinity;
     this.liveWsEstablishedAtMs = -Infinity;
     this.pendingWsResubscribe = null;
     this.activePostCloseSyncWatchers.clear();
@@ -2104,6 +2172,15 @@ export class PaperAutopilot {
     return offsetMs;
   }
 
+  private resolveOpeningWsSweepJitterOffsetMs(day: string): number {
+    if (this.openingWsJitterSample && this.openingWsJitterSample.day === day) {
+      return this.openingWsJitterSample.offsetMs;
+    }
+    const offsetMs = computeOpeningWsSweepJitterOffsetMs(this.sampleRawRandom());
+    this.openingWsJitterSample = { day, offsetMs };
+    return offsetMs;
+  }
+
   private handleSupervisorError(err: unknown, context = '수퍼바이저 루프 예외'): void {
     const nowMs = this.now();
     const backoffMs = computeSupervisorBackoffMs(this.supervisorFailureCount, this.sampleRawRandom());
@@ -2164,6 +2241,49 @@ export class PaperAutopilot {
     return this.postCloseJitterTimer !== undefined;
   }
 
+  private clearOpeningWsJitterTimer(): void {
+    if (this.openingWsJitterTimer !== undefined) {
+      clearTimeout(this.openingWsJitterTimer);
+      this.openingWsJitterTimer = undefined;
+    }
+    this.pendingOpeningWsWakeup = false;
+  }
+
+  /**
+   * `pre_open_ready -> HH:00:00` 정각 개장 첫 WS 연결 시 `HH:00:07.0~08.5 KST` 스윕 회피 목표 시각에
+   * 수퍼바이저를 깨우는 단일 `unref()` 타이머를 예약한다(`#527` 조건 4).
+   */
+  private scheduleOpeningWsJitterTimer(delayMs: number, expectedArmGen: number): void {
+    this.clearOpeningWsJitterTimer();
+    if (this.closed || !this.armed || this.phase === 'halted' || this.armGeneration !== expectedArmGen) {
+      return;
+    }
+    const boundedDelayMs = Math.max(0, Number.isFinite(delayMs) ? Math.ceil(delayMs) : 0);
+    this.openingWsJitterTimer = setTimeout(() => {
+      this.openingWsJitterTimer = undefined;
+      if (
+        this.closed ||
+        !this.armed ||
+        this.phase === 'halted' ||
+        this.armGeneration !== expectedArmGen
+      ) {
+        return;
+      }
+      if (this.supervisorRunning) {
+        this.pendingOpeningWsWakeup = true;
+        return;
+      }
+      void this.runSupervisorTick().catch((err) => {
+        this.handleSupervisorError(err);
+      });
+    }, boundedDelayMs);
+    this.openingWsJitterTimer.unref();
+  }
+
+  hasActiveOpeningWsJitterTimer(): boolean {
+    return this.openingWsJitterTimer !== undefined;
+  }
+
   private clearWsReconnectTimer(): void {
     if (this.wsReconnectTimer !== undefined) {
       clearTimeout(this.wsReconnectTimer);
@@ -2174,8 +2294,111 @@ export class PaperAutopilot {
   }
 
   /**
+   * `supervisorRunning === true`(방어 폴링 실행 중)이더라도 아래 4대 안전 조건을 모두 만족할 때만
+   * 비차단으로 1차 WS 재개설(`tryEstablishWsOrFallback`)을 즉시 착수한다(`#527` 조건 2).
+   * 1. `nextSupervisorRetryAtMs` 백오프 통과
+   * 2. `wsMode === 'defense_only_rest' && wsReconnectAttempts === 1`
+   * 3. 당일 유효 메모리 `approval_key` 보유(REST 호출 0회 확정)
+   * 4. `checkRuntimeSafetyGuards`, `accountLease.verifyActiveOwnershipOnDisk`, `protectiveOnlyLatch` 필터,
+   *    `!queue.hasHighPriorityPendingOrActive()` 공통 안전 가드 통과
+   */
+  private tryStartNonBlockingInitialWsReconnect(
+    fireDay: string,
+    fireNowMs: number,
+    expectedArmGen: number,
+  ): boolean {
+    if (
+      this.dedicatedRun ||
+      this.closed ||
+      !this.armed ||
+      this.phase === 'halted' ||
+      this.armGeneration !== expectedArmGen ||
+      this.wsEstablishInFlight ||
+      this.wsResubscribeInFlight
+    ) {
+      return false;
+    }
+    if (Number.isFinite(this.nextSupervisorRetryAtMs) && fireNowMs < this.nextSupervisorRetryAtMs) {
+      return false;
+    }
+    if (this.wsMode !== 'defense_only_rest' || this.wsReconnectAttempts !== 1) {
+      return false;
+    }
+    if (this.activeDay !== null && this.activeDay !== fireDay) {
+      return false;
+    }
+    const fireDayCompact = fireDay.replaceAll('-', '');
+    if (afterCloseBuffer(fireDayCompact, fireNowMs, this.effectiveNoticeFor(fireDay))) {
+      return false;
+    }
+    const htsId = this.realtime.configuredHtsId();
+    const approvalKey = this.realtime.configuredApprovalKey();
+    const hasReusableSameDayKey =
+      Boolean(htsId) &&
+      Boolean(approvalKey) &&
+      this.realtime.morningRun().session === fireDay;
+    if (!hasReusableSameDayKey) {
+      return false;
+    }
+    if (this.queue.hasHighPriorityPendingOrActive()) {
+      return false;
+    }
+
+    try {
+      this.checkRuntimeSafetyGuards(fireDay);
+      if (
+        this.closed ||
+        !this.armed ||
+        (this.phase as PaperAutopilotPhase) === 'halted' ||
+        this.armGeneration !== expectedArmGen
+      ) {
+        return true;
+      }
+      if (!this.dedicatedRun && this.kis.configured() && this.activeLeaseHandleId !== null) {
+        const supFp = this.kis.accountFingerprint();
+        if (
+          !this.accountLease.verifyActiveOwnershipOnDisk(supFp, this.activeLeaseHandleId, {
+            enforceTtl: false,
+          })
+        ) {
+          this.handleAccountLeaseLost(
+            '비차단 1차 WS 재개설 점검 중 디스크 계좌 Lease 소유권 상실(타 인스턴스 회수 또는 해제)이 감지되어 자율 운용을 즉시 해제했습니다.',
+          );
+          return true;
+        }
+      }
+      const account = this.accountKey();
+      const book = this.store.autopilotSignalBook(account, fireDay)?.book ?? null;
+      const codes = this.protectiveOnlyLatch
+        ? this.store
+            .autopilotPositions(account)
+            .filter((p) => p.managedByAutopilot && p.qty > 0)
+            .map((p) => p.code)
+            .slice(0, MAX_AUTOPILOT_WS_SUBSCRIPTIONS)
+        : (book?.subscribedCodes ?? []);
+      if (codes.length === 0) {
+        return false;
+      }
+      if (this.queue.hasHighPriorityPendingOrActive()) {
+        return false;
+      }
+      void this.tryEstablishWsOrFallback(fireDay, codes, expectedArmGen).catch((err) => {
+        this.handleSupervisorError(err);
+      });
+      return true;
+    } catch (err) {
+      if (isSqliteBusyError(err)) {
+        return false;
+      }
+      this.handleSupervisorError(err);
+      return true;
+    }
+  }
+
+  /**
    * `DEFENSE_ONLY` 진입 시 계산된 백오프 시각(`backoffMs`)에 정확히 수퍼바이저 재연결 평가를 깨우는 단일 타이머를 예약한다.
-   * 기존 2초 `supervisorTimer` 주기 위상 대기를 제거하되, 수퍼바이저 실행 중 발화하면 `pendingReconnect` 1회 플래그로 위임한다.
+   * 기존 2초 `supervisorTimer` 주기 위상 대기를 제거하되, 수퍼바이저 실행 중 발화하면 무-REST 1차 안전 조건 충족 시에만
+   * 비차단으로 즉시 WS 개설을 착수하고 그 외에는 `pendingReconnect` 1회 플래그로 위임한다(`#527` 조건 2).
    */
   private scheduleWsReconnectTimer(backoffMs: number): void {
     this.clearWsReconnectTimer();
@@ -2210,7 +2433,9 @@ export class PaperAutopilot {
         return;
       }
       if (this.supervisorRunning) {
-        this.pendingReconnect = true;
+        if (!this.tryStartNonBlockingInitialWsReconnect(fireDay, fireNowMs, expectedArmGen)) {
+          this.pendingReconnect = true;
+        }
         return;
       }
       void this.runSupervisorTick().catch((err) => {
@@ -2231,6 +2456,7 @@ export class PaperAutopilot {
     }
     this.clearWsReconnectTimer();
     this.clearPostCloseJitterTimer();
+    this.clearOpeningWsJitterTimer();
   }
 
   /**
@@ -2990,6 +3216,7 @@ export class PaperAutopilot {
     this.closed = true;
     ++this.controlGeneration;
     ++this.armGeneration;
+    ++this.wsEstablishSeq;
     this.armInFlight = null;
     this.stopSupervisorTimer();
     this.stopIdlePreOpenBackfillTimer();
@@ -3009,6 +3236,9 @@ export class PaperAutopilot {
     this.wsInitialReconnectDelayMs = AUTOPILOT_WS_INITIAL_RECONNECT_MS;
     this.wsYieldedInCurrentDisconnect = false;
     this.lastRecordedWsYieldOutcome = null;
+    this.yieldedToAutoReconcile = false;
+    this.lastAutoReconcileUrgentPollMs = -Infinity;
+    this.lastOpeningSweepUrgentPollMs = -Infinity;
     this.liveWsEstablishedAtMs = -Infinity;
     this.pendingWsResubscribe = null;
     this.activePostCloseSyncWatchers.clear();
@@ -4552,7 +4782,10 @@ export class PaperAutopilot {
       !this.armed ||
       this.protectiveOnlyLatch ||
       this.phase === 'halted' ||
-      (this.wsMode !== 'live_ws' && this.wsMode !== 'connecting' && !this.wsResubscribeInFlight)
+      (this.wsMode !== 'live_ws' &&
+        this.wsMode !== 'connecting' &&
+        !this.wsResubscribeInFlight &&
+        !this.wsEstablishInFlight)
     ) {
       return;
     }
@@ -4565,7 +4798,7 @@ export class PaperAutopilot {
     }
     const nextUnique = [...new Set(nextSubscribedCodes)].slice(0, MAX_AUTOPILOT_WS_SUBSCRIPTIONS);
     const expectedGen = this.armGeneration;
-    if (this.wsResubscribeInFlight) {
+    if (this.wsResubscribeInFlight || this.wsEstablishInFlight) {
       this.pendingWsResubscribe = { day, codes: nextUnique, expectedGen };
       return;
     }
@@ -4607,6 +4840,7 @@ export class PaperAutopilot {
           continue;
         }
         if (nextReq.codes.length === 0) {
+          ++this.wsEstablishSeq;
           if (currentSet.size > 0 || this.realtime.socketOwner() === 'autopilot') {
             this.realtime.stopAutopilot(nextReq.expectedGen);
           }
@@ -5881,6 +6115,7 @@ export class PaperAutopilot {
       this.cancelUnknownAutoReconcile('arm_requested');
       ++this.controlGeneration;
       const myGen = ++this.armGeneration;
+      ++this.wsEstablishSeq;
       if (!rearmingFromProtectiveOnly) {
         this.phase = 'arming';
       }
@@ -5936,6 +6171,7 @@ export class PaperAutopilot {
     const parsedReason = paperAutopilotHaltReasonSchema.safeParse(cfg.haltReason);
     const resolvedReason: Exclude<PaperAutopilotHaltReason, null> =
       parsedReason.success && parsedReason.data !== null ? parsedReason.data : 'risk_halted';
+    ++this.wsEstablishSeq;
     this.stopSupervisorTimer();
     this.armed = false;
     this.armedAt = null;
@@ -5995,6 +6231,7 @@ export class PaperAutopilot {
             '초기 KIS 모의 계좌·주문 대조를 완료하지 못해 기존 보호 전용(protective_only) 감시를 유지합니다.',
           );
         }
+        ++this.wsEstablishSeq;
         this.realtime.stopAutopilot(myGen);
         const failNowIso = new Date(this.now()).toISOString();
         const failDetail =
@@ -6396,6 +6633,7 @@ export class PaperAutopilot {
         );
       }
       if (afterCloseBuffer(dayCompact, currentNow, this.effectiveNoticeFor(day))) {
+        ++this.wsEstablishSeq;
         this.realtime.stopAutopilot(myGen);
         if (latestCfg.policy.autoPostClose) {
           await this.runPostCloseIfDue(day);
@@ -6498,6 +6736,9 @@ export class PaperAutopilot {
         }
       }
       try {
+        if (myGen === this.armGeneration) {
+          ++this.wsEstablishSeq;
+        }
         this.realtime.stopAutopilot(myGen);
       } catch {
         // ignore stopAutopilot secondary error
@@ -6566,6 +6807,7 @@ export class PaperAutopilot {
     // 1) 어떠한 DB 읽기·쓰기보다 먼저 최우선으로 세대 증가 · 메모리 해제 · 타이머/큐 정리 · 실시간 소켓 소유권 해제
     ++this.controlGeneration;
     ++this.armGeneration;
+    ++this.wsEstablishSeq;
     this.armInFlight = null;
     this.armed = false;
     this.armedAt = null;
@@ -6582,6 +6824,9 @@ export class PaperAutopilot {
     this.wsInitialReconnectDelayMs = AUTOPILOT_WS_INITIAL_RECONNECT_MS;
     this.wsYieldedInCurrentDisconnect = false;
     this.lastRecordedWsYieldOutcome = null;
+    this.yieldedToAutoReconcile = false;
+    this.lastAutoReconcileUrgentPollMs = -Infinity;
+    this.lastOpeningSweepUrgentPollMs = -Infinity;
     this.liveWsEstablishedAtMs = -Infinity;
     this.pendingWsResubscribe = null;
     this.activePostCloseSyncWatchers.clear();
@@ -6754,32 +6999,42 @@ export class PaperAutopilot {
     codes: string[],
     expectedGen = this.armGeneration,
   ): Promise<void> {
-    if (!this.armed || expectedGen !== this.armGeneration) return;
-    const myEstablishSeq = ++this.wsEstablishSeq;
-    const htsId = this.realtime.configuredHtsId();
-    if (!htsId || codes.length === 0) {
-      if (htsId && codes.length === 0 && this.realtime.socketOwner() !== 'autopilot') {
-        try {
-          this.realtime.reserveAutopilot(expectedGen);
-        } catch (reserveErr) {
-          const reserveDetail =
-            reserveErr instanceof Error
-              ? reserveErr.message
-              : '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패';
-          this.enterDefenseOnly(reserveDetail);
-          this.handleSupervisorError(reserveErr, '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패');
-          return;
-        }
-      }
-      this.enterDefenseOnly(
-        !htsId
-          ? 'KIS_HTS_ID 미주입으로 WebSocket 연결 생략'
-          : '실시간 구독 대상 종목 없음',
-      );
+    if (this.closed || !this.armed || this.phase === 'halted' || expectedGen !== this.armGeneration) {
       return;
     }
-
+    if (this.wsEstablishInFlight) {
+      if (this.wsMode === 'defense_only_rest') {
+        this.pendingReconnect = true;
+      }
+      return;
+    }
+    this.wsEstablishInFlight = true;
+    const myEstablishSeq = ++this.wsEstablishSeq;
+    const dayCompact = day.replaceAll('-', '');
     try {
+      const htsId = this.realtime.configuredHtsId();
+      if (!htsId || codes.length === 0) {
+        if (htsId && codes.length === 0 && this.realtime.socketOwner() !== 'autopilot') {
+          try {
+            this.realtime.reserveAutopilot(expectedGen);
+          } catch (reserveErr) {
+            const reserveDetail =
+              reserveErr instanceof Error
+                ? reserveErr.message
+                : '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패';
+            this.enterDefenseOnly(reserveDetail);
+            this.handleSupervisorError(reserveErr, '빈 구독 집합 전환 중 실시간 세션 소유권 재예약 실패');
+            return;
+          }
+        }
+        this.enterDefenseOnly(
+          !htsId
+            ? 'KIS_HTS_ID 미주입으로 WebSocket 연결 생략'
+            : '실시간 구독 대상 종목 없음',
+        );
+        return;
+      }
+
       // #441 Nit: 장중 재구독/초기 구독 진입 즉시(비동기 approvalKey 발급 대기 포함) phase='arming'으로 표기해 상태 불일치를 제거한다.
       if (!this.protectiveOnlyLatch && this.phase === 'live_ws') {
         this.phase = 'arming';
@@ -6792,7 +7047,18 @@ export class PaperAutopilot {
       if (!approvalKey || rtSessionDate !== day || this.wsReconnectAttempts >= 2) {
         approvalKey = await this.kis.issueApprovalKey({ now: this.now });
       }
-      if (!this.armed || expectedGen !== this.armGeneration || myEstablishSeq !== this.wsEstablishSeq) return;
+      const preSessionNowMs = this.now();
+      if (
+        this.closed ||
+        !this.armed ||
+        (this.phase as PaperAutopilotPhase) === 'halted' ||
+        expectedGen !== this.armGeneration ||
+        myEstablishSeq !== this.wsEstablishSeq ||
+        !this.isWithinRegularSession(day, preSessionNowMs) ||
+        afterCloseBuffer(dayCompact, preSessionNowMs, this.effectiveNoticeFor(day))
+      ) {
+        return;
+      }
 
       const confirmedWsHours = resolveConfirmedKrxHours(day, this.effectiveNoticeFor(day));
       if (!confirmedWsHours) return;
@@ -6811,6 +7077,7 @@ export class PaperAutopilot {
         expectedGen,
       );
       this.clearWsReconnectTimer();
+      this.clearOpeningWsJitterTimer();
       // 비동기 approvalKey 발급 대기 중 후속 재구독 집합이 도착했다면 구 집합 소켓을 열지 않고 즉시 최신 집합으로 병합한다(#441 Minor 3).
       let effectiveCodes = codes;
       if (
@@ -6843,11 +7110,38 @@ export class PaperAutopilot {
       this.realtime.startAutopilot(effectiveCodes, expectedGen);
       // 동기 모의 소켓이 즉시 open + ACK를 완료한 경우 autoReconcile 종료까지 짧게 합류
       await Promise.resolve();
-      if (!this.armed || expectedGen !== this.armGeneration) {
+      const postOpenNowMs = this.now();
+      const outsideRegularSession = !this.isWithinRegularSession(day, postOpenNowMs);
+      const reachedCloseBuffer = afterCloseBuffer(
+        dayCompact,
+        postOpenNowMs,
+        this.effectiveNoticeFor(day),
+      );
+      if (
+        this.closed ||
+        !this.armed ||
+        (this.phase as PaperAutopilotPhase) === 'halted' ||
+        expectedGen !== this.armGeneration ||
+        outsideRegularSession ||
+        reachedCloseBuffer
+      ) {
         this.realtime.stopAutopilot(expectedGen);
+        if (
+          !this.closed &&
+          this.armed &&
+          (this.phase as PaperAutopilotPhase) !== 'halted' &&
+          expectedGen === this.armGeneration &&
+          (outsideRegularSession || reachedCloseBuffer)
+        ) {
+          this.wsMode = 'idle';
+          this.wsConnectStartedAtMs = -Infinity;
+        }
         return;
       }
       if (myEstablishSeq !== this.wsEstablishSeq) {
+        if ((this.wsMode as PaperAutopilotWsMode) === 'idle') {
+          this.realtime.stopAutopilot(expectedGen);
+        }
         return;
       }
       if (this.realtime.status().phase === 'ready' && this.realtime.socketOwner() === 'autopilot') {
@@ -6859,6 +7153,9 @@ export class PaperAutopilot {
         this.wsInitialReconnectDelayMs = AUTOPILOT_WS_INITIAL_RECONNECT_MS;
         this.wsYieldedInCurrentDisconnect = false;
         this.lastRecordedWsYieldOutcome = null;
+        this.yieldedToAutoReconcile = false;
+        this.lastAutoReconcileUrgentPollMs = -Infinity;
+        this.lastOpeningSweepUrgentPollMs = -Infinity;
         this.liveWsEstablishedAtMs = this.now();
         this.phase = this.protectiveOnlyLatch ? 'protective_only' : 'live_ws';
       } else if (this.wsMode === 'connecting') {
@@ -6870,10 +7167,34 @@ export class PaperAutopilot {
             : 'arming';
       }
     } catch (err) {
-      if (!this.armed || expectedGen !== this.armGeneration || myEstablishSeq !== this.wsEstablishSeq) return;
+      const catchNowMs = this.now();
+      if (
+        this.closed ||
+        !this.armed ||
+        (this.phase as PaperAutopilotPhase) === 'halted' ||
+        expectedGen !== this.armGeneration ||
+        myEstablishSeq !== this.wsEstablishSeq ||
+        !this.isWithinRegularSession(day, catchNowMs) ||
+        afterCloseBuffer(dayCompact, catchNowMs, this.effectiveNoticeFor(day))
+      ) {
+        return;
+      }
       this.enterDefenseOnly(
         err instanceof Error ? err.message : 'WebSocket 접속키 발급 또는 연결 실패',
       );
+    } finally {
+      this.wsEstablishInFlight = false;
+      if (
+        this.pendingWsResubscribe !== null &&
+        !this.wsResubscribeInFlight &&
+        !this.closed &&
+        this.armed &&
+        !this.protectiveOnlyLatch &&
+        (this.phase as PaperAutopilotPhase) !== 'halted'
+      ) {
+        this.wsResubscribeInFlight = true;
+        void this.drainPendingWsResubscribe();
+      }
     }
   }
 
@@ -6884,6 +7205,8 @@ export class PaperAutopilot {
     if (!this.armed || expectedGen !== this.armGeneration) return;
     if (this.protectiveOnlyLatch) {
       // Sticky Mode Latch: protective_only 캡이 활성화된 상태에서는 익일 자동 전환으로도 일반 매수 가능 상태로 승격할 수 없다.
+      ++this.wsEstablishSeq;
+      this.clearOpeningWsJitterTimer();
       if (this.realtime.socketOwner() === 'autopilot') {
         this.realtime.stopAutopilot(expectedGen);
       }
@@ -6902,11 +7225,13 @@ export class PaperAutopilot {
     const priorLatchBeforeRefresh = this.store.autopilotLossLatch(account, day);
     const priorBaselineStateBeforeRefresh = this.store.autopilotBaselineState(account, day);
 
+    ++this.wsEstablishSeq;
     if (this.realtime.socketOwner() === 'autopilot') {
       this.realtime.stopAutopilot(expectedGen);
     }
     this.realtime.reserveAutopilot(expectedGen);
     this.clearWsReconnectTimer();
+    this.clearOpeningWsJitterTimer();
     this.wsReconnectAttempts = 0;
     this.nextWsReconnectAtMs = -Infinity;
     this.wsConnectStartedAtMs = -Infinity;
@@ -6914,6 +7239,9 @@ export class PaperAutopilot {
     this.wsInitialReconnectDelayMs = AUTOPILOT_WS_INITIAL_RECONNECT_MS;
     this.wsYieldedInCurrentDisconnect = false;
     this.lastRecordedWsYieldOutcome = null;
+    this.yieldedToAutoReconcile = false;
+    this.lastAutoReconcileUrgentPollMs = -Infinity;
+    this.lastOpeningSweepUrgentPollMs = -Infinity;
     this.liveWsEstablishedAtMs = -Infinity;
     this.lastDefensePollMs = -Infinity;
     this.inFlightSignalKeys.clear();
@@ -7145,6 +7473,7 @@ export class PaperAutopilot {
       );
     }
     if (afterCloseBuffer(dayCompact, currentNow, this.effectiveNoticeFor(day))) {
+      ++this.wsEstablishSeq;
       this.realtime.stopAutopilot(expectedGen);
       if (cfg.policy.autoPostClose) {
         await this.runPostCloseIfDue(day);
@@ -7220,6 +7549,11 @@ export class PaperAutopilot {
     this.recordEvent(level, 'ws_mode', titleByOutcome[outcome], `[${outcome}] ${detail}`, code);
   }
 
+  /**
+   * 1차 단기 WS 재연결(`<= 3,000ms`) 창에서 보유 관리 종목에 대해 방어 폴링 양보(`fresh_yield`)가 안전한지 전수 검증한다(`#491`, `#527` 조건 4).
+   * - 미구독 보유 종목, `near_stop`(`stopDistancePct <= 1.0%`), `lastPriceObservedAt` 누락(`updatedAt` 단독 폴백 금지),
+   *   음수/미래 시각(`< 0`) 또는 보유 생존 한도(`<= 30_000ms`)를 초과한 `obsAgeMs`·당일 `exchAgeMs`가 1종목이라도 있으면 즉시 양보를 거부한다.
+   */
   private evaluateHeldPositionsForInitialWsYield(
     allPositions: readonly PaperAutopilotPositionState[],
     reconnectCodes: readonly string[],
@@ -7237,10 +7571,8 @@ export class PaperAutopilot {
       (p) => p.managedByAutopilot && p.qty > 0 && (p.managedQty ?? p.qty) > 0,
     );
     const reconnectCodeSet = new Set(reconnectCodes);
-    const maxWsQuoteAgeMs = Math.max(
-      AUTOPILOT_WS_YIELD_QUOTE_FRESH_MS,
-      (this.paper.timingPolicy?.quoteSeconds ?? 5) * 1_000,
-    );
+    const silenceMs = Math.max(5_000, (this.paper.timingPolicy?.silenceSeconds ?? 45) * 1_000);
+    const maxHoldingYieldAgeMs = Math.min(AUTOPILOT_LIVE_WS_STALE_HOLDING_MS, silenceMs);
 
     let firstStaleFailure: { code: string; detail: string } | null = null;
 
@@ -7277,11 +7609,11 @@ export class PaperAutopilot {
         !Number.isFinite(obsMs) ||
         !Number.isFinite(obsAgeMs) ||
         obsAgeMs < 0 ||
-        obsAgeMs > AUTOPILOT_WS_YIELD_QUOTE_FRESH_MS
+        obsAgeMs > maxHoldingYieldAgeMs
       ) {
         firstStaleFailure ??= {
           code: pos.code,
-          detail: `관리 보유 종목(${pos.code})의 시세 관측 경과(${Number.isFinite(obsAgeMs) ? `${Math.round(obsAgeMs)}ms` : 'invalid'})가 신선 기준(0..${AUTOPILOT_WS_YIELD_QUOTE_FRESH_MS}ms)을 벗어나 즉시 REST 방어 폴링을 실행합니다.`,
+          detail: `관리 보유 종목(${pos.code})의 시세 관측 경과(${Number.isFinite(obsAgeMs) ? `${Math.round(obsAgeMs)}ms` : 'invalid'})가 허용 범위(0..${maxHoldingYieldAgeMs}ms)를 벗어나 즉시 REST 방어 폴링을 실행합니다.`,
         };
         continue;
       }
@@ -7296,13 +7628,21 @@ export class PaperAutopilot {
           };
           continue;
         }
+        const rawExchAgeMs = nowMs - pos.lastWsExchangeAtMs;
+        if (!Number.isFinite(rawExchAgeMs) || rawExchAgeMs < 0) {
+          firstStaleFailure ??= {
+            code: pos.code,
+            detail: `관리 보유 종목(${pos.code})의 당일 WS 거래소 체결 시각이 미래(경과 ${Number.isFinite(rawExchAgeMs) ? `${Math.round(rawExchAgeMs)}ms` : 'invalid'})여서 즉시 REST 방어 폴링을 실행합니다.`,
+          };
+          continue;
+        }
         const sameDayExchMs = this.getEffectiveSameDayExchangeTsMs(pos, dayIso);
         if (sameDayExchMs !== undefined) {
           const exchAgeMs = nowMs - sameDayExchMs;
-          if (!Number.isFinite(exchAgeMs) || exchAgeMs < 0 || exchAgeMs > maxWsQuoteAgeMs) {
+          if (!Number.isFinite(exchAgeMs) || exchAgeMs < 0 || exchAgeMs > maxHoldingYieldAgeMs) {
             firstStaleFailure ??= {
               code: pos.code,
-              detail: `관리 보유 종목(${pos.code})의 당일 WS 거래소 체결 경과(${Math.round(exchAgeMs)}ms)가 허용 한도(${maxWsQuoteAgeMs}ms)를 초과하여 즉시 REST 방어 폴링을 실행합니다.`,
+              detail: `관리 보유 종목(${pos.code})의 당일 WS 거래소 체결 경과(${Number.isFinite(exchAgeMs) ? `${Math.round(exchAgeMs)}ms` : 'invalid'})가 허용 범위(0..${maxHoldingYieldAgeMs}ms)를 벗어나 즉시 REST 방어 폴링을 실행합니다.`,
             };
             continue;
           }
@@ -7401,6 +7741,8 @@ export class PaperAutopilot {
       // 익일(D+1) 새 KRX 거래일 감지 시 post_close_done 등에서 자동 재개 (00:00~07:59 KST 야간 점검 중에는 네트워크 호출 대기)
       if (this.activeDay !== null && day > this.activeDay) {
         if (this.protectiveOnlyLatch) {
+          ++this.wsEstablishSeq;
+          this.clearOpeningWsJitterTimer();
           if (this.realtime.socketOwner() === 'autopilot') {
             this.realtime.stopAutopilot(expectedGen);
           }
@@ -7410,6 +7752,8 @@ export class PaperAutopilot {
           return;
         }
         if (!isKrxTradingDay(day)) {
+          ++this.wsEstablishSeq;
+          this.clearOpeningWsJitterTimer();
           if (this.realtime.socketOwner() === 'autopilot') {
             this.realtime.stopAutopilot(expectedGen);
           }
@@ -7420,6 +7764,8 @@ export class PaperAutopilot {
         }
         const rolloverReadyMs = Date.parse(`${day}T08:00:00+09:00`);
         if (Number.isFinite(rolloverReadyMs) && nowMs < rolloverReadyMs) {
+          ++this.wsEstablishSeq;
+          this.clearOpeningWsJitterTimer();
           if (this.realtime.autopilotSubscribedCodes().length > 0) {
             this.realtime.stopAutopilot(expectedGen);
           }
@@ -7447,8 +7793,10 @@ export class PaperAutopilot {
       const effectiveCloseNotice = this.effectiveNoticeFor(postRollDay);
       if (afterCloseBuffer(postRollDayCompact, postRollNowMs, effectiveCloseNotice)) {
         this.clearWsReconnectTimer();
+        this.clearOpeningWsJitterTimer();
+        ++this.wsEstablishSeq;
         if (this.realtime.socketOwner() === 'autopilot') {
-          this.realtime.stopAutopilot();
+          this.realtime.stopAutopilot(expectedGen);
         }
         this.wsMode = 'idle';
         if (!this.protectiveOnlyLatch && cfg.policy.autoPostClose && this.phase !== 'post_close_done') {
@@ -7494,10 +7842,64 @@ export class PaperAutopilot {
         : (book?.subscribedCodes ?? []);
 
       if (this.phase === 'pre_open_ready') {
-        this.ensurePostOpenBaselineStatePersisted(account, postRollDay, this.now(), undefined, {
+        const openCheckNowMs = this.now();
+        this.ensurePostOpenBaselineStatePersisted(account, postRollDay, openCheckNowMs, undefined, {
           shortBusyTimeout: true,
         });
-        await this.tryEstablishWsOrFallback(postRollDay, codes, expectedGen);
+        const confirmedOpenHours = resolveConfirmedKrxHours(postRollDay, effectiveCloseNotice);
+        if (confirmedOpenHours && confirmedOpenHours.open.endsWith(':00')) {
+          const sessionOpenMs = Date.parse(`${postRollDay}T${confirmedOpenHours.open}:00+09:00`);
+          const openingJitterOffsetMs = this.resolveOpeningWsSweepJitterOffsetMs(postRollDay);
+          const openingJitterTargetMs = sessionOpenMs + openingJitterOffsetMs;
+          if (
+            Number.isFinite(openingJitterTargetMs) &&
+            openCheckNowMs >= sessionOpenMs &&
+            openCheckNowMs < openingJitterTargetMs
+          ) {
+            this.scheduleOpeningWsJitterTimer(openingJitterTargetMs - openCheckNowMs, expectedGen);
+            // 개장 스윕 회피 지터(HH:00:07.0~08.5 KST) 대기 중에도 손절 근접(<=1.0%) 또는 18종목 초과 미구독 이월 보유분이
+            // 존재하면 wsReconnectAttempts·feed_degraded 오염 없이 경량 kis.quote() 손절 점검을 즉시 병행한다.
+            const openingSubscribedSet = new Set(codes);
+            const urgentCarryoverTargets = this.store
+              .autopilotPositions(account)
+              .filter(
+                (p) =>
+                  p.managedByAutopilot &&
+                  p.qty > 0 &&
+                  (p.managedQty ?? p.qty) > 0 &&
+                  (!openingSubscribedSet.has(p.code) || this.isPositionNearOrBelowStop(p)),
+              );
+            if (
+              urgentCarryoverTargets.length > 0 &&
+              !this.queue.hasHighPriorityPendingOrActive() &&
+              openCheckNowMs - this.lastOpeningSweepUrgentPollMs >= 2_000
+            ) {
+              this.lastOpeningSweepUrgentPollMs = openCheckNowMs;
+              await this.queue.enqueue(3, async () => {
+                if (
+                  !this.armed ||
+                  expectedGen !== this.armGeneration ||
+                  this.queue.hasHighPriorityPendingOrActive() ||
+                  !this.isWithinRegularSession(postRollDay, this.now())
+                ) {
+                  return;
+                }
+                await this.pollPositionsForProtectiveStop(
+                  postRollDay,
+                  account,
+                  urgentCarryoverTargets,
+                  expectedGen,
+                );
+              });
+            }
+            clearSupervisorBackoffIfHealthy();
+            return;
+          }
+        }
+        this.clearOpeningWsJitterTimer();
+        if (!this.wsEstablishInFlight && !this.wsResubscribeInFlight) {
+          await this.tryEstablishWsOrFallback(postRollDay, codes, expectedGen);
+        }
         if (!this.armed || expectedGen !== this.armGeneration) return;
         if ((this.wsMode as PaperAutopilotWsMode) !== 'defense_only_rest') {
           clearSupervisorBackoffIfHealthy();
@@ -7507,7 +7909,14 @@ export class PaperAutopilot {
 
       if (this.wsMode === 'defense_only_rest') {
         const htsId = this.realtime.configuredHtsId();
-        if (htsId && codes.length > 0 && postRollNowMs >= this.nextWsReconnectAtMs && !this.queue.hasHighPriorityPendingOrActive()) {
+        if (
+          !this.wsEstablishInFlight &&
+          !this.wsResubscribeInFlight &&
+          htsId &&
+          codes.length > 0 &&
+          postRollNowMs >= this.nextWsReconnectAtMs &&
+          !this.queue.hasHighPriorityPendingOrActive()
+        ) {
           await this.tryEstablishWsOrFallback(postRollDay, codes, expectedGen);
           if (!this.armed || expectedGen !== this.armGeneration) return;
           if ((this.wsMode as PaperAutopilotWsMode) === 'live_ws') {
@@ -7580,7 +7989,7 @@ export class PaperAutopilot {
                   this.recordWsReconnectYieldOutcome(
                     'info',
                     'fresh_yield',
-                    `관리 보유 ${evalRes.managedCount}종목 시세 신선(<=5s)·손절 여유(>1.0%) 확인 · 1차 재연결(${Math.round(remainingMs)}ms 잔여/${effectiveInitialDelayMs}ms)에 방어 폴링을 양보합니다.`,
+                    `관리 보유 ${evalRes.managedCount}종목 시세 생존(<=30s)·손절 여유(>1.0%) 확인 · 1차 재연결(${Math.round(remainingMs)}ms 잔여/${effectiveInitialDelayMs}ms)에 방어 폴링을 양보합니다.`,
                   );
                 } else {
                   this.wsYieldedInCurrentDisconnect = false;
@@ -7644,14 +8053,17 @@ export class PaperAutopilot {
             : Infinity
           : -Infinity;
         const effectiveOutageElapsedMs = Math.max(connectElapsedMs, disconnectElapsedMs);
-        const autoReconciling =
-          typeof this.realtime.isAutoReconciling === 'function' && this.realtime.isAutoReconciling();
-        if (
+        const activeAutoReconciling = this.isActiveSocketAutoReconciling();
+        const defenseDueDuringConnecting =
           heldCount > 0 &&
-          !autoReconciling &&
           effectiveOutageElapsedMs >= minIntervalMs &&
-          connectingNowMs - this.lastDefensePollMs >= minIntervalMs
-        ) {
+          connectingNowMs - this.lastDefensePollMs >= minIntervalMs;
+        const hasUrgentAutoReconcileTargets =
+          defenseDueDuringConnecting &&
+          activeAutoReconciling &&
+          connectingNowMs - this.lastAutoReconcileUrgentPollMs >= minIntervalMs &&
+          this.collectUrgentDefenseTargetsDuringAutoReconcile(account).length > 0;
+        if (defenseDueDuringConnecting && (!activeAutoReconciling || hasUrgentAutoReconcileTargets)) {
           if (this.wsYieldedInCurrentDisconnect) {
             this.wsYieldedInCurrentDisconnect = false;
             this.recordWsReconnectYieldOutcome(
@@ -7660,7 +8072,12 @@ export class PaperAutopilot {
               `WS 단절·연결 합산 절대 데드라인(${Math.round(effectiveOutageElapsedMs)}ms >= ${minIntervalMs}ms) 도달 · connecting 대기 중 REST 방어 폴링을 즉시 재개합니다.`,
             );
           }
+          if (hasUrgentAutoReconcileTargets) {
+            this.lastAutoReconcileUrgentPollMs = connectingNowMs;
+          }
           await this.runDefensePollOnce();
+        } else if (defenseDueDuringConnecting && activeAutoReconciling) {
+          this.yieldedToAutoReconcile = true;
         }
       } else if (this.wsMode === 'live_ws') {
         // WS 18종목 구독 상한 초과 보유분 및 실시간 틱이 장시간 멈춘 무틱 보유분에 대한 저빈도 직렬 REST 방어 감시 병행
@@ -7680,6 +8097,30 @@ export class PaperAutopilot {
       this.handleSupervisorError(err);
     } finally {
       this.supervisorRunning = false;
+      if (this.pendingOpeningWsWakeup) {
+        this.pendingOpeningWsWakeup = false;
+        if (
+          !this.closed &&
+          this.armed &&
+          this.phase !== 'halted' &&
+          expectedGen === this.armGeneration
+        ) {
+          queueMicrotask(() => {
+            if (
+              this.closed ||
+              !this.armed ||
+              this.phase === 'halted' ||
+              expectedGen !== this.armGeneration ||
+              this.supervisorRunning
+            ) {
+              return;
+            }
+            void this.runSupervisorTick().catch((err) => {
+              this.handleSupervisorError(err);
+            });
+          });
+        }
+      }
       if (this.pendingPostCloseWakeup) {
         this.pendingPostCloseWakeup = false;
         if (
@@ -7740,8 +8181,189 @@ export class PaperAutopilot {
   }
 
   /**
+   * 현재 열려 있는 활성 세대 소켓(`isSocketOpen() === true` 및 동일 `generation`)에서
+   * `Realtime.autoReconcile()`이 실제 진행 중인지 판정한다(`#527` 조건 3).
+   * - 단절 직후 소켓이 이미 닫혔는데 잔류 `paper.refresh(true)`만 남은 경우에는 `false`를 반환하여 손절 감시 공백을 차단한다.
+   */
+  private isActiveSocketAutoReconciling(): boolean {
+    const autoReconciling =
+      typeof this.realtime.isAutoReconciling === 'function' && this.realtime.isAutoReconciling();
+    if (!autoReconciling) {
+      return false;
+    }
+    if (typeof this.realtime.isSocketOpen === 'function' && !this.realtime.isSocketOpen()) {
+      return false;
+    }
+    if (
+      typeof this.realtime.isActiveSocketAutoReconciling === 'function' &&
+      !this.realtime.isActiveSocketAutoReconciling()
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private isPositionNearOrBelowStop(pos: PaperAutopilotPositionState): boolean {
+    if (
+      pos.currentPrice === null ||
+      typeof pos.currentPrice !== 'number' ||
+      !Number.isFinite(pos.currentPrice) ||
+      pos.currentPrice <= 0 ||
+      typeof pos.effectiveStopPrice !== 'number' ||
+      !Number.isFinite(pos.effectiveStopPrice) ||
+      pos.effectiveStopPrice <= 0 ||
+      pos.currentPrice <= pos.effectiveStopPrice
+    ) {
+      return true;
+    }
+    const stopDistancePct =
+      ((pos.currentPrice - pos.effectiveStopPrice) / pos.effectiveStopPrice) * 100;
+    return (
+      !Number.isFinite(stopDistancePct) ||
+      stopDistancePct <= AUTOPILOT_WS_YIELD_STOP_BUFFER_PCT
+    );
+  }
+
+  private collectUrgentDefenseTargetsDuringAutoReconcile(
+    account: string,
+    options?: {
+      onlyUnsubscribed?: boolean;
+      targetCodes?: ReadonlySet<string>;
+    },
+  ): PaperAutopilotPositionState[] {
+    const managedPositions = this.store
+      .autopilotPositions(account)
+      .filter((p) => p.managedByAutopilot && p.qty > 0 && (p.managedQty ?? p.qty) > 0);
+    if (managedPositions.length === 0) return [];
+    const subscribedSet = new Set(this.realtime.autopilotSubscribedCodes());
+    if (options?.targetCodes) {
+      return managedPositions.filter((p) => options.targetCodes!.has(p.code));
+    }
+    if (options?.onlyUnsubscribed) {
+      return managedPositions.filter((p) => !subscribedSet.has(p.code));
+    }
+    return managedPositions.filter(
+      (p) => !subscribedSet.has(p.code) || this.isPositionNearOrBelowStop(p),
+    );
+  }
+
+  /**
+   * 대상 관리 보유 종목들을 손절 근접 순(`distanceToStopPct` 오름차순)으로 직렬 `kis.quote()` 조회하여
+   * 최고가·추적손절선을 조건부 갱신하고 손절선 이하 시 보호매도 주문을 큐에 삽입한다.
+   */
+  private async pollPositionsForProtectiveStop(
+    day: string,
+    account: string,
+    targetPositions: readonly PaperAutopilotPositionState[],
+    expectedGen: number,
+    knownBrokerOrders?: readonly BrokerOrder[],
+  ): Promise<void> {
+    if (targetPositions.length === 0) return;
+    const sorted = [...targetPositions].sort(
+      (a, b) =>
+        (a.distanceToStopPct ?? Infinity) - (b.distanceToStopPct ?? Infinity) ||
+        a.code.localeCompare(b.code),
+    );
+    const cfg = this.store.autopilotConfig();
+
+    for (const pos of sorted) {
+      if (
+        !this.armed ||
+        expectedGen !== this.armGeneration ||
+        this.store.read().risk.halted ||
+        !this.isWithinRegularSession(day, this.now()) ||
+        this.queue.hasHighPriorityPendingOrActive()
+      ) {
+        break;
+      }
+      const prePollPos = this.store.autopilotPosition(account, pos.code);
+      if (
+        !prePollPos ||
+        !prePollPos.managedByAutopilot ||
+        prePollPos.qty <= 0 ||
+        (prePollPos.managedQty ?? 0) <= 0
+      ) {
+        continue;
+      }
+      const capturedGeneration = prePollPos.positionGeneration;
+      const capturedPriceObsSeq = prePollPos.priceObsSeq ?? 0;
+
+      let quote: KisQuote;
+      try {
+        quote = await this.kis.quote(pos.code, 'identified');
+      } catch {
+        continue;
+      }
+      if (quote.stopped || quote.liquidation === true || quote.price <= 0) continue;
+      const latestBeforePollWrite = this.store.autopilotPosition(account, pos.code);
+      if (
+        !latestBeforePollWrite ||
+        this.isSameDayQuoteMonotonicallyStale(latestBeforePollWrite, quote, day)
+      ) {
+        continue;
+      }
+
+      // R7 Major 3 (poll-sold) + Blocker 2 (same-ms) + R11 Blocker 1 (stale-poll):
+      // 과거 메모리 `pos` 폴백을 완전히 제거하고, 단일 트랜잭션 내에서 실제 행 존재 + managedQty > 0 +
+      // 개설 세대(positionGeneration) 일치 + 시세 조회 중 원장 미전진(priceObsSeq <= capturedPriceObsSeq) +
+      // 동일 거래일 거래소 시각·누적 거래량 비감소가 확인될 때만 가격·고가·손절선을 조건부 갱신한다.
+      const updated = this.store.updateExistingAutopilotPositionMarketState({
+        account,
+        code: pos.code,
+        checkGeneration: true,
+        expectedGeneration: capturedGeneration,
+        expectedMaxPriceObsSeq: capturedPriceObsSeq,
+        requireManaged: true,
+        computeNext: (latestDbPos) => {
+          if (
+            this.getQuoteObservedAtMs(quote) < this.getPositionObservedAtMs(latestDbPos) ||
+            this.isSameDayQuoteMonotonicallyStale(latestDbPos, quote, day)
+          ) {
+            return null;
+          }
+          return this.computePositionState({
+            code: latestDbPos.code,
+            name: latestDbPos.name,
+            kind: latestDbPos.kind,
+            qty: latestDbPos.qty,
+            sellableQty: latestDbPos.sellableQty,
+            averagePrice: latestDbPos.averagePrice,
+            currentPrice: quote.price,
+            prior: latestDbPos,
+            atrValue: latestDbPos.atrValue,
+            policy: cfg.policy,
+            day,
+            nowIso: new Date(this.now()).toISOString(),
+            priceObservedAt: quote.receivedAt,
+            observedVolume: quote.volume,
+            managedByAutopilot: latestDbPos.managedByAutopilot,
+            managedQty: latestDbPos.managedQty,
+          });
+        },
+      });
+      if (!updated) {
+        continue;
+      }
+
+      if (quote.price <= updated.effectiveStopPrice && (updated.managedQty ?? 0) > 0) {
+        const dispatched = this.tryEnqueueExitOrder(
+          updated,
+          'protective_exit',
+          quote,
+          knownBrokerOrders,
+        );
+        if (dispatched) {
+          break;
+        }
+      }
+    }
+  }
+
+  /**
    * `DEFENSE_ONLY` 또는 WS 18종목 초과 보유분 REST 방어 감시 1회 실행:
    * - 주문/대조 작업이 진행 중이면 즉시 양보한다.
+   * - 활성 열린 세대 소켓에서 `Realtime.autoReconcile()`이 이미 진행 중이면 `lastDefensePollMs`를 선갱신하지 않고
+   *   중복 `paper.refresh(true)`를 양보하되, `near_stop(<=1.0%)` 및 18종목 초과 미구독 보유분의 `kis.quote()` 손절 점검은 유지한다(`#527` 조건 3).
    * - 첫 손절 대상 종목이 미체결·청구·거부 쿨다운 등으로 스킵되면 조기 종료하지 않고 다음 보유 종목을 계속 평가하며,
    *   실제 보호매도 주문이 큐에 삽입된 경우에만 이번 폴링 턴을 종료한다.
    */
@@ -7756,12 +8378,33 @@ export class PaperAutopilot {
     if (!this.armed) return;
     if (!this.isWithinRegularSession(day, nowMs)) return;
     if (this.queue.hasHighPriorityPendingOrActive()) return;
+    if (this.isActiveSocketAutoReconciling()) {
+      const urgentAtEntry = this.collectUrgentDefenseTargetsDuringAutoReconcile(
+        this.accountKey(),
+        options,
+      );
+      if (urgentAtEntry.length === 0) {
+        this.yieldedToAutoReconcile = true;
+        return;
+      }
+    }
 
     const expectedGen = this.armGeneration;
     await this.queue.enqueue(3, async () => {
       if (!this.armed || expectedGen !== this.armGeneration || this.queue.hasHighPriorityPendingOrActive()) return;
       if (!this.isWithinRegularSession(day, this.now())) return;
-      this.ensurePostOpenBaselineStatePersisted(this.accountKey(), day, this.now());
+      const account = this.accountKey();
+      this.ensurePostOpenBaselineStatePersisted(account, day, this.now());
+      if (this.isActiveSocketAutoReconciling()) {
+        const urgentTargets = this.collectUrgentDefenseTargetsDuringAutoReconcile(account, options);
+        this.yieldedToAutoReconcile = true;
+        if (urgentTargets.length === 0) {
+          return;
+        }
+        await this.pollPositionsForProtectiveStop(day, account, urgentTargets, expectedGen);
+        return;
+      }
+      this.yieldedToAutoReconcile = false;
       this.lastDefensePollMs = this.now();
       this.lastDefensePollAt = new Date(this.lastDefensePollMs).toISOString();
 
@@ -7795,100 +8438,13 @@ export class PaperAutopilot {
           : managedPositions;
       if (targetPositions.length === 0) return;
 
-      // 손절 근접 순(distanceToStopPct 오름차순) 정렬
-      const sorted = [...targetPositions].sort(
-        (a, b) => (a.distanceToStopPct ?? Infinity) - (b.distanceToStopPct ?? Infinity) || a.code.localeCompare(b.code),
+      await this.pollPositionsForProtectiveStop(
+        day,
+        account,
+        targetPositions,
+        expectedGen,
+        refreshed.brokerOrders,
       );
-
-      const cfg = this.store.autopilotConfig();
-      const account = this.accountKey();
-
-      for (const pos of sorted) {
-        if (
-          !this.armed ||
-          expectedGen !== this.armGeneration ||
-          this.store.read().risk.halted ||
-          !this.isWithinRegularSession(day, this.now()) ||
-          this.queue.hasHighPriorityPendingOrActive()
-        ) {
-          break;
-        }
-        const prePollPos = this.store.autopilotPosition(account, pos.code);
-        if (
-          !prePollPos ||
-          !prePollPos.managedByAutopilot ||
-          prePollPos.qty <= 0 ||
-          (prePollPos.managedQty ?? 0) <= 0
-        ) {
-          continue;
-        }
-        const capturedGeneration = prePollPos.positionGeneration;
-        const capturedPriceObsSeq = prePollPos.priceObsSeq ?? 0;
-
-        let quote: KisQuote;
-        try {
-          quote = await this.kis.quote(pos.code, 'identified');
-        } catch {
-          continue;
-        }
-        if (quote.stopped || quote.liquidation === true || quote.price <= 0) continue;
-        const latestBeforePollWrite = this.store.autopilotPosition(account, pos.code);
-        if (
-          !latestBeforePollWrite ||
-          this.isSameDayQuoteMonotonicallyStale(latestBeforePollWrite, quote, day)
-        ) {
-          continue;
-        }
-
-        // R7 Major 3 (poll-sold) + Blocker 2 (same-ms) + R11 Blocker 1 (stale-poll):
-        // 과거 메모리 `pos` 폴백을 완전히 제거하고, 단일 트랜잭션 내에서 실제 행 존재 + managedQty > 0 +
-        // 개설 세대(positionGeneration) 일치 + 시세 조회 중 원장 미전진(priceObsSeq <= capturedPriceObsSeq) +
-        // 동일 거래일 거래소 시각·누적 거래량 비감소가 확인될 때만 가격·고가·손절선을 조건부 갱신한다.
-        const updated = this.store.updateExistingAutopilotPositionMarketState({
-          account,
-          code: pos.code,
-          checkGeneration: true,
-          expectedGeneration: capturedGeneration,
-          expectedMaxPriceObsSeq: capturedPriceObsSeq,
-          requireManaged: true,
-          computeNext: (latestDbPos) => {
-            if (
-              this.getQuoteObservedAtMs(quote) < this.getPositionObservedAtMs(latestDbPos) ||
-              this.isSameDayQuoteMonotonicallyStale(latestDbPos, quote, day)
-            ) {
-              return null;
-            }
-            return this.computePositionState({
-              code: latestDbPos.code,
-              name: latestDbPos.name,
-              kind: latestDbPos.kind,
-              qty: latestDbPos.qty,
-              sellableQty: latestDbPos.sellableQty,
-              averagePrice: latestDbPos.averagePrice,
-              currentPrice: quote.price,
-              prior: latestDbPos,
-              atrValue: latestDbPos.atrValue,
-              policy: cfg.policy,
-              day,
-              nowIso: new Date(this.now()).toISOString(),
-              priceObservedAt: quote.receivedAt,
-              observedVolume: quote.volume,
-              managedByAutopilot: latestDbPos.managedByAutopilot,
-              managedQty: latestDbPos.managedQty,
-            });
-          },
-        });
-        if (!updated) {
-          continue;
-        }
-
-        if (quote.price <= updated.effectiveStopPrice && (updated.managedQty ?? 0) > 0) {
-          const dispatched = this.tryEnqueueExitOrder(updated, 'protective_exit', quote, refreshed.brokerOrders);
-          if (dispatched) {
-            break;
-          }
-        }
-      }
     });
   }
 
@@ -10278,6 +10834,7 @@ export class PaperAutopilot {
       evalArmGen: number | null = null,
     ): ProtectiveResumeEvaluation => {
       if (evalArmGen !== null && this.armGeneration === evalArmGen) {
+        ++this.wsEstablishSeq;
         try {
           this.realtime.stopAutopilot(evalArmGen);
         } catch {
@@ -11008,6 +11565,7 @@ export class PaperAutopilot {
       const rollbackEvalCommitIfStillCurrent = () => {
         this.stopSupervisorTimer();
         if (evalArmGen !== null && this.armGeneration === evalArmGen) {
+          ++this.wsEstablishSeq;
           try {
             this.realtime.stopAutopilot(evalArmGen);
           } catch {
@@ -11159,6 +11717,7 @@ export class PaperAutopilot {
 
         activeEvalControlGen = ++this.controlGeneration;
         evalArmGen = ++this.armGeneration;
+        ++this.wsEstablishSeq;
         this.realtime.reserveAutopilot(evalArmGen);
         this.protectiveOnlyLatch = true;
         this.armed = true;

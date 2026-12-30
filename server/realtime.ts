@@ -76,6 +76,32 @@ const CLIENT_WS_PING_INTERVAL_MS = 20_000;
 const CLIENT_WS_PONG_TIMEOUT_MS = 12_000;
 const MAX_AUTO_RECONCILE_ATTEMPTS = 3;
 const MAX_WS_CLOSE_REASON_UNITS = 200;
+const WS_DISCONNECTED_BASE_MESSAGE = '실시간 연결끊김 · REST 대조 필요';
+
+/**
+ * WebSocket 종료 코드가 RFC 6455 유효 범위(`1000..4999`) 내 정수인지 화이트리스트 검증한다(`#527`).
+ * - 비정수·`NaN`·`±Infinity`·범위 외(`<= 999`, `>= 5000`) 및 비수치 입력은 `null`을 반환한다.
+ */
+export function normalizeRfc6455CloseCode(code: unknown): number | null {
+  if (typeof code !== 'number' || !Number.isInteger(code)) return null;
+  if (code < 1000 || code > 4999) return null;
+  return code;
+}
+
+/**
+ * 공개 상태(`state.realtime.message`, `state.events`, `autopilot.events`, P0 알림)에 전달할
+ * WebSocket 단절 상태 메시지를 화이트리스트 기반으로 조립한다(`#527`).
+ * - RFC 6455 범위 검증 정수 `code`(`1000..4999`)와 유한 리터럴 `trigger`(`'error' | 'close'`)만 허용한다.
+ * - 자유 문자열 `reason`/`safeReason`은 절대 포함하지 않으며, `safeCode === null`일 때는 기존 기본 문구를 유지한다.
+ */
+export function formatWsDisconnectedMessage(trigger: unknown, safeCode: unknown): string {
+  const safeTrigger = trigger === 'close' || trigger === 'error' ? trigger : null;
+  const validatedCode = normalizeRfc6455CloseCode(safeCode);
+  if (validatedCode === null || safeTrigger === null) {
+    return WS_DISCONNECTED_BASE_MESSAGE;
+  }
+  return `${WS_DISCONNECTED_BASE_MESSAGE} (code=${validatedCode}, trigger=${safeTrigger})`;
+}
 
 /**
  * WebSocket `close` 이벤트의 `reason`(`string`·`Buffer`·`Uint8Array` 포함 `ArrayBufferView`·`ArrayBuffer`·`undefined`)을
@@ -333,10 +359,12 @@ export class Realtime {
   private ticks = new Map<string, { time: number; volume: number; price: number; stopped: boolean }>();
   private opening?: ReturnType<typeof setTimeout>;
   private autoReconciling = false;
+  private autoReconcileGeneration: number | null = null;
   private noticeRevision = 0;
   private autoReconcilePromise: Promise<RealtimeRefreshResult | undefined> | null = null;
 
-  private isSocketOpen(): boolean {
+  /** 현재 실시간 WebSocket 인스턴스가 열려 있는 활성 상태인지 반환한다. */
+  isSocketOpen(): boolean {
     return (
       this.socket !== undefined &&
       (this.socket.readyState === undefined || this.socket.readyState === WebSocket.OPEN)
@@ -354,10 +382,20 @@ export class Realtime {
     if ((!isMorning && !isAutopilot) || this.acknowledgements.size !== 2 || !this.isSocketOpen()) {
       return Promise.resolve(undefined);
     }
-    if (this.autoReconcilePromise !== null) {
+    if (this.autoReconcilePromise !== null && this.autoReconcileGeneration === this.generation) {
       return this.autoReconcilePromise;
     }
+    const reconcileGen = this.generation;
     this.autoReconciling = true;
+    this.autoReconcileGeneration = reconcileGen;
+    let promise: Promise<RealtimeRefreshResult | undefined> | null = null;
+    const clearInFlightIfCurrent = () => {
+      if (promise === null || this.autoReconcilePromise === promise) {
+        this.autoReconciling = false;
+        this.autoReconcileGeneration = null;
+        this.autoReconcilePromise = null;
+      }
+    };
     const runLoop = async (): Promise<RealtimeRefreshResult | undefined> => {
       /**
        * `autoReconcile`이 수렴하지 못한 모든 경로(REST 예외, `unknown`/`sending` 미해결 주문,
@@ -375,18 +413,17 @@ export class Realtime {
           } else if (this.state.phase === 'reconciling') {
             this.state.message = 'REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요';
           }
-        }
-        if (isMorning || this.morningArmed) {
-          this.morningArmed = false;
-        }
-        if (this.generation === attemptedGen) {
+          if (isMorning || this.morningArmed) {
+            this.morningArmed = false;
+          }
           try {
             this.pauseStrategies();
           } catch {
             /* SQLITE_BUSY 등 저장소 예외 시에도 리비전 불일치 기반 주문 차단 및 onReconcileFailed 전이를 보장한다. */
           }
         }
-        if (this.owner === 'autopilot') {
+        clearInFlightIfCurrent();
+        if (this.generation === attemptedGen && this.owner === 'autopilot') {
           try {
             this.autopilotHooks?.onReconcileFailed?.();
           } catch {
@@ -396,7 +433,7 @@ export class Realtime {
         return undefined;
       };
 
-      let latestAttemptedGen = this.generation;
+      let latestAttemptedGen = reconcileGen;
       try {
         for (let attempt = 1; ; attempt++) {
           const attemptedGen = this.generation;
@@ -434,12 +471,11 @@ export class Realtime {
       } catch {
         return applyFailClosed(latestAttemptedGen);
       } finally {
-        this.autoReconciling = false;
-        this.autoReconcilePromise = null;
+        clearInFlightIfCurrent();
       }
     };
 
-    const promise = runLoop();
+    promise = runLoop();
     this.autoReconcilePromise = promise;
     return promise;
   }
@@ -712,6 +748,24 @@ export class Realtime {
   /** 구독 ACK 이후 REST 계좌·주문 자동 대조(`autoReconcile`)가 진행 중인지 반환한다. */
   isAutoReconciling(): boolean {
     return this.autoReconciling;
+  }
+  /**
+   * 현재 열려 있는 활성 세대 소켓(`isSocketOpen() === true` 및 동일 `generation`)에서
+   * 구독 ACK 이후 REST 자동 대조(`autoReconcile`)가 진행 중인지 반환한다(`#527`).
+   * - 소켓이 이미 닫혔거나 단절 후 이전 세대의 잔류 `paper.refresh(true)`만 남은 경우 `false`를 반환한다.
+   */
+  isActiveSocketAutoReconciling(): boolean {
+    if (!this.isAutoReconciling() || !this.isSocketOpen()) {
+      return false;
+    }
+    if (
+      this.autoReconciling &&
+      this.autoReconcileGeneration !== null &&
+      this.autoReconcileGeneration !== this.generation
+    ) {
+      return false;
+    }
+    return true;
   }
   configuredHtsId(): string {
     return (this.config?.htsId || process.env.KIS_HTS_ID || '').trim();
@@ -1085,23 +1139,24 @@ export class Realtime {
       }
     });
     let closeLogged = false;
+    let closeDisconnectMessage = WS_DISCONNECTED_BASE_MESSAGE;
     const emitWsCloseLog = (
       trigger: 'close' | 'error',
       code: unknown,
       rawReasonInput: unknown,
-    ) => {
-      if (closeLogged) return;
+    ): string => {
+      if (closeLogged) return closeDisconnectMessage;
       closeLogged = true;
+      const safeTrigger: 'close' | 'error' | null =
+        trigger === 'close' || trigger === 'error' ? trigger : null;
+      const safeCode = safeTrigger === 'close' ? normalizeRfc6455CloseCode(code) : null;
+      closeDisconnectMessage = formatWsDisconnectedMessage(safeTrigger, safeCode);
       // this.failed(generation) 내부 detach()가 this.key / this.iv를 지우기 전에 마스킹 로깅을 먼저 수행하고,
       // 전송 계층 'error' 선행 시에도 후속 'close' 세대 증가로 종료 로그가 누락되지 않게 단일 기록하며,
-      // 어떤 로깅 예외도 Fail-Closed 상태 전이를 막지 못하도록 격리한다(#460, #467).
+      // 어떤 로깅 예외도 Fail-Closed 상태 전이와 화이트리스트 태그 전달을 막지 못하도록 격리한다(#460, #467, #527).
       try {
-        const safeCode =
-          trigger === 'close' && typeof code === 'number' && Number.isFinite(code)
-            ? Math.trunc(code)
-            : null;
         const rawReason =
-          trigger === 'error'
+          safeTrigger === 'error'
             ? normalizeWsErrorReason(rawReasonInput)
             : normalizeWsCloseReason(rawReasonInput);
         const safeReason = sanitizeWsCloseReason(rawReason, [
@@ -1114,7 +1169,7 @@ export class Realtime {
           JSON.stringify({
             event: 'kis_ws_close',
             timestamp: new Date(this.now()).toISOString(),
-            trigger,
+            trigger: safeTrigger ?? 'close',
             code: safeCode,
             reason: safeReason,
             owner: this.owner,
@@ -1124,16 +1179,17 @@ export class Realtime {
       } catch {
         // 로깅 예외 격리: Fail-Closed 전이(this.failed) 보장
       }
+      return closeDisconnectMessage;
     };
     socket.on('error', (err: unknown) => {
       if (generation !== this.generation) return;
-      emitWsCloseLog('error', null, err);
-      this.failed(generation);
+      const disconnectMessage = emitWsCloseLog('error', null, err);
+      this.failed(generation, disconnectMessage);
     });
     socket.on('close', (code: unknown, reason: unknown) => {
       if (generation !== this.generation) return;
-      emitWsCloseLog('close', code, reason);
-      this.failed(generation);
+      const disconnectMessage = emitWsCloseLog('close', code, reason);
+      this.failed(generation, disconnectMessage);
     });
     this.watchdog = setInterval(() => {
       const currentNow = this.now();
