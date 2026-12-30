@@ -5,6 +5,7 @@ import {
   isKrxTradingDay,
   resolveConfirmedKrxHours,
 } from '../../shared/krx-calendar.ts';
+import { addDays } from '../../shared/market-data.ts';
 import type { BrokerOrder, ConnectionFailure, ConnectionState, KisQuote, PaperOrder } from '../../shared/model.ts';
 import {
   AUTOPILOT_LEDGER_BUY_CAP,
@@ -44,7 +45,11 @@ import {
   type PaperAutopilotWsMode,
   type ProtectiveResumeEvaluation,
 } from '../../shared/paper-autopilot.ts';
-import { afterCloseBuffer, type ExchangeNotice } from '../../shared/trading-policy.ts';
+import {
+  afterCloseBuffer,
+  classifyDailyCaptureWindow,
+  type ExchangeNotice,
+} from '../../shared/trading-policy.ts';
 import {
   KisFailure,
   KisNotSent,
@@ -104,8 +109,12 @@ import {
   type SettlementReallocationResult,
 } from './signal-book.ts';
 import {
+  captureWindowPriority,
   isQualifiedRawDailyRun,
+  resolveBarCaptureWindowFromRun,
   resolveEffectiveDailyRunCaptureWindow,
+  resolveMorningBarsCaptureWindow,
+  sanitizeConfirmedBars,
 } from '../confirmed-bars.ts';
 import { previousKrxTradingDay } from '../store.ts';
 import {
@@ -712,7 +721,7 @@ export class PaperAutopilot {
     connection: ConnectionState;
     brokerOrders?: readonly BrokerOrder[];
   } | null = null;
-  /** item:570 PR-A2 Major-1: `(account:day)` 시초/무장 시점 기준 보유 수량 및 선행 당일 체결 스냅샷. */
+  /** item:570 PR-A2 Major-1 · `#572`: `(account:day)` 시초/무장 시점 기준 보유 수량·선행 당일 체결·확정 정산현금 스냅샷. */
   private readonly openingHoldingsByAccountDay = new Map<
     string,
     {
@@ -720,6 +729,8 @@ export class PaperAutopilot {
       heldByCode: Map<string, number>;
       armBuyFilledByCode: Map<string, number>;
       armSellFilledByCode: Map<string, number>;
+      openingSettlementCash: number | null;
+      openingTotalEquity: number | null;
     }
   >();
 
@@ -4901,6 +4912,18 @@ export class PaperAutopilot {
         heldByCode.set(pos.code, Math.max(0, Math.floor(pos.qty)));
       }
     }
+    const openingSettlementCash =
+      isPreOpen &&
+      connection.balance.settlementCash !== undefined &&
+      Number.isFinite(connection.balance.settlementCash)
+        ? connection.balance.settlementCash
+        : null;
+    const openingTotalEquity =
+      isPreOpen &&
+      Number.isFinite(connection.balance.totalEquity) &&
+      connection.balance.totalEquity > 0
+        ? connection.balance.totalEquity
+        : null;
     if (this.openingHoldingsByAccountDay.size >= 16 && !this.openingHoldingsByAccountDay.has(key)) {
       const oldestKey = this.openingHoldingsByAccountDay.keys().next().value;
       if (oldestKey !== undefined) this.openingHoldingsByAccountDay.delete(oldestKey);
@@ -4910,6 +4933,8 @@ export class PaperAutopilot {
       heldByCode,
       armBuyFilledByCode: ledger.todayBuyFilledByCode,
       armSellFilledByCode: ledger.todaySellFilledByCode,
+      openingSettlementCash,
+      openingTotalEquity,
     });
   }
 
@@ -9684,6 +9709,107 @@ export class PaperAutopilot {
       // snapshot().baselineUnverified 및 pre-open-auto-arm 계약과 동일하게 3분기(장전 검증 false / 전일 마감·장전 보고서 false / 미검증 sticky true)를 일치시킨다.
       const baselineUnverified =
         unverifiedSticky || (!preOpenVerified && this.resolveVerifiedOpeningBaseline(account, day) === null);
+      const effectivePostCloseNotice = this.effectiveNoticeFor(day);
+      const prevTradingDay = previousKrxTradingDay(day);
+      const prevTradingDayCompact = prevTradingDay ? prevTradingDay.replaceAll('-', '') : null;
+      const priorConfirmedCloseByCode = resolveConfirmedPriorDayBarCloses(
+        this.store,
+        dayCompact,
+        prevTradingDayCompact,
+        effectivePostCloseNotice,
+      );
+      const candidateBenchmarkCodes = new Set<string>([
+        ...(balance?.positions.map((p) => p.code) ?? []),
+        ...todayAccountBrokerOrders.map((o) => o.code),
+      ]);
+      const openingSnap = this.openingHoldingsByAccountDay.get(`${account}:${day}`) ?? null;
+      if (openingSnap) {
+        for (const c of openingSnap.heldByCode.keys()) candidateBenchmarkCodes.add(c);
+      }
+      const existingSignalBook = this.store.autopilotSignalBook(account, day)?.book ?? null;
+      if (existingSignalBook) {
+        for (const c of existingSignalBook.candidates) {
+          if (c.heldQty > 0) candidateBenchmarkCodes.add(c.code);
+        }
+      }
+      const sameDayConfirmedCloseByCode = resolveConfirmedSameDayBarCloses(
+        this.store,
+        candidateBenchmarkCodes,
+        dayCompact,
+        effectivePostCloseNotice,
+      );
+      const activeLocalOrders = this.store.paperOrders();
+      const allLocalOrders =
+        typeof this.store.paperOrdersAll === 'function'
+          ? this.store.paperOrdersAll()
+          : activeLocalOrders;
+      const hasUnresolvedLocalOrders = allLocalOrders.some(
+        (o) => !o.notSent && (o.status === 'unknown' || o.status === 'sending'),
+      );
+      const normalizeOrderId = (raw?: string): string => (raw ?? '').trim().replace(/^0+(?=\d)/, '');
+      const hasUnreflectedLocalFill = allLocalOrders.some((o) => {
+        if (o.notSent || o.tradeDate !== dayCompact || o.filled <= 0) return false;
+        const localBrokerId = normalizeOrderId(o.brokerId);
+        if (!localBrokerId) return true;
+        const localOrg = o.organization ? normalizeOrderId(o.organization) : '';
+        return !todayAccountBrokerOrders.some(
+          (b) =>
+            normalizeOrderId(b.brokerId) === localBrokerId &&
+            (!localOrg || normalizeOrderId(b.organization) === localOrg) &&
+            b.code === o.code &&
+            b.side === o.side &&
+            b.filled >= o.filled,
+        );
+      });
+      const hasLedgerContradiction =
+        this.store.isExecutionContradictionBuyHalted(account) ||
+        this.store.hasActivePaperContradictionGuard(account) ||
+        this.store.hasUnresolvedOwnerContradiction(account) ||
+        hasUnreflectedLocalFill;
+      const priorCompleteDailyClose = this.store.latestPriorAutopilotDailyClose(account, day);
+      const { holdEquity, tradingContribution } = await computeDailyCloseHoldBenchmark({
+        day,
+        nowMs: this.now(),
+        readNowMs: () => this.now(),
+        notice: effectivePostCloseNotice,
+        baselineUnverified,
+        preOpenVerified,
+        baselineEquity,
+        closingEquity,
+        balance,
+        balanceConfirmed: isConfirmedConnectionBalance(refreshed.connection),
+        rangeQueryFailed: refreshed.autopilotRangeMeta?.rangeQueryFailed === true,
+        todayAccountBrokerOrders,
+        hasUnresolvedLocalOrders,
+        hasLedgerContradiction,
+        preOpenSnapshot: openingSnap,
+        signalBook: existingSignalBook,
+        priorCompleteDailyClose,
+        priorConfirmedCloseByCode,
+        sameDayConfirmedCloseByCode,
+        fetchSameDayRawBarClose: async (code) => {
+          if (this.dedicatedRun || !this.kis.configured()) return null;
+          try {
+            const rows = await this.kis.dailyPage(
+              {
+                id: randomUUID(),
+                code,
+                from: dayCompact,
+                to: dayCompact,
+                adjustment: 'raw',
+              },
+              dayCompact,
+              dayCompact,
+            );
+            const matched = rows.filter((r) => r.date === dayCompact);
+            if (matched.length !== 1) return null;
+            const close = matched[0]!.close;
+            return Number.isFinite(close) && close > 0 ? close : null;
+          } catch {
+            return null;
+          }
+        },
+      });
       const pnlAmount =
         baselineEquity !== null && closingEquity !== null ? closingEquity - baselineEquity : null;
       const pnlPct =
@@ -9833,6 +9959,8 @@ export class PaperAutopilot {
           closingSettlementCash,
           closingNextDayCash,
           estimatedCostWon,
+          holdEquity,
+          tradingContribution,
           pnlAmount,
           pnlPct,
           ordersCount: todayAutopilotOrders.length,
@@ -11126,4 +11254,534 @@ export function computeDailyCloseEstimatedCostWon(
     return null;
   }
   return matchedExecKeys.size === 0 ? 0 : totalCostWon;
+}
+
+/** `computeDailyCloseHoldBenchmark` 입력용 장전 인메모리 보유 스냅샷 구조. */
+export interface PreOpenHoldingsBenchmarkSnapshot {
+  readonly preOpenVerified: boolean;
+  readonly heldByCode: ReadonlyMap<string, number>;
+  readonly armBuyFilledByCode: ReadonlyMap<string, number>;
+  readonly armSellFilledByCode: ReadonlyMap<string, number>;
+  readonly openingSettlementCash: number | null;
+  readonly openingTotalEquity: number | null;
+}
+
+/** `computeDailyCloseHoldBenchmark` 입력 파라미터(`#572`). */
+export interface ComputeDailyCloseHoldBenchmarkParams {
+  readonly day: string;
+  readonly nowMs: number;
+  readonly readNowMs?: () => number;
+  readonly notice?: ExchangeNotice;
+  readonly baselineUnverified: boolean;
+  readonly preOpenVerified: boolean;
+  readonly baselineEquity: number | null;
+  readonly closingEquity: number | null;
+  readonly balance: ConnectionState['balance'] | undefined;
+  readonly balanceConfirmed: boolean;
+  readonly rangeQueryFailed: boolean;
+  readonly todayAccountBrokerOrders: readonly BrokerOrder[];
+  readonly hasUnresolvedLocalOrders: boolean;
+  readonly hasLedgerContradiction?: boolean;
+  readonly preOpenSnapshot: PreOpenHoldingsBenchmarkSnapshot | null;
+  readonly signalBook: PaperAutopilotSignalBook | null;
+  readonly priorCompleteDailyClose: PaperAutopilotDailyClose | null;
+  readonly priorConfirmedCloseByCode: ReadonlyMap<string, number>;
+  readonly sameDayConfirmedCloseByCode: ReadonlyMap<string, number | 'conflict'>;
+  readonly fetchSameDayRawBarClose: (code: string) => Promise<number | null>;
+}
+
+/** `computeDailyCloseHoldBenchmark` 결과 구조(`#572`). */
+export interface DailyCloseHoldBenchmarkResult {
+  readonly holdEquity: number | null;
+  readonly tradingContribution: number | null;
+}
+
+/**
+ * 저장소에 이미 적재된 직전 영업일(`prevTradingDayCompact`)의 비-임시(`after_market_provisional` 제외)
+ * 확정 원시 일봉 종가를 종목별로 수집한다(`#572` 2순위 `openingSettlementCash` 역산용).
+ */
+function resolveConfirmedPriorDayBarCloses(
+  store: Store,
+  dayCompact: string,
+  prevTradingDayCompact: string | null,
+  notice?: ExchangeNotice,
+): Map<string, number> {
+  const result = new Map<string, number>();
+  if (!prevTradingDayCompact) return result;
+  const seriesMap = loadConfirmedPriorBarsWithMeta(store, dayCompact, notice);
+  for (const [code, entry] of seriesMap) {
+    if (entry.captureWindow === 'after_market_provisional') continue;
+    const lastBar = entry.bars.at(-1);
+    if (
+      lastBar &&
+      lastBar.date === prevTradingDayCompact &&
+      Number.isFinite(lastBar.close) &&
+      lastBar.close > 0
+    ) {
+      result.set(code, lastBar.close);
+    }
+  }
+  return result;
+}
+
+/**
+ * 저장소(`daily_runs` 및 `morning_daily_bars`)에서 당일(`dayCompact`) 확정 원시 일봉 종가를 조회한다(`#572` 1단계).
+ * - `after_market_provisional` 수집창 일봉은 확정 종가 오염 방지를 위해 배제한다.
+ * - 서로 다른 확정 원천 간 당일 종가가 불일치하거나 OHLCV 충돌이 감지되면 `'conflict'`로 표기해 Fail-Closed 처리한다.
+ */
+function resolveConfirmedSameDayBarCloses(
+  store: Store,
+  targetCodes: ReadonlySet<string>,
+  dayCompact: string,
+  notice?: ExchangeNotice,
+): Map<string, number | 'conflict'> {
+  const out = new Map<string, number | 'conflict'>();
+  if (targetCodes.size === 0 || !/^\d{8}$/.test(dayCompact)) return out;
+
+  const qualifiedRuns = store
+    .dailyRuns()
+    .filter((r) => targetCodes.has(r.code) && isQualifiedRawDailyRun(r));
+  const runsByCode = new Map<string, typeof qualifiedRuns>();
+  for (const run of qualifiedRuns) {
+    const list = runsByCode.get(run.code);
+    if (list) list.push(run);
+    else runsByCode.set(run.code, [run]);
+  }
+
+  const bestByCode = new Map<string, { close: number; priority: number } | 'conflict'>();
+  const consider = (code: string, close: number, priority: number) => {
+    if (!Number.isFinite(close) || close <= 0 || priority <= 0) return;
+    const current = bestByCode.get(code);
+    if (current === 'conflict') return;
+    if (!current) {
+      bestByCode.set(code, { close, priority });
+      return;
+    }
+    if (current.close !== close) {
+      bestByCode.set(code, 'conflict');
+      return;
+    }
+    if (priority > current.priority) {
+      bestByCode.set(code, { close, priority });
+    }
+  };
+
+  for (const run of qualifiedRuns) {
+    const sanitized = sanitizeConfirmedBars(store.dailyBars(run.id), {
+      throughDayCompact: dayCompact,
+    });
+    if (!sanitized.ok) {
+      if (sanitized.conflictDate === dayCompact) {
+        bestByCode.set(run.code, 'conflict');
+      }
+      continue;
+    }
+    const bar = sanitized.bars.find((b) => b.date === dayCompact);
+    if (!bar) continue;
+    const win = resolveBarCaptureWindowFromRun(run, dayCompact, notice);
+    if (win === 'after_market_provisional') continue;
+    consider(run.code, bar.close, captureWindowPriority(win));
+  }
+
+  if (typeof store.morningRecentBarsWithMeta === 'function') {
+    const nextCalDay = addDays(dayCompact, 1);
+    const farFutureCutoff = '9999-12-31T23:59:59.999Z';
+    const morningMap = store.morningRecentBarsWithMeta(dayCompact, nextCalDay, farFutureCutoff);
+    for (const [code, entry] of morningMap) {
+      if (!targetCodes.has(code)) continue;
+      const sanitized = sanitizeConfirmedBars(entry.bars, { throughDayCompact: dayCompact });
+      if (!sanitized.ok) {
+        if (sanitized.conflictDate === dayCompact) {
+          bestByCode.set(code, 'conflict');
+        }
+        continue;
+      }
+      const bar = sanitized.bars.find((b) => b.date === dayCompact);
+      if (!bar) continue;
+      const win = resolveMorningBarsCaptureWindow({
+        bars: sanitized.bars,
+        meta: entry.meta,
+        matchingDailyRuns: runsByCode.get(code),
+        notice,
+      });
+      if (win === 'after_market_provisional') continue;
+      consider(code, bar.close, captureWindowPriority(win));
+    }
+  }
+
+  for (const [code, state] of bestByCode) {
+    out.set(code, state === 'conflict' ? 'conflict' : state.close);
+  }
+  return out;
+}
+
+/**
+ * 장후 마감(`dailyClose`)용 계좌 전체 기준 보유 유지 벤치마크(`holdEquity`)와 거래 순기여(`tradingContribution`)를
+ * Fail-Closed 원칙에 따라 읽기 전용으로 산출한다(`#572`).
+ * - `closingEquity`(`tot_evlu_amt`)의 D+2 가수도정산금(`prvs_rcdl_excc_amt`)에는 KIS 실정산 수수료·거래세가 이미 차감되어 있으므로,
+ *   `tradingContribution = closingEquity - holdEquity`에서 `estimatedCostWon`을 절대 이중 차감하지 않는다.
+ * - 불변식: `(tradingContribution !== null) === (closingEquity !== null && holdEquity !== null)`.
+ */
+export async function computeDailyCloseHoldBenchmark(
+  params: ComputeDailyCloseHoldBenchmarkParams,
+): Promise<DailyCloseHoldBenchmarkResult> {
+  const NULL_RESULT: DailyCloseHoldBenchmarkResult = {
+    holdEquity: null,
+    tradingContribution: null,
+  };
+  const {
+    day,
+    nowMs,
+    notice,
+    baselineUnverified,
+    preOpenVerified,
+    baselineEquity,
+    closingEquity,
+    balance,
+    balanceConfirmed,
+    rangeQueryFailed,
+    todayAccountBrokerOrders,
+    hasUnresolvedLocalOrders,
+    preOpenSnapshot,
+    signalBook,
+    priorCompleteDailyClose,
+    priorConfirmedCloseByCode,
+    sameDayConfirmedCloseByCode,
+    fetchSameDayRawBarClose,
+  } = params;
+  const readNow = params.readNowMs ?? (() => nowMs);
+  const dayCompact = day.replaceAll('-', '');
+
+  // 1) 공통 Fail-Closed 선행 게이트
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(day) ||
+    !/^\d{8}$/.test(dayCompact) ||
+    baselineUnverified ||
+    baselineEquity === null ||
+    !Number.isFinite(baselineEquity) ||
+    baselineEquity <= 0 ||
+    closingEquity === null ||
+    !Number.isFinite(closingEquity) ||
+    !balance ||
+    !balanceConfirmed ||
+    rangeQueryFailed ||
+    hasUnresolvedLocalOrders ||
+    params.hasLedgerContradiction === true
+  ) {
+    return NULL_RESULT;
+  }
+
+  const closingQtyByCode = new Map<string, number>();
+  const closingPriceByCode = new Map<string, number | null>();
+  for (const pos of balance.positions) {
+    if (pos.qty === 0) continue;
+    if (!/^\d{6}$/.test(pos.code) || !Number.isSafeInteger(pos.qty) || pos.qty < 0) {
+      return NULL_RESULT;
+    }
+    if (closingQtyByCode.has(pos.code)) {
+      return NULL_RESULT;
+    }
+    closingQtyByCode.set(pos.code, pos.qty);
+    closingPriceByCode.set(
+      pos.code,
+      pos.price !== null && pos.price !== undefined && Number.isFinite(pos.price) && pos.price > 0
+        ? pos.price
+        : null,
+    );
+  }
+
+  const filledBuyByCode = new Map<string, number>();
+  const filledSellByCode = new Map<string, number>();
+  const seenOrderByKey = new Map<
+    string,
+    { code: string; side: BrokerOrder['side']; filled: number }
+  >();
+  for (const row of todayAccountBrokerOrders) {
+    if (
+      row.quantityInconsistent === true ||
+      row.date !== dayCompact ||
+      typeof row.brokerId !== 'string' ||
+      row.brokerId.trim().length === 0 ||
+      !/^\d{6}$/.test(row.code) ||
+      (row.side !== 'buy' && row.side !== 'sell') ||
+      !Number.isSafeInteger(row.filled) ||
+      row.filled < 0 ||
+      (Number.isSafeInteger(row.qty) && row.qty >= 0 && row.filled > row.qty)
+    ) {
+      return NULL_RESULT;
+    }
+    const orderKey = normalizeBrokerExecutionLookupKey(row.organization, row.brokerId);
+    const prevSeen = seenOrderByKey.get(orderKey);
+    if (prevSeen) {
+      if (
+        prevSeen.code !== row.code ||
+        prevSeen.side !== row.side ||
+        prevSeen.filled !== row.filled
+      ) {
+        return NULL_RESULT;
+      }
+      continue;
+    }
+    seenOrderByKey.set(orderKey, { code: row.code, side: row.side, filled: row.filled });
+    if (row.filled === 0) continue;
+    if (row.side === 'buy') {
+      const nextBuy = (filledBuyByCode.get(row.code) ?? 0) + row.filled;
+      if (!Number.isSafeInteger(nextBuy)) return NULL_RESULT;
+      filledBuyByCode.set(row.code, nextBuy);
+    } else {
+      const nextSell = (filledSellByCode.get(row.code) ?? 0) + row.filled;
+      if (!Number.isSafeInteger(nextSell)) return NULL_RESULT;
+      filledSellByCode.set(row.code, nextSell);
+    }
+  }
+
+  // 2) 수량 보존식: q_open = q_close - filledBuy + filledSell 및 스냅샷 교차검증
+  const hasPreOpenSnap = preOpenSnapshot !== null && preOpenSnapshot.preOpenVerified === true;
+  let hasPreOpenPriorFill = false;
+  if (hasPreOpenSnap) {
+    for (const v of preOpenSnapshot.armBuyFilledByCode.values()) {
+      if (v !== 0) hasPreOpenPriorFill = true;
+    }
+    for (const v of preOpenSnapshot.armSellFilledByCode.values()) {
+      if (v !== 0) hasPreOpenPriorFill = true;
+    }
+    // 장전 선행 체결이 있었거나 장전 실관측 총자산과 보수 상향 baselineEquity가 괴리된 경우 Tier 2 우회 없이 즉시 Fail-Closed 차단
+    if (
+      hasPreOpenPriorFill ||
+      preOpenSnapshot.openingTotalEquity === null ||
+      preOpenSnapshot.openingTotalEquity !== baselineEquity
+    ) {
+      return NULL_RESULT;
+    }
+  }
+
+  const nonMidSessionBookHeldByCode =
+    !hasPreOpenSnap && signalBook !== null && signalBook.day === day && signalBook.midSession === false
+      ? new Map(
+          signalBook.candidates.map((c) => [c.code, Math.max(0, Math.trunc(c.heldQty))]),
+        )
+      : null;
+
+  const allCodes = new Set<string>([
+    ...closingQtyByCode.keys(),
+    ...filledBuyByCode.keys(),
+    ...filledSellByCode.keys(),
+  ]);
+  if (hasPreOpenSnap) {
+    for (const c of preOpenSnapshot.heldByCode.keys()) allCodes.add(c);
+    for (const c of preOpenSnapshot.armBuyFilledByCode.keys()) allCodes.add(c);
+    for (const c of preOpenSnapshot.armSellFilledByCode.keys()) allCodes.add(c);
+  }
+  if (nonMidSessionBookHeldByCode) {
+    for (const [c, q] of nonMidSessionBookHeldByCode) {
+      if (q > 0) allCodes.add(c);
+    }
+  }
+  if (priorCompleteDailyClose && priorCompleteDailyClose.completeness === 'complete') {
+    for (const cp of priorCompleteDailyClose.carriedPositions) {
+      allCodes.add(cp.code);
+    }
+  }
+
+  const openingHoldings: Array<{ code: string; qty: number }> = [];
+  const qOpenByCode = new Map<string, number>();
+  for (const code of [...allCodes].sort((a, b) => a.localeCompare(b))) {
+    if (!/^\d{6}$/.test(code)) return NULL_RESULT;
+    const qClose = closingQtyByCode.get(code) ?? 0;
+    const buyQty = filledBuyByCode.get(code) ?? 0;
+    const sellQty = filledSellByCode.get(code) ?? 0;
+    const qOpen = qClose - buyQty + sellQty;
+    if (!Number.isSafeInteger(qOpen) || qOpen < 0) {
+      return NULL_RESULT;
+    }
+    if (hasPreOpenSnap) {
+      const snapHeld = preOpenSnapshot.heldByCode.get(code) ?? 0;
+      const snapBuy = preOpenSnapshot.armBuyFilledByCode.get(code) ?? 0;
+      const snapSell = preOpenSnapshot.armSellFilledByCode.get(code) ?? 0;
+      if (qOpen !== snapHeld - snapBuy + snapSell) {
+        return NULL_RESULT;
+      }
+    } else if (nonMidSessionBookHeldByCode !== null) {
+      const bookHeld = nonMidSessionBookHeldByCode.get(code) ?? 0;
+      if (qOpen !== bookHeld) {
+        return NULL_RESULT;
+      }
+    }
+    qOpenByCode.set(code, qOpen);
+    if (qOpen > 0) {
+      openingHoldings.push({ code, qty: qOpen });
+    }
+  }
+
+  // 장전 직접 스냅샷이 없는 경우 직전 완전 마감의 자율 관리 이월 수량 하한을 교차 확인(야간 감자·이관 모순 차단)
+  if (!hasPreOpenSnap && priorCompleteDailyClose?.completeness === 'complete') {
+    for (const cp of priorCompleteDailyClose.carriedPositions) {
+      if ((qOpenByCode.get(cp.code) ?? 0) < cp.qty) {
+        return NULL_RESULT;
+      }
+    }
+  }
+
+  const hasValidPriorCompleteClose =
+    priorCompleteDailyClose !== null && priorCompleteDailyClose.completeness === 'complete';
+
+  // 3) 기보유 0종목(전액 현금 출발): 시세 조회 없이 정산금 일관성 검증 후 확정
+  if (openingHoldings.length === 0) {
+    let holdEquity: number;
+    if (hasPreOpenSnap) {
+      if (preOpenSnapshot.openingSettlementCash !== null) {
+        if (
+          !Number.isFinite(preOpenSnapshot.openingSettlementCash) ||
+          Math.abs(baselineEquity - preOpenSnapshot.openingSettlementCash) > 1
+        ) {
+          return NULL_RESULT;
+        }
+        holdEquity = preOpenSnapshot.openingSettlementCash;
+      } else {
+        holdEquity = baselineEquity;
+      }
+    } else {
+      if (!preOpenVerified && !hasValidPriorCompleteClose) {
+        return NULL_RESULT;
+      }
+      if (hasValidPriorCompleteClose) {
+        const priorSettlement = priorCompleteDailyClose.closingSettlementCash;
+        if (priorSettlement !== null && priorSettlement !== undefined) {
+          if (!Number.isFinite(priorSettlement) || Math.abs(baselineEquity - priorSettlement) > 1) {
+            return NULL_RESULT;
+          }
+        } else if (!preOpenVerified && priorCompleteDailyClose.closingEquity !== baselineEquity) {
+          return NULL_RESULT;
+        }
+      }
+      holdEquity = baselineEquity;
+    }
+    const tradingContribution = closingEquity - holdEquity;
+    if (!Number.isFinite(holdEquity) || !Number.isFinite(tradingContribution)) {
+      return NULL_RESULT;
+    }
+    return { holdEquity, tradingContribution };
+  }
+
+  // 4) 기보유 1종목 이상: openingSettlementCash 2계층 확정
+  let openingSettlementCash: number | null = null;
+  if (hasPreOpenSnap && preOpenSnapshot.openingSettlementCash !== null) {
+    if (!Number.isFinite(preOpenSnapshot.openingSettlementCash)) {
+      return NULL_RESULT;
+    }
+    openingSettlementCash = preOpenSnapshot.openingSettlementCash;
+  } else {
+    if (!preOpenVerified && !hasValidPriorCompleteClose) {
+      return NULL_RESULT;
+    }
+    let openingPositionsValueAtPriorClose = 0;
+    for (const item of openingHoldings) {
+      const priorClosePrice = priorConfirmedCloseByCode.get(item.code);
+      if (
+        priorClosePrice === undefined ||
+        !Number.isFinite(priorClosePrice) ||
+        priorClosePrice <= 0
+      ) {
+        return NULL_RESULT;
+      }
+      openingPositionsValueAtPriorClose += item.qty * priorClosePrice;
+    }
+    const impliedOpeningSettlementCash = baselineEquity - openingPositionsValueAtPriorClose;
+    if (!Number.isFinite(impliedOpeningSettlementCash)) {
+      return NULL_RESULT;
+    }
+    if (hasValidPriorCompleteClose) {
+      const priorSettlement = priorCompleteDailyClose.closingSettlementCash;
+      if (priorSettlement !== null && priorSettlement !== undefined) {
+        if (
+          !Number.isFinite(priorSettlement) ||
+          Math.abs(impliedOpeningSettlementCash - priorSettlement) > 1
+        ) {
+          return NULL_RESULT;
+        }
+      } else if (!preOpenVerified && priorCompleteDailyClose.closingEquity !== baselineEquity) {
+        return NULL_RESULT;
+      }
+    }
+    openingSettlementCash = impliedOpeningSettlementCash;
+  }
+
+  if (openingSettlementCash === null || !Number.isFinite(openingSettlementCash)) {
+    return NULL_RESULT;
+  }
+
+  // 5) 당일 종가 3단계 결정론 해결
+  const resolveLiveCloseWindow = (tsMs: number) => {
+    if (!Number.isFinite(tsMs)) return 'after_market_provisional' as const;
+    const captureDateCompact = seoulDay(tsMs).replaceAll('-', '');
+    return classifyDailyCaptureWindow({
+      targetDate: dayCompact,
+      captureDate: captureDateCompact,
+      completedAtMs: tsMs,
+      notice,
+    });
+  };
+
+  let openingHoldingsValueAtTodayClose = 0;
+  for (const item of openingHoldings) {
+    let resolvedClose: number | null = null;
+
+    // 1단계: 저장소 당일 확정 원시 일봉(after_market_provisional 제외) 우선 사용
+    const storedSameDay = sameDayConfirmedCloseByCode.get(item.code);
+    if (storedSameDay === 'conflict') {
+      return NULL_RESULT;
+    }
+    if (storedSameDay !== undefined && Number.isFinite(storedSameDay) && storedSameDay > 0) {
+      resolvedClose = storedSameDay;
+    } else {
+      const liveWin = resolveLiveCloseWindow(readNow());
+      if (liveWin === 'regular_post_close' || liveWin === 'next_day_confirmed') {
+        // 2단계: 당일 정규장 확정창([close+10m, close+25m)) 잔류 보유분만 잔고 종가를 사용하고,
+        // 전량 매도분 및 익일 확정창(next_day_confirmed)은 실시간 prpr 오염 방지를 위해 해당일 원시 일봉만 단건 조회한다.
+        const qClose = closingQtyByCode.get(item.code) ?? 0;
+        if (liveWin === 'regular_post_close' && qClose > 0) {
+          const posClose = closingPriceByCode.get(item.code) ?? null;
+          if (posClose !== null && Number.isFinite(posClose) && posClose > 0) {
+            resolvedClose = posClose;
+          }
+        } else {
+          let fetchedClose: number | null = null;
+          try {
+            fetchedClose = await fetchSameDayRawBarClose(item.code);
+          } catch {
+            fetchedClose = null;
+          }
+          const postWin = resolveLiveCloseWindow(readNow());
+          if (
+            fetchedClose !== null &&
+            Number.isFinite(fetchedClose) &&
+            fetchedClose > 0 &&
+            (postWin === 'regular_post_close' || postWin === 'next_day_confirmed')
+          ) {
+            resolvedClose = fetchedClose;
+          }
+        }
+      }
+    }
+
+    // 3단계: 1종목이라도 확정 종가 결측 시 Fail-Closed null
+    if (resolvedClose === null || !Number.isFinite(resolvedClose) || resolvedClose <= 0) {
+      return NULL_RESULT;
+    }
+    openingHoldingsValueAtTodayClose += item.qty * resolvedClose;
+    if (!Number.isFinite(openingHoldingsValueAtTodayClose)) {
+      return NULL_RESULT;
+    }
+  }
+
+  // 6) 이중 차감 금지 공식: holdEquity = openingSettlementCash + Σ(q_open × P_close), tradingContribution = closingEquity - holdEquity
+  const holdEquity = openingSettlementCash + openingHoldingsValueAtTodayClose;
+  if (!Number.isFinite(holdEquity)) {
+    return NULL_RESULT;
+  }
+  const tradingContribution = closingEquity - holdEquity;
+  if (!Number.isFinite(tradingContribution)) {
+    return NULL_RESULT;
+  }
+  return { holdEquity, tradingContribution };
 }

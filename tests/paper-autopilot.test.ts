@@ -7802,6 +7802,8 @@ test('#480: dailyClose.closingNextDayCash(음수/0/양수/누락 null·폴백 �
     assert.ok(loadedLegacy);
     assert.equal(loadedLegacy.closingNextDayCash, undefined);
     assert.equal(loadedLegacy.estimatedCostWon, undefined);
+    assert.equal(loadedLegacy.holdEquity, undefined);
+    assert.equal(loadedLegacy.tradingContribution, undefined);
     const updatedLegacy = h.store.updateAutopilotDailyCloseSync({
       account,
       day: '2026-12-07',
@@ -7811,15 +7813,21 @@ test('#480: dailyClose.closingNextDayCash(음수/0/양수/누락 null·폴백 �
     assert.ok(updatedLegacy);
     assert.equal(updatedLegacy.closingNextDayCash, undefined);
     assert.equal(updatedLegacy.estimatedCostWon, undefined);
+    assert.equal(updatedLegacy.holdEquity, undefined);
+    assert.equal(updatedLegacy.tradingContribution, undefined);
 
     const pre480StrictDailyCloseSchema = z.strictObject(
       Object.fromEntries(
         Object.entries(paperAutopilotDailyCloseSchema.shape).filter(
-          ([k]) => k !== 'closingNextDayCash' && k !== 'estimatedCostWon',
+          ([k]) =>
+            k !== 'closingNextDayCash' &&
+            k !== 'estimatedCostWon' &&
+            k !== 'holdEquity' &&
+            k !== 'tradingContribution',
         ),
       ) as Omit<
         typeof paperAutopilotDailyCloseSchema.shape,
-        'closingNextDayCash' | 'estimatedCostWon'
+        'closingNextDayCash' | 'estimatedCostWon' | 'holdEquity' | 'tradingContribution'
       >,
     );
     const verifyRawDb = new DatabaseSync(dbPath);
@@ -7831,6 +7839,8 @@ test('#480: dailyClose.closingNextDayCash(음수/0/양수/누락 null·폴백 �
       const parsedRaw = JSON.parse(row.body) as Record<string, unknown>;
       assert.equal(parsedRaw.closingNextDayCash, 0);
       assert.equal(parsedRaw.estimatedCostWon, 5_358);
+      assert.equal('holdEquity' in parsedRaw, true);
+      assert.equal('tradingContribution' in parsedRaw, true);
 
       const pre480AllowedKeys = new Set(Object.keys(pre480StrictDailyCloseSchema.shape));
       const projectedForRollback = Object.fromEntries(
@@ -7840,7 +7850,7 @@ test('#480: dailyClose.closingNextDayCash(음수/0/양수/누락 null·폴백 �
       assert.equal(
         rollbackParsed.success,
         true,
-        'closingNextDayCash·estimatedCostWon 포함 행도 구 바이너리 DAILY_CLOSE_ALLOWED_TOP_KEYS 투영 시 strictObject 파싱을 통과해야 한다',
+        'closingNextDayCash·estimatedCostWon·holdEquity·tradingContribution 포함 행도 구 바이너리 DAILY_CLOSE_ALLOWED_TOP_KEYS 투영 시 strictObject 파싱을 통과해야 한다',
       );
     } finally {
       verifyRawDb.close();
