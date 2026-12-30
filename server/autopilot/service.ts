@@ -18,6 +18,7 @@ import {
   AUTOPILOT_WS_YIELD_QUOTE_FRESH_MS,
   AUTOPILOT_WS_YIELD_STOP_BUFFER_PCT,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
+  MAX_AUTOPILOT_EVENTS,
   MAX_AUTOPILOT_WS_SUBSCRIPTIONS,
   PROLONGED_HALT_WATCHDOG_INTERVAL_MS,
   UNKNOWN_ORDER_AUTO_RECONCILE_OFFSETS_MS,
@@ -762,12 +763,13 @@ export class PaperAutopilot {
           this.haltReason = resolvedReason;
           const samePersistedAccount =
             persistedCfg.haltedAccount === null || persistedCfg.haltedAccount === currentAccount;
+          // Minor 1: 저장된 정지 계좌가 명시적으로 현재 계좌와 다르면 현재 계좌의 과거 정지 이벤트를 끌어와 오복원하지 않는다.
           const restoredHaltedAt = samePersistedAccount
             ? (persistedCfg.haltedAt ??
               this.findFallbackHaltedSinceFromEvents(currentAccount, resolvedReason))
-            : this.findFallbackHaltedSinceFromEvents(currentAccount, resolvedReason);
+            : null;
           this.haltedSince = restoredHaltedAt;
-          this.haltedAccount = restoredHaltedAt !== null ? currentAccount : persistedCfg.haltedAccount;
+          this.haltedAccount = samePersistedAccount ? currentAccount : persistedCfg.haltedAccount;
           if (samePersistedAccount) {
             const seq = ++this.haltSequenceId;
             this.activeHaltEpisode = {
@@ -986,7 +988,7 @@ export class PaperAutopilot {
   ): string | null {
     if (account === 'unconfigured') return null;
     try {
-      const events = this.store.autopilotEvents(account, 50);
+      const events = this.store.autopilotEvents(account, MAX_AUTOPILOT_EVENTS);
       for (const ev of events) {
         if (ev.kind === 'armed' || ev.kind === 'disarmed') {
           break;
@@ -1046,6 +1048,28 @@ export class PaperAutopilot {
     }
   }
 
+  /**
+   * `autoReconcileStatus.summary`(`z.string().max(400)`) 스키마 상한을 절대 초과하지 않도록
+   * 본문과 접미사를 마스킹·조합한 최종 문자열을 400자 이내로 클램프한다(`#531` M5).
+   */
+  private formatAutoReconcileSummary(base: string, suffix = ''): string {
+    const MAX_SUMMARY_LEN = 400;
+    const cleanBase = this.sanitizeText(base).trim();
+    const cleanSuffix = suffix ? this.sanitizeText(suffix) : '';
+    if (cleanBase.length + cleanSuffix.length <= MAX_SUMMARY_LEN) {
+      return `${cleanBase}${cleanSuffix}`;
+    }
+    if (cleanSuffix.length >= MAX_SUMMARY_LEN) {
+      return cleanSuffix.slice(0, MAX_SUMMARY_LEN);
+    }
+    const baseBudget = MAX_SUMMARY_LEN - cleanSuffix.length;
+    const truncatedBase =
+      baseBudget > 1
+        ? `${cleanBase.slice(0, baseBudget - 1).trimEnd()}…`
+        : cleanBase.slice(0, baseBudget);
+    return `${truncatedBase}${cleanSuffix}`.slice(0, MAX_SUMMARY_LEN);
+  }
+
   private cancelUnknownAutoReconcile(
     reason: 'closed' | 'arm_requested' | 'disarmed' | 'account_changed' | 'reason_changed',
   ): void {
@@ -1070,11 +1094,15 @@ export class PaperAutopilot {
         this.autoReconcileStatus.state === 'running' ||
         this.autoReconcileStatus.state === 'retrying')
     ) {
+      const prevSummary = this.autoReconcileStatus.summary;
+      const nextSummary = prevSummary.endsWith(' (취소됨)')
+        ? this.formatAutoReconcileSummary(prevSummary)
+        : this.formatAutoReconcileSummary(prevSummary, ' (취소됨)');
       this.autoReconcileStatus = {
         ...this.autoReconcileStatus,
         state: 'cancelled',
         nextScheduledAt: null,
-        summary: `${this.autoReconcileStatus.summary} (취소됨)`,
+        summary: nextSummary,
       };
     }
   }
@@ -1185,7 +1213,6 @@ export class PaperAutopilot {
       }
 
       const doneIso = new Date(this.now()).toISOString();
-      const safeSummary = this.sanitizeText(res.summary).slice(0, 380);
       if (res.querySucceeded && res.allUniqueTerminal) {
         this.autoReconcileStatus = {
           state: 'completed',
@@ -1194,7 +1221,7 @@ export class PaperAutopilot {
           nextScheduledAt: null,
           lastObservedAt: doneIso,
           allUniqueTerminal: true,
-          summary: safeSummary,
+          summary: this.formatAutoReconcileSummary(res.summary),
         };
         return;
       }
@@ -1211,7 +1238,7 @@ export class PaperAutopilot {
           nextScheduledAt: nextIso,
           lastObservedAt: doneIso,
           allUniqueTerminal: false,
-          summary: `${safeSummary} · 2차 자동 대조 예약됨 (+25초)`,
+          summary: this.formatAutoReconcileSummary(res.summary, ' · 2차 자동 대조 예약됨 (+25초)'),
         };
         this.scheduleUnknownAutoReconcile({
           episodeSeq: params.episodeSeq,
@@ -1228,7 +1255,7 @@ export class PaperAutopilot {
           nextScheduledAt: null,
           lastObservedAt: doneIso,
           allUniqueTerminal: false,
-          summary: safeSummary,
+          summary: this.formatAutoReconcileSummary(res.summary),
         };
       }
     } catch {
@@ -5735,6 +5762,17 @@ export class PaperAutopilot {
       }
 
       try {
+        if (parsed.requirePreOpenWindow === true) {
+          const postLeaseCfg = this.store.autopilotConfig();
+          if (postLeaseCfg.halted || this.phase === 'halted' || this.haltReason !== null) {
+            this.syncLocalHaltedMemoryFromConfig(account, postLeaseCfg);
+            throw new AutopilotHttpError(
+              409,
+              'AUTOPILOT_HALTED',
+              '자율 모의매매가 강제 정지(halted) 상태이므로 운영자 수동 점검·재가동 전에는 장전 자동 무장을 실행할 수 없습니다.',
+            );
+          }
+        }
         const activeKisStrategy = this.store.read().strategies.some((s) => s.environment === 'kis-paper' && s.active);
         const morningReport = this.store.morning(account, day);
         const morningActiveToday =
@@ -5824,6 +5862,7 @@ export class PaperAutopilot {
         dayCompact,
         adoptSet,
         priorProtectiveState,
+        parsed.requirePreOpenWindow === true,
       ).finally(() => {
         if (this.armInFlight === runPromise) {
           this.armInFlight = null;
@@ -5853,6 +5892,35 @@ export class PaperAutopilot {
     return this.snapshot();
   }
 
+  private syncLocalHaltedMemoryFromConfig(
+    account: string,
+    cfg: {
+      halted: boolean;
+      haltReason: string | null;
+      haltedAt: string | null;
+      haltedAccount: string | null;
+    },
+  ): void {
+    if (!cfg.halted) return;
+    const parsedReason = paperAutopilotHaltReasonSchema.safeParse(cfg.haltReason);
+    const resolvedReason: Exclude<PaperAutopilotHaltReason, null> =
+      parsedReason.success && parsedReason.data !== null ? parsedReason.data : 'risk_halted';
+    this.stopSupervisorTimer();
+    this.armed = false;
+    this.armedAt = null;
+    this.activeDay = null;
+    this.dayPreOpenVerifiedFor = null;
+    this.protectiveOnlyLatch = false;
+    this.wsMode = 'idle';
+    this.phase = 'halted';
+    this.haltReason = resolvedReason;
+    const sameAcct = cfg.haltedAccount === null || cfg.haltedAccount === account;
+    this.haltedSince = sameAcct
+      ? (cfg.haltedAt ?? this.findFallbackHaltedSinceFromEvents(account, resolvedReason))
+      : null;
+    this.haltedAccount = sameAcct ? account : cfg.haltedAccount;
+  }
+
   private async performArmSequence(
     myGen: number,
     armLeaseHandleId: symbol,
@@ -5866,6 +5934,7 @@ export class PaperAutopilot {
       wsMode: PaperAutopilotWsMode;
       leaseHandleId: symbol | null;
     } | null = null,
+    requirePreOpenWindow = false,
   ): Promise<PaperAutopilotSnapshot> {
     let leaseHandlePromoted = false;
     try {
@@ -6004,6 +6073,14 @@ export class PaperAutopilot {
       const isPreOpen = !this.isPostOpenCutoff(day, armNowMs);
 
       const latestCfg = this.store.autopilotConfig();
+      if (requirePreOpenWindow && (latestCfg.halted || this.phase === 'halted' || this.haltReason !== null)) {
+        this.syncLocalHaltedMemoryFromConfig(account, latestCfg);
+        throw new AutopilotHttpError(
+          409,
+          'AUTOPILOT_HALTED',
+          '자율 모의매매가 강제 정지(halted) 상태이므로 운영자 수동 점검·재가동 전에는 장전 자동 무장을 실행할 수 없습니다.',
+        );
+      }
       const effectiveDailyLoss = Math.min(latestCfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
       const totalEquity = refreshed.connection.balance?.totalEquity ?? 0;
       const armIso = new Date(armNowMs).toISOString();
@@ -6196,11 +6273,29 @@ export class PaperAutopilot {
 
       // R4-1: 정식 arm의 DB 무장 영속화가 성공한 직후에만 이전 보호 핸들을 새 핸들로 교체(transferExclusiveHandle)한다.
       // DB 쓰기에서 SQLITE_BUSY 등이 발생하면 이전 보호 핸들은 한 번도 제거되지 않은 무손실 상태를 그대로 유지한다!
-      this.store.setAutopilotArmedState(true, armIso, {
-        armedDay: day,
-        sessionId: this.sessionId,
-        clearHalt: true,
-      });
+      // M1: requirePreOpenWindow 자동 무장 경로는 쓰기 트랜잭션 내부에서 최신 halted 여부를 원자 재검증해 타 인스턴스가 기록한 정지를 절대 덮어쓰지 않는다.
+      try {
+        this.store.setAutopilotArmedState(true, armIso, {
+          armedDay: day,
+          sessionId: this.sessionId,
+          clearHalt: !requirePreOpenWindow,
+          forbidClearHaltIfHalted: requirePreOpenWindow,
+        });
+      } catch (armPersistErr) {
+        if (
+          armPersistErr instanceof Error &&
+          (armPersistErr as { reasonCode?: unknown }).reasonCode === 'AUTOPILOT_HALTED'
+        ) {
+          try {
+            this.syncLocalHaltedMemoryFromConfig(account, this.store.autopilotConfig());
+          } catch {
+            this.phase = 'halted';
+            if (this.haltReason === null) this.haltReason = 'reconcile_failed';
+          }
+          throw new AutopilotHttpError(409, 'AUTOPILOT_HALTED', armPersistErr.message);
+        }
+        throw armPersistErr;
+      }
 
       if (!this.accountLease.transferExclusiveHandle(account, armLeaseHandleId)) {
         try {

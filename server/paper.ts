@@ -1049,36 +1049,57 @@ function recoveryCandidates(local: PaperOrder, rows: BrokerOrder[]) {
   return candidates;
 }
 
+function extractReusableExecutionAnchor(
+  obs?: import('../shared/model.ts').UnknownOrderObservation,
+): import('../shared/model.ts').UnknownUniqueExecutionAnchor | undefined {
+  if (!obs) return undefined;
+  if (
+    obs.outcome === 'observed' &&
+    obs.observedCandidateCount === 1 &&
+    typeof obs.observedBrokerId === 'string' &&
+    typeof obs.observedOrganization === 'string' &&
+    typeof obs.observedFilledQty === 'number' &&
+    Number.isSafeInteger(obs.observedFilledQty) &&
+    obs.observedFilledQty > 0 &&
+    typeof obs.observedFillAmount === 'number' &&
+    Number.isSafeInteger(obs.observedFillAmount) &&
+    obs.observedFillAmount > 0 &&
+    typeof obs.executionObservedAt === 'string'
+  ) {
+    return {
+      brokerId: obs.observedBrokerId,
+      organization: obs.observedOrganization,
+      filledQty: obs.observedFilledQty,
+      fillAmount: obs.observedFillAmount,
+      executionObservedAt: obs.executionObservedAt,
+      observedAt: obs.observedAt,
+    };
+  }
+  return obs.firstUniqueExecution;
+}
+
 /**
- * 수동 `confirmRecovery` 확정 시, 자동 읽기 전용 대조(`unknownObservation`)에서 이미 동일한
- * `(brokerId, organization, filled, fillAmount)`가 관측되었고 `createdAt <= unknownObservedAt <= confirmObservedAt`
- * 단조 시간 순서가 성립하면 최초 체결 관측 시각(`unknownObservation.executionObservedAt`)을 보존한다(`#531` Q2).
+ * 수동 `confirmRecovery` 확정 시, 자동 읽기 전용 대조(`unknownObservation` 또는 보존된 `firstUniqueExecution`)에서
+ * 이미 동일한 `(brokerId, organization, filled, fillAmount)`가 관측되었고
+ * `createdAt <= unknownObservedAt <= confirmObservedAt` 단조 시간 순서가 성립하면
+ * 최초 체결 관측 시각(`executionObservedAt`)을 보존한다(`#531` Q2 · M4).
  */
 export function resolveConfirmExecutionObservedAt(
   order: PaperOrder,
   targetRow: BrokerOrder,
   confirmObservedAt: string,
 ): string {
-  const obs = order.unknownObservation;
-  if (
-    !obs ||
-    obs.outcome !== 'observed' ||
-    obs.observedCandidateCount !== 1 ||
-    typeof obs.observedBrokerId !== 'string' ||
-    typeof obs.observedOrganization !== 'string' ||
-    typeof obs.observedFilledQty !== 'number' ||
-    obs.observedFilledQty <= 0 ||
-    typeof obs.executionObservedAt !== 'string'
-  ) {
+  const anchor = extractReusableExecutionAnchor(order.unknownObservation);
+  if (!anchor) {
     return confirmObservedAt;
   }
   if (
-    !sameId(obs.observedBrokerId, targetRow.brokerId) ||
-    !sameId(obs.observedOrganization, targetRow.organization)
+    !sameId(anchor.brokerId, targetRow.brokerId) ||
+    !sameId(anchor.organization, targetRow.organization)
   ) {
     return confirmObservedAt;
   }
-  if (obs.observedFilledQty !== targetRow.filled) {
+  if (anchor.filledQty !== targetRow.filled) {
     return confirmObservedAt;
   }
   const liveFillAmount =
@@ -1087,22 +1108,21 @@ export function resolveConfirmExecutionObservedAt(
     targetRow.fillAmount > 0
       ? targetRow.fillAmount
       : undefined;
-  const obsFillAmount =
-    typeof obs.observedFillAmount === 'number' &&
-    Number.isSafeInteger(obs.observedFillAmount) &&
-    obs.observedFillAmount > 0
-      ? obs.observedFillAmount
-      : undefined;
-  if (liveFillAmount === undefined || obsFillAmount === undefined || liveFillAmount !== obsFillAmount) {
+  if (
+    liveFillAmount === undefined ||
+    !Number.isSafeInteger(anchor.fillAmount) ||
+    anchor.fillAmount <= 0 ||
+    liveFillAmount !== anchor.fillAmount
+  ) {
     return confirmObservedAt;
   }
   const createdMs = Date.parse(order.createdAt);
-  const unknownObsMs = Date.parse(obs.observedAt);
-  const execObsMs = Date.parse(obs.executionObservedAt);
+  const anchorObsMs = Date.parse(anchor.observedAt);
+  const execObsMs = Date.parse(anchor.executionObservedAt);
   const confirmObsMs = Date.parse(confirmObservedAt);
   if (
     !Number.isFinite(createdMs) ||
-    !Number.isFinite(unknownObsMs) ||
+    !Number.isFinite(anchorObsMs) ||
     !Number.isFinite(execObsMs) ||
     !Number.isFinite(confirmObsMs)
   ) {
@@ -1110,11 +1130,11 @@ export function resolveConfirmExecutionObservedAt(
   }
   if (
     createdMs <= execObsMs &&
-    execObsMs <= unknownObsMs &&
-    createdMs <= unknownObsMs &&
-    unknownObsMs <= confirmObsMs
+    execObsMs <= anchorObsMs &&
+    createdMs <= anchorObsMs &&
+    anchorObsMs <= confirmObsMs
   ) {
-    return obs.executionObservedAt;
+    return anchor.executionObservedAt;
   }
   return confirmObservedAt;
 }
@@ -3145,8 +3165,20 @@ export class PaperBroker {
       if (!checkStillActive()) {
         return abortedResult();
       }
-      const initialUnknowns = this.store.paperOrders().filter((o) => o.status === 'unknown');
+      const initialOrders = this.store.paperOrders();
+      const initialUnknowns = initialOrders.filter((o) => o.status === 'unknown');
+      const initialSendingCount = initialOrders.filter((o) => o.status === 'sending').length;
       if (initialUnknowns.length === 0) {
+        if (initialSendingCount > 0) {
+          return {
+            aborted: false,
+            querySucceeded: true,
+            activeUnknownCount: 0,
+            allUniqueTerminal: false,
+            summary: `전송 중(sending) 미확정 주문 ${initialSendingCount}건 잔존 · 응답 확정 또는 재시작 대조 필요`,
+            observedOrders: [],
+          };
+        }
         return {
           aborted: false,
           querySucceeded: true,
@@ -3173,8 +3205,20 @@ export class PaperBroker {
           );
         }
 
-        const postBalanceUnknowns = this.store.paperOrders().filter((o) => o.status === 'unknown');
+        const postBalanceOrders = this.store.paperOrders();
+        const postBalanceUnknowns = postBalanceOrders.filter((o) => o.status === 'unknown');
+        const postBalanceSendingCount = postBalanceOrders.filter((o) => o.status === 'sending').length;
         if (postBalanceUnknowns.length === 0) {
+          if (postBalanceSendingCount > 0) {
+            return {
+              aborted: false,
+              querySucceeded: true,
+              activeUnknownCount: 0,
+              allUniqueTerminal: false,
+              summary: `전송 중(sending) 미확정 주문 ${postBalanceSendingCount}건 잔존 · 응답 확정 또는 재시작 대조 필요`,
+              observedOrders: [],
+            };
+          }
           return {
             aborted: false,
             querySucceeded: true,
@@ -3214,30 +3258,31 @@ export class PaperBroker {
           const txUnknowns = this.store.paperOrders().filter((o) => o.status === 'unknown');
           const out: ObserveUnknownOrdersResult['observedOrders'] = [];
           for (const ord of txUnknowns) {
-            const prior = ord.unknownObservation;
-            const nextObs: import('../shared/model.ts').UnknownOrderObservation =
-              prior && prior.outcome === 'observed'
-                ? {
-                    ...prior,
-                    lastErrorAt: failedAtIso,
-                    lastErrorAttempt: options.attempt,
-                    lastErrorSummary: safeErrSummary,
-                  }
-                : {
-                    observedAt: failedAtIso,
-                    attempt: options.attempt,
-                    outcome: 'error',
-                    observedStatusHint: 'query_failed',
-                    errorSummary: safeErrSummary,
-                  };
-            const saved = this.store.recordUnknownOrderObservationInTx(ord.requestId, nextObs);
+            // M2 & M4: 현재 시도의 실패 감사 레코드(auditObs)는 항상 순수한 실패 결과(attempt, outcome='error', 후보수 없음)로 기록하고,
+            // 이전 시도에서 확보한 유일 양수 체결 기준점(firstUniqueExecution)이 있으면 주문 메타에만 비파괴 보존한다.
+            const priorAnchor = extractReusableExecutionAnchor(ord.unknownObservation);
+            const auditObs: import('../shared/model.ts').UnknownOrderObservation = {
+              observedAt: failedAtIso,
+              attempt: options.attempt,
+              outcome: 'error',
+              observedStatusHint: 'query_failed',
+              errorSummary: safeErrSummary,
+            };
+            const orderObs: import('../shared/model.ts').UnknownOrderObservation = priorAnchor
+              ? { ...auditObs, firstUniqueExecution: priorAnchor }
+              : auditObs;
+            const saved = this.store.recordUnknownOrderObservationInTx(
+              ord.requestId,
+              orderObs,
+              auditObs,
+            );
             if (saved) {
               out.push({
                 requestId: saved.requestId,
                 code: saved.code,
                 side: saved.side,
                 qty: saved.qty,
-                observation: nextObs,
+                observation: orderObs,
               });
             }
           }
@@ -3264,11 +3309,14 @@ export class PaperBroker {
           return null;
         }
         const allLocalOrders = this.store.paperOrdersAll();
-        const txUnknowns = this.store.paperOrders().filter((o) => o.status === 'unknown');
+        const txActiveOrders = this.store.paperOrders();
+        const txUnknowns = txActiveOrders.filter((o) => o.status === 'unknown');
+        const txSendingCount = txActiveOrders.filter((o) => o.status === 'sending').length;
         if (txUnknowns.length === 0) {
           return {
             activeUnknownCount: 0,
-            allUniqueTerminal: true,
+            sendingCount: txSendingCount,
+            allUniqueTerminal: txSendingCount === 0,
             missingDate: false,
             observedOrders: [] as ObserveUnknownOrdersResult['observedOrders'],
           };
@@ -3276,6 +3324,7 @@ export class PaperBroker {
         if (txUnknowns.some((o) => !rowsByDate.has(o.tradeDate))) {
           return {
             activeUnknownCount: txUnknowns.length,
+            sendingCount: txSendingCount,
             allUniqueTerminal: false,
             missingDate: true,
             observedOrders: [] as ObserveUnknownOrdersResult['observedOrders'],
@@ -3284,8 +3333,8 @@ export class PaperBroker {
 
         type PreMatch = {
           order: PaperOrder;
-          kind: 'unique' | 'zero' | 'ambiguous';
-          rawCount: number;
+          kind: 'unique' | 'zero' | 'ambiguous' | 'inconsistent';
+          rawCount?: number;
           uniqueRow?: BrokerOrder;
           brokerKey?: string;
         };
@@ -3306,11 +3355,16 @@ export class PaperBroker {
                   sameId(other.organization, order.organization)),
             );
             const lookup = findUniqueManualResolutionBrokerRow(order, dateRows);
-            if (claimedByOther || lookup.ambiguous || lookup.invalidMatch) {
+            if (lookup.invalidMatch) {
+              preMatches.push({
+                order,
+                kind: 'inconsistent',
+              });
+            } else if (claimedByOther || lookup.ambiguous) {
               preMatches.push({
                 order,
                 kind: 'ambiguous',
-                rawCount: lookup.ambiguous ? 2 : 1,
+                ...(lookup.ambiguous ? { rawCount: 2 } : {}),
               });
             } else if (!lookup.row) {
               preMatches.push({ order, kind: 'zero', rawCount: 0 });
@@ -3337,9 +3391,23 @@ export class PaperBroker {
                     (!other.organization || sameId(other.organization, row.organization)),
                 ),
             );
+            // M3: 동일 거래일·종목·방향의 미귀속 브로커 행 중 필수 수량·단가 등이 손상(quantityInconsistent === true)된 행이 있으면
+            // 수량 동등 비교(matches)가 이를 배제해 미접수(0건)로 오분류하지 못하도록 즉시 손상·모호 상태로 Fail-Closed 분리한다.
+            const hasInconsistentSameSymbolSide = unlinkedRows.some(
+              (row) =>
+                row.quantityInconsistent === true &&
+                row.date === order.tradeDate &&
+                row.code === order.code &&
+                row.side === order.side,
+            );
             const rawMatches = unlinkedRows.filter((row) => matches(order, row));
             const validMatches = recoveryCandidates(order, unlinkedRows);
-            if (rawMatches.length === 0) {
+            if (hasInconsistentSameSymbolSide) {
+              preMatches.push({
+                order,
+                kind: 'inconsistent',
+              });
+            } else if (rawMatches.length === 0) {
               preMatches.push({ order, kind: 'zero', rawCount: 0 });
             } else if (rawMatches.length === 1 && validMatches.length === 1) {
               const uRow = validMatches[0]!;
@@ -3356,13 +3424,13 @@ export class PaperBroker {
               preMatches.push({
                 order,
                 kind: 'ambiguous',
-                rawCount: rawMatches.length,
+                ...(rawMatches.length >= 2 ? { rawCount: rawMatches.length } : {}),
               });
             }
           }
         }
 
-        let allUniqueTerminal = true;
+        let allUniqueTerminal = txSendingCount === 0;
         const observedOrders: ObserveUnknownOrdersResult['observedOrders'] = [];
 
         for (const item of preMatches) {
@@ -3370,7 +3438,9 @@ export class PaperBroker {
             item.kind === 'unique' &&
             item.brokerKey !== undefined &&
             (brokerKeyClaimCounts.get(item.brokerKey) ?? 0) > 1;
-          let obs: import('../shared/model.ts').UnknownOrderObservation;
+          const priorAnchor = extractReusableExecutionAnchor(item.order.unknownObservation);
+          let auditObs: import('../shared/model.ts').UnknownOrderObservation;
+          let orderObs: import('../shared/model.ts').UnknownOrderObservation;
 
           if (item.kind === 'unique' && item.uniqueRow && !isContended) {
             const uRow = item.uniqueRow;
@@ -3402,24 +3472,34 @@ export class PaperBroker {
               allUniqueTerminal = false;
             }
 
-            const prior = item.order.unknownObservation;
             let executionObservedAt: string | undefined;
+            let nextAnchor = priorAnchor;
             if (uRow.filled > 0) {
-              const sameAsPrior =
-                prior &&
-                prior.outcome === 'observed' &&
-                prior.observedCandidateCount === 1 &&
-                typeof prior.observedBrokerId === 'string' &&
-                sameId(prior.observedBrokerId, uRow.brokerId) &&
-                typeof prior.observedOrganization === 'string' &&
-                sameId(prior.observedOrganization, uRow.organization) &&
-                prior.observedFilledQty === uRow.filled &&
-                prior.observedFillAmount === validFillAmount &&
-                typeof prior.executionObservedAt === 'string';
-              executionObservedAt = sameAsPrior ? prior.executionObservedAt : observedAtIso;
+              const sameAsPriorAnchor =
+                priorAnchor !== undefined &&
+                sameId(priorAnchor.brokerId, uRow.brokerId) &&
+                sameId(priorAnchor.organization, uRow.organization) &&
+                priorAnchor.filledQty === uRow.filled &&
+                validFillAmount !== undefined &&
+                priorAnchor.fillAmount === validFillAmount;
+              executionObservedAt = sameAsPriorAnchor
+                ? priorAnchor.executionObservedAt
+                : observedAtIso;
+              if (validFillAmount !== undefined) {
+                nextAnchor = sameAsPriorAnchor
+                  ? priorAnchor
+                  : {
+                      brokerId: uRow.brokerId,
+                      organization: uRow.organization,
+                      filledQty: uRow.filled,
+                      fillAmount: validFillAmount,
+                      executionObservedAt,
+                      observedAt: observedAtIso,
+                    };
+              }
             }
 
-            obs = {
+            auditObs = {
               observedAt: observedAtIso,
               attempt: options.attempt,
               outcome: 'observed',
@@ -3432,40 +3512,58 @@ export class PaperBroker {
               observedStatusHint: statusHint,
               ...(executionObservedAt !== undefined ? { executionObservedAt } : {}),
             };
+            orderObs = nextAnchor ? { ...auditObs, firstUniqueExecution: nextAnchor } : auditObs;
+          } else if (item.kind === 'inconsistent') {
+            allUniqueTerminal = false;
+            auditObs = {
+              observedAt: observedAtIso,
+              attempt: options.attempt,
+              outcome: 'observed',
+              observedStatusHint: 'ambiguous',
+              errorSummary: '동일 거래일·종목·방향 브로커 주문 수량·필드 손상(quantityInconsistent) 감지',
+            };
+            orderObs = priorAnchor ? { ...auditObs, firstUniqueExecution: priorAnchor } : auditObs;
           } else if (item.kind === 'zero') {
             allUniqueTerminal = false;
-            obs = {
+            auditObs = {
               observedAt: observedAtIso,
               attempt: options.attempt,
               outcome: 'observed',
               observedCandidateCount: 0,
               observedStatusHint: 'unreceived_suspected',
             };
+            orderObs = priorAnchor ? { ...auditObs, firstUniqueExecution: priorAnchor } : auditObs;
           } else {
             allUniqueTerminal = false;
-            obs = {
+            auditObs = {
               observedAt: observedAtIso,
               attempt: options.attempt,
               outcome: 'observed',
-              observedCandidateCount: item.rawCount,
+              ...(item.rawCount !== undefined ? { observedCandidateCount: item.rawCount } : {}),
               observedStatusHint: 'ambiguous',
             };
+            orderObs = priorAnchor ? { ...auditObs, firstUniqueExecution: priorAnchor } : auditObs;
           }
 
-          const saved = this.store.recordUnknownOrderObservationInTx(item.order.requestId, obs);
+          const saved = this.store.recordUnknownOrderObservationInTx(
+            item.order.requestId,
+            orderObs,
+            auditObs,
+          );
           if (saved) {
             observedOrders.push({
               requestId: saved.requestId,
               code: saved.code,
               side: saved.side,
               qty: saved.qty,
-              observation: obs,
+              observation: orderObs,
             });
           }
         }
 
         return {
           activeUnknownCount: txUnknowns.length,
+          sendingCount: txSendingCount,
           allUniqueTerminal: observedOrders.length > 0 && allUniqueTerminal,
           missingDate: false,
           observedOrders,
@@ -3487,6 +3585,16 @@ export class PaperBroker {
         };
       }
       if (txOutcome.activeUnknownCount === 0) {
+        if (txOutcome.sendingCount > 0) {
+          return {
+            aborted: false,
+            querySucceeded: true,
+            activeUnknownCount: 0,
+            allUniqueTerminal: false,
+            summary: `전송 중(sending) 미확정 주문 ${txOutcome.sendingCount}건 잔존 · 응답 확정 또는 재시작 대조 필요`,
+            observedOrders: [],
+          };
+        }
         return {
           aborted: false,
           querySucceeded: true,
@@ -3516,9 +3624,14 @@ export class PaperBroker {
         if (o.observedCandidateCount === 0) {
           return `${entry.code} ${sideKo} ${entry.qty}주 → 브로커 일치 후보 0건(미접수 의심·추가 확인 필요)`;
         }
-        return `${entry.code} ${sideKo} ${entry.qty}주 → 다중/모호 후보(${o.observedCandidateCount ?? 0}건)`;
+        if (o.errorSummary) {
+          return `${entry.code} ${sideKo} ${entry.qty}주 → 브로커 손상·불일치 행 감지(미접수 판정 보류)`;
+        }
+        return `${entry.code} ${sideKo} ${entry.qty}주 → 다중/모호 후보(${o.observedCandidateCount ?? '모호'}건)`;
       });
-      const summary = `${options.attempt}차 자동 읽기 전용 대조 완료 (${detailParts.join('; ')}) · 수동 복구 확정 필요`;
+      const sendingNote =
+        txOutcome.sendingCount > 0 ? ` · 전송 중(sending) ${txOutcome.sendingCount}건 잔존` : '';
+      const summary = `${options.attempt}차 자동 읽기 전용 대조 완료 (${detailParts.join('; ')}${sendingNote}) · 수동 복구 확정 필요`;
       return {
         aborted: false,
         querySucceeded: true,

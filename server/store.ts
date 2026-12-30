@@ -396,6 +396,16 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+export class AutopilotHaltedConflictError extends Error {
+  readonly reasonCode = 'AUTOPILOT_HALTED' as const;
+  constructor(readonly haltReason: string | null) {
+    super(
+      '자율 모의매매가 강제 정지(halted) 상태이므로 운영자 수동 점검·재가동 전에는 장전 자동 무장을 실행할 수 없습니다.',
+    );
+    this.name = 'AutopilotHaltedConflictError';
+  }
+}
+
 export class Store {
   private db: DatabaseSync;
   readonly accountLease: AccountLeaseManager;
@@ -2254,7 +2264,8 @@ export class Store {
    */
   recordUnknownOrderObservationInTx(
     requestId: string,
-    observation: import('../shared/model.ts').UnknownOrderObservation,
+    orderObservation: import('../shared/model.ts').UnknownOrderObservation,
+    auditObservation: import('../shared/model.ts').UnknownOrderObservation = orderObservation,
   ): PaperOrder | null {
     const apply = (): PaperOrder | null => {
       if (this.db.prepare('SELECT 1 FROM paper_orders_archive WHERE request_id=?').get(requestId)) {
@@ -2270,7 +2281,7 @@ export class Store {
       }
       const updated: PaperOrder = {
         ...latest,
-        unknownObservation: observation,
+        unknownObservation: orderObservation,
       };
       this.db
         .prepare('UPDATE paper_orders SET body=? WHERE request_id=?')
@@ -2281,7 +2292,7 @@ export class Store {
         action: 'recovery-inspect',
         before: 'unknown',
         after: 'unknown',
-        autoObservation: observation,
+        autoObservation: auditObservation,
       });
       return updated;
     };
@@ -2593,10 +2604,14 @@ export class Store {
       armedDay?: string | null;
       sessionId?: string | null;
       clearHalt?: boolean;
+      forbidClearHaltIfHalted?: boolean;
       clearPriorRestartContext?: boolean;
     },
   ) {
     const current = this.autopilotConfig();
+    if (armed && extra?.forbidClearHaltIfHalted && current.halted) {
+      throw new AutopilotHaltedConflictError(current.haltReason);
+    }
     const resolvedArmedAt = armed ? armedAt : null;
     const resolvedArmedDay = armed
       ? (extra?.armedDay !== undefined ? extra.armedDay : isoTimestampToKstDay(resolvedArmedAt))
@@ -2635,6 +2650,7 @@ export class Store {
       armedDay?: string | null;
       sessionId?: string | null;
       clearHalt?: boolean;
+      forbidClearHaltIfHalted?: boolean;
       clearPriorRestartContext?: boolean;
     },
   ) {

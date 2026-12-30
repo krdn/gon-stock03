@@ -25,7 +25,7 @@ import { P0AlertNotifier, type P0AlertInput } from '../server/notifier.ts';
 import { displayOrders, projectAuditTimeline } from '../server/order-history.ts';
 import { AUTOPILOT_SUBMIT_CAPABILITY, PaperBroker, type PaperApproval } from '../server/paper.ts';
 import { Realtime, type SocketFactory } from '../server/realtime.ts';
-import { Store } from '../server/store.ts';
+import { AutopilotHaltedConflictError, Store } from '../server/store.ts';
 import {
   formatAutopilotHaltElapsedLabel,
   isAlertingChannelExplicitlyDisabled,
@@ -162,10 +162,20 @@ test('Gap 4: within 헤더 타임아웃·네트워크 오류, readLimitedText �
   });
   const capturedError: string[] = [];
   const capturedWarn: string[] = [];
+  const allCapturedError: string[] = [];
+  const allCapturedWarn: string[] = [];
   const origError = console.error;
   const origWarn = console.warn;
-  console.error = (...args: unknown[]) => capturedError.push(args.map(String).join(' '));
-  console.warn = (...args: unknown[]) => capturedWarn.push(args.map(String).join(' '));
+  console.error = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    capturedError.push(line);
+    allCapturedError.push(line);
+  };
+  console.warn = (...args: unknown[]) => {
+    const line = args.map(String).join(' ');
+    capturedWarn.push(line);
+    allCapturedWarn.push(line);
+  };
   const origHts = process.env.KIS_HTS_ID;
   process.env.KIS_HTS_ID = 'CANARY_HTS_USER_531';
 
@@ -408,7 +418,8 @@ test('Gap 4: within 헤더 타임아웃·네트워크 오류, readLimitedText �
     await assert.rejects(authFailClient.balance(), /종료/);
     assert.equal(capturedError.length, beforeCloseErrCount, 'isShuttingDown 종료 중에는 로그를 남기지 않아야 한다');
 
-    const allLogs = [...capturedError, ...capturedWarn].join('\n');
+    assert.equal(allCapturedError.length >= 5, true, '누적 에러 로그 버퍼에 전 경로 로그가 보존되어야 한다');
+    const allLogs = [...allCapturedError, ...allCapturedWarn].join('\n');
     for (const forbidden of [
       TEST_CREDS.key,
       TEST_CREDS.secret,
@@ -660,22 +671,31 @@ test('Gap 1 & Q1·Q2: unknown_order 정지 직후 [+5s, +25s] P2 읽기 전용 �
     const timeline = projectAuditTimeline(audits, sellReqId);
     assert.ok(timeline.audit.some((a) => a.action === 'recovery-inspect' && a.actor === 'system'));
 
-    // 유일 종결 후보 1차 관측 완료 -> +25초·+60초 경과 시에도 2차 조기 생략(KIS 추가 호출 0건) 및 반복 arm 실패 리셋 차단!
+    // Minor 4 보강 ①: arm() 호출(예약 취소 부작용) 없이 먼저 +30초(> +25초) 경과시켜 유일 종결 후보 1차 관측만으로 2차가 순수 조기 생략됨을 검증!
     const callsAfterAttempt1 = dailyOrdersCallCount;
     const balCallsAfterAttempt1 = balanceCallCount;
+    assert.equal(autopilot.snapshot().autoReconcileStatus?.state, 'completed');
+    assert.equal(autopilot.snapshot().autoReconcileStatus?.attemptsCompleted, 1);
+    t.mock.timers.tick(30_000);
+    await paper.drain(1_000);
+    assert.equal(dailyOrdersCallCount, callsAfterAttempt1, 'arm 취소 개입 없이도 유일 종결 후보 관측 시 +25초 2차 조회가 조기 생략되어야 한다');
+    assert.equal(balanceCallCount, balCallsAfterAttempt1);
+
+    // 이후 반복 arm 실패 시에도 대조 시도 횟수가 리셋되거나 재발사되지 않음을 별도 검증
     await assert.rejects(autopilot.arm(), (err: unknown) => {
       assert.ok(err instanceof AutopilotHttpError);
       assert.equal(err.reasonCode, 'UNKNOWN_ORDER');
       return true;
     });
-    t.mock.timers.tick(60_000);
+    t.mock.timers.tick(30_000);
     await paper.drain(1_000);
-    assert.equal(dailyOrdersCallCount, callsAfterAttempt1, '유일 종결 후보 관측 및 반복 arm 실패 후 2차 재발사가 없어야 한다');
+    assert.equal(dailyOrdersCallCount, callsAfterAttempt1, '반복 arm 실패 후에도 자동 대조가 재발사되지 않아야 한다');
     assert.equal(balanceCallCount, balCallsAfterAttempt1);
     assert.equal(autopilot.snapshot().phase, 'halted');
     assert.equal(autopilot.snapshot().armed, false);
 
-    // 수동 복구 보안 경계: system 자동 관측 감사 ID로 confirmRecovery 호출 시 즉시 거부!
+    // Minor 4 보강 ②: evidence가 없는 system 감사뿐 아니라, 유효한 최신 evidence 스냅샷까지 갖춘 actor='system' 감사 레코드도
+    // 오직 actor !== 'local-user' 조건에 의해 confirmRecovery가 즉시 거부하는지 직접 검증!
     await assert.rejects(
       paper.confirmRecovery({
         id: sellReqId,
@@ -685,6 +705,49 @@ test('Gap 1 & Q1·Q2: unknown_order 정지 직후 [+5s, +25s] P2 읽기 전용 �
         confirmed: true,
       }),
       /복구 근거가 없거나/,
+    );
+    const sysAuditWithFullEvidence = store.appendPaperAudit({
+      requestId: sellReqId,
+      actor: 'system',
+      action: 'recovery-inspect',
+      before: 'unknown',
+      after: 'unknown',
+      evidence: {
+        observedAt: new Date().toISOString(),
+        tradeDate: '20261223',
+        orders: [
+          {
+            brokerId: '0000009960',
+            organization: '91252',
+            date: '20261223',
+            code: '028260',
+            name: '삼성물산',
+            side: 'sell',
+            qty: 7,
+            price: 324_500,
+            filled: 7,
+            fillAmount: 2_271_000,
+            remaining: 0,
+            cancelled: false,
+          },
+        ],
+        balance: {
+          cash: 10_000_000,
+          totalEquity: 10_000_000,
+          positions: [{ code: '028260', qty: 7 }],
+        },
+      },
+    });
+    await assert.rejects(
+      paper.confirmRecovery({
+        id: sellReqId,
+        evidenceId: sysAuditWithFullEvidence.id,
+        brokerId: '0000009960',
+        organization: '91252',
+        confirmed: true,
+      }),
+      /복구 근거가 없거나/,
+      '유효한 evidence가 있어도 actor===system인 recovery-inspect 레코드는 수동 복구 근거로 인정되면 안 된다',
     );
 
     // Q2 확정 검증 ①: 2시간 44분 뒤(12:02:33 KST) 수동 inspectRecovery -> confirmRecovery 시 동일 수량·금액이면 최초 자동 관측 시각 보존!
@@ -1203,11 +1266,15 @@ test('Gap 2 & Q3: haltedAt 전 경로 보존·폴백·계좌 격리, 정규장 [
     journalLines.length = 0;
 
     const deliveredAlerts: P0AlertInput[] = [];
+    const sentWebhookBodies: string[] = [];
     let simulateQueueFullOnce = true;
     const liveNotifier = new P0AlertNotifier({
       webhookUrl: 'https://hooks.example.com/services/T00/B00/SECRET531',
       now: () => Date.now(),
-      fetchImpl: async () => new Response('ok', { status: 200 }),
+      fetchImpl: async (_url, init) => {
+        sentWebhookBodies.push(String(init?.body ?? ''));
+        return new Response('ok', { status: 200 });
+      },
     });
     const origNotifyP0 = liveNotifier.notifyP0.bind(liveNotifier);
     liveNotifier.notifyP0 = (input) => {
@@ -1215,8 +1282,12 @@ test('Gap 2 & Q3: haltedAt 전 경로 보존·폴백·계좌 격리, 정규장 [
         simulateQueueFullOnce = false;
         return { queued: false, reason: 'queue_full' };
       }
-      deliveredAlerts.push(input);
-      return origNotifyP0(input);
+      const res = origNotifyP0(input);
+      // Minor 5: 실제 queued === true가 반환된 경우에만 적재 완료로 기록(cooldown/disabled 거절 시 미집계)
+      if (res.queued) {
+        deliveredAlerts.push(input);
+      }
+      return res;
     };
 
     const kisRestart = makeKis(TEST_CREDS);
@@ -1257,6 +1328,11 @@ test('Gap 2 & Q3: haltedAt 전 경로 보존·폴백·계좌 격리, 정규장 [
 
     bRestart.closeBundle();
     await liveNotifier.close(500);
+    assert.equal(
+      sentWebhookBodies.length,
+      2,
+      '60m·120m 두 마일스톤 알림이 실제 웹훅 fetch까지 쿨다운 억제 없이 2건 전송되어야 한다',
+    );
 
     // 6) 레거시 행(haltedAt 미존재) 동일 계좌 최신 halted 이벤트 폴백 & 타 계좌 복원 차단 검증
     const legacyBody = JSON.stringify({
@@ -1451,6 +1527,647 @@ test('Gap 1·2 경합 및 영속 경계: 1차 조회 26초 지연 시 2차 중�
     );
 
     closeBundle();
+    store.close();
+  } finally {
+    console.error = origError;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('1R M1 회귀: 장전 자동 무장(requirePreOpenWindow:true) 진입 검사 통과 후 타 인스턴스가 기록한 정지(halted/reconcile_failed)를 절대 덮어쓰지 않고 AUTOPILOT_HALTED로 거부하며, 운영자 수동 무장만 정지 해제를 허용한다', async (t) => {
+  t.mock.timers.enable({
+    apis: ['Date', 'setTimeout', 'setInterval'],
+    now: new Date('2026-12-23T08:40:00.000+09:00'),
+  });
+
+  const root = mkdtempSync(join(tmpdir(), 'gon-531-m1-race-'));
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const store = new Store(dbPath);
+    let releaseRefreshGate: (() => void) | null = null;
+    let refreshEntered = false;
+
+    const kisA = new KisClient(
+      TEST_CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/oauth2/tokenP')) {
+          return Response.json({ access_token: 'tok-m1-a', expires_in: 86_400 });
+        }
+        if (u.includes('/inquire-balance')) {
+          if (!refreshEntered) {
+            refreshEntered = true;
+            await new Promise<void>((resolve) => {
+              releaseRefreshGate = resolve;
+            });
+          }
+          return Response.json(buildBalanceJson());
+        }
+        if (u.includes('/inquire-daily-ccld')) {
+          return Response.json({ rt_cd: '0', output1: [] });
+        }
+        throw new Error(`unexpected ${u}`);
+      },
+      0,
+      undefined,
+      () => Date.now(),
+    );
+
+    const bundleA = makeAutopilotBundle({ store, kis: kisA });
+
+    // 1) 트랜잭션 수준 원자 차단 직접 검증: forbidClearHaltIfHalted:true는 current.halted===true일 때 덮어쓰기를 즉시 거부
+    const otherHaltIso = '2026-12-22T23:40:01.000Z';
+    store.setAutopilotHaltedState(true, 'reconcile_failed', {
+      haltedAt: otherHaltIso,
+      haltedAccount: kisA.accountFingerprint(),
+    });
+    assert.throws(
+      () =>
+        store.setAutopilotArmedState(true, new Date().toISOString(), {
+          armedDay: '2026-12-23',
+          sessionId: 'auto-arm-tx',
+          clearHalt: false,
+          forbidClearHaltIfHalted: true,
+        }),
+      (err: unknown) =>
+        err instanceof AutopilotHaltedConflictError && err.reasonCode === 'AUTOPILOT_HALTED',
+    );
+    assert.equal(store.autopilotConfig().halted, true);
+    assert.equal(store.autopilotConfig().armed, false);
+    assert.equal(store.autopilotConfig().haltedAt, otherHaltIso);
+
+    // 2) 종단 간 두 인스턴스 레이스 검증:
+    //    정상 상태(halted=false)에서 인스턴스 A가 arm({ requirePreOpenWindow: true }) 진입 검사를 통과한 뒤
+    //    초기 대조 대기 중 다른 인스턴스 B가 DB에 reconcile_failed 정지를 기록하면 A는 정지를 삭제하지 않고 409 AUTOPILOT_HALTED로 중단!
+    store.setAutopilotArmedState(false, null, { clearHalt: true });
+    assert.equal(store.autopilotConfig().halted, false);
+
+    const pendingAutoArm = bundleA.autopilot.arm({ requirePreOpenWindow: true });
+    for (let i = 0; i < 15 && !releaseRefreshGate; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.ok(releaseRefreshGate, '인스턴스 A가 초기 진입 검사를 통과하고 performArmSequence 대조에 진입해야 한다');
+
+    const concurrentHaltIso = '2026-12-22T23:40:03.000Z';
+    store.setAutopilotHaltedState(true, 'reconcile_failed', {
+      haltedAt: concurrentHaltIso,
+      haltedAccount: kisA.accountFingerprint(),
+    });
+    releaseRefreshGate!();
+
+    await assert.rejects(pendingAutoArm, (err: unknown) => {
+      assert.ok(err instanceof AutopilotHttpError);
+      assert.equal(err.status, 409);
+      assert.equal(err.reasonCode, 'AUTOPILOT_HALTED');
+      return true;
+    });
+
+    const cfgAfterRace = store.autopilotConfig();
+    assert.equal(cfgAfterRace.armed, false, '장전 자동 무장이 타 인스턴스의 정지를 덮어쓰고 무장하면 절대 안 된다');
+    assert.equal(cfgAfterRace.halted, true);
+    assert.equal(cfgAfterRace.haltReason, 'reconcile_failed');
+    assert.equal(cfgAfterRace.haltedAt, concurrentHaltIso);
+    assert.equal(bundleA.autopilot.snapshot().phase, 'halted');
+
+    // 3) 운영자 수동 복구 재무장(requirePreOpenWindow 미지정)은 정상적으로 정지를 해제하고 무장 성공
+    const manualArmedSnap = await bundleA.autopilot.arm();
+    assert.equal(manualArmedSnap.armed, true);
+    assert.equal(manualArmedSnap.phase, 'pre_open_ready');
+    assert.equal(store.autopilotConfig().halted, false);
+    assert.equal(store.autopilotConfig().haltedAt, null);
+
+    bundleA.closeBundle();
+    store.close();
+  } finally {
+    console.error = origError;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('1R M2·M3·M4·Minor 2 회귀: 1차 0건 뒤 2차 실패 감사 분리(M2), 손상 ord_qty 브로커 행 0건 오분류 차단(M3), 1차 부분체결 후 2차 후보 소실 시 최초 체결 시각 보존(M4), sending 잔존 시 복구 완료 오표시 차단(Minor 2)', async (t) => {
+  t.mock.timers.enable({
+    apis: ['Date', 'setTimeout', 'setInterval'],
+    now: new Date('2026-12-23T09:00:00.000+09:00'),
+  });
+
+  const root = mkdtempSync(join(tmpdir(), 'gon-531-m234-'));
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const store = new Store(dbPath);
+    const rawDb = new DatabaseSync(dbPath);
+    let scenario: 'm2_zero_then_err' | 'm3_corrupt_qty' | 'm4_partial_then_zero' | 'm4_confirm_same' | 'm4_confirm_more' =
+      'm2_zero_then_err';
+    let m2CallSeq = 0;
+
+    const kis = new KisClient(
+      TEST_CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/oauth2/tokenP')) {
+          return Response.json({ access_token: 'tok-m234', expires_in: 86_400 });
+        }
+        if (u.includes('/inquire-balance')) {
+          return Response.json(buildBalanceJson());
+        }
+        if (u.includes('/inquire-daily-ccld')) {
+          if (scenario === 'm2_zero_then_err') {
+            if (m2CallSeq++ === 0) {
+              return Response.json({ rt_cd: '0', output1: [] });
+            }
+            throw new DOMException('2차 조회 타임아웃', 'TimeoutError');
+          }
+          if (scenario === 'm3_corrupt_qty') {
+            return Response.json({
+              rt_cd: '0',
+              output1: [
+                {
+                  odno: '0000003301',
+                  ord_dt: '20261223',
+                  ord_tmd: '090001',
+                  pdno: '005930',
+                  prdt_name: '삼성전자',
+                  sll_buy_dvsn_cd: '02',
+                  ord_qty: 'bad',
+                  ord_unpr: '70000',
+                  ord_dvsn_cd: '00',
+                  tot_ccld_qty: '0',
+                  rmn_qty: '0',
+                  cncl_yn: 'N',
+                  ord_gno_brno: '91252',
+                },
+              ],
+            });
+          }
+          if (scenario === 'm4_partial_then_zero') {
+            return Response.json({
+              rt_cd: '0',
+              output1: [
+                {
+                  odno: '0000004401',
+                  ord_dt: '20261223',
+                  ord_tmd: '090002',
+                  pdno: '000660',
+                  prdt_name: 'SK하이닉스',
+                  sll_buy_dvsn_cd: '02',
+                  ord_qty: '2',
+                  ord_unpr: '70000',
+                  ord_dvsn_cd: '00',
+                  tot_ccld_qty: '1',
+                  tot_ccld_amt: '70000',
+                  rmn_qty: '1',
+                  cncl_yn: 'N',
+                  ord_gno_brno: '91252',
+                },
+              ],
+            });
+          }
+          if (scenario === 'm4_confirm_same') {
+            return Response.json({
+              rt_cd: '0',
+              output1: [
+                {
+                  odno: '0000004401',
+                  ord_dt: '20261223',
+                  ord_tmd: '090002',
+                  pdno: '000660',
+                  prdt_name: 'SK하이닉스',
+                  sll_buy_dvsn_cd: '02',
+                  ord_qty: '2',
+                  ord_unpr: '70000',
+                  ord_dvsn_cd: '00',
+                  tot_ccld_qty: '1',
+                  tot_ccld_amt: '70000',
+                  cncl_cfrm_qty: '1',
+                  rmn_qty: '0',
+                  cncl_yn: 'Y',
+                  ord_gno_brno: '91252',
+                },
+              ],
+            });
+          }
+          if (scenario === 'm4_confirm_more') {
+            return Response.json({
+              rt_cd: '0',
+              output1: [
+                {
+                  odno: '0000004402',
+                  ord_dt: '20261223',
+                  ord_tmd: '090002',
+                  pdno: '000660',
+                  prdt_name: 'SK하이닉스',
+                  sll_buy_dvsn_cd: '02',
+                  ord_qty: '2',
+                  ord_unpr: '70000',
+                  ord_dvsn_cd: '00',
+                  tot_ccld_qty: '2',
+                  tot_ccld_amt: '140000',
+                  rmn_qty: '0',
+                  cncl_yn: 'N',
+                  ord_gno_brno: '91252',
+                },
+              ],
+            });
+          }
+        }
+        throw new Error(`unexpected ${u}`);
+      },
+      0,
+      undefined,
+      () => Date.now(),
+      { retryBackoffMinMs: 0, retryBackoffMaxMs: 0 },
+    );
+
+    const paper = new PaperBroker(store, kis);
+    const accountFp = kis.accountFingerprint();
+
+    // [Minor 2] sending만 잔존할 때 복구 완료 오표시 및 allUniqueTerminal=true 반환 차단
+    const sendingReqId = randomUUID();
+    store.savePaper({
+      requestId: sendingReqId,
+      code: '035420',
+      side: 'buy',
+      qty: 1,
+      price: 200_000,
+      createdAt: new Date().toISOString(),
+      tradeDate: '20261223',
+      status: 'sending',
+      filled: 0,
+      remaining: 1,
+      message: '전송 중',
+    });
+    const sendingOnlyRes = await paper.observeUnknownOrdersReadOnly({
+      attempt: 1,
+      expectedAccountFingerprint: accountFp,
+      isStillValid: () => true,
+    });
+    assert.equal(sendingOnlyRes.allUniqueTerminal, false);
+    assert.equal(sendingOnlyRes.summary.includes('수동 복구 완료'), false);
+    assert.match(sendingOnlyRes.summary, /전송 중\(sending\)/);
+    store.savePaper({
+      ...store.findPaperOrder(sendingReqId)!,
+      status: 'rejected',
+      notSent: true,
+      remaining: 0,
+    });
+
+    // [M2] 1차 0건(observed) -> 2차 예외(error) 역순 시 2차 감사·주문 메타가 1차 0건으로 오염되지 않음
+    const m2Id = randomUUID();
+    store.savePaper({
+      requestId: m2Id,
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      price: 70_000,
+      createdAt: new Date().toISOString(),
+      tradeDate: '20261223',
+      status: 'unknown',
+      filled: 0,
+      remaining: 1,
+      message: 'M2 테스트',
+    });
+    const m2Attempt1 = await paper.observeUnknownOrdersReadOnly({
+      attempt: 1,
+      expectedAccountFingerprint: accountFp,
+      isStillValid: () => true,
+    });
+    assert.equal(m2Attempt1.querySucceeded, true);
+    assert.equal(store.findPaperOrder(m2Id)?.unknownObservation?.observedCandidateCount, 0);
+
+    t.mock.timers.tick(20_000);
+    const m2Attempt2 = await paper.observeUnknownOrdersReadOnly({
+      attempt: 2,
+      expectedAccountFingerprint: accountFp,
+      isStillValid: () => true,
+    });
+    assert.equal(m2Attempt2.querySucceeded, false);
+    const m2OrderAfter2 = store.findPaperOrder(m2Id)!;
+    assert.equal(m2OrderAfter2.unknownObservation?.attempt, 2);
+    assert.equal(m2OrderAfter2.unknownObservation?.outcome, 'error');
+    assert.equal(m2OrderAfter2.unknownObservation?.observedStatusHint, 'query_failed');
+    assert.equal(m2OrderAfter2.unknownObservation?.observedCandidateCount, undefined);
+
+    const m2Audits = store
+      .paperAudit(m2Id)
+      .filter((a) => a.actor === 'system' && a.action === 'recovery-inspect');
+    assert.equal(m2Audits.length, 2);
+    assert.equal(m2Audits[1]?.autoObservation?.attempt, 2);
+    assert.equal(m2Audits[1]?.autoObservation?.outcome, 'error');
+    assert.equal(m2Audits[1]?.autoObservation?.observedStatusHint, 'query_failed');
+    assert.equal(
+      m2Audits[1]?.autoObservation?.observedCandidateCount,
+      undefined,
+      '2차 실패 감사에 1차의 observedCandidateCount=0이 복제되면 절대 안 된다',
+    );
+    rawDb.prepare('DELETE FROM paper_orders WHERE request_id = ?').run(m2Id);
+
+    // [M3] ord_qty:"bad" 손상 행(qty:0, quantityInconsistent:true) 존재 시 0건(unreceived_suspected) 오분류 차단
+    scenario = 'm3_corrupt_qty';
+    const m3Id = randomUUID();
+    store.savePaper({
+      requestId: m3Id,
+      code: '005930',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: new Date().toISOString(),
+      tradeDate: '20261223',
+      status: 'unknown',
+      filled: 0,
+      remaining: 2,
+      message: 'M3 손상 수량 테스트',
+    });
+    const m3Res = await paper.observeUnknownOrdersReadOnly({
+      attempt: 1,
+      expectedAccountFingerprint: accountFp,
+      isStillValid: () => true,
+    });
+    assert.equal(m3Res.allUniqueTerminal, false);
+    const m3Obs = store.findPaperOrder(m3Id)?.unknownObservation;
+    assert.equal(m3Obs?.observedStatusHint, 'ambiguous');
+    assert.equal(
+      m3Obs?.observedCandidateCount,
+      undefined,
+      '필수 수량이 손상된 동일 종목·방향 행이 있을 때 0건(미접수)으로 판정하면 절대 안 된다',
+    );
+    rawDb.prepare('DELETE FROM paper_orders WHERE request_id = ?').run(m3Id);
+
+    // [M4] +5s 유일 부분체결(1/2주, 70,000원) 관측 -> +25s 빈 배열(0건) -> +50s 수동 confirm 시 동일 체결(1주 70,000원)이면 +5s 최초 관측 시각 보존!
+    const m4CreatedIso = new Date().toISOString();
+    const m4Id = randomUUID();
+    store.savePaper({
+      requestId: m4Id,
+      code: '000660',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: m4CreatedIso,
+      tradeDate: '20261223',
+      status: 'unknown',
+      filled: 0,
+      remaining: 2,
+      message: 'M4 부분체결 후 후보 소실 테스트',
+    });
+
+    t.mock.timers.tick(5_000);
+    const m4FirstObsIso = new Date().toISOString();
+    scenario = 'm4_partial_then_zero';
+    await paper.observeUnknownOrdersReadOnly({
+      attempt: 1,
+      expectedAccountFingerprint: accountFp,
+      isStillValid: () => true,
+    });
+    assert.equal(store.findPaperOrder(m4Id)?.unknownObservation?.executionObservedAt, m4FirstObsIso);
+
+    // +25s: 2차에서 일시 빈 배열(0건) 관측
+    t.mock.timers.tick(20_000);
+    scenario = 'm2_zero_then_err';
+    m2CallSeq = 0; // 첫 호출은 빈 배열 반환
+    await paper.observeUnknownOrdersReadOnly({
+      attempt: 2,
+      expectedAccountFingerprint: accountFp,
+      isStillValid: () => true,
+    });
+    const m4AfterZero = store.findPaperOrder(m4Id)?.unknownObservation;
+    assert.equal(m4AfterZero?.observedCandidateCount, 0);
+    assert.equal(
+      m4AfterZero?.firstUniqueExecution?.executionObservedAt,
+      m4FirstObsIso,
+      '2차 0건 관측 후에도 1차 유일 양수 체결 기준점(firstUniqueExecution)이 보존되어야 한다',
+    );
+
+    // +50s: 수동 복구 확정에서 동일 #0000004401 (1주 체결 70,000원 + 잔량 1주 취소 종결) 재확인 -> 최초 +5s 시각 보존!
+    t.mock.timers.tick(25_000);
+    scenario = 'm4_confirm_same';
+    const m4Inspect = await paper.inspectRecovery(m4Id);
+    await paper.confirmRecovery({
+      id: m4Id,
+      evidenceId: m4Inspect.evidenceId,
+      brokerId: '0000004401',
+      organization: '91252',
+      confirmed: true,
+    });
+    const m4ExecRow = rawDb
+      .prepare('SELECT observed_at, cum_filled_qty, cum_filled_amt_won FROM broker_executions WHERE request_id = ?')
+      .get(m4Id) as { observed_at: string; cum_filled_qty: number; cum_filled_amt_won: number };
+    assert.equal(m4ExecRow.cum_filled_qty, 1);
+    assert.equal(m4ExecRow.cum_filled_amt_won, 70_000);
+    assert.equal(
+      m4ExecRow.observed_at,
+      m4FirstObsIso,
+      '2차 후보 일시 소실 뒤 수동 확정에서 동일 수량·금액 재확인 시 최초 +5s 관측 시각을 보존해야 한다',
+    );
+
+    // 반대로 수동 확정 시점에 추가 체결(2주 140,000원)이 발생했다면 최신 confirm 시각 사용
+    const m4MoreId = randomUUID();
+    store.savePaper({
+      requestId: m4MoreId,
+      code: '000660',
+      side: 'buy',
+      qty: 2,
+      price: 70_000,
+      createdAt: m4CreatedIso,
+      tradeDate: '20261223',
+      status: 'unknown',
+      filled: 0,
+      remaining: 2,
+      message: 'M4 추가 체결 대조군',
+      unknownObservation: {
+        observedAt: new Date().toISOString(),
+        attempt: 2,
+        outcome: 'observed',
+        observedCandidateCount: 0,
+        observedStatusHint: 'unreceived_suspected',
+        firstUniqueExecution: {
+          brokerId: '0000004402',
+          organization: '91252',
+          filledQty: 1,
+          fillAmount: 70_000,
+          executionObservedAt: m4FirstObsIso,
+          observedAt: m4FirstObsIso,
+        },
+      },
+    });
+    t.mock.timers.tick(5_000);
+    const m4MoreConfirmMs = Date.now();
+    scenario = 'm4_confirm_more';
+    const m4MoreInspect = await paper.inspectRecovery(m4MoreId);
+    await paper.confirmRecovery({
+      id: m4MoreId,
+      evidenceId: m4MoreInspect.evidenceId,
+      brokerId: '0000004402',
+      organization: '91252',
+      confirmed: true,
+    });
+    const m4MoreExecRow = rawDb
+      .prepare('SELECT observed_at FROM broker_executions WHERE request_id = ?')
+      .get(m4MoreId) as { observed_at: string };
+    assert.ok(Date.parse(m4MoreExecRow.observed_at) >= m4MoreConfirmMs);
+
+    rawDb.close();
+    store.close();
+  } finally {
+    console.error = origError;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('1R M5·Minor 1 회귀: 다수 unknown 주문의 긴 retrying·cancelled 요약 문자열 400자 상한 스키마 통과(M5), 타 계좌 명시 불일치 시 과거 이벤트 오복원 차단 및 동일 계좌 50건 초과(66번째) 정지 이벤트 복원(Minor 1)', async (t) => {
+  t.mock.timers.enable({
+    apis: ['Date', 'setTimeout', 'setInterval'],
+    now: new Date('2026-12-23T10:10:00.000+09:00'),
+  });
+
+  const root = mkdtempSync(join(tmpdir(), 'gon-531-m5-min1-'));
+  const origError = console.error;
+  console.error = () => {};
+  try {
+    const dbPath = join(root, 'workspace.sqlite');
+    const store = new Store(dbPath);
+    const rawDb = new DatabaseSync(dbPath);
+
+    const makeSimpleKis = (creds: typeof TEST_CREDS | typeof ALT_CREDS) =>
+      new KisClient(
+        creds,
+        async (url) => {
+          const u = String(url);
+          if (u.endsWith('/oauth2/tokenP')) {
+            return Response.json({ access_token: 'tok-m5', expires_in: 86_400 });
+          }
+          if (u.includes('/inquire-balance')) {
+            return Response.json(buildBalanceJson());
+          }
+          if (u.includes('/inquire-daily-ccld')) {
+            return Response.json({ rt_cd: '0', output1: [] });
+          }
+          throw new Error(`unexpected ${u}`);
+        },
+        0,
+        undefined,
+        () => Date.now(),
+      );
+
+    // [M5] 서로 다른 12종목 unknown 주문 -> 원문 요약 > 500자 -> retrying 및 cancelled 상태 모두 snapshot parse 통과(<=400자)
+    const kisMain = makeSimpleKis(TEST_CREDS);
+    const bundleMain = makeAutopilotBundle({ store, kis: kisMain });
+    for (let i = 0; i < 12; i++) {
+      store.savePaper({
+        requestId: randomUUID(),
+        code: String(5930 + i).padStart(6, '0'),
+        side: 'buy',
+        qty: 2,
+        price: 50_000,
+        createdAt: new Date().toISOString(),
+        tradeDate: '20261223',
+        status: 'unknown',
+        filled: 0,
+        remaining: 2,
+        message: `다종목 타임아웃 ${i}`,
+      });
+    }
+
+    await assert.rejects(bundleMain.autopilot.arm(), AutopilotHttpError);
+    t.mock.timers.tick(5_000);
+    await bundleMain.paper.drain(1_000);
+    await new Promise((r) => setImmediate(r));
+
+    const retryingSnap = paperAutopilotSnapshotSchema.parse(bundleMain.autopilot.snapshot());
+    assert.equal(retryingSnap.autoReconcileStatus?.state, 'retrying');
+    assert.ok((retryingSnap.autoReconcileStatus?.summary.length ?? 0) <= 400);
+    assert.match(retryingSnap.autoReconcileStatus?.summary ?? '', /2차 자동 대조 예약됨 \(\+25초\)$/);
+
+    // arm 재시도 거부로 취소 접미사(' (취소됨)')가 추가될 때도 <= 400자 유지 및 스냅샷 파싱 성공
+    await assert.rejects(bundleMain.autopilot.arm(), AutopilotHttpError);
+    const cancelledSnap = paperAutopilotSnapshotSchema.parse(bundleMain.autopilot.snapshot());
+    assert.equal(cancelledSnap.autoReconcileStatus?.state, 'cancelled');
+    assert.ok((cancelledSnap.autoReconcileStatus?.summary.length ?? 0) <= 400);
+    assert.match(cancelledSnap.autoReconcileStatus?.summary ?? '', /\(취소됨\)$/);
+    bundleMain.closeBundle();
+
+    // [Minor 1-a] 계좌 B에 과거 정지 이벤트가 남아 있더라도, autopilot_config에 계좌 A의 정지가 명시 저장된 상태에서 계좌 B로 기동하면 haltedSince는 null이어야 한다.
+    const kisAlt = makeSimpleKis(ALT_CREDS);
+    const acctMain = kisMain.accountFingerprint();
+    const acctAlt = kisAlt.accountFingerprint();
+    store.appendAutopilotEvent(acctAlt, {
+      id: randomUUID(),
+      at: '2026-12-20T01:00:00.000Z',
+      day: '2026-12-20',
+      level: 'error',
+      kind: 'halted',
+      title: '자율 운용 강제 정지 (unknown_order)',
+      detail: '과거 계좌 B 정지 이력',
+    });
+    rawDb
+      .prepare('UPDATE autopilot_config SET body=? WHERE id=1')
+      .run(
+        JSON.stringify({
+          policy: store.autopilotConfig().policy,
+          armed: false,
+          armedAt: null,
+          armedDay: null,
+          sessionId: null,
+          halted: true,
+          haltReason: 'unknown_order',
+          haltedAt: null,
+          haltedAccount: acctMain,
+        }),
+      );
+    const bundleAltMismatch = makeAutopilotBundle({ store, kis: kisAlt });
+    assert.equal(
+      bundleAltMismatch.autopilot.snapshot().haltedSince,
+      null,
+      '저장된 정지 계좌가 명시적으로 다를 때 현재 계좌의 과거 정지 이벤트를 끌어와 복원하면 안 된다',
+    );
+    bundleAltMismatch.closeBundle();
+
+    // [Minor 1-b] 동일 계좌 레거시 행(haltedAt·haltedAccount 미존재)에서 정지 이벤트 뒤 65건의 order_blocked 이벤트가 쌓여도(66번째) 정상 복원!
+    rawDb.prepare('DELETE FROM autopilot_events WHERE account = ?').run(acctMain);
+    const targetHaltIso = '2026-12-23T00:15:00.000Z';
+    store.appendAutopilotEvent(acctMain, {
+      id: randomUUID(),
+      at: targetHaltIso,
+      day: '2026-12-23',
+      level: 'error',
+      kind: 'halted',
+      title: '자율 운용 강제 정지 (unknown_order)',
+      detail: '66번째 정지 이벤트 복원 검증',
+    });
+    for (let i = 0; i < 65; i++) {
+      store.appendAutopilotEvent(acctMain, {
+        id: randomUUID(),
+        at: new Date(Date.parse(targetHaltIso) + (i + 1) * 1_000).toISOString(),
+        day: '2026-12-23',
+        level: 'warning',
+        kind: 'order_blocked',
+        title: `차단 경고 ${i}`,
+        detail: '저중요도 경고',
+      });
+    }
+    rawDb
+      .prepare('UPDATE autopilot_config SET body=? WHERE id=1')
+      .run(
+        JSON.stringify({
+          policy: store.autopilotConfig().policy,
+          armed: false,
+          armedAt: null,
+          armedDay: null,
+          sessionId: null,
+          halted: true,
+          haltReason: 'unknown_order',
+        }),
+      );
+    const bundleDeepFallback = makeAutopilotBundle({ store, kis: kisMain });
+    assert.equal(
+      bundleDeepFallback.autopilot.snapshot().haltedSince,
+      targetHaltIso,
+      '동일 계좌 보관 범위(200건) 내 50건을 초과한 66번째 유효 정지 이벤트도 누락 없이 복원해야 한다',
+    );
+    bundleDeepFallback.closeBundle();
+
+    rawDb.close();
     store.close();
   } finally {
     console.error = origError;

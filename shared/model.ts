@@ -216,11 +216,20 @@ export type UnknownOrderObservedStatusHint =
   | 'ambiguous'
   | 'query_failed';
 
+export interface UnknownUniqueExecutionAnchor {
+  brokerId: string;
+  organization: string;
+  filledQty: number;
+  fillAmount: number;
+  executionObservedAt: string;
+  observedAt: string;
+}
+
 export interface UnknownOrderObservation {
   observedAt: string;
   attempt: 1 | 2;
   outcome: 'observed' | 'error';
-  /** `outcome === 'observed'`일 때만 매칭 후보 수(0, 1, 2+)를 기록하며, 조회 실패·미완료 시 절대 `0`으로 기록하지 않는다. */
+  /** `outcome === 'observed'`이고 손상 행 없이 후보 수를 확정할 수 있을 때만 매칭 후보 수(0, 1, 2+)를 기록하며, 조회 실패·미완료·수량손상 시 절대 `0`으로 기록하지 않는다. */
   observedCandidateCount?: number;
   observedBrokerId?: string;
   observedOrganization?: string;
@@ -230,6 +239,8 @@ export interface UnknownOrderObservation {
   observedStatusHint?: UnknownOrderObservedStatusHint;
   /** 일대일 귀속 유일 후보(`observedCandidateCount === 1`)의 양수 체결(`observedFilledQty > 0`) 최초 관측 시각. */
   executionObservedAt?: string;
+  /** 후속 재조회(2차)에서 일시 공백·모호·오류가 발생하더라도 Q2 확정 시 대조할 수 있도록 보존하는 최초 유일 양수 체결 지문. */
+  firstUniqueExecution?: UnknownUniqueExecutionAnchor;
   errorSummary?: string;
   lastErrorAt?: string;
   lastErrorAttempt?: 1 | 2;

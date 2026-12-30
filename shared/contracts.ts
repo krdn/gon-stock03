@@ -255,6 +255,15 @@ export const unknownOrderObservedStatusHintSchema = z.enum([
   'query_failed',
 ]);
 
+export const unknownUniqueExecutionAnchorSchema = z.strictObject({
+  brokerId: z.string().regex(/^\d{1,10}$/),
+  organization: z.string().regex(/^\d{1,5}$/),
+  filledQty: z.int().positive(),
+  fillAmount: z.int().positive(),
+  executionObservedAt: z.iso.datetime(),
+  observedAt: z.iso.datetime(),
+});
+
 export const unknownOrderObservationSchema = z
   .strictObject({
     observedAt: z.iso.datetime(),
@@ -268,6 +277,7 @@ export const unknownOrderObservationSchema = z
     observedFillAmount: z.int().positive().optional(),
     observedStatusHint: unknownOrderObservedStatusHintSchema.optional(),
     executionObservedAt: z.iso.datetime().optional(),
+    firstUniqueExecution: unknownUniqueExecutionAnchorSchema.optional(),
     errorSummary: z.string().max(200).optional(),
     lastErrorAt: z.iso.datetime().optional(),
     lastErrorAttempt: z.union([z.literal(1), z.literal(2)]).optional(),
