@@ -5569,11 +5569,16 @@ export class ResearchStore {
   /**
    * 신규 연구 라운드를 생성하거나 멱등 재응답한다.
    * - `idempotencyKey` 동일 + `requestHash` 동일 → `{ run, replayed: true }`
+   *   (단, `state === 'failed'` · `errorCode === 'SPAWN_FAILED'` · `checkpoint === null` ·
+   *    `completedIterations === 0` · 등록된 `research_trials === 0건`인 순수 워커 스폰 실패행에 한해
+   *    DSR 시행 예산 오염이 0건이므로 감사 기록을 남긴 채 `idempotency_key`를 해제하고 신규 라운드로 안전 재시도한다.)
    * - `idempotencyKey` 동일 + `requestHash` 상이 → `409 IDEMPOTENCY_HASH_MISMATCH`
    * - 활성(`queued`/`running`) 상한 초과 → `429 CONCURRENCY_LIMIT_EXCEEDED`
    */
   createOrReplayRun(req: CreateRunRequest): { run: ResearchRunRecord; replayed: boolean } {
     return this.inTransaction(() => {
+      let retryableSpawnFailedRun: ResearchRunRecord | null = null;
+
       if (req.idempotencyKey !== null) {
         const existingRow = this.db
           .prepare('SELECT * FROM main.research_runs WHERE idempotency_key = ?')
@@ -5587,7 +5592,27 @@ export class ResearchStore {
               '동일한 idempotencyKey에 서로 다른 요청 본문이 전달되었습니다.',
             );
           }
-          return { run: existing, replayed: true };
+
+          let canRecoverSpawnFailed = false;
+          if (
+            existing.state === 'failed' &&
+            existing.errorCode === 'SPAWN_FAILED' &&
+            existing.checkpoint === null &&
+            existing.summary === null &&
+            existing.progress.completedIterations === 0
+          ) {
+            const trialRow = this.db
+              .prepare('SELECT COUNT(*) AS cnt FROM main.research_trials WHERE run_id = ?')
+              .get(existing.id) as { cnt: unknown };
+            if (Number(trialRow.cnt ?? 0) === 0) {
+              canRecoverSpawnFailed = true;
+            }
+          }
+
+          if (!canRecoverSpawnFailed) {
+            return { run: existing, replayed: true };
+          }
+          retryableSpawnFailedRun = existing;
         }
       }
 
@@ -5602,6 +5627,29 @@ export class ResearchStore {
 
       const now = new Date(this.nowFn()).toISOString();
       const id = `run-${randomUUID()}`;
+
+      if (retryableSpawnFailedRun !== null && req.idempotencyKey !== null) {
+        this.db
+          .prepare(
+            `UPDATE main.research_runs
+             SET idempotency_key = NULL,
+                 revision = revision + 1,
+                 updated_at = ?
+             WHERE id = ? AND state = 'failed' AND error_code = 'SPAWN_FAILED'`,
+          )
+          .run(now, retryableSpawnFailedRun.id);
+
+        this.appendEventInternal(
+          retryableSpawnFailedRun.id,
+          'RUN_IDEMPOTENCY_RELEASED',
+          {
+            releasedIdempotencyKey: req.idempotencyKey,
+            supersededByRunId: id,
+            reason: 'SPAWN_FAILED_ZERO_TRIALS_RETRY',
+          },
+          now,
+        );
+      }
       const totalIterations = BUDGET_PRESET_ITERATIONS[req.budgetPreset];
       const initialProgress: ResearchRunProgress = {
         completedIterations: 0,
