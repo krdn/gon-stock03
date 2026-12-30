@@ -19,6 +19,8 @@ const MIN_RESEARCH_TRADING_DAYS = 252;
 const MIN_PROMOTION_TRADING_DAYS = 756;
 const STALE_CORRUPT_LOCK_GRACE_MS = 5_000;
 const ARENA_STEP_SAFETY_LIMIT = 50;
+const TRANSIENT_SKIP_ESCALATION_THRESHOLD_WEEKS = 3;
+const MAX_OUTCOME_HISTORY_ENTRIES = 52;
 const EX_TEMPFAIL = 75;
 const EX_USAGE = 2;
 const EX_TIMEOUT = 124;
@@ -241,6 +243,49 @@ export interface CampaignCheckpointRecord {
   updatedAt: string;
 }
 
+export type AutopilotAlertTier =
+  | 'normal'
+  | 'tier0_dsr_hold'
+  | 'tier1_transient_skip'
+  | 'tier2_hard_failure';
+
+export type AutopilotEscalationReason =
+  | 'NONE'
+  | 'LOCK_HELD_CONCURRENT_SKIP'
+  | 'HARD_FAILURE_IMMEDIATE'
+  | 'OBSERVED_TRADING_DAYS_REGRESSION'
+  | 'TRANSIENT_SKIP_STREAK_THRESHOLD';
+
+export interface AutopilotOutcomeHistoryEntry {
+  weekKey: string;
+  generatedAt: string;
+  status: AutopilotStatus;
+  tier: AutopilotAlertTier;
+  errorCode: string | null;
+  exitCode: number;
+  datasetId: ResolvedResearchDatasetId | null;
+  observedTradingDays: number | null;
+  escalated: boolean;
+  escalationSignature: string | null;
+  /** 동일 주차 내 정상 완료·복구 이후 새로 발생한 장애여서 이전 주차 연속 체인을 끊어야 할 때 true */
+  brokePriorStreak?: boolean;
+}
+
+export interface AutopilotAlertDecision {
+  tier: AutopilotAlertTier;
+  reason: AutopilotEscalationReason;
+  transientThresholdWeeks: typeof TRANSIENT_SKIP_ESCALATION_THRESHOLD_WEEKS;
+  consecutiveTransientSkipWeeks: number;
+  consecutiveHardFailureWeeks: number;
+  sameErrorStreakWeeks: number;
+  maxObservedTradingDaysSeen: number;
+  observedRegressionDetected: boolean;
+  escalationConditionMet: boolean;
+  dedupedRepeatAlert: boolean;
+  shouldEscalate: boolean;
+  escalationSignature: string | null;
+}
+
 export interface AutopilotReport {
   schemaVersion: 'research-autopilot-report/1';
   weekKey: string;
@@ -294,6 +339,8 @@ export interface AutopilotReport {
   } | null;
   registeredCandidates: RegisteredCandidateCheckpoint[];
   campaignCheckpoints: Record<string, CampaignCheckpointRecord>;
+  outcomeHistory: AutopilotOutcomeHistoryEntry[];
+  alertDecision: AutopilotAlertDecision;
   exitCode: number;
 }
 
@@ -1068,6 +1115,13 @@ async function readPreviousReport(
       message: '기존 체크포인트 리포트의 campaignCheckpoints 필드가 올바른 객체가 아닙니다.',
     };
   }
+  if (record.outcomeHistory !== undefined && !Array.isArray(record.outcomeHistory)) {
+    return {
+      ok: false,
+      code: 'CHECKPOINT_INVALID_SCHEMA',
+      message: '기존 체크포인트 리포트의 outcomeHistory 필드가 올바른 배열이 아닙니다.',
+    };
+  }
 
   return { ok: true, report: record };
 }
@@ -1078,6 +1132,488 @@ function makeCampaignKey(weekKey: string, datasetId: ResolvedResearchDatasetId):
 
 function isResolvedDatasetId(value: unknown): value is ResolvedResearchDatasetId {
   return value === 'synthetic-regime-benchmark' || value === 'observed-daily-local';
+}
+
+const KNOWN_AUTOPILOT_STATUS_SET: ReadonlySet<string> = new Set<AutopilotStatus>([
+  'IN_PROGRESS',
+  'COMPLETED',
+  'DRY_RUN_OK',
+  'SKIPPED_SERVER_UNAVAILABLE',
+  'SKIPPED_LOCK_HELD',
+  'SKIPPED_ACTIVE_RUN_EXISTS',
+  'SKIPPED_RISK_HALTED',
+  'SKIPPED_OBSERVED_INSUFFICIENT',
+  'SKIPPED_TRIAL_BUDGET_EXCEEDED',
+  'SKIPPED_CONCURRENCY_LIMIT',
+  'ARENA_CANCELLED',
+  'ARENA_INCOMPLETE_STEP_LIMIT',
+  'TIMEOUT_LEFT_RUNNING',
+  'FAILED_CHECKPOINT_READ',
+  'FAILED',
+]);
+
+const KNOWN_ALERT_TIER_SET: ReadonlySet<string> = new Set<AutopilotAlertTier>([
+  'normal',
+  'tier0_dsr_hold',
+  'tier1_transient_skip',
+  'tier2_hard_failure',
+]);
+
+const TIER1_TRANSIENT_SKIP_STATUS_SET: ReadonlySet<AutopilotStatus> = new Set<AutopilotStatus>([
+  'SKIPPED_SERVER_UNAVAILABLE',
+  'SKIPPED_LOCK_HELD',
+  'SKIPPED_ACTIVE_RUN_EXISTS',
+  'SKIPPED_RISK_HALTED',
+  'SKIPPED_TRIAL_BUDGET_EXCEEDED',
+  'SKIPPED_CONCURRENCY_LIMIT',
+]);
+
+const NON_PERSISTED_REPORT_OUTCOME_STATUS_SET: ReadonlySet<AutopilotStatus> = new Set<AutopilotStatus>([
+  'IN_PROGRESS',
+  'DRY_RUN_OK',
+  'FAILED_CHECKPOINT_READ',
+  'SKIPPED_LOCK_HELD',
+]);
+
+function isAutopilotStatus(value: unknown): value is AutopilotStatus {
+  return typeof value === 'string' && KNOWN_AUTOPILOT_STATUS_SET.has(value);
+}
+
+function isAutopilotAlertTier(value: unknown): value is AutopilotAlertTier {
+  return typeof value === 'string' && KNOWN_ALERT_TIER_SET.has(value);
+}
+
+/**
+ * ISO 8601 주차(`YYYY-Www`)를 Unix epoch 기준 연속 정수 주차 인덱스로 변환한다.
+ * - 52주 연도(`2025-W52 -> 2026-W01`) 및 53주 연도(`2026-W53 -> 2027-W01`) 경계를 정확히 계산하며,
+ *   52주 연도에 존재하지 않는 `W53`은 목요일 연도 일치 검사를 통해 `null`로 거부한다.
+ */
+export function parseIsoWeekEpochIndex(weekKey: string): number | null {
+  const m = /^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$/.exec(weekKey);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const week = Number(m[2]);
+  const jan4 = new Date(Date.UTC(year, 0, 4));
+  const jan4Day = jan4.getUTCDay() || 7;
+  const week1MondayMs = Date.UTC(year, 0, 4 - (jan4Day - 1));
+  const mondayMs = week1MondayMs + (week - 1) * 7 * 86_400_000;
+  const thursday = new Date(mondayMs);
+  thursday.setUTCDate(thursday.getUTCDate() + 3);
+  if (thursday.getUTCFullYear() !== year) {
+    return null;
+  }
+  return Math.round(mondayMs / (7 * 86_400_000));
+}
+
+function sortOutcomeHistoryChronologically(
+  entries: readonly AutopilotOutcomeHistoryEntry[],
+): AutopilotOutcomeHistoryEntry[] {
+  return [...entries].sort((a, b) => {
+    const ia = parseIsoWeekEpochIndex(a.weekKey) ?? Number.MAX_SAFE_INTEGER;
+    const ib = parseIsoWeekEpochIndex(b.weekKey) ?? Number.MAX_SAFE_INTEGER;
+    if (ia !== ib) return ia - ib;
+    return a.weekKey.localeCompare(b.weekKey);
+  });
+}
+
+function sanitizeOutcomeHistoryArray(
+  rawList: unknown,
+): { entries: AutopilotOutcomeHistoryEntry[]; maxObserved: number } {
+  let maxObserved = 0;
+  if (!Array.isArray(rawList)) {
+    return { entries: [], maxObserved };
+  }
+  const byWeek = new Map<string, AutopilotOutcomeHistoryEntry>();
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Partial<AutopilotOutcomeHistoryEntry>;
+    if (
+      typeof item.weekKey !== 'string' ||
+      parseIsoWeekEpochIndex(item.weekKey) === null ||
+      !isAutopilotStatus(item.status) ||
+      NON_PERSISTED_REPORT_OUTCOME_STATUS_SET.has(item.status)
+    ) {
+      continue;
+    }
+    const exitCode =
+      typeof item.exitCode === 'number' && Number.isSafeInteger(item.exitCode) ? item.exitCode : 0;
+    const obsDays =
+      typeof item.observedTradingDays === 'number' &&
+      Number.isSafeInteger(item.observedTradingDays) &&
+      item.observedTradingDays >= 0
+        ? item.observedTradingDays
+        : null;
+    if (obsDays !== null) {
+      maxObserved = Math.max(maxObserved, obsDays);
+    }
+    const fallbackTier = classifyBaseOutcomeTier(item.status, exitCode, 0).tier;
+    const tier = isAutopilotAlertTier(item.tier) ? item.tier : fallbackTier;
+    byWeek.set(item.weekKey, {
+      weekKey: item.weekKey,
+      generatedAt:
+        typeof item.generatedAt === 'string' && item.generatedAt.length > 0
+          ? item.generatedAt
+          : new Date().toISOString(),
+      status: item.status,
+      tier,
+      errorCode:
+        typeof item.errorCode === 'string' && SAFE_ID_RE.test(item.errorCode)
+          ? item.errorCode
+          : null,
+      exitCode,
+      datasetId: isResolvedDatasetId(item.datasetId) ? item.datasetId : null,
+      observedTradingDays: obsDays,
+      escalated: Boolean(item.escalated),
+      escalationSignature:
+        typeof item.escalationSignature === 'string' && item.escalationSignature.length <= 200
+          ? item.escalationSignature
+          : null,
+      ...(item.brokePriorStreak === true ? { brokePriorStreak: true } : {}),
+    });
+  }
+  return {
+    entries: sortOutcomeHistoryChronologically([...byWeek.values()]).slice(
+      -MAX_OUTCOME_HISTORY_ENTRIES,
+    ),
+    maxObserved,
+  };
+}
+
+function classifyBaseOutcomeTier(
+  status: AutopilotStatus,
+  exitCode: number,
+  priorMaxObservedTradingDays: number,
+): { tier: AutopilotAlertTier; observedRegressionDetected: boolean } {
+  if (status === 'COMPLETED' || status === 'DRY_RUN_OK' || status === 'IN_PROGRESS') {
+    return { tier: 'normal', observedRegressionDetected: false };
+  }
+  if (status === 'SKIPPED_OBSERVED_INSUFFICIENT') {
+    if (exitCode !== 0) {
+      return { tier: 'tier2_hard_failure', observedRegressionDetected: false };
+    }
+    if (priorMaxObservedTradingDays >= MIN_RESEARCH_TRADING_DAYS) {
+      return { tier: 'tier2_hard_failure', observedRegressionDetected: true };
+    }
+    return { tier: 'tier0_dsr_hold', observedRegressionDetected: false };
+  }
+  if (TIER1_TRANSIENT_SKIP_STATUS_SET.has(status)) {
+    return { tier: 'tier1_transient_skip', observedRegressionDetected: false };
+  }
+  return { tier: 'tier2_hard_failure', observedRegressionDetected: false };
+}
+
+/**
+ * 이전 리포트로부터 `outcomeHistory`와 역대 최대 관측 일봉 수(`maxObservedTradingDaysSeen`)를 복원한다.
+ * - 구버전 리포트(`outcomeHistory` 미존재)도 최상위 `weekKey`·`status`·`observedReadiness`·`campaignCheckpoints`에서
+ *   안전하게 초기 상태를 승격해 관측 일봉 회귀 및 연속 이력을 유실 없이 이어받는다.
+ */
+function extractPriorOutcomeState(
+  prevReport: Partial<AutopilotReport> | null,
+  checkpoints: Record<string, CampaignCheckpointRecord>,
+): { history: AutopilotOutcomeHistoryEntry[]; maxObservedTradingDaysSeen: number } {
+  let maxObserved = 0;
+  const hasObservedCampaign = Object.values(checkpoints).some(
+    (c) => c.datasetId === 'observed-daily-local',
+  );
+  if (hasObservedCampaign) {
+    maxObserved = Math.max(maxObserved, MIN_RESEARCH_TRADING_DAYS);
+  }
+  if (!prevReport) {
+    return { history: [], maxObservedTradingDaysSeen: maxObserved };
+  }
+
+  const prevAlertMax = prevReport.alertDecision?.maxObservedTradingDaysSeen;
+  if (typeof prevAlertMax === 'number' && Number.isSafeInteger(prevAlertMax) && prevAlertMax > 0) {
+    maxObserved = Math.max(maxObserved, prevAlertMax);
+  }
+  const prevObsDays = prevReport.observedReadiness?.tradingDays;
+  if (typeof prevObsDays === 'number' && Number.isSafeInteger(prevObsDays) && prevObsDays > 0) {
+    maxObserved = Math.max(maxObserved, prevObsDays);
+  }
+
+  if (Array.isArray(prevReport.outcomeHistory)) {
+    const sanitized = sanitizeOutcomeHistoryArray(prevReport.outcomeHistory);
+    maxObserved = Math.max(maxObserved, sanitized.maxObserved);
+    return { history: sanitized.entries, maxObservedTradingDaysSeen: maxObserved };
+  }
+
+  if (
+    typeof prevReport.weekKey === 'string' &&
+    parseIsoWeekEpochIndex(prevReport.weekKey) !== null &&
+    isAutopilotStatus(prevReport.status) &&
+    !NON_PERSISTED_REPORT_OUTCOME_STATUS_SET.has(prevReport.status)
+  ) {
+    const legacyExit =
+      typeof prevReport.exitCode === 'number' && Number.isSafeInteger(prevReport.exitCode)
+        ? prevReport.exitCode
+        : 0;
+    const legacyObs =
+      typeof prevObsDays === 'number' && Number.isSafeInteger(prevObsDays) && prevObsDays >= 0
+        ? prevObsDays
+        : null;
+    const legacyTier = classifyBaseOutcomeTier(prevReport.status, legacyExit, 0).tier;
+    return {
+      history: [
+        {
+          weekKey: prevReport.weekKey,
+          generatedAt:
+            typeof prevReport.generatedAt === 'string' && prevReport.generatedAt.length > 0
+              ? prevReport.generatedAt
+              : new Date().toISOString(),
+          status: prevReport.status,
+          tier: legacyTier,
+          errorCode:
+            typeof prevReport.errorCode === 'string' && SAFE_ID_RE.test(prevReport.errorCode)
+              ? prevReport.errorCode
+              : null,
+          exitCode: legacyExit,
+          datasetId: isResolvedDatasetId(prevReport.datasetId) ? prevReport.datasetId : null,
+          observedTradingDays: legacyObs,
+          escalated: false,
+          escalationSignature: null,
+        },
+      ],
+      maxObservedTradingDaysSeen: maxObserved,
+    };
+  }
+
+  return { history: [], maxObservedTradingDaysSeen: maxObserved };
+}
+
+/**
+ * Tier 0(정상 DSR 보류) / Tier 1(영속화된 달력 인접 연속 일시 스킵 3주 기준) / Tier 2(하드 실패·관측 회귀 최초 1회 즉시 경보) 및
+ * 활성 연속 발생 단위 중복 억제(dedupe · 복구 후 재발 및 오류 종류 변경 시 즉시 재경보)를 결정론적으로 평가한다.
+ * - `SKIPPED_LOCK_HELD`는 활성 소유자의 `reportPath` 보호를 위해 디스크에 기록하지 않는 비영속 동시 실행 스킵으로 분류하며
+ *   `LOCK_HELD_CONCURRENT_SKIP`(`shouldEscalate: false`)으로 처리한다.
+ */
+export function evaluateAutopilotAlertDecision(params: {
+  weekKey: string;
+  generatedAt: string;
+  status: AutopilotStatus;
+  errorCode: string | null;
+  exitCode: number;
+  datasetId: ResolvedResearchDatasetId | null;
+  observedTradingDays: number | null;
+  dryRun: boolean;
+  priorHistory: readonly AutopilotOutcomeHistoryEntry[];
+  priorMaxObservedTradingDays: number;
+}): {
+  alertDecision: AutopilotAlertDecision;
+  outcomeHistory: AutopilotOutcomeHistoryEntry[];
+} {
+  const {
+    weekKey,
+    generatedAt,
+    status,
+    errorCode,
+    exitCode,
+    datasetId,
+    observedTradingDays,
+    dryRun,
+    priorHistory,
+    priorMaxObservedTradingDays,
+  } = params;
+
+  const sortedPrior = sortOutcomeHistoryChronologically(priorHistory);
+  const priorOtherWeeks = sortedPrior.filter((h) => h.weekKey !== weekKey);
+  const sameWeekPrior = sortedPrior.find((h) => h.weekKey === weekKey) ?? null;
+  const curWeekIdx = parseIsoWeekEpochIndex(weekKey);
+
+  // [R2-M5 · R4-M5] 역순·비순차 --week-key 실행 시 미래 주차(entryIdx >= curWeekIdx)를 제외하고
+  // 정확히 curWeekIdx - 1, curWeekIdx - 2, ... 순으로 달력 인접 과거 주차만 조회한다.
+  const priorByWeekIdx = new Map<number, AutopilotOutcomeHistoryEntry>();
+  for (const h of priorOtherWeeks) {
+    const idx = parseIsoWeekEpochIndex(h.weekKey);
+    if (idx !== null && (curWeekIdx === null || idx < curWeekIdx)) {
+      priorByWeekIdx.set(idx, h);
+    }
+  }
+
+  let priorMaxExcludingCurrent = priorMaxObservedTradingDays;
+  for (const h of priorByWeekIdx.values()) {
+    if (h.observedTradingDays !== null) {
+      priorMaxExcludingCurrent = Math.max(priorMaxExcludingCurrent, h.observedTradingDays);
+    }
+  }
+  if (sameWeekPrior?.observedTradingDays !== null && sameWeekPrior?.observedTradingDays !== undefined) {
+    priorMaxExcludingCurrent = Math.max(priorMaxExcludingCurrent, sameWeekPrior.observedTradingDays);
+  }
+  let maxObservedTradingDaysSeen =
+    observedTradingDays !== null
+      ? Math.max(priorMaxExcludingCurrent, observedTradingDays)
+      : priorMaxExcludingCurrent;
+  for (const h of priorOtherWeeks) {
+    if (h.observedTradingDays !== null) {
+      maxObservedTradingDaysSeen = Math.max(maxObservedTradingDaysSeen, h.observedTradingDays);
+    }
+  }
+
+  if (status === 'SKIPPED_LOCK_HELD') {
+    return {
+      alertDecision: {
+        tier: 'tier1_transient_skip',
+        reason: 'LOCK_HELD_CONCURRENT_SKIP',
+        transientThresholdWeeks: TRANSIENT_SKIP_ESCALATION_THRESHOLD_WEEKS,
+        consecutiveTransientSkipWeeks: 0,
+        consecutiveHardFailureWeeks: 0,
+        sameErrorStreakWeeks: 0,
+        maxObservedTradingDaysSeen,
+        observedRegressionDetected: false,
+        escalationConditionMet: false,
+        dedupedRepeatAlert: false,
+        shouldEscalate: false,
+        escalationSignature: null,
+      },
+      outcomeHistory: [...sortedPrior].slice(-MAX_OUTCOME_HISTORY_ENTRIES),
+    };
+  }
+
+  const { tier, observedRegressionDetected } = classifyBaseOutcomeTier(
+    status,
+    exitCode,
+    priorMaxExcludingCurrent,
+  );
+
+  // 동일 주차에 이미 정상 완료(normal) 또는 정상 DSR 보류(tier0)가 기록된 뒤 새로운 스킵/실패가 발생하면 이전 주차 체인을 끊는다.
+  const sameWeekRecoveryOccurred =
+    sameWeekPrior !== null &&
+    (sameWeekPrior.tier === 'normal' || sameWeekPrior.tier === 'tier0_dsr_hold');
+  const brokePriorStreak =
+    (tier === 'tier1_transient_skip' || tier === 'tier2_hard_failure') &&
+    (sameWeekRecoveryOccurred || Boolean(sameWeekPrior?.brokePriorStreak));
+
+  const collectCalendarContiguousPriorStreak = (
+    predicate: (entry: AutopilotOutcomeHistoryEntry) => boolean,
+  ): AutopilotOutcomeHistoryEntry[] => {
+    if (curWeekIdx === null || brokePriorStreak) {
+      return [];
+    }
+    const streak: AutopilotOutcomeHistoryEntry[] = [];
+    for (let expectedPrevIdx = curWeekIdx - 1; ; expectedPrevIdx -= 1) {
+      const entry = priorByWeekIdx.get(expectedPrevIdx);
+      if (!entry || !predicate(entry)) {
+        break;
+      }
+      streak.push(entry);
+      if (entry.brokePriorStreak) {
+        break;
+      }
+    }
+    return streak;
+  };
+
+  let consecutiveTransientSkipWeeks = 0;
+  let consecutiveHardFailureWeeks = 0;
+  let sameErrorStreakWeeks = 0;
+  let reason: AutopilotEscalationReason = 'NONE';
+  let escalationConditionMet = false;
+  let escalationSignature: string | null = null;
+  let activePriorStreakEntries: AutopilotOutcomeHistoryEntry[] = [];
+
+  if (tier === 'tier1_transient_skip') {
+    activePriorStreakEntries = collectCalendarContiguousPriorStreak(
+      (e) => e.tier === 'tier1_transient_skip',
+    );
+    consecutiveTransientSkipWeeks = activePriorStreakEntries.length + 1;
+    if (consecutiveTransientSkipWeeks >= TRANSIENT_SKIP_ESCALATION_THRESHOLD_WEEKS) {
+      escalationConditionMet = true;
+      reason = 'TRANSIENT_SKIP_STREAK_THRESHOLD';
+      escalationSignature = `tier1_transient_skip::STREAK_${TRANSIENT_SKIP_ESCALATION_THRESHOLD_WEEKS}`;
+    }
+  } else if (tier === 'tier2_hard_failure') {
+    const priorHardStreak = collectCalendarContiguousPriorStreak(
+      (e) => e.tier === 'tier2_hard_failure',
+    );
+    consecutiveHardFailureWeeks = priorHardStreak.length + 1;
+    escalationConditionMet = true;
+
+    if (observedRegressionDetected) {
+      reason = 'OBSERVED_TRADING_DAYS_REGRESSION';
+      escalationSignature = 'tier2_hard_failure::OBSERVED_TRADING_DAYS_REGRESSION';
+    } else {
+      reason = 'HARD_FAILURE_IMMEDIATE';
+      const normCode = errorCode && SAFE_ID_RE.test(errorCode) ? errorCode : 'NO_CODE';
+      escalationSignature = `tier2_hard_failure::${status}::${normCode}`;
+    }
+
+    activePriorStreakEntries = collectCalendarContiguousPriorStreak(
+      (e) => e.escalationSignature === escalationSignature,
+    );
+    sameErrorStreakWeeks = activePriorStreakEntries.length + 1;
+  }
+
+  let dedupedRepeatAlert = false;
+  let shouldEscalate = false;
+  let recordEscalated = false;
+
+  if (!dryRun && escalationConditionMet && escalationSignature !== null) {
+    const sameWeekAlreadyEscalated =
+      sameWeekPrior !== null &&
+      sameWeekPrior.escalated &&
+      sameWeekPrior.escalationSignature === escalationSignature;
+    // [R4-M5] 역순 백필(예: W01, W02, W04, W03 -> W05)로 W04.escalated가 false여도
+    // 동일 달력 연속 스트릭 내 임의 선행 주차(W03)가 이미 동일 시그니처로 경보했다면 중복 경보를 억제한다.
+    const contiguousPriorStreakAlreadyEscalated =
+      !brokePriorStreak &&
+      activePriorStreakEntries.some(
+        (e) => e.escalated && e.escalationSignature === escalationSignature,
+      ) &&
+      (sameWeekPrior === null || (!sameWeekPrior.escalated && sameWeekPrior.tier === tier));
+    const alreadyEscalatedInSameActiveOccurrence =
+      sameWeekAlreadyEscalated || contiguousPriorStreakAlreadyEscalated;
+
+    if (alreadyEscalatedInSameActiveOccurrence) {
+      dedupedRepeatAlert = true;
+      shouldEscalate = false;
+    } else {
+      dedupedRepeatAlert = false;
+      shouldEscalate = true;
+    }
+    recordEscalated = true;
+  }
+
+  const shouldAppendToHistory =
+    !dryRun && !NON_PERSISTED_REPORT_OUTCOME_STATUS_SET.has(status);
+
+  let nextHistory: AutopilotOutcomeHistoryEntry[];
+  if (shouldAppendToHistory) {
+    const currentEntry: AutopilotOutcomeHistoryEntry = {
+      weekKey,
+      generatedAt,
+      status,
+      tier,
+      errorCode: errorCode && SAFE_ID_RE.test(errorCode) ? errorCode : null,
+      exitCode,
+      datasetId,
+      observedTradingDays,
+      escalated: recordEscalated,
+      escalationSignature: recordEscalated ? escalationSignature : null,
+      ...(brokePriorStreak ? { brokePriorStreak: true } : {}),
+    };
+    nextHistory = sortOutcomeHistoryChronologically([...priorOtherWeeks, currentEntry]).slice(
+      -MAX_OUTCOME_HISTORY_ENTRIES,
+    );
+  } else {
+    nextHistory = [...sortedPrior].slice(-MAX_OUTCOME_HISTORY_ENTRIES);
+  }
+
+  return {
+    alertDecision: {
+      tier,
+      reason,
+      transientThresholdWeeks: TRANSIENT_SKIP_ESCALATION_THRESHOLD_WEEKS,
+      consecutiveTransientSkipWeeks,
+      consecutiveHardFailureWeeks,
+      sameErrorStreakWeeks,
+      maxObservedTradingDaysSeen,
+      observedRegressionDetected,
+      escalationConditionMet,
+      dedupedRepeatAlert,
+      shouldEscalate,
+      escalationSignature,
+    },
+    outcomeHistory: nextHistory,
+  };
 }
 
 function sanitizeRegisteredCandidates(raw: unknown): RegisteredCandidateCheckpoint[] {
@@ -1352,6 +1888,8 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
   let candidateRegistered: AutopilotReport['candidateRegistered'] = null;
   let trackedRegisteredCandidates: RegisteredCandidateCheckpoint[] = [];
   let persistedCampaignCheckpoints: Record<string, CampaignCheckpointRecord> = {};
+  let persistedOutcomeHistory: AutopilotOutcomeHistoryEntry[] = [];
+  let persistedMaxObservedDays = 0;
 
   const getCurrentCampaignKey = (): string | null =>
     selectedDatasetId ? makeCampaignKey(opts.weekKey, selectedDatasetId) : null;
@@ -1427,11 +1965,30 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
     const effectiveRegCands = activeCkpt
       ? [...activeCkpt.registeredCandidates]
       : [...trackedRegisteredCandidates];
+    const generatedAt = overrides.generatedAt ?? new Date().toISOString();
+    const effectiveErrorCode = overrides.errorCode !== undefined ? overrides.errorCode : null;
+    const effectiveObservedReadiness =
+      overrides.observedReadiness !== undefined ? overrides.observedReadiness : observedReadiness;
+    const effectiveDatasetId =
+      overrides.datasetId !== undefined ? overrides.datasetId : selectedDatasetId;
+
+    const { alertDecision, outcomeHistory } = evaluateAutopilotAlertDecision({
+      weekKey: opts.weekKey,
+      generatedAt,
+      status: overrides.status,
+      errorCode: effectiveErrorCode,
+      exitCode: overrides.exitCode,
+      datasetId: effectiveDatasetId,
+      observedTradingDays: effectiveObservedReadiness?.tradingDays ?? null,
+      dryRun: opts.dryRun,
+      priorHistory: persistedOutcomeHistory,
+      priorMaxObservedTradingDays: persistedMaxObservedDays,
+    });
 
     return {
       schemaVersion: 'research-autopilot-report/1',
       weekKey: opts.weekKey,
-      generatedAt: new Date().toISOString(),
+      generatedAt,
       baseUrl,
       datasetRequested: opts.dataset,
       datasetId: selectedDatasetId,
@@ -1466,8 +2023,10 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       candidateRegistered,
       registeredCandidates: effectiveRegCands,
       ...overrides,
-      // 어떠한 조기 반환·스킵·오류에서도 campaignCheckpoints는 절대 소실되지 않도록 강제 보존
+      // 어떠한 조기 반환·스킵·오류에서도 campaignCheckpoints · outcomeHistory · alertDecision은 절대 소실되지 않도록 강제 보존
       campaignCheckpoints: mergedCheckpoints,
+      outcomeHistory,
+      alertDecision,
       // dryRun에서는 항상 reportWritten=false, detail·notes 투명 고지 강제
       ...(opts.dryRun ? { reportWritten: false, detail, notes } : {}),
     };
@@ -1478,6 +2037,8 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       const persisted: AutopilotReport = { ...report, reportWritten: true };
       await writeReportAtomically(reportPath, persisted);
       persistedCampaignCheckpoints = persisted.campaignCheckpoints;
+      persistedOutcomeHistory = persisted.outcomeHistory;
+      persistedMaxObservedDays = persisted.alertDecision.maxObservedTradingDaysSeen;
       return persisted;
     }
     return { ...report, reportWritten: false };
@@ -1490,7 +2051,10 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
       return buildReport({
         status: 'SKIPPED_LOCK_HELD',
         detail: acquired.reason,
-        notes: [acquired.reason],
+        notes: [
+          acquired.reason,
+          '활성 실행이 로컬 락을 점유 중이므로 기존 reportPath를 수정하지 않고 비영속 스킵으로 종료합니다.',
+        ],
         reportWritten: false,
         exitCode: 0,
       });
@@ -1514,6 +2078,9 @@ export async function runResearchAutopilot(opts: AutopilotCliOptions): Promise<A
         });
       }
       persistedCampaignCheckpoints = extractCampaignCheckpoints(prevRead.report);
+      const priorOutcome = extractPriorOutcomeState(prevRead.report, persistedCampaignCheckpoints);
+      persistedOutcomeHistory = priorOutcome.history;
+      persistedMaxObservedDays = priorOutcome.maxObservedTradingDaysSeen;
     }
 
     // 1. 사전 조회: GET /api/research/overview + GET /api/research/datasets

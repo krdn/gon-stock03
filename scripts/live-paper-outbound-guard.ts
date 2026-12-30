@@ -18,16 +18,23 @@
  *    `net.Socket.prototype.connect` 수준 DNS 해석 결과-연결 IP+포트 일치 핀닝 + Unix 소켓·HTTP 프록시(`CONNECT`/절대 URI)·비인가 자식 프로세스 차단.
  */
 import childProcess from 'node:child_process';
+import cluster from 'node:cluster';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
 import dnsPromises from 'node:dns/promises';
+import { EventEmitter } from 'node:events';
+import { lstatSync, realpathSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import inspector from 'node:inspector';
+import inspectorPromises from 'node:inspector/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import net, { type AddressInfo } from 'node:net';
+import path from 'node:path';
 import tls from 'node:tls';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import workerThreads from 'node:worker_threads';
+import workerThreads, { type WorkerOptions } from 'node:worker_threads';
 
 export const KIS_VTS_REST_HOST = 'openapivts.koreainvestment.com' as const;
 export const KIS_VTS_REST_PORT = 29443 as const;
@@ -787,7 +794,69 @@ export function installLivePaperOutboundGuard(
   const origCpSpawnSync = childProcess.spawnSync;
   const origCpExecSync = childProcess.execSync;
   const origCpExecFileSync = childProcess.execFileSync;
+  const origCpClass = childProcess.ChildProcess;
+  const origCpProto = origCpClass.prototype as unknown as {
+    spawn?: (...args: unknown[]) => unknown;
+  };
+  const origCpProtoSpawn = origCpProto.spawn;
+  const origCpProtoCtorDesc = Object.getOwnPropertyDescriptor(origCpClass.prototype, 'constructor');
+  const cpRecord = childProcess as unknown as Record<string, unknown>;
+  const origCpForkChild = cpRecord._forkChild;
+  const origClusterFork = cluster.fork;
+  const origClusterSetupPrimary = cluster.setupPrimary;
+  const origClusterSetupMaster = cluster.setupMaster;
+  const clusterInternal = cluster as unknown as {
+    Worker?: new (...args: unknown[]) => unknown;
+  };
+  const origClusterWorkerClass = clusterInternal.Worker;
+  const origClusterWorkerProtoCtorDesc = origClusterWorkerClass?.prototype
+    ? Object.getOwnPropertyDescriptor(origClusterWorkerClass.prototype, 'constructor')
+    : undefined;
   const origWorkerThreadClass = workerThreads.Worker;
+  const origWorkerProtoCtorDesc = Object.getOwnPropertyDescriptor(
+    origWorkerThreadClass.prototype,
+    'constructor',
+  );
+  const origBroadcastChannelClass = workerThreads.BroadcastChannel;
+  const origBroadcastChannelProtoCtorDesc = origBroadcastChannelClass?.prototype
+    ? Object.getOwnPropertyDescriptor(origBroadcastChannelClass.prototype, 'constructor')
+    : undefined;
+  const origBroadcastChannelProtoPostMessage = origBroadcastChannelClass?.prototype?.postMessage;
+  const globalRecord = globalThis as unknown as Record<string, unknown>;
+  const origGlobalBroadcastChannel = globalRecord.BroadcastChannel;
+  const origSetEnvironmentData = workerThreads.setEnvironmentData;
+  const origGetEnvironmentData = workerThreads.getEnvironmentData;
+  const wtRecord = workerThreads as unknown as Record<string, unknown>;
+  const hasPostMessageToThread = 'postMessageToThread' in wtRecord;
+  const origPostMessageToThread = wtRecord.postMessageToThread;
+
+  const origInspectorOpen = inspector.open;
+  const origInspectorWaitForDebugger = inspector.waitForDebugger;
+  const origInspectorSessionClass = inspector.Session;
+  const origInspectorSessionConnect = origInspectorSessionClass.prototype.connect;
+  const origInspectorSessionConnectMain = origInspectorSessionClass.prototype.connectToMainThread;
+  const origInspectorSessionPost = origInspectorSessionClass.prototype.post;
+  const origInspectorSessionProtoCtorDesc = Object.getOwnPropertyDescriptor(
+    origInspectorSessionClass.prototype,
+    'constructor',
+  );
+
+  const origInspectorPromisesOpen = inspectorPromises.open;
+  const origInspectorPromisesWaitForDebugger = inspectorPromises.waitForDebugger;
+  const origInspectorPromisesSessionClass = inspectorPromises.Session;
+  const origInspectorPromisesSessionConnect = origInspectorPromisesSessionClass.prototype.connect;
+  const origInspectorPromisesSessionConnectMain =
+    origInspectorPromisesSessionClass.prototype.connectToMainThread;
+  const origInspectorPromisesSessionPost = origInspectorPromisesSessionClass.prototype.post;
+  const origInspectorPromisesSessionProtoCtorDesc = Object.getOwnPropertyDescriptor(
+    origInspectorPromisesSessionClass.prototype,
+    'constructor',
+  );
+
+  const procInternalRecord = process as unknown as Record<string, unknown>;
+  const origProcessBinding = procInternalRecord.binding;
+  const origProcessLinkedBinding = procInternalRecord._linkedBinding;
+  const origProcessDlopen = process.dlopen;
 
   let inServerListenInaddrAnyDepth = 0;
 
@@ -1924,6 +1993,96 @@ export function installLivePaperOutboundGuard(
     );
   };
 
+  interface PinnedRegularFileIdentity {
+    readonly canonicalPath: string;
+    readonly canonicalUrlHref: string;
+    readonly dev: bigint;
+    readonly ino: bigint;
+  }
+
+  /**
+   * 루트(`/`)부터 대상 파일까지의 전 경로 체인에 심볼릭 링크가 0건이고 일반 파일임을 검증한다.
+   */
+  const inspectRegularFileNoSymlink = (targetPath: string): PinnedRegularFileIdentity | null => {
+    try {
+      const abs = path.resolve(targetPath);
+      const parsed = path.parse(abs);
+      const rel = abs.slice(parsed.root.length);
+      const segments = rel.split(path.sep).filter((s) => s.length > 0);
+
+      let cur = parsed.root;
+      const rootStat = lstatSync(cur, { bigint: true, throwIfNoEntry: false });
+      if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+        return null;
+      }
+
+      for (let i = 0; i < segments.length; i += 1) {
+        cur = path.join(cur, segments[i]!);
+        const st = lstatSync(cur, { bigint: true, throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink()) {
+          return null;
+        }
+        const isLeaf = i === segments.length - 1;
+        if (isLeaf) {
+          if (!st.isFile()) return null;
+          if (realpathSync(abs) !== abs) return null;
+          return {
+            canonicalPath: abs,
+            canonicalUrlHref: pathToFileURL(abs).href,
+            dev: st.dev,
+            ino: st.ino,
+          };
+        }
+        if (!st.isDirectory()) {
+          return null;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const guardModulePath = fileURLToPath(import.meta.url);
+  const guardScriptsDir = path.dirname(guardModulePath);
+  const pinnedResearchDir = path.resolve(guardScriptsDir, '..', 'server', 'research');
+  const pinnedPreloadIdentity =
+    inspectRegularFileNoSymlink(path.resolve(guardScriptsDir, 'live-paper-worker-lockdown.js')) ??
+    inspectRegularFileNoSymlink(path.resolve(guardScriptsDir, 'live-paper-worker-lockdown.ts'));
+
+  const pinnedAllowedWorkersByPath = new Map<string, PinnedRegularFileIdentity>();
+  for (const baseName of ['research-worker', 'compute-worker'] as const) {
+    for (const ext of ['.js', '.ts'] as const) {
+      const candidate = inspectRegularFileNoSymlink(path.join(pinnedResearchDir, `${baseName}${ext}`));
+      if (candidate) {
+        pinnedAllowedWorkersByPath.set(candidate.canonicalPath, candidate);
+      }
+    }
+  }
+
+  const isStrictPlainObject = (val: unknown): val is Record<string, unknown> => {
+    if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+      return false;
+    }
+    const proto = Object.getPrototypeOf(val);
+    return proto === Object.prototype || proto === null;
+  };
+
+  const ALLOWED_WORKER_OPTION_KEYS = new Set([
+    'env',
+    'execArgv',
+    'resourceLimits',
+    'workerData',
+    'name',
+    'eval',
+    'stdin',
+  ]);
+  const SAFE_WORKER_NODE_ENV_RE = /^[A-Za-z0-9._-]{1,32}$/;
+  const MAX_WORKER_OLD_GEN_MB = 512;
+  const MIN_WORKER_OLD_GEN_MB = 16;
+  const MAX_WORKER_YOUNG_GEN_MB = 64;
+  const MIN_WORKER_YOUNG_GEN_MB = 8;
+
   const guardedCpSpawn = (() =>
     throwChildProcessForbidden('child_process.spawn')) as unknown as typeof childProcess.spawn;
   const guardedCpExec = (() =>
@@ -1942,9 +2101,473 @@ export function installLivePaperOutboundGuard(
     throwChildProcessForbidden(
       'child_process.execFileSync',
     )) as unknown as typeof childProcess.execFileSync;
-  const guardedWorkerThreadClass = function (this: unknown) {
-    return throwChildProcessForbidden('worker_threads.Worker');
+  const guardedCpProtoSpawn = (..._args: unknown[]): never =>
+    throwChildProcessForbidden('ChildProcess.prototype.spawn');
+  const guardedCpClass = function (this: unknown) {
+    return throwChildProcessForbidden('child_process.ChildProcess');
+  } as unknown as typeof childProcess.ChildProcess;
+  (
+    guardedCpClass.prototype as unknown as { spawn?: (...args: unknown[]) => unknown }
+  ).spawn = guardedCpProtoSpawn;
+  Object.defineProperty(guardedCpClass.prototype, 'constructor', {
+    value: guardedCpClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const guardedCpForkChild = () => throwChildProcessForbidden('child_process._forkChild');
+  const guardedClusterFork = (() =>
+    throwChildProcessForbidden('cluster.fork')) as unknown as typeof cluster.fork;
+  const guardedClusterSetupPrimary = (() =>
+    throwChildProcessForbidden('cluster.setupPrimary')) as unknown as typeof cluster.setupPrimary;
+  const guardedClusterSetupMaster = (() =>
+    throwChildProcessForbidden('cluster.setupMaster')) as unknown as typeof cluster.setupMaster;
+  const guardedClusterWorkerClass = function (this: unknown) {
+    return throwChildProcessForbidden('cluster.Worker');
+  } as unknown as new (...args: unknown[]) => unknown;
+  Object.defineProperty(guardedClusterWorkerClass.prototype, 'constructor', {
+    value: guardedClusterWorkerClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+
+  const guardedBroadcastChannelClass = function (this: unknown) {
+    return throwChildProcessForbidden('worker_threads.BroadcastChannel');
+  } as unknown as typeof workerThreads.BroadcastChannel;
+  Object.defineProperty(guardedBroadcastChannelClass.prototype, 'constructor', {
+    value: guardedBroadcastChannelClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const guardedBroadcastChannelPostMessage = (() =>
+    throwChildProcessForbidden(
+      'worker_threads.BroadcastChannel.prototype.postMessage',
+    )) as unknown as typeof workerThreads.BroadcastChannel.prototype.postMessage;
+  const guardedSetEnvironmentData = (() =>
+    throwChildProcessForbidden(
+      'worker_threads.setEnvironmentData',
+    )) as unknown as typeof workerThreads.setEnvironmentData;
+  const guardedGetEnvironmentData = (() =>
+    throwChildProcessForbidden(
+      'worker_threads.getEnvironmentData',
+    )) as unknown as typeof workerThreads.getEnvironmentData;
+  const guardedPostMessageToThread = async () =>
+    throwChildProcessForbidden('worker_threads.postMessageToThread');
+
+  const guardedInspectorOpen = (() =>
+    throwChildProcessForbidden('inspector.open')) as unknown as typeof inspector.open;
+  const guardedInspectorWaitForDebugger = (() =>
+    throwChildProcessForbidden(
+      'inspector.waitForDebugger',
+    )) as unknown as typeof inspector.waitForDebugger;
+  const guardedInspectorSessionClass = function (this: unknown) {
+    return throwChildProcessForbidden('inspector.Session');
+  } as unknown as typeof inspector.Session;
+  Object.defineProperty(guardedInspectorSessionClass.prototype, 'constructor', {
+    value: guardedInspectorSessionClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const guardedInspectorSessionConnect = (() =>
+    throwChildProcessForbidden(
+      'inspector.Session.prototype.connect',
+    )) as unknown as typeof inspector.Session.prototype.connect;
+  const guardedInspectorSessionConnectMain = (() =>
+    throwChildProcessForbidden(
+      'inspector.Session.prototype.connectToMainThread',
+    )) as unknown as typeof inspector.Session.prototype.connectToMainThread;
+  const guardedInspectorSessionPost = (() =>
+    throwChildProcessForbidden(
+      'inspector.Session.prototype.post',
+    )) as unknown as typeof inspector.Session.prototype.post;
+
+  const guardedInspectorPromisesOpen = (() =>
+    throwChildProcessForbidden(
+      'inspector/promises.open',
+    )) as unknown as typeof inspectorPromises.open;
+  const guardedInspectorPromisesWaitForDebugger = (() =>
+    throwChildProcessForbidden(
+      'inspector/promises.waitForDebugger',
+    )) as unknown as typeof inspectorPromises.waitForDebugger;
+  const guardedInspectorPromisesSessionClass = function (this: unknown) {
+    return throwChildProcessForbidden('inspector/promises.Session');
+  } as unknown as typeof inspectorPromises.Session;
+  Object.defineProperty(guardedInspectorPromisesSessionClass.prototype, 'constructor', {
+    value: guardedInspectorPromisesSessionClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  const guardedInspectorPromisesSessionConnect = (() =>
+    throwChildProcessForbidden(
+      'inspector/promises.Session.prototype.connect',
+    )) as unknown as typeof inspectorPromises.Session.prototype.connect;
+  const guardedInspectorPromisesSessionConnectMain = (() =>
+    throwChildProcessForbidden(
+      'inspector/promises.Session.prototype.connectToMainThread',
+    )) as unknown as typeof inspectorPromises.Session.prototype.connectToMainThread;
+  const guardedInspectorPromisesSessionPost = (async () =>
+    throwChildProcessForbidden(
+      'inspector/promises.Session.prototype.post',
+    )) as unknown as typeof inspectorPromises.Session.prototype.post;
+
+  const guardedProcessBinding = () => throwChildProcessForbidden('process.binding');
+  const guardedProcessLinkedBinding = () => throwChildProcessForbidden('process._linkedBinding');
+  const guardedProcessDlopen = (() =>
+    throwChildProcessForbidden('process.dlopen')) as unknown as typeof process.dlopen;
+
+  const readOwnOnce = (obj: Record<string, unknown>, key: string): unknown =>
+    Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+
+  const guardedWorkerPrototype = Object.create(EventEmitter.prototype) as object;
+
+  /**
+   * `worker_threads.Worker` Caller Gate:
+   * - 임의 `eval: true`, 문자열 코드/경로, 비허용 파일, 심볼릭 링크, `SHARE_ENV`/부모 `process.env` 상속,
+   *   `NODE_ENV` 외 환경변수, 비허용 `execArgv`, 메모리 상한 초과는 모두 `LIVE_PAPER_CHILD_PROCESS_FORBIDDEN`으로 거부한다.
+   * - 오직 고정된 2종 오프라인 연구 워커(`server/research/research-worker.{ts,js}`, `compute-worker.{ts,js}`)만
+   *   `env: { NODE_ENV }` 강제 격리 + `live-paper-worker-lockdown` 오프라인 프리로드 강제 주입 상태로 허용하며,
+   *   원본 `origWorkerThreadClass` 생성자와 프로토타입이 호출자에게 절대 노출되지 않도록 불투명 파사드만 반환한다.
+   */
+  const guardedWorkerThreadClass = function GuardedWorker(
+    this: unknown,
+    filename: unknown,
+    rawOptions?: unknown,
+  ) {
+    if ((new.target as unknown) !== (GuardedWorker as unknown) || !pinnedPreloadIdentity) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    if (
+      !(filename instanceof URL) ||
+      filename.protocol !== 'file:' ||
+      filename.username !== '' ||
+      filename.password !== '' ||
+      filename.search !== '' ||
+      filename.hash !== ''
+    ) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    let resolvedCandidatePath: string;
+    try {
+      resolvedCandidatePath = path.resolve(fileURLToPath(filename));
+    } catch {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    const pinnedWorker = pinnedAllowedWorkersByPath.get(resolvedCandidatePath);
+    if (!pinnedWorker) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    // 스폰 직전 워커 스크립트 및 오프라인 프리로드 파일의 비-심볼릭 일반 파일·(dev, ino) 불변성 재검증(TOCTOU 차단)
+    const verifiedWorkerNow = inspectRegularFileNoSymlink(pinnedWorker.canonicalPath);
+    const verifiedPreloadNow = inspectRegularFileNoSymlink(pinnedPreloadIdentity.canonicalPath);
+    if (
+      !verifiedWorkerNow ||
+      verifiedWorkerNow.dev !== pinnedWorker.dev ||
+      verifiedWorkerNow.ino !== pinnedWorker.ino ||
+      !verifiedPreloadNow ||
+      verifiedPreloadNow.dev !== pinnedPreloadIdentity.dev ||
+      verifiedPreloadNow.ino !== pinnedPreloadIdentity.ino
+    ) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    // options 미전달 시 Node 기본 동작(부모 process.env 상속)이 발동하므로 명시적 순수 객체가 없으면 즉시 거부
+    if (
+      !isStrictPlainObject(rawOptions) ||
+      Object.getOwnPropertySymbols(rawOptions).length > 0
+    ) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    const optionKeys = Object.getOwnPropertyNames(rawOptions);
+    for (const key of optionKeys) {
+      if (!ALLOWED_WORKER_OPTION_KEYS.has(key)) {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+    }
+
+    // Getter TOCTOU 방어를 위해 각 필드를 정확히 1회만 로컬 상수로 스냅샷한 뒤 새 불변 옵션 객체를 조립한다.
+    const snapEval = readOwnOnce(rawOptions, 'eval');
+    const snapStdin = readOwnOnce(rawOptions, 'stdin');
+    const snapEnv = readOwnOnce(rawOptions, 'env');
+    const snapExecArgv = readOwnOnce(rawOptions, 'execArgv');
+    const snapLimits = readOwnOnce(rawOptions, 'resourceLimits');
+    const snapWorkerData = readOwnOnce(rawOptions, 'workerData');
+    const snapName = readOwnOnce(rawOptions, 'name');
+
+    if (snapEval !== undefined && snapEval !== false) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+    if (snapStdin !== undefined && snapStdin !== false) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+    if (snapName !== undefined && (typeof snapName !== 'string' || snapName.length > 120)) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+
+    // env 검증: SHARE_ENV, 비순수 프로토타입 체인 및 undefined 거부, 오직 NODE_ENV 단일 안전 키만 1회 스냅샷 검증
+    if (
+      snapEnv === (workerThreads.SHARE_ENV as unknown) ||
+      !isStrictPlainObject(snapEnv) ||
+      Object.getOwnPropertySymbols(snapEnv).length > 0
+    ) {
+      return throwChildProcessForbidden('worker_threads.Worker');
+    }
+    const envKeys = Object.getOwnPropertyNames(snapEnv);
+    for (const k of envKeys) {
+      if (k !== 'NODE_ENV') {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+    }
+    const rawNodeEnv = readOwnOnce(snapEnv, 'NODE_ENV');
+    let safeNodeEnv = 'production';
+    if (rawNodeEnv !== undefined) {
+      if (typeof rawNodeEnv !== 'string') {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+      const trimmedNodeEnv = rawNodeEnv.trim();
+      if (!SAFE_WORKER_NODE_ENV_RE.test(trimmedNodeEnv)) {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+      safeNodeEnv = trimmedNodeEnv;
+    }
+
+    // execArgv 검증: 각 원소를 인덱스 기준 정확히 1회만 읽어 '--no-warnings'만 허용
+    if (snapExecArgv !== undefined) {
+      if (!Array.isArray(snapExecArgv)) {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+      const argLen = snapExecArgv.length;
+      for (let i = 0; i < argLen; i += 1) {
+        const argItem = snapExecArgv[i];
+        if (typeof argItem !== 'string' || argItem !== '--no-warnings') {
+          return throwChildProcessForbidden('worker_threads.Worker');
+        }
+      }
+    }
+
+    // resourceLimits 검증: 각 속성을 정확히 1회만 원시 상수로 읽고 512MB / 64MB 상한을 강제
+    let safeOldGenMb = MAX_WORKER_OLD_GEN_MB;
+    let safeYoungGenMb = MAX_WORKER_YOUNG_GEN_MB;
+    if (snapLimits !== undefined) {
+      if (
+        !isStrictPlainObject(snapLimits) ||
+        Object.getOwnPropertySymbols(snapLimits).length > 0
+      ) {
+        return throwChildProcessForbidden('worker_threads.Worker');
+      }
+      for (const limitKey of Object.getOwnPropertyNames(snapLimits)) {
+        if (limitKey !== 'maxOldGenerationSizeMb' && limitKey !== 'maxYoungGenerationSizeMb') {
+          return throwChildProcessForbidden('worker_threads.Worker');
+        }
+      }
+      const rawOldMb = readOwnOnce(snapLimits, 'maxOldGenerationSizeMb');
+      if (rawOldMb !== undefined) {
+        if (
+          typeof rawOldMb !== 'number' ||
+          !Number.isInteger(rawOldMb) ||
+          rawOldMb < MIN_WORKER_OLD_GEN_MB ||
+          rawOldMb > MAX_WORKER_OLD_GEN_MB
+        ) {
+          return throwChildProcessForbidden('worker_threads.Worker');
+        }
+        safeOldGenMb = Math.min(MAX_WORKER_OLD_GEN_MB, Math.max(MIN_WORKER_OLD_GEN_MB, rawOldMb));
+      }
+      const rawYoungMb = readOwnOnce(snapLimits, 'maxYoungGenerationSizeMb');
+      if (rawYoungMb !== undefined) {
+        if (
+          typeof rawYoungMb !== 'number' ||
+          !Number.isInteger(rawYoungMb) ||
+          rawYoungMb < MIN_WORKER_YOUNG_GEN_MB ||
+          rawYoungMb > MAX_WORKER_YOUNG_GEN_MB
+        ) {
+          return throwChildProcessForbidden('worker_threads.Worker');
+        }
+        safeYoungGenMb = Math.min(
+          MAX_WORKER_YOUNG_GEN_MB,
+          Math.max(MIN_WORKER_YOUNG_GEN_MB, rawYoungMb),
+        );
+      }
+    }
+
+    const frozenResourceLimits = Object.freeze({
+      maxOldGenerationSizeMb: safeOldGenMb,
+      maxYoungGenerationSizeMb: safeYoungGenMb,
+    });
+    const sanitizedOptions: WorkerOptions = Object.freeze({
+      env: Object.freeze({ NODE_ENV: safeNodeEnv }),
+      execArgv: [
+        '--no-warnings',
+        '--import',
+        pinnedPreloadIdentity.canonicalUrlHref,
+      ],
+      resourceLimits: frozenResourceLimits,
+      workerData: snapWorkerData,
+      ...(typeof snapName === 'string' ? { name: snapName } : {}),
+    });
+
+    const rawWorker = Reflect.construct(
+      origWorkerThreadClass,
+      [new URL(pinnedWorker.canonicalUrlHref), sanitizedOptions],
+      origWorkerThreadClass,
+    ) as InstanceType<typeof origWorkerThreadClass>;
+
+    // [R1-B1 · R2-B1 · R4-B1] 원본 rawWorker 및 origWorkerThreadClass.prototype 노출을 원천 차단하는
+    // 독립 EventEmitter 파사드: 사용자 리스너는 rawWorker에 단 1개도 등록하지 않고 오직 facade의 자체 EventEmitter
+    // 테이블에만 등록한다. 따라서 비화살표 리스너의 this, MaxListenersExceededWarning.emitter, once/rawListeners
+    // 해제 동작 모두가 100% facade 인스턴스에서만 완결된다.
+    const facade = Object.create(guardedWorkerPrototype) as EventEmitter & Record<string, unknown>;
+    EventEmitter.call(facade);
+    rawWorker.setMaxListeners(0);
+
+    let rawExited = false;
+    let msgBridged = false;
+    let msgErrBridged = false;
+
+    const onRawOnline = () => {
+      EventEmitter.prototype.emit.call(facade, 'online');
+    };
+    const onRawMessage = (val: unknown) => {
+      EventEmitter.prototype.emit.call(facade, 'message', val);
+    };
+    const onRawMessageError = (err: Error) => {
+      EventEmitter.prototype.emit.call(facade, 'messageerror', err);
+    };
+    const onRawError = (err: Error) => {
+      EventEmitter.prototype.emit.call(facade, 'error', err);
+    };
+
+    const syncMessagePortBridges = () => {
+      if (rawExited) return;
+      const wantMsg = EventEmitter.prototype.listenerCount.call(facade, 'message') > 0;
+      if (wantMsg && !msgBridged) {
+        msgBridged = true;
+        rawWorker.on('message', onRawMessage);
+      } else if (!wantMsg && msgBridged) {
+        msgBridged = false;
+        rawWorker.off('message', onRawMessage);
+      }
+
+      const wantMsgErr = EventEmitter.prototype.listenerCount.call(facade, 'messageerror') > 0;
+      if (wantMsgErr && !msgErrBridged) {
+        msgErrBridged = true;
+        rawWorker.on('messageerror', onRawMessageError);
+      } else if (!wantMsgErr && msgErrBridged) {
+        msgErrBridged = false;
+        rawWorker.off('messageerror', onRawMessageError);
+      }
+    };
+
+    const detachAllBridges = () => {
+      if (rawExited) return;
+      rawExited = true;
+      rawWorker.off('online', onRawOnline);
+      rawWorker.off('error', onRawError);
+      rawWorker.off('exit', onRawExit);
+      if (msgBridged) {
+        msgBridged = false;
+        rawWorker.off('message', onRawMessage);
+      }
+      if (msgErrBridged) {
+        msgErrBridged = false;
+        rawWorker.off('messageerror', onRawMessageError);
+      }
+    };
+
+    function onRawExit(code: number) {
+      detachAllBridges();
+      EventEmitter.prototype.emit.call(facade, 'exit', code);
+    }
+
+    rawWorker.on('online', onRawOnline);
+    rawWorker.on('error', onRawError);
+    rawWorker.on('exit', onRawExit);
+
+    const wrapMutatingEmitterMethod =
+      (
+        method:
+          | 'on'
+          | 'addListener'
+          | 'prependListener'
+          | 'once'
+          | 'prependOnceListener'
+          | 'off'
+          | 'removeListener'
+          | 'removeAllListeners',
+      ) =>
+      (...args: unknown[]) => {
+        Reflect.apply(
+          EventEmitter.prototype[method] as (...a: unknown[]) => unknown,
+          facade,
+          args,
+        );
+        syncMessagePortBridges();
+        return facade;
+      };
+
+    Object.defineProperties(facade, {
+      on: { value: wrapMutatingEmitterMethod('on'), enumerable: false },
+      addListener: { value: wrapMutatingEmitterMethod('addListener'), enumerable: false },
+      prependListener: { value: wrapMutatingEmitterMethod('prependListener'), enumerable: false },
+      once: { value: wrapMutatingEmitterMethod('once'), enumerable: false },
+      prependOnceListener: {
+        value: wrapMutatingEmitterMethod('prependOnceListener'),
+        enumerable: false,
+      },
+      off: { value: wrapMutatingEmitterMethod('off'), enumerable: false },
+      removeListener: { value: wrapMutatingEmitterMethod('removeListener'), enumerable: false },
+      removeAllListeners: {
+        value: wrapMutatingEmitterMethod('removeAllListeners'),
+        enumerable: false,
+      },
+      postMessage: {
+        value: (value: unknown, transferList?: readonly workerThreads.TransferListItem[]) => {
+          if (transferList !== undefined) {
+            rawWorker.postMessage(value, transferList);
+          } else {
+            rawWorker.postMessage(value);
+          }
+        },
+        enumerable: false,
+      },
+      terminate: { value: () => rawWorker.terminate(), enumerable: false },
+      ref: {
+        value: () => {
+          rawWorker.ref();
+          return facade;
+        },
+        enumerable: false,
+      },
+      unref: {
+        value: () => {
+          rawWorker.unref();
+          return facade;
+        },
+        enumerable: false,
+      },
+      threadId: { get: () => rawWorker.threadId, enumerable: false },
+      resourceLimits: { get: () => frozenResourceLimits, enumerable: false },
+    });
+
+    return facade as unknown as InstanceType<typeof origWorkerThreadClass>;
   } as unknown as typeof workerThreads.Worker;
+
+  Object.defineProperty(guardedWorkerPrototype, 'constructor', {
+    value: guardedWorkerThreadClass,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.freeze(guardedWorkerPrototype);
+  guardedWorkerThreadClass.prototype =
+    guardedWorkerPrototype as typeof origWorkerThreadClass.prototype;
 
   const guardedDnsLookupService = (() =>
     throwDnsApiForbidden('dns.lookupService')) as unknown as typeof dns.lookupService;
@@ -1991,50 +2614,216 @@ export function installLivePaperOutboundGuard(
   guardedResolverProtoMethods.set('setServers', guardedResolverProtoSetServers);
   guardedPromiseResolverProtoMethods.set('setServers', guardedPromiseResolverProtoSetServers);
 
-  // 전역 훅 설치
-  globalThis.fetch = guardedFetch;
-  http.request = guardedHttpRequest;
-  http.get = guardedHttpGet;
-  https.request = guardedHttpsRequest;
-  https.get = guardedHttpsGet;
-  net.Socket.prototype.connect = guardedSocketConnect;
-  net.Server.prototype.listen = guardedServerListen;
-  tls.connect = guardedTlsConnect;
+  // [R4-M1] 상속된 프로토타입 메서드(예: inspector/promises Session.prototype.connect)를 덮어쓸 때
+  // uninstall() 시 원래 자체 속성 유무(hasOwn)와 디스크립터(enumerable/writable/configurable)를 100% 원복한다.
+  interface ExactPropertyPatch {
+    readonly target: object;
+    readonly key: string | symbol;
+    readonly origDesc: PropertyDescriptor | undefined;
+    readonly replacement: unknown;
+  }
+  const exactPatches: ExactPropertyPatch[] = [];
+  const applyExactPatch = (target: object, key: string | symbol, replacement: unknown): void => {
+    const origDesc = Object.getOwnPropertyDescriptor(target, key);
+    exactPatches.push({ target, key, origDesc, replacement });
+    Object.defineProperty(target, key, {
+      value: replacement,
+      writable: origDesc !== undefined && 'writable' in origDesc ? Boolean(origDesc.writable) : true,
+      enumerable: origDesc !== undefined ? Boolean(origDesc.enumerable) : false,
+      configurable: true,
+    });
+  };
 
-  dns.lookup = guardedDnsLookup;
-  dns.lookupService = guardedDnsLookupService;
-  dns.reverse = guardedDnsReverse;
-  dns.setServers = guardedDnsSetServers;
-  dnsPromises.lookup = guardedDnsPromisesLookup;
-  dnsPromises.lookupService = guardedDnsPromisesLookupService;
-  dnsPromises.reverse = guardedDnsPromisesReverse;
-  dnsPromises.setServers = guardedDnsPromisesSetServers;
+  // 전역 훅 설치
+  applyExactPatch(globalThis, 'fetch', guardedFetch);
+  applyExactPatch(http, 'request', guardedHttpRequest);
+  applyExactPatch(http, 'get', guardedHttpGet);
+  applyExactPatch(https, 'request', guardedHttpsRequest);
+  applyExactPatch(https, 'get', guardedHttpsGet);
+  applyExactPatch(net.Socket.prototype, 'connect', guardedSocketConnect);
+  applyExactPatch(net.Server.prototype, 'listen', guardedServerListen);
+  applyExactPatch(tls, 'connect', guardedTlsConnect);
+
+  applyExactPatch(dns, 'lookup', guardedDnsLookup);
+  applyExactPatch(dns, 'lookupService', guardedDnsLookupService);
+  applyExactPatch(dns, 'reverse', guardedDnsReverse);
+  applyExactPatch(dns, 'setServers', guardedDnsSetServers);
+  applyExactPatch(dnsPromises, 'lookup', guardedDnsPromisesLookup);
+  applyExactPatch(dnsPromises, 'lookupService', guardedDnsPromisesLookupService);
+  applyExactPatch(dnsPromises, 'reverse', guardedDnsPromisesReverse);
+  applyExactPatch(dnsPromises, 'setServers', guardedDnsPromisesSetServers);
 
   for (const method of DNS_RESOLVE_METHODS) {
-    dnsCallbackTarget[method] = guardedDnsResolves.get(method)!;
-    dnsPromisesTarget[method] = guardedDnsPromiseResolves.get(method)!;
-    resolverProtoTarget[method] = guardedResolverProtoMethods.get(method)!;
-    promiseResolverProtoTarget[method] = guardedPromiseResolverProtoMethods.get(method)!;
+    applyExactPatch(dnsCallbackTarget, method, guardedDnsResolves.get(method)!);
+    applyExactPatch(dnsPromisesTarget, method, guardedDnsPromiseResolves.get(method)!);
+    applyExactPatch(resolverProtoTarget, method, guardedResolverProtoMethods.get(method)!);
+    applyExactPatch(
+      promiseResolverProtoTarget,
+      method,
+      guardedPromiseResolverProtoMethods.get(method)!,
+    );
   }
-  resolverProtoTarget.reverse = guardedResolverProtoReverse;
-  promiseResolverProtoTarget.reverse = guardedPromiseResolverProtoReverse;
-  resolverProtoTarget.setServers = guardedResolverProtoSetServers;
-  promiseResolverProtoTarget.setServers = guardedPromiseResolverProtoSetServers;
+  applyExactPatch(resolverProtoTarget, 'reverse', guardedResolverProtoReverse);
+  applyExactPatch(promiseResolverProtoTarget, 'reverse', guardedPromiseResolverProtoReverse);
+  applyExactPatch(resolverProtoTarget, 'setServers', guardedResolverProtoSetServers);
+  applyExactPatch(promiseResolverProtoTarget, 'setServers', guardedPromiseResolverProtoSetServers);
 
-  dgram.createSocket = guardedDgramCreateSocket;
-  dgram.Socket.prototype.send = guardedDgramSend;
-  dgram.Socket.prototype.connect = guardedDgramConnect;
-  dgram.Socket.prototype.addMembership = guardedDgramAddMembership;
-  dgram.Socket.prototype.addSourceSpecificMembership = guardedDgramAddSourceSpecificMembership;
+  applyExactPatch(dgram, 'createSocket', guardedDgramCreateSocket);
+  applyExactPatch(dgram.Socket.prototype, 'send', guardedDgramSend);
+  applyExactPatch(dgram.Socket.prototype, 'connect', guardedDgramConnect);
+  applyExactPatch(dgram.Socket.prototype, 'addMembership', guardedDgramAddMembership);
+  applyExactPatch(
+    dgram.Socket.prototype,
+    'addSourceSpecificMembership',
+    guardedDgramAddSourceSpecificMembership,
+  );
 
-  childProcess.spawn = guardedCpSpawn;
-  childProcess.exec = guardedCpExec;
-  childProcess.execFile = guardedCpExecFile;
-  childProcess.fork = guardedCpFork;
-  childProcess.spawnSync = guardedCpSpawnSync;
-  childProcess.execSync = guardedCpExecSync;
-  childProcess.execFileSync = guardedCpExecFileSync;
-  workerThreads.Worker = guardedWorkerThreadClass;
+  applyExactPatch(childProcess, 'spawn', guardedCpSpawn);
+  applyExactPatch(childProcess, 'exec', guardedCpExec);
+  applyExactPatch(childProcess, 'execFile', guardedCpExecFile);
+  applyExactPatch(childProcess, 'fork', guardedCpFork);
+  applyExactPatch(childProcess, 'spawnSync', guardedCpSpawnSync);
+  applyExactPatch(childProcess, 'execSync', guardedCpExecSync);
+  applyExactPatch(childProcess, 'execFileSync', guardedCpExecFileSync);
+  applyExactPatch(childProcess, 'ChildProcess', guardedCpClass);
+  applyExactPatch(origCpClass.prototype, 'spawn', guardedCpProtoSpawn);
+  applyExactPatch(origCpClass.prototype, 'constructor', guardedCpClass);
+  applyExactPatch(cpRecord, '_forkChild', guardedCpForkChild);
+
+  applyExactPatch(cluster, 'fork', guardedClusterFork);
+  applyExactPatch(cluster, 'setupPrimary', guardedClusterSetupPrimary);
+  applyExactPatch(cluster, 'setupMaster', guardedClusterSetupMaster);
+  applyExactPatch(clusterInternal, 'Worker', guardedClusterWorkerClass);
+  if (origClusterWorkerClass?.prototype) {
+    applyExactPatch(origClusterWorkerClass.prototype, 'constructor', guardedClusterWorkerClass);
+  }
+
+  applyExactPatch(workerThreads, 'Worker', guardedWorkerThreadClass);
+  applyExactPatch(origWorkerThreadClass.prototype, 'constructor', guardedWorkerThreadClass);
+  applyExactPatch(workerThreads, 'BroadcastChannel', guardedBroadcastChannelClass);
+  applyExactPatch(globalThis, 'BroadcastChannel', guardedBroadcastChannelClass);
+  if (origBroadcastChannelClass?.prototype) {
+    applyExactPatch(
+      origBroadcastChannelClass.prototype,
+      'postMessage',
+      guardedBroadcastChannelPostMessage,
+    );
+    applyExactPatch(
+      origBroadcastChannelClass.prototype,
+      'constructor',
+      guardedBroadcastChannelClass,
+    );
+  }
+  applyExactPatch(workerThreads, 'setEnvironmentData', guardedSetEnvironmentData);
+  applyExactPatch(workerThreads, 'getEnvironmentData', guardedGetEnvironmentData);
+  if (hasPostMessageToThread) {
+    applyExactPatch(wtRecord, 'postMessageToThread', guardedPostMessageToThread);
+  }
+
+  applyExactPatch(inspector, 'open', guardedInspectorOpen);
+  applyExactPatch(inspector, 'waitForDebugger', guardedInspectorWaitForDebugger);
+  applyExactPatch(inspector, 'Session', guardedInspectorSessionClass);
+  applyExactPatch(origInspectorSessionClass.prototype, 'connect', guardedInspectorSessionConnect);
+  applyExactPatch(
+    origInspectorSessionClass.prototype,
+    'connectToMainThread',
+    guardedInspectorSessionConnectMain,
+  );
+  applyExactPatch(origInspectorSessionClass.prototype, 'post', guardedInspectorSessionPost);
+  applyExactPatch(
+    origInspectorSessionClass.prototype,
+    'constructor',
+    guardedInspectorSessionClass,
+  );
+
+  applyExactPatch(inspectorPromises, 'open', guardedInspectorPromisesOpen);
+  applyExactPatch(inspectorPromises, 'waitForDebugger', guardedInspectorPromisesWaitForDebugger);
+  applyExactPatch(inspectorPromises, 'Session', guardedInspectorPromisesSessionClass);
+  applyExactPatch(
+    origInspectorPromisesSessionClass.prototype,
+    'connect',
+    guardedInspectorPromisesSessionConnect,
+  );
+  applyExactPatch(
+    origInspectorPromisesSessionClass.prototype,
+    'connectToMainThread',
+    guardedInspectorPromisesSessionConnectMain,
+  );
+  applyExactPatch(
+    origInspectorPromisesSessionClass.prototype,
+    'post',
+    guardedInspectorPromisesSessionPost,
+  );
+  applyExactPatch(
+    origInspectorPromisesSessionClass.prototype,
+    'constructor',
+    guardedInspectorPromisesSessionClass,
+  );
+
+  applyExactPatch(procInternalRecord, 'binding', guardedProcessBinding);
+  applyExactPatch(procInternalRecord, '_linkedBinding', guardedProcessLinkedBinding);
+  applyExactPatch(process, 'dlopen', guardedProcessDlopen);
+
+  void origFetch;
+  void origHttpRequest;
+  void origHttpGet;
+  void origHttpsRequest;
+  void origHttpsGet;
+  void origSocketConnect;
+  void origServerListen;
+  void origTlsConnect;
+  void origDnsLookupService;
+  void origDnsReverse;
+  void origDnsSetServers;
+  void origDnsPromisesLookup;
+  void origDnsPromisesLookupService;
+  void origDnsPromisesReverse;
+  void origDnsPromisesSetServers;
+  void origDgramCreateSocket;
+  void origDgramSend;
+  void origDgramConnect;
+  void origDgramAddMembership;
+  void origDgramAddSourceSpecificMembership;
+  void origCpSpawn;
+  void origCpExec;
+  void origCpExecFile;
+  void origCpFork;
+  void origCpSpawnSync;
+  void origCpExecSync;
+  void origCpExecFileSync;
+  void origCpClass;
+  void origCpProtoSpawn;
+  void origCpProtoCtorDesc;
+  void origCpForkChild;
+  void origClusterFork;
+  void origClusterSetupPrimary;
+  void origClusterSetupMaster;
+  void origClusterWorkerProtoCtorDesc;
+  void origWorkerProtoCtorDesc;
+  void origBroadcastChannelClass;
+  void origBroadcastChannelProtoCtorDesc;
+  void origBroadcastChannelProtoPostMessage;
+  void origGlobalBroadcastChannel;
+  void origSetEnvironmentData;
+  void origGetEnvironmentData;
+  void origPostMessageToThread;
+  void origInspectorOpen;
+  void origInspectorWaitForDebugger;
+  void origInspectorSessionClass;
+  void origInspectorSessionConnect;
+  void origInspectorSessionConnectMain;
+  void origInspectorSessionPost;
+  void origInspectorSessionProtoCtorDesc;
+  void origInspectorPromisesOpen;
+  void origInspectorPromisesWaitForDebugger;
+  void origInspectorPromisesSessionClass;
+  void origInspectorPromisesSessionConnect;
+  void origInspectorPromisesSessionConnectMain;
+  void origInspectorPromisesSessionPost;
+  void origInspectorPromisesSessionProtoCtorDesc;
+  void origProcessBinding;
+  void origProcessLinkedBinding;
+  void origProcessDlopen;
 
   syncBuiltinESMExports();
 
@@ -2042,93 +2831,16 @@ export function installLivePaperOutboundGuard(
   const restore = () => {
     if (restored) return;
     restored = true;
-    if (globalThis.fetch === guardedFetch) globalThis.fetch = origFetch;
-    if (http.request === guardedHttpRequest) http.request = origHttpRequest;
-    if (http.get === guardedHttpGet) http.get = origHttpGet;
-    if (https.request === guardedHttpsRequest) https.request = origHttpsRequest;
-    if (https.get === guardedHttpsGet) https.get = origHttpsGet;
-    if (net.Socket.prototype.connect === guardedSocketConnect) {
-      net.Socket.prototype.connect = origSocketConnect;
-    }
-    if (net.Server.prototype.listen === guardedServerListen) {
-      net.Server.prototype.listen = origServerListen;
-    }
-    if (tls.connect === guardedTlsConnect) tls.connect = origTlsConnect;
-
-    if (dns.lookup === guardedDnsLookup) dns.lookup = origDnsLookup;
-    if (dns.lookupService === guardedDnsLookupService) dns.lookupService = origDnsLookupService;
-    if (dns.reverse === guardedDnsReverse) dns.reverse = origDnsReverse;
-    if (dns.setServers === guardedDnsSetServers) dns.setServers = origDnsSetServers;
-    if (dnsPromises.lookup === guardedDnsPromisesLookup) {
-      dnsPromises.lookup = origDnsPromisesLookup;
-    }
-    if (dnsPromises.lookupService === guardedDnsPromisesLookupService) {
-      dnsPromises.lookupService = origDnsPromisesLookupService;
-    }
-    if (dnsPromises.reverse === guardedDnsPromisesReverse) {
-      dnsPromises.reverse = origDnsPromisesReverse;
-    }
-    if (dnsPromises.setServers === guardedDnsPromisesSetServers) {
-      dnsPromises.setServers = origDnsPromisesSetServers;
-    }
-
-    for (const method of DNS_RESOLVE_METHODS) {
-      if (dnsCallbackTarget[method] === guardedDnsResolves.get(method)) {
-        dnsCallbackTarget[method] = origDnsResolves.get(method)!;
+    for (let i = exactPatches.length - 1; i >= 0; i -= 1) {
+      const patch = exactPatches[i]!;
+      const curDesc = Object.getOwnPropertyDescriptor(patch.target, patch.key);
+      if (curDesc && 'value' in curDesc && curDesc.value === patch.replacement) {
+        if (patch.origDesc !== undefined) {
+          Object.defineProperty(patch.target, patch.key, patch.origDesc);
+        } else {
+          Reflect.deleteProperty(patch.target, patch.key);
+        }
       }
-      if (dnsPromisesTarget[method] === guardedDnsPromiseResolves.get(method)) {
-        dnsPromisesTarget[method] = origDnsPromiseResolves.get(method)!;
-      }
-      if (resolverProtoTarget[method] === guardedResolverProtoMethods.get(method)) {
-        resolverProtoTarget[method] = origResolverProtoMethods.get(method)!;
-      }
-      if (promiseResolverProtoTarget[method] === guardedPromiseResolverProtoMethods.get(method)) {
-        promiseResolverProtoTarget[method] = origPromiseResolverProtoMethods.get(method)!;
-      }
-    }
-    if (resolverProtoTarget.reverse === guardedResolverProtoReverse) {
-      resolverProtoTarget.reverse = origResolverProtoMethods.get('reverse')!;
-    }
-    if (promiseResolverProtoTarget.reverse === guardedPromiseResolverProtoReverse) {
-      promiseResolverProtoTarget.reverse = origPromiseResolverProtoMethods.get('reverse')!;
-    }
-    if (resolverProtoTarget.setServers === guardedResolverProtoSetServers) {
-      resolverProtoTarget.setServers = origResolverProtoMethods.get('setServers')!;
-    }
-    if (promiseResolverProtoTarget.setServers === guardedPromiseResolverProtoSetServers) {
-      promiseResolverProtoTarget.setServers = origPromiseResolverProtoMethods.get('setServers')!;
-    }
-
-    if (dgram.createSocket === guardedDgramCreateSocket) {
-      dgram.createSocket = origDgramCreateSocket;
-    }
-    if (dgram.Socket.prototype.send === guardedDgramSend) {
-      dgram.Socket.prototype.send = origDgramSend;
-    }
-    if (dgram.Socket.prototype.connect === guardedDgramConnect) {
-      dgram.Socket.prototype.connect = origDgramConnect;
-    }
-    if (dgram.Socket.prototype.addMembership === guardedDgramAddMembership) {
-      dgram.Socket.prototype.addMembership = origDgramAddMembership;
-    }
-    if (
-      dgram.Socket.prototype.addSourceSpecificMembership ===
-      guardedDgramAddSourceSpecificMembership
-    ) {
-      dgram.Socket.prototype.addSourceSpecificMembership = origDgramAddSourceSpecificMembership;
-    }
-
-    if (childProcess.spawn === guardedCpSpawn) childProcess.spawn = origCpSpawn;
-    if (childProcess.exec === guardedCpExec) childProcess.exec = origCpExec;
-    if (childProcess.execFile === guardedCpExecFile) childProcess.execFile = origCpExecFile;
-    if (childProcess.fork === guardedCpFork) childProcess.fork = origCpFork;
-    if (childProcess.spawnSync === guardedCpSpawnSync) childProcess.spawnSync = origCpSpawnSync;
-    if (childProcess.execSync === guardedCpExecSync) childProcess.execSync = origCpExecSync;
-    if (childProcess.execFileSync === guardedCpExecFileSync) {
-      childProcess.execFileSync = origCpExecFileSync;
-    }
-    if (workerThreads.Worker === guardedWorkerThreadClass) {
-      workerThreads.Worker = origWorkerThreadClass;
     }
 
     syncBuiltinESMExports();
