@@ -1295,6 +1295,22 @@ test('#527-B4: [WS 종료 코드 화이트리스트] code=1006·trigger=close �
     formatWsDisconnectedMessage('close', null),
     '실시간 연결끊김 · REST 대조 필요',
   );
+  assert.equal(
+    formatWsDisconnectedMessage('close', 999),
+    '실시간 연결끊김 · REST 대조 필요',
+  );
+  assert.equal(
+    formatWsDisconnectedMessage('close', 5000),
+    '실시간 연결끊김 · REST 대조 필요',
+  );
+  assert.equal(
+    formatWsDisconnectedMessage('close', 1006.5),
+    '실시간 연결끊김 · REST 대조 필요',
+  );
+  assert.equal(
+    formatWsDisconnectedMessage('close', Number.NaN),
+    '실시간 연결끊김 · REST 대조 필요',
+  );
 
   const h = createIssue527PrBHarness({
     t,
@@ -1716,5 +1732,325 @@ test('#527-B6: [공통 안전 가드·직렬화·개장 이월 손절 무공백]
     } finally {
       await h.cleanup();
     }
+  }
+});
+
+// ============================================================================
+// 7. PR #577 1R 독립 감사 보완 회귀 테스트 (Major 1 · Minor 1 · Minor 2):
+//    - Major 1: 구세대 잔류 autoReconcile 뒤늦은 실패/완료 시 onReconcileFailed 미발화(1차 빠른 재연결 보존 및 신세대 소켓 상태 역전 방지)
+//    - Minor 1: runSupervisorTick의 connecting 활성 autoReconcile 양보 시 yieldedToAutoReconcile=true 기록 -> onReconcileFailed 0ms 즉시 방어 폴링 재개
+//    - Minor 2: tryEstablishWsOrFallback 중 15:30~15:40 정규장 종료 및 15:40+ 마감 버퍼 진입 시 즉시 wsMode='idle' 정리
+// ============================================================================
+test('#527-B7a: [PR #577 1R 감사 Major 1] 구세대 잔류 autoReconcile 지연 종료가 onReconcileFailed를 재발화하지 않아 1차 빠른 재연결(attempts=1)과 신세대 활성 소켓(connecting->live_ws)을 100% 보존한다', async (t) => {
+  const h = createIssue527PrBHarness({
+    t,
+    initialNowMs: Date.parse('2026-12-10T10:00:00.000+09:00'),
+    sessionDate: '2026-12-10',
+    fakeAllTimers: true,
+    random: () => 0.2, // 1차 재연결 지터 1,300ms
+  });
+  try {
+    h.mockState.positions = [
+      {
+        pdno: '034020',
+        prdt_name: '두산에너빌리티',
+        hldg_qty: '2',
+        ord_psbl_qty: '2',
+        pchs_avg_pric: '100000',
+        prpr: '105000',
+      },
+    ];
+    h.mockState.quotes.set('034020', {
+      price: 105_000,
+      upper: 130_000,
+      lower: 70_000,
+      tickSize: 100,
+    });
+    seedMasterAndHistory(
+      h.store,
+      [{ code: '034020', name: '두산에너빌리티', sector: '기계' }],
+      '20261210',
+    );
+    seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-10', 10_000_000);
+    await h.autopilot.arm({ adoptExistingHoldings: ['034020'] });
+    const subscribedCodes = h.autopilot.snapshot().signalBook!.subscribedCodes;
+    const internal = h.autopilot as unknown as {
+      wsReconnectAttempts: number;
+      wsInitialFastReconnectPending: boolean;
+      nextWsReconnectAtMs: number;
+    };
+
+    // --- 반례 A: ws1이 autoReconcile 진행 중 단절되고, 재연결 타이머(1,300ms) 발화 전에 구세대 refresh가 실패/완료됨 ---
+    const ws1 = h.sockets[0]!;
+    let rejectGen1Balance!: (err: Error) => void;
+    let holdGen1Once = true;
+    h.mockState.beforeEndpoint = async (pathname) => {
+      if (pathname.endsWith('/inquire-balance') && holdGen1Once) {
+        holdGen1Once = false;
+        await new Promise<void>((_, reject) => {
+          rejectGen1Balance = reject;
+        });
+      }
+    };
+    ws1.emit('open');
+    ws1.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await flushMicrotasks(15);
+    assert.equal(h.realtime.isAutoReconciling(), true);
+
+    // t = +200ms: 정각 스윕(code=1006)으로 ws1 단절 -> wsReconnectAttempts = 1, 1,300ms 빠른 재연결 예약
+    h.advanceMs(200);
+    const dropAMs = h.now();
+    ws1.closeWithCode(1006, '');
+    assert.equal(internal.wsReconnectAttempts, 1);
+    assert.equal(internal.wsInitialFastReconnectPending, true);
+    assert.equal(internal.nextWsReconnectAtMs, dropAMs + 1_300);
+    const alertsAfterDropA = h.alerts.filter((a) => a.eventType === 'feed_degraded').length;
+
+    // t = +500ms(타이머 만료 전): 구세대 ws1의 잔류 refresh가 실패 반환!
+    h.mockState.beforeEndpoint = null;
+    h.advanceMs(300);
+    rejectGen1Balance(new Error('stale gen1 balance failure after close'));
+    await flushMicrotasks(30);
+
+    assert.equal(
+      internal.wsReconnectAttempts,
+      1,
+      '구세대 autoReconcile 실패가 onReconcileFailed를 중복 호출해 wsReconnectAttempts를 2(60초 백오프)로 올리면 안 된다',
+    );
+    assert.equal(internal.wsInitialFastReconnectPending, true);
+    assert.equal(internal.nextWsReconnectAtMs, dropAMs + 1_300);
+    assert.equal(h.alerts.filter((a) => a.eventType === 'feed_degraded').length, alertsAfterDropA);
+
+    // 남은 1,000ms(총 1,300ms) 경과 시 예정대로 즉시 ws2 빠른 재연결 완수!
+    h.advanceMs(1_000);
+    await flushMicrotasks(25);
+    assert.equal(h.sockets.length, 2, '1,300ms 빠른 재연결 타이머가 파괴되지 않고 정확히 ws2를 열어야 한다');
+    const ws2 = h.sockets[1]!;
+    ws2.emit('open');
+    ws2.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await flushMicrotasks(25);
+    await h.autopilot.flushQueue();
+    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+    // --- 반례 B: ws2의 autoReconcile이 지연되는 중 단절 -> 비차단 1차 재개설로 신세대 ws3가 connecting 대기 -> 뒤늦게 ws2의 잔류 refresh 실패 ---
+    h.advanceMs(5_000);
+    let rejectGen2Balance!: (err: Error) => void;
+    let holdGen2Once = true;
+    h.mockState.beforeEndpoint = async (pathname) => {
+      if (pathname.endsWith('/inquire-balance') && holdGen2Once) {
+        holdGen2Once = false;
+        await new Promise<void>((_, reject) => {
+          rejectGen2Balance = reject;
+        });
+      }
+    };
+    (h.realtime as unknown as { autoReconcile(): Promise<unknown> }).autoReconcile();
+    await flushMicrotasks(15);
+    assert.equal(h.realtime.isAutoReconciling(), true);
+
+    ws2.closeWithCode(1006, '');
+    assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+    const alertsAfterDropB = h.alerts.filter((a) => a.eventType === 'feed_degraded').length;
+
+    // 구세대(ws2)의 refresh가 PaperBroker 직렬 큐를 아직 점유 중인 상태에서 +1,300ms 경과 -> 신세대 ws3 개설(connecting) 및 ACK 수신!
+    h.mockState.beforeEndpoint = null;
+    h.advanceMs(1_300);
+    await flushMicrotasks(25);
+    assert.equal(h.sockets.length, 3);
+    const ws3 = h.sockets[2]!;
+    ws3.emit('open');
+    ws3.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await flushMicrotasks(20);
+    assert.equal(
+      h.autopilot.snapshot().wsMode,
+      'connecting',
+      '구세대 refresh가 PaperBroker 큐를 점유 중일 때 신세대 ws3는 connecting 상태에서 자기 차례를 대기한다',
+    );
+
+    // 이제 뒤늦게 구세대 ws2의 잔류 refresh가 실패 반환되어도 onReconcileFailed로 역전되지 않고,
+    // 직후 큐에서 풀린 신세대 ws3의 autoReconcile이 수렴해 정상 live_ws로 승격되어야 한다!
+    rejectGen2Balance(new Error('delayed stale gen2 refresh failure while ws3 connecting'));
+    await flushMicrotasks(40);
+    await h.autopilot.flushQueue();
+
+    assert.equal(
+      h.autopilot.snapshot().wsMode,
+      'live_ws',
+      '구세대 잔류 autoReconcile 실패가 신세대 활성 소켓(ws3)을 defense_only_rest로 역전시키지 않고 live_ws 수렴을 보존해야 한다',
+    );
+    assert.equal(h.autopilot.snapshot().phase, 'live_ws');
+    assert.equal(internal.wsReconnectAttempts, 0);
+    assert.equal(
+      h.alerts.filter((a) => a.eventType === 'feed_degraded').length,
+      alertsAfterDropB,
+      '구세대 잔류 대조 종료로 허위 feed_degraded 경보가 추가 발송되면 안 된다',
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('#527-B7b: [PR #577 1R 감사 Minor 1] runSupervisorTick의 connecting 활성 autoReconcile 양보 시 yieldedToAutoReconcile=true를 기록해 onReconcileFailed 직후 2초 타이머 대기 없이 0ms 즉시 방어 폴링을 재개한다', async (t) => {
+  const h = createIssue527PrBHarness({
+    t,
+    initialNowMs: Date.parse('2026-12-10T11:00:00.000+09:00'),
+    sessionDate: '2026-12-10',
+    fakeAllTimers: true,
+    random: () => 0, // 1,000ms
+  });
+  try {
+    h.mockState.positions = [
+      {
+        pdno: '034020',
+        prdt_name: '두산에너빌리티',
+        hldg_qty: '2',
+        ord_psbl_qty: '2',
+        pchs_avg_pric: '100000',
+        prpr: '105000',
+      },
+    ];
+    h.mockState.quotes.set('034020', {
+      price: 105_000,
+      upper: 130_000,
+      lower: 70_000,
+      tickSize: 100,
+    });
+    seedMasterAndHistory(
+      h.store,
+      [{ code: '034020', name: '두산에너빌리티', sector: '기계' }],
+      '20261210',
+    );
+    seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-10', 10_000_000);
+    await h.autopilot.arm({ adoptExistingHoldings: ['034020'] });
+    const subscribedCodes = h.autopilot.snapshot().signalBook!.subscribedCodes;
+    const ws1 = h.sockets[0]!;
+    ws1.emit('open');
+    ws1.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await flushMicrotasks(25);
+    await h.autopilot.flushQueue();
+    assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+    const internal = h.autopilot as unknown as {
+      lastDefensePollMs: number;
+      yieldedToAutoReconcile: boolean;
+    };
+    const countBalance = () =>
+      h.restCalls.filter((c) => c.path.endsWith('/inquire-balance')).length;
+
+    const dropMs = Date.parse('2026-12-10T11:00:10.000+09:00');
+    h.setNow(dropMs);
+    internal.lastDefensePollMs = dropMs - 10_000;
+    ws1.closeWithCode(1006, '');
+
+    // +1,000ms: ws2 connecting 진입 및 ACK 수신 -> autoReconcile이 느린 잔고 조회에서 6,000ms 이상 대기 중
+    let rejectConnectingReconcile!: (err: Error) => void;
+    let holdConnectingOnce = true;
+    h.mockState.beforeEndpoint = async (pathname) => {
+      if (pathname.endsWith('/inquire-balance') && holdConnectingOnce) {
+        holdConnectingOnce = false;
+        await new Promise<void>((_, reject) => {
+          rejectConnectingReconcile = reject;
+        });
+      }
+    };
+    h.advanceMs(1_000);
+    await flushMicrotasks(20);
+    const ws2 = h.sockets[1]!;
+    ws2.emit('open');
+    ws2.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+    await flushMicrotasks(15);
+    assert.equal(h.autopilot.snapshot().wsMode, 'connecting');
+    assert.equal(h.realtime.isActiveSocketAutoReconciling(), true);
+
+    // 단절 시점으로부터 6,500ms(>= minIntervalMs 6,000ms) 시점에 runSupervisorTick() 실행 -> connecting 양보!
+    h.setNow(dropMs + 6_500);
+    const balanceWhileYielding = countBalance();
+    await h.autopilot.runSupervisorTick();
+    await flushMicrotasks(15);
+    assert.equal(countBalance(), balanceWhileYielding, 'connecting 중 활성 autoReconcile에 양보해야 한다');
+    assert.equal(
+      internal.yieldedToAutoReconcile,
+      true,
+      'connecting 분기 양보 시에도 yieldedToAutoReconcile=true가 기록되어야 한다',
+    );
+
+    // 시계 전진(advanceMs)이나 수동 runSupervisorTick() 호출 없이 autoReconcile 실패 즉시(0ms 마이크로태스크) 방어 폴링 재개!
+    h.mockState.beforeEndpoint = null;
+    rejectConnectingReconcile(new Error('connecting autoReconcile failed after supervisor yield'));
+    await flushMicrotasks(40);
+    await h.autopilot.flushQueue();
+
+    assert.equal(h.autopilot.snapshot().wsMode, 'defense_only_rest');
+    assert.equal(
+      countBalance(),
+      balanceWhileYielding + 1,
+      'connecting 양보 후 onReconcileFailed 발생 시 2초 타이머 대기 없이 0ms 즉시 방어 폴링이 실행되어야 한다',
+    );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('#527-B7c: [PR #577 1R 감사 Minor 2] tryEstablishWsOrFallback의 startAutopilot 직후 15:30 정규장 종료 및 15:40 마감 버퍼 진입 시 후속 틱 없이도 즉시 wsMode=idle로 정리한다', async (t) => {
+  for (const [idx, boundaryIso] of [
+    '2026-12-10T15:30:00.500+09:00',
+    '2026-12-10T15:40:05.000+09:00',
+  ].entries()) {
+    await t.test(`boundary=${boundaryIso}`, async (subT) => {
+      const h = createIssue527PrBHarness({
+        t: subT,
+        initialNowMs: Date.parse('2026-12-10T15:29:58.000+09:00'),
+        sessionDate: '2026-12-10',
+        fakeAllTimers: true,
+        random: () => idx * 0, // 1,000ms
+      });
+      try {
+        seedMasterAndHistory(
+          h.store,
+          [{ code: '034020', name: '두산에너빌리티', sector: '기계' }],
+          '20261210',
+        );
+        seedPreOpenBaseline(h.store, h.kis.accountFingerprint(), '2026-12-10', 10_000_000);
+        await h.autopilot.arm({});
+        const subscribedCodes = h.autopilot.snapshot().signalBook!.subscribedCodes;
+        const ws1 = h.sockets[0]!;
+        ws1.emit('open');
+        ws1.acknowledgeAll(subscribedCodes, FIXTURE_SECRETS.htsId);
+        await flushMicrotasks(25);
+        await h.autopilot.flushQueue();
+        assert.equal(h.autopilot.snapshot().wsMode, 'live_ws');
+
+        const origStartAutopilot = h.realtime.startAutopilot.bind(h.realtime);
+        let jumpToBoundary = false;
+        h.realtime.startAutopilot = (codes, ownerGen) => {
+          origStartAutopilot(codes, ownerGen);
+          if (jumpToBoundary) {
+            jumpToBoundary = false;
+            h.setNow(Date.parse(boundaryIso));
+          }
+        };
+
+        const internal = h.autopilot as unknown as { supervisorRunning: boolean };
+        ws1.closeWithCode(1006, '');
+        internal.supervisorRunning = true;
+        jumpToBoundary = true;
+        try {
+          h.advanceMs(1_000);
+          await flushMicrotasks(25);
+        } finally {
+          internal.supervisorRunning = false;
+        }
+
+        assert.equal(h.sockets[1]?.closed, true, `${boundaryIso}: 경계 이탈 소켓이 즉시 닫혀야 한다`);
+        assert.equal(h.realtime.socketOwner(), null);
+        assert.equal(
+          h.autopilot.snapshot().wsMode,
+          'idle',
+          `${boundaryIso}: stopAutopilot 직후 wsMode가 'connecting'으로 잔류하지 않고 즉시 'idle'로 정리되어야 한다`,
+        );
+      } finally {
+        await h.cleanup();
+      }
+    });
   }
 });

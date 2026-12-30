@@ -94,12 +94,13 @@ export function normalizeRfc6455CloseCode(code: unknown): number | null {
  * - RFC 6455 범위 검증 정수 `code`(`1000..4999`)와 유한 리터럴 `trigger`(`'error' | 'close'`)만 허용한다.
  * - 자유 문자열 `reason`/`safeReason`은 절대 포함하지 않으며, `safeCode === null`일 때는 기존 기본 문구를 유지한다.
  */
-export function formatWsDisconnectedMessage(trigger: unknown, safeCode: number | null): string {
+export function formatWsDisconnectedMessage(trigger: unknown, safeCode: unknown): string {
   const safeTrigger = trigger === 'close' || trigger === 'error' ? trigger : null;
-  if (safeCode === null || safeTrigger === null) {
+  const validatedCode = normalizeRfc6455CloseCode(safeCode);
+  if (validatedCode === null || safeTrigger === null) {
     return WS_DISCONNECTED_BASE_MESSAGE;
   }
-  return `${WS_DISCONNECTED_BASE_MESSAGE} (code=${safeCode}, trigger=${safeTrigger})`;
+  return `${WS_DISCONNECTED_BASE_MESSAGE} (code=${validatedCode}, trigger=${safeTrigger})`;
 }
 
 /**
@@ -412,11 +413,9 @@ export class Realtime {
           } else if (this.state.phase === 'reconciling') {
             this.state.message = 'REST 대조 실패 또는 대조 중 통보 수신 · 다시 대조 필요';
           }
-        }
-        if (isMorning || this.morningArmed) {
-          this.morningArmed = false;
-        }
-        if (this.generation === attemptedGen) {
+          if (isMorning || this.morningArmed) {
+            this.morningArmed = false;
+          }
           try {
             this.pauseStrategies();
           } catch {
@@ -424,7 +423,7 @@ export class Realtime {
           }
         }
         clearInFlightIfCurrent();
-        if (this.owner === 'autopilot') {
+        if (this.generation === attemptedGen && this.owner === 'autopilot') {
           try {
             this.autopilotHooks?.onReconcileFailed?.();
           } catch {

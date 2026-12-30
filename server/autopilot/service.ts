@@ -16,7 +16,6 @@ import {
   AUTOPILOT_WS_INITIAL_RECONNECT_MS,
   AUTOPILOT_WS_INITIAL_YIELD_MAX_MS,
   AUTOPILOT_WS_RETRY_BASE_MS,
-  AUTOPILOT_WS_YIELD_QUOTE_FRESH_MS,
   AUTOPILOT_WS_YIELD_STOP_BUFFER_PCT,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
   MAX_AUTOPILOT_EVENTS,
@@ -7112,15 +7111,31 @@ export class PaperAutopilot {
       // 동기 모의 소켓이 즉시 open + ACK를 완료한 경우 autoReconcile 종료까지 짧게 합류
       await Promise.resolve();
       const postOpenNowMs = this.now();
+      const outsideRegularSession = !this.isWithinRegularSession(day, postOpenNowMs);
+      const reachedCloseBuffer = afterCloseBuffer(
+        dayCompact,
+        postOpenNowMs,
+        this.effectiveNoticeFor(day),
+      );
       if (
         this.closed ||
         !this.armed ||
         (this.phase as PaperAutopilotPhase) === 'halted' ||
         expectedGen !== this.armGeneration ||
-        !this.isWithinRegularSession(day, postOpenNowMs) ||
-        afterCloseBuffer(dayCompact, postOpenNowMs, this.effectiveNoticeFor(day))
+        outsideRegularSession ||
+        reachedCloseBuffer
       ) {
         this.realtime.stopAutopilot(expectedGen);
+        if (
+          !this.closed &&
+          this.armed &&
+          (this.phase as PaperAutopilotPhase) !== 'halted' &&
+          expectedGen === this.armGeneration &&
+          (outsideRegularSession || reachedCloseBuffer)
+        ) {
+          this.wsMode = 'idle';
+          this.wsConnectStartedAtMs = -Infinity;
+        }
         return;
       }
       if (myEstablishSeq !== this.wsEstablishSeq) {
@@ -8039,16 +8054,16 @@ export class PaperAutopilot {
           : -Infinity;
         const effectiveOutageElapsedMs = Math.max(connectElapsedMs, disconnectElapsedMs);
         const activeAutoReconciling = this.isActiveSocketAutoReconciling();
+        const defenseDueDuringConnecting =
+          heldCount > 0 &&
+          effectiveOutageElapsedMs >= minIntervalMs &&
+          connectingNowMs - this.lastDefensePollMs >= minIntervalMs;
         const hasUrgentAutoReconcileTargets =
+          defenseDueDuringConnecting &&
           activeAutoReconciling &&
           connectingNowMs - this.lastAutoReconcileUrgentPollMs >= minIntervalMs &&
           this.collectUrgentDefenseTargetsDuringAutoReconcile(account).length > 0;
-        if (
-          heldCount > 0 &&
-          effectiveOutageElapsedMs >= minIntervalMs &&
-          connectingNowMs - this.lastDefensePollMs >= minIntervalMs &&
-          (!activeAutoReconciling || hasUrgentAutoReconcileTargets)
-        ) {
+        if (defenseDueDuringConnecting && (!activeAutoReconciling || hasUrgentAutoReconcileTargets)) {
           if (this.wsYieldedInCurrentDisconnect) {
             this.wsYieldedInCurrentDisconnect = false;
             this.recordWsReconnectYieldOutcome(
@@ -8061,6 +8076,8 @@ export class PaperAutopilot {
             this.lastAutoReconcileUrgentPollMs = connectingNowMs;
           }
           await this.runDefensePollOnce();
+        } else if (defenseDueDuringConnecting && activeAutoReconciling) {
+          this.yieldedToAutoReconcile = true;
         }
       } else if (this.wsMode === 'live_ws') {
         // WS 18종목 구독 상한 초과 보유분 및 실시간 틱이 장시간 멈춘 무틱 보유분에 대한 저빈도 직렬 REST 방어 감시 병행
