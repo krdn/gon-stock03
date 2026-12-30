@@ -79,7 +79,10 @@ import {
   type ProtectiveMarketSellValuationSource,
   type ResolvedProtectiveMarketSellAudit,
 } from './autopilot/execution-planner.ts';
-import { resolveAutopilotTradableCash } from './autopilot/tradable-cash.ts';
+import {
+  resolveAutopilotTradableCash,
+  resolveAutopilotTradableCashSource,
+} from './autopilot/tradable-cash.ts';
 import {
   AccountLeaseBusyError,
   AccountLeaseConflictError,
@@ -1308,6 +1311,353 @@ export interface AutopilotSignalCheckContext {
   readonly markSignalInvalidatedWithoutPenalty: () => void;
 }
 
+/** 매수 호가창(`orderbook`) 조회 직전 사전 시세 만료 검사에서 KIS 페이싱 대기 외에 가산하는 보수적 예상 HTTP RTT 여유(ms). */
+export const BUY_ORDERBOOK_RTT_MARGIN_MS = 1_500;
+
+/** `service.ts` `executeEntrySignal`에서 1차 `quote -> orderbook` 조회 직후 시세 만료 임박으로 쌍 갱신을 수행하는 안전 여유(ms). */
+export const BUY_ENTRY_QUOTE_PAIR_REFRESH_MARGIN_MS = 1_500;
+
+/**
+ * 구매력 프리페치 재사용 판정 전용 당일 매수 체결 확정 스냅샷.
+ * 추정 체결액(`claim.reservedAmount`, 지정가×수량, 평균체결가×수량)에 의존하는 체결 주문이 1건이라도 존재하면
+ * 스냅샷을 생성하지 않고 `null`을 반환해 실시간 `kis.buyingPower` 폴백을 강제한다.
+ */
+export interface TodayFilledBuySnapshot {
+  /** 확정 `fillAmount` 기준 당일 매수 체결 누적액(체결 0건이면 `0`). */
+  readonly totalAmount: number;
+  /** 정렬된 주문별 정규화 체결 지문(`canonicalKey:code:filled:fillAmount`를 `;`로 결합, 체결 0건이면 `""`). */
+  readonly fingerprint: string;
+}
+
+/**
+ * `service.ts` 매수 계획(`planAutopilotBuyOrder`) 단계에서 선행 조회한 KIS 매수 가능 수량·현금(`VTTC8908R`) 스냅샷.
+ * `PaperBroker.submit` 내부 `refreshInsideQueue(true)` 이후 추가 잔고 재조회 미발생(`postOrderBalanceRefetched === false`),
+ * 확정 D+2 정산현금(`settlement`) 출처 유지, 가용현금·원천 현금·미체결 매수 예약금·확정 매수 체결 누적액 및 주문별 지문 불변,
+ * 동일 종목, 보수적 조회 단가(`queriedPrice >= requiredUnitPrice`), 응답 수신 직후 기준 단기 TTL(`<= MAX_BUY_QUOTE_AGE_MS`),
+ * 미해결 로컬 주문 0건을 모두 충족할 때만 중복 REST 호출을 생략하며, 1건이라도 미충족 시 실시간 `kis.buyingPower`로 즉시 폴백한다.
+ */
+export interface AutopilotPrefetchedBuyingPower {
+  /** 조회 대상 종목코드. */
+  readonly code: string;
+  /** `kis.buyingPower(code, price)` 호출 시 전달한 기준 주문단가(원). */
+  readonly queriedPrice: number;
+  /** KIS 응답 `nrcvb_buy_qty` (미수 없는 매수 가능 수량). */
+  readonly qty: number;
+  /** KIS 응답 `Math.min(nrcvb_buy_amt, ord_psbl_cash)` (미수 없는 매수 가능 현금). */
+  readonly cash: number;
+  /** `kis.buyingPower` 응답 수신 직후 캡처한 시각(epoch ms, `kis.currentTimeMs()` 기준). */
+  readonly observedAtMs: number;
+  /** 프리페치 시점 로컬 잔고의 자율 가용현금(`resolveAutopilotTradableCash(balance)`). */
+  readonly snapshotTradableCash: number;
+  /** 프리페치 시점 자율 가용현금 출처(`'settlement'` 확정 시에만 재사용 허용). */
+  readonly snapshotTradableCashSource: 'settlement';
+  /** 프리페치 시점 `balance.cash`(`dnca_tot_amt`) 유한 원천값(필수). */
+  readonly snapshotBalanceCash: number;
+  /** 프리페치 시점 `balance.settlementCash`(`prvs_rcdl_excc_amt`) 유한 확정 원천값(필수). */
+  readonly snapshotSettlementCash: number;
+  /** 프리페치 시점 계좌 전체 미체결 매수 예약금 합계(원). */
+  readonly snapshotOpenBuyReserve: number;
+  /** 프리페치 시점 확정 `fillAmount` 기반 당일 매수 체결 누적액(원, 필수). */
+  readonly snapshotFilledBuyAmount: number;
+  /** 프리페치 시점 정렬된 주문별 정규화 매수 체결 지문(필수). */
+  readonly snapshotFilledBuyFingerprint: string;
+}
+
+/**
+ * 당일(`dayCompact`) 브로커 주문 스냅샷과 로컬 주문으로부터 확정 `fillAmount` 전용 매수 체결 스냅샷(총액 + 주문별 지문)을 산출한다.
+ * - 당일 브로커 주문 스냅샷이 미관측(`brokerOrders === undefined`)이거나, 수량 손상(`quantityInconsistent`)·0원 금액 모순 매수 주문이 있거나,
+ *   로컬·브로커 간 체결 수량·확정 금액이 수렴하지 않았거나,
+ *   확정 `fillAmount` 없이 추정액(`claim.reservedAmount`, 지정가×수량, 평균가×수량)에 의존하는 체결 매수(`filled > 0`)가 1건이라도 있으면
+ *   즉시 `null`(Fail-Closed)을 반환해 프리페치 재사용에서 제외한다.
+ */
+export function computeTodayFilledBuyAmountSnapshot(params: {
+  readonly dayCompact: string;
+  readonly brokerOrders: readonly BrokerOrder[] | undefined;
+  readonly localOrders: readonly PaperOrder[];
+  readonly claimsByReq?: ReadonlyMap<string, { readonly reservedAmount: number }>;
+}): TodayFilledBuySnapshot | null {
+  const { dayCompact, brokerOrders, localOrders } = params;
+  if (!brokerOrders) return null;
+  const todayBrokerOrders = brokerOrders.filter((row) => row.date === dayCompact);
+  const todayLocalOrders = localOrders.filter((o) => !o.notSent && o.tradeDate === dayCompact);
+
+  for (const row of todayBrokerOrders) {
+    if (row.side !== 'buy') continue;
+    if (row.quantityInconsistent === true || row.fillAmountProvidedZero === true) {
+      return null;
+    }
+    if (!Number.isSafeInteger(row.filled) || row.filled < 0) {
+      return null;
+    }
+    if (row.filled === 0) {
+      if (row.fillAmount !== undefined && row.fillAmount !== 0) {
+        return null;
+      }
+      continue;
+    }
+    if (
+      typeof row.fillAmount !== 'number' ||
+      !Number.isSafeInteger(row.fillAmount) ||
+      row.fillAmount <= 0
+    ) {
+      return null;
+    }
+  }
+
+  const localLinkedByComposite = resolveLocalLinkedBrokerOrderMap(
+    todayLocalOrders,
+    todayBrokerOrders,
+  );
+  const linkedBrokerRowsByReq = new Map<string, BrokerOrder[]>();
+  for (const row of todayBrokerOrders) {
+    const linked = localLinkedByComposite.get(brokerOrderCompositeKey(row));
+    if (!linked) continue;
+    const list = linkedBrokerRowsByReq.get(linked.requestId) ?? [];
+    list.push(row);
+    linkedBrokerRowsByReq.set(linked.requestId, list);
+  }
+
+  const entries: string[] = [];
+  let totalAmount = 0;
+
+  for (const row of todayBrokerOrders) {
+    if (row.side !== 'buy' || row.filled <= 0) continue;
+    const confirmedAmt = row.fillAmount!;
+    const compKey = brokerOrderCompositeKey(row);
+    const linked = localLinkedByComposite.get(compKey);
+    const canonicalKey = linked ? `req:${linked.requestId}|brk:${compKey}` : `brk:${compKey}`;
+    entries.push(`${canonicalKey}:${row.code}:${row.filled}:${confirmedAmt}`);
+    totalAmount += confirmedAmt;
+    if (!Number.isSafeInteger(totalAmount)) {
+      return null;
+    }
+  }
+
+  for (const o of todayLocalOrders) {
+    if (o.side !== 'buy') continue;
+    if (o.status === 'unknown' || !Number.isSafeInteger(o.filled) || o.filled < 0) {
+      return null;
+    }
+    const linkedRows = linkedBrokerRowsByReq.get(o.requestId);
+    if (linkedRows && linkedRows.length > 0) {
+      const linkedFilled = linkedRows.reduce((sum, r) => sum + r.filled, 0);
+      const linkedAmt = linkedRows.reduce((sum, r) => sum + (r.fillAmount ?? 0), 0);
+      if (o.filled !== linkedFilled) {
+        return null;
+      }
+      if (o.filled === 0) {
+        if (o.fillAmount !== undefined && o.fillAmount !== 0) {
+          return null;
+        }
+        continue;
+      }
+      if (
+        typeof o.fillAmount !== 'number' ||
+        !Number.isSafeInteger(o.fillAmount) ||
+        o.fillAmount <= 0 ||
+        o.fillAmount !== linkedAmt
+      ) {
+        return null;
+      }
+      continue;
+    }
+    if (o.filled === 0) {
+      if (o.fillAmount !== undefined && o.fillAmount !== 0) {
+        return null;
+      }
+      continue;
+    }
+    if (
+      typeof o.fillAmount !== 'number' ||
+      !Number.isSafeInteger(o.fillAmount) ||
+      o.fillAmount <= 0
+    ) {
+      return null;
+    }
+    entries.push(`req:${o.requestId}:${o.code}:${o.filled}:${o.fillAmount}`);
+    totalAmount += o.fillAmount;
+    if (!Number.isSafeInteger(totalAmount)) {
+      return null;
+    }
+  }
+
+  entries.sort();
+  return {
+    totalAmount,
+    fingerprint: entries.join(';'),
+  };
+}
+
+/**
+ * `executeEntrySignal`에서 1차 `quote -> orderbook` 조회 직후 `planAutopilotBuyOrder` 호출 전
+ * `quote -> orderbook` 쌍을 1회 갱신해야 하는지 판정한다.
+ * - `quote` 경과가 `MAX_BUY_QUOTE_AGE_MS`(8초)에 근접(`+ BUY_ENTRY_QUOTE_PAIR_REFRESH_MARGIN_MS` 또는 `+ minimumRequestWaitMs`)·초과했거나,
+ * - `orderbook` 경과가 `MAX_ORDERBOOK_AGE_MS`(2초)를 초과한 경우 `true`를 반환한다.
+ *
+ * @param params 시세·호가창 수신 시각 및 현재 시각·페이싱 대기 시간
+ * @returns 쌍 갱신이 필요하면 `true`
+ */
+export function shouldRefreshEntryQuoteOrderbookPair(params: {
+  readonly quote: Pick<KisQuote, 'receivedAt'>;
+  readonly orderbook: Pick<KisOrderbook, 'observedAt'>;
+  readonly nowMs: number;
+  readonly minimumRequestWaitMs: number;
+}): boolean {
+  const quoteAgeMs = params.nowMs - Date.parse(params.quote.receivedAt);
+  if (!Number.isFinite(quoteAgeMs) || quoteAgeMs < -500) {
+    return true;
+  }
+  const waitMs =
+    Number.isFinite(params.minimumRequestWaitMs) && params.minimumRequestWaitMs > 0
+      ? params.minimumRequestWaitMs
+      : 0;
+  if (
+    quoteAgeMs > MAX_BUY_QUOTE_AGE_MS ||
+    quoteAgeMs + Math.max(BUY_ENTRY_QUOTE_PAIR_REFRESH_MARGIN_MS, waitMs) > MAX_BUY_QUOTE_AGE_MS
+  ) {
+    return true;
+  }
+  const bookAgeMs = params.nowMs - Date.parse(params.orderbook.observedAt);
+  if (!Number.isFinite(bookAgeMs) || bookAgeMs < -500 || bookAgeMs > MAX_ORDERBOOK_AGE_MS) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * `PaperBroker.submit`에서 계획 단계의 `prefetchedBuyingPower`를 중복 REST 호출 없이 재사용할 수 있는지 판정한다.
+ * `refreshInsideQueue(true)` 이후 추가 잔고 재조회 미발생(`!postOrderBalanceRefetched`), 확정 `settlement` 출처 유지(`dnca_fallback` 전면 차단),
+ * 가용현금·원천 현금·미체결 매수 예약금·확정 매수 체결 스냅샷(총액 및 주문별 지문) 불변, 동일 종목, 보수적 단가(`queriedPrice >= requiredUnitPrice`),
+ * 응답 수신 시각 기준 단기 TTL(`<= MAX_BUY_QUOTE_AGE_MS`), 미해결 로컬 주문(`unknown`/`sending`) 0건 중 1건이라도 위반하면 `false`를 반환해
+ * 브로커 직전 실시간 `kis.buyingPower` 폴백을 강제한다.
+ *
+ * @param params 프리페치 스냅샷 및 최신 대조 잔고·예약금·확정 체결 스냅샷·주문 조건
+ * @returns 안전하게 재사용 가능하면 `true`
+ */
+export function canReusePrefetchedBuyingPower(params: {
+  readonly prefetched: AutopilotPrefetchedBuyingPower | undefined;
+  readonly code: string;
+  readonly requiredUnitPrice: number;
+  readonly orderQty: number;
+  readonly orderAmount: number;
+  readonly nowMs: number;
+  readonly refreshedBalance: ConnectionState['balance'];
+  readonly postOrderBalanceRefetched: boolean;
+  readonly refreshedOpenBuyReserve: number;
+  readonly refreshedFilledBuySnapshot: TodayFilledBuySnapshot | null;
+  readonly hasUnresolvedLocalOrder: boolean;
+}): params is typeof params & { readonly prefetched: AutopilotPrefetchedBuyingPower } {
+  const {
+    prefetched,
+    code,
+    requiredUnitPrice,
+    orderQty,
+    orderAmount,
+    nowMs,
+    refreshedBalance,
+    postOrderBalanceRefetched,
+    refreshedOpenBuyReserve,
+    refreshedFilledBuySnapshot,
+    hasUnresolvedLocalOrder,
+  } = params;
+  if (!prefetched || !refreshedBalance || hasUnresolvedLocalOrder || postOrderBalanceRefetched) {
+    return false;
+  }
+  if (
+    !Number.isSafeInteger(orderQty) ||
+    orderQty <= 0 ||
+    !Number.isSafeInteger(orderAmount) ||
+    orderAmount <= 0
+  ) {
+    return false;
+  }
+  if (prefetched.code !== code) return false;
+  if (
+    !Number.isSafeInteger(prefetched.queriedPrice) ||
+    prefetched.queriedPrice <= 0 ||
+    !Number.isSafeInteger(requiredUnitPrice) ||
+    requiredUnitPrice <= 0 ||
+    prefetched.queriedPrice < requiredUnitPrice
+  ) {
+    return false;
+  }
+  if (
+    !Number.isSafeInteger(prefetched.qty) ||
+    prefetched.qty < 0 ||
+    !Number.isFinite(prefetched.cash) ||
+    prefetched.cash < 0
+  ) {
+    return false;
+  }
+  const ageMs = nowMs - prefetched.observedAtMs;
+  if (!Number.isFinite(ageMs) || ageMs < -500 || ageMs > MAX_BUY_QUOTE_AGE_MS) {
+    return false;
+  }
+  const refreshedTradableCash = resolveAutopilotTradableCash(refreshedBalance);
+  const refreshedTradableCashSource = resolveAutopilotTradableCashSource(refreshedBalance);
+  if (
+    prefetched.snapshotTradableCashSource !== 'settlement' ||
+    refreshedTradableCashSource !== 'settlement'
+  ) {
+    return false;
+  }
+  if (
+    typeof prefetched.snapshotSettlementCash !== 'number' ||
+    !Number.isFinite(prefetched.snapshotSettlementCash) ||
+    typeof refreshedBalance.settlementCash !== 'number' ||
+    !Number.isFinite(refreshedBalance.settlementCash) ||
+    refreshedBalance.settlementCash !== prefetched.snapshotSettlementCash
+  ) {
+    return false;
+  }
+  if (
+    typeof prefetched.snapshotBalanceCash !== 'number' ||
+    !Number.isFinite(prefetched.snapshotBalanceCash) ||
+    !Number.isFinite(refreshedBalance.cash) ||
+    refreshedBalance.cash !== prefetched.snapshotBalanceCash
+  ) {
+    return false;
+  }
+  if (
+    !Number.isFinite(prefetched.snapshotTradableCash) ||
+    refreshedTradableCash !== prefetched.snapshotTradableCash
+  ) {
+    return false;
+  }
+  if (
+    !Number.isSafeInteger(prefetched.snapshotOpenBuyReserve) ||
+    prefetched.snapshotOpenBuyReserve < 0 ||
+    refreshedOpenBuyReserve !== prefetched.snapshotOpenBuyReserve
+  ) {
+    return false;
+  }
+  if (
+    refreshedFilledBuySnapshot === null ||
+    !Number.isSafeInteger(refreshedFilledBuySnapshot.totalAmount) ||
+    refreshedFilledBuySnapshot.totalAmount < 0 ||
+    typeof refreshedFilledBuySnapshot.fingerprint !== 'string' ||
+    typeof prefetched.snapshotFilledBuyAmount !== 'number' ||
+    !Number.isSafeInteger(prefetched.snapshotFilledBuyAmount) ||
+    prefetched.snapshotFilledBuyAmount < 0 ||
+    typeof prefetched.snapshotFilledBuyFingerprint !== 'string' ||
+    (prefetched.snapshotFilledBuyAmount === 0) !== (prefetched.snapshotFilledBuyFingerprint === '') ||
+    (refreshedFilledBuySnapshot.totalAmount === 0) !== (refreshedFilledBuySnapshot.fingerprint === '') ||
+    refreshedFilledBuySnapshot.totalAmount !== prefetched.snapshotFilledBuyAmount ||
+    refreshedFilledBuySnapshot.fingerprint !== prefetched.snapshotFilledBuyFingerprint
+  ) {
+    return false;
+  }
+  // 조회 단가가 현재 필요 단가보다 더 높았던 경우(보수적 상단 조회), 프리페치 한도 이내일 때만 생략하고
+  // 초과 시에는 오거절 방지를 위해 현재 필요 단가 기준 실시간 buyingPower 조회로 폴백한다.
+  if (
+    prefetched.queriedPrice > requiredUnitPrice &&
+    (orderQty > prefetched.qty || orderAmount > prefetched.cash)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export interface AutopilotSubmitContext {
   readonly capability: typeof AUTOPILOT_SUBMIT_CAPABILITY;
   readonly account: string;
@@ -1328,6 +1678,8 @@ export interface AutopilotSubmitContext {
   readonly exchangeNotice?: ExchangeNotice;
   /** `service.ts`에서 선행 조회한 매수 시세(`MAX_BUY_QUOTE_AGE_MS` 유효 수명 이내일 때 불필요한 중복 시세 재조회 방지용). */
   readonly prefetchedQuote?: KisQuote;
+  /** `service.ts` 계획 단계에서 선행 조회한 조건부 매수 가능 수량·현금 스냅샷(불변·단가·TTL 전 조건 일치 시에만 재사용). */
+  readonly prefetchedBuyingPower?: AutopilotPrefetchedBuyingPower;
   /** 8초 `prefetchedQuote` 재사용 창 내 실시간 WS(`H0STCNT0` `TRHT_YN='Y'`) 거래정지·VI 감지 콜백(`#453 MN-2`). */
   readonly isRealtimeHalted?: () => boolean;
   readonly bestAsk1?: number;
@@ -1554,6 +1906,18 @@ export class PaperBroker {
       );
     }
     return this.store.openForeignSellQty(this.ledgerAccountFingerprint(), dayCompact, code);
+  }
+  /**
+   * 지정 거래일(`dayCompact`)에 마지막으로 대조·확정된 당일 브로커 주문 목록을 읽기 전용으로 반환한다.
+   * 당일 관측 이력이 없으면 `undefined`를 반환해 호출자가 Fail-Closed 폴백하도록 한다.
+   */
+  peekLatestDayBrokerOrders(
+    dayCompact = this.kis.currentKstDate(),
+  ): readonly BrokerOrder[] | undefined {
+    if (this.latestDayBrokerOrders && this.latestDayBrokerOrders.day === dayCompact) {
+      return this.latestDayBrokerOrders.rows;
+    }
+    return undefined;
   }
   /**
    * `POST /api/kis/foreign-orders/acknowledge`:
@@ -2002,6 +2366,7 @@ export class PaperBroker {
     // 기존 정상 보유 타 종목(S_existing)은 첫 번째 dailyOrders와 시점 쌍이 일치하는 초기 connection.balance.positions를 100% 그대로 유지한다.
     // 재조회 실패·불완전 응답 시에는 초기 스냅샷을 유지한 채 워터마크 보류·모순 잠금(Fail-Closed) 방향으로 동작한다.
     let balanceVerifiedAfterOrders = false;
+    let postOrderBalanceRefetched = false;
     let verifiedAfterOrdersCodes: Set<string> | undefined = undefined;
     let ownerReconcileConnection: ConnectionState = connection;
     if (
@@ -2016,6 +2381,7 @@ export class PaperBroker {
         autopilotBrokerOrders,
       );
       if (postOrderVerificationCodes.size > 0) {
+        postOrderBalanceRefetched = true;
         try {
           const postOrderConnection = await this.kis.balance(true);
           if (
@@ -2987,6 +3353,7 @@ export class PaperBroker {
     };
     return {
       connection: ownerReconcileConnection,
+      postOrderBalanceRefetched,
       brokerOrders: orders,
       autopilotBrokerOrders,
       autopilotRangeMeta,
@@ -4521,8 +4888,10 @@ export class PaperBroker {
         throw new KisNotSent('KIS 원장 용량 보호(950건 도달)로 보호매도 외 자율 주문을 차단했습니다.');
       }
       if (this.approval && this.store.read().risk.halted) throw new PaperLocalRejectedError('신규 주문 정지 상태입니다.');
+      const preflightRefreshStartedMs = this.kis.currentTimeMs();
       const {
         connection,
+        postOrderBalanceRefetched,
         brokerOrders,
         autopilotRangeMeta,
         priorForeignQueryFailed,
@@ -4998,6 +5367,11 @@ export class PaperBroker {
       if (market && this.contract) rethrowPreDispatchDomainError(() => this.store.checkStrategyAmount(this.contract!, amount));
       const holding = balance.positions.find(p => p.code === input.code);
       let freshAutopilotBook: KisOrderbook | undefined;
+      let verifiedBuyPower: { qty: number; cash: number } | undefined;
+      let verifiedBuyUnitPrice: number | undefined;
+      let verifiedAutopilotOpenBuyReserve = 0;
+      let verifiedAutopilotFilledBuySnapshot: TodayFilledBuySnapshot | null = null;
+      let verifiedAutopilotMinCashReserve = 0;
       if (input.side === 'buy') {
         if ((policy?.allowPending || this.contract?.policy) && brokerOrders.some(o => o.code === input.code && o.side === 'buy' && o.remaining > 0 && (o.price <= 0 || o.cancelled))) throw new PaperLocalRejectedError('기존 미체결 매수의 예약 금액을 확정할 수 없습니다.');
         const pendingMarketPrice = Math.max(quote.upper, valuationPrice);
@@ -5051,12 +5425,55 @@ export class PaperBroker {
             autopilot.policy.minCashReservePct,
           );
           const minCashReserve = Math.ceil(refBaseline * (effectiveMinCashReservePct / 100));
+          verifiedAutopilotOpenBuyReserve = totalOpenBuyReserve;
+          verifiedAutopilotFilledBuySnapshot = computeTodayFilledBuyAmountSnapshot({
+            dayCompact: todayCompact,
+            brokerOrders,
+            localOrders: this.store.paperOrdersAll(),
+            claimsByReq,
+          });
+          verifiedAutopilotMinCashReserve = minCashReserve;
           // item:570 PR-A2 설계 B: 자율 사전검사 예비현금도 단일 가용현금 헬퍼(D+2 settlementCash 우선)로 정합화
           if (resolveAutopilotTradableCash(balance) - totalOpenBuyReserve - amount < minCashReserve) {
             throw new KisNotSent('최소 예비현금 비율을 유지하기 위해 신규 매수를 보류합니다.');
           }
         }
-        const power = await runPreflightStep('buying-power', () => this.kis.buyingPower(input.code, market ? (autopilot ? quote.upper : quote.price) : input.price));
+        const requiredBuyPowerPrice = market ? (autopilot ? quote.upper : quote.price) : input.price;
+        const hasUnresolvedLocalOrderNow = this.store
+          .paperOrders()
+          .some((o) => o.status === 'unknown' || o.status === 'sending');
+        const canReusePower =
+          Boolean(
+            autopilot &&
+              autopilot.intent === 'entry' &&
+              !this.approval &&
+              !this.contract &&
+              !morning &&
+              !strategy,
+          ) &&
+          canReusePrefetchedBuyingPower({
+            prefetched: autopilot?.prefetchedBuyingPower,
+            code: input.code,
+            requiredUnitPrice: requiredBuyPowerPrice,
+            orderQty: input.qty,
+            orderAmount: amount,
+            nowMs: this.kis.currentTimeMs(),
+            refreshedBalance: balance,
+            postOrderBalanceRefetched,
+            refreshedOpenBuyReserve: verifiedAutopilotOpenBuyReserve,
+            refreshedFilledBuySnapshot: verifiedAutopilotFilledBuySnapshot,
+            hasUnresolvedLocalOrder: hasUnresolvedLocalOrderNow,
+          });
+        const power = canReusePower
+          ? {
+              qty: autopilot!.prefetchedBuyingPower!.qty,
+              cash: autopilot!.prefetchedBuyingPower!.cash,
+            }
+          : await runPreflightStep('buying-power', () =>
+              this.kis.buyingPower(input.code, requiredBuyPowerPrice),
+            );
+        verifiedBuyPower = power;
+        verifiedBuyUnitPrice = requiredBuyPowerPrice;
         if (this.approval && power.cash - amount < (policy?.cashReserve ?? 1)) throw new PaperLocalRejectedError('승인 조건의 미수 없는 현금 여유가 부족합니다.');
         if (input.qty > power.qty || amount > power.cash) {
           if (autopilot) throw new KisNotSent('KIS 미수 없는 매수 가능 수량 또는 현금이 부족합니다.');
@@ -5081,25 +5498,111 @@ export class PaperBroker {
       if (autopilot && (input.side === 'buy' || !market)) {
         checkAutopilotPre('pre');
         runSignalCheck(undefined, 'pre', quote);
+        // 조건 5: submit당 매수 시세 복구 재조회를 최대 1회로 엄격 상한(사전 검사 + 사후 검사 합산 1회, 무한 루프 원천 차단)
+        let buyQuoteRecoveryAttempted = false;
+        const revalidateAutopilotBuyQuoteAfterRefetch = (nextQuote: KisQuote) => {
+          if (nextQuote.stopped) {
+            throw new KisNotSent('거래정지 종목은 주문할 수 없습니다.');
+          }
+          if (nextQuote.liquidation !== false) {
+            throw new KisNotSent('정리매매 종목은 주문할 수 없습니다.');
+          }
+          if (
+            !Number.isSafeInteger(nextQuote.tickSize) ||
+            nextQuote.tickSize <= 0 ||
+            !isValidQuotePriceBand(nextQuote)
+          ) {
+            throw new KisNotSent('자율 운용 종목의 실시간 거래·호가 상태를 확인할 수 없습니다.');
+          }
+          if (market) {
+            // 시장가 매수 quote.upper 평가 불변식 보존: 상한가 기준 평가액 및 선행 buyingPower 검증 단가 일치 확인
+            valuationPrice = nextQuote.upper;
+            if (
+              !isPositiveSafeInteger(nextQuote.price) ||
+              !isPositiveSafeInteger(valuationPrice) ||
+              valuationPrice < nextQuote.price ||
+              (verifiedBuyUnitPrice !== undefined && nextQuote.upper !== verifiedBuyUnitPrice)
+            ) {
+              throw new KisNotSent('시장가 상한가가 승인 금액을 초과하거나 유효하지 않습니다.');
+            }
+          } else {
+            valuationPrice = input.price;
+            if (input.price < nextQuote.lower || input.price > nextQuote.upper) {
+              throw new KisNotSent('지정가가 KIS 가격 제한 범위를 벗어났습니다.');
+            }
+            if (input.price >= nextQuote.upper - nextQuote.tickSize) {
+              throw new KisNotSent('상한가 근접 종목의 자율 신규 매수를 보류합니다.');
+            }
+          }
+          amount = valuationPrice * input.qty;
+          if (!Number.isSafeInteger(amount) || amount <= 0 || amount > effectiveMaxOrder) {
+            throw new KisNotSent('재검증된 1회 주문 한도를 초과하여 자율 주문을 보류합니다.');
+          }
+          const refreshedPendingMarketPrice = Math.max(nextQuote.upper, valuationPrice);
+          const refreshedPending = brokerOrders
+            .filter((o) => o.code === input.code && o.side === 'buy' && !o.cancelled)
+            .reduce(
+              (a, o) => a + o.remaining * (o.price > 0 ? o.price : refreshedPendingMarketPrice),
+              0,
+            );
+          const refreshedEffectiveMaxPosition = Math.min(
+            autopilot.policy.maxPositionAmount,
+            risk.maxPosition,
+          );
+          if (
+            (holding?.qty ?? 0) * nextQuote.price + refreshedPending + amount >
+            refreshedEffectiveMaxPosition
+          ) {
+            throw new KisNotSent('KIS 종목별 투자 한도를 초과했습니다.');
+          }
+          if (autopilot.exposureRoom !== undefined && amount > autopilot.exposureRoom) {
+            throw new KisNotSent('업종·기초자산 합산 노출 한도를 초과하여 신규 매수를 보류합니다.');
+          }
+          if (
+            resolveAutopilotTradableCash(balance) - verifiedAutopilotOpenBuyReserve - amount <
+            verifiedAutopilotMinCashReserve
+          ) {
+            throw new KisNotSent('최소 예비현금 비율을 유지하기 위해 신규 매수를 보류합니다.');
+          }
+          if (
+            verifiedBuyPower !== undefined &&
+            (input.qty > verifiedBuyPower.qty || amount > verifiedBuyPower.cash)
+          ) {
+            throw new KisNotSent('KIS 미수 없는 매수 가능 수량 또는 현금이 부족합니다.');
+          }
+        };
         const preBookMaxQuoteAgeMs =
           input.side === 'buy' ? MAX_BUY_QUOTE_AGE_MS : MAX_ORDERBOOK_AGE_MS;
         const preBookQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
+        const estimatedOrderbookRttMs =
+          input.side === 'buy' &&
+          (this.kis.minimumRequestWaitMs() > 0 ||
+            this.kis.currentTimeMs() > preflightRefreshStartedMs)
+            ? BUY_ORDERBOOK_RTT_MARGIN_MS
+            : 0;
         if (
           !Number.isFinite(preBookQuoteAgeMs) ||
           preBookQuoteAgeMs < -500 ||
           preBookQuoteAgeMs > preBookMaxQuoteAgeMs ||
           (input.side === 'buy' &&
-            preBookQuoteAgeMs + this.kis.minimumRequestWaitMs() > MAX_BUY_QUOTE_AGE_MS)
+            preBookQuoteAgeMs + this.kis.minimumRequestWaitMs() + estimatedOrderbookRttMs >
+              MAX_BUY_QUOTE_AGE_MS)
         ) {
+          if (input.side === 'buy') {
+            buyQuoteRecoveryAttempted = true;
+          }
           quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
           usedPrefetchedBuyQuote = false;
           runSignalCheck(undefined, 'after_quote', quote);
+          if (input.side === 'buy') {
+            revalidateAutopilotBuyQuoteAfterRefetch(quote);
+          }
         }
         freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
         if (input.side === 'buy' && autopilot.isRealtimeHalted?.() === true) {
           throw new KisNotSent('실시간 거래정지·변동성완화장치(VI)가 감지되어 자율 신규 매수를 보류합니다.');
         }
-        if (usedPrefetchedBuyQuote && input.side === 'buy') {
+        if (input.side === 'buy' && !buyQuoteRecoveryAttempted) {
           const postBookQuoteAgeMs = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
           const quoteExpired =
             !Number.isFinite(postBookQuoteAgeMs) ||
@@ -5109,24 +5612,26 @@ export class PaperBroker {
           // 8초 prefetchedQuote 창 내 실제 거래정지·VI 단일가 진입으로 호가 공백·잔량 0·단일가 호가 교차(bid1 >= ask1)가 관측될 때만
           // 즉시 현재가를 재조회해 거래정지(quote.stopped)·정리매매 여부를 확정한다.
           const structuralHaltOrViSuspected =
-            freshAutopilotBook.asks.length === 0 ||
-            freshAutopilotBook.bids.length === 0 ||
-            (freshAutopilotBook.asks[0]?.qty ?? 0) <= 0 ||
-            (freshAutopilotBook.bids[0]?.qty ?? 0) <= 0 ||
-            (freshAutopilotBook.bids[0]?.price ?? 0) >=
-              (freshAutopilotBook.asks[0]?.price ?? Number.POSITIVE_INFINITY);
+            usedPrefetchedBuyQuote &&
+            (freshAutopilotBook.asks.length === 0 ||
+              freshAutopilotBook.bids.length === 0 ||
+              (freshAutopilotBook.asks[0]?.qty ?? 0) <= 0 ||
+              (freshAutopilotBook.bids[0]?.qty ?? 0) <= 0 ||
+              (freshAutopilotBook.bids[0]?.price ?? 0) >=
+                (freshAutopilotBook.asks[0]?.price ?? Number.POSITIVE_INFINITY));
           if (quoteExpired || structuralHaltOrViSuspected) {
+            buyQuoteRecoveryAttempted = true;
             quote = await runPreflightStep('quote', () => this.kis.quote(input.code, 'identified'));
             usedPrefetchedBuyQuote = false;
             runSignalCheck(undefined, 'after_quote', quote);
-            if (quote.stopped) {
-              throw new KisNotSent('거래정지 종목은 주문할 수 없습니다.');
-            }
-            if (quote.liquidation !== false) {
-              throw new KisNotSent('정리매매 종목은 주문할 수 없습니다.');
-            }
+            revalidateAutopilotBuyQuoteAfterRefetch(quote);
             if (quoteExpired) {
               freshAutopilotBook = await runPreflightStep('orderbook', () => this.kis.orderbook(input.code, true));
+              if (autopilot.isRealtimeHalted?.() === true) {
+                throw new KisNotSent(
+                  '실시간 거래정지·변동성완화장치(VI)가 감지되어 자율 신규 매수를 보류합니다.',
+                );
+              }
             }
           }
         }
@@ -5524,6 +6029,18 @@ export class PaperBroker {
             const bookAgeAtDispatch = this.kis.currentTimeMs() - Date.parse(freshAutopilotBook.observedAt);
             if (!Number.isFinite(bookAgeAtDispatch) || bookAgeAtDispatch < -500 || bookAgeAtDispatch > MAX_ORDERBOOK_AGE_MS) {
               throw new KisNotSent('전송 직전 호가창 유효기간(2초)이 만료되어 자율 주문을 미전송 종결합니다.');
+            }
+          }
+          if (autopilot && input.side === 'buy') {
+            const buyQuoteAgeAtDispatch = this.kis.currentTimeMs() - Date.parse(quote.receivedAt);
+            if (
+              !Number.isFinite(buyQuoteAgeAtDispatch) ||
+              buyQuoteAgeAtDispatch < -500 ||
+              buyQuoteAgeAtDispatch > MAX_BUY_QUOTE_AGE_MS
+            ) {
+              throw new KisNotSent(
+                `전송 직전 현재가 유효기간(${MAX_BUY_QUOTE_AGE_MS / 1_000}초)이 만료되어 자율 신규 매수를 미전송 종결합니다.`,
+              );
             }
           }
           if (isProtectiveMarketSell && autopilot) {

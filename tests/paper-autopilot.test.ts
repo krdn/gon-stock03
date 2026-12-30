@@ -2344,6 +2344,7 @@ test('R2-2 & R2-3 (B2 & Opus M-2 / Astra M5 & Astra M3): 구매력 조회 중 sh
     t,
     initialNow: Date.parse('2026-12-03T10:10:00+09:00'),
   });
+  h.mockState.settlementCash = h.mockState.cash;
   seedMasterAndBars(h.store, [
     { code: '005930', name: '삼성전자', sector: '반도체' },
     { code: '000660', name: 'SK하이닉스', sector: '반도체' },
@@ -2383,12 +2384,16 @@ test('R2-2 & R2-3 (B2 & Opus M-2 / Astra M5 & Astra M3): 구매력 조회 중 sh
       signalBucket: `entry:${samsungCand.asOfDate}`,
     });
 
-    // 1) PaperBroker.submit 내부 구매력 조회(2번째 /inquire-psbl-order) 도중 shadow 모드로 전환 → POST 0건 & 청구 해제!
+    // 1) PaperBroker.submit 내부 프리플라이트(2번째 /inquire-asking-price-exp-ccn, 조건부 buyingPower 재사용으로 중복 psbl 0회) 도중 shadow 모드로 전환 → POST 0건 & 청구 해제!
     let psblCalls = 0;
+    let askBookCalls = 0;
     h.mockState.onBeforePath = (pathname) => {
       if (pathname.endsWith('/inquire-psbl-order')) {
         psblCalls += 1;
-        if (psblCalls === 2) {
+      }
+      if (pathname.endsWith('/inquire-asking-price-exp-ccn')) {
+        askBookCalls += 1;
+        if (askBookCalls === 2) {
           const curRev = autopilot.snapshot().revision;
           autopilot.updatePolicy({
             expectedRevision: curRev,
@@ -2403,20 +2408,25 @@ test('R2-2 & R2-3 (B2 & Opus M-2 / Astra M5 & Astra M3): 구매력 조회 중 sh
     await new Promise((r) => setTimeout(r, 50));
     await autopilot.flushQueue();
 
-    assert.equal(psblCalls, 2, 'PaperBroker.submit 내부 구매력 조회까지 진입했어야 한다');
+    assert.equal(psblCalls, 1, '잔고·예약금 불변 시 중복 buyingPower REST 호출 없이 1회로 축소되어야 한다');
+    assert.equal(askBookCalls, 2, 'PaperBroker.submit 내부 직전 호가창 조회까지 진입했어야 한다');
     assert.equal(h.submittedOrders.length, 0, 'shadow 전환 시 실제 주문 POST는 0건이어야 한다');
     assert.equal(h.store.hasAutopilotClaim(samsungEntryKey), false, '미전송 종결 시 청구가 해제되어야 한다');
 
-    // 1-b) live_paper 복귀 후 구매력 조회 도중 정책 리비전(maxOrderAmount) 변경 시에도 POST 0건 & 청구 해제!
+    // 1-b) live_paper 복귀 후 PaperBroker.submit 직전 호가창 조회 도중 정책 리비전(maxOrderAmount) 변경 시에도 POST 0건 & 청구 해제!
     autopilot.updatePolicy({
       expectedRevision: autopilot.snapshot().revision,
       policy: { executionMode: 'live_paper' },
     });
     let revPsblCalls = 0;
+    let revAskBookCalls = 0;
     h.mockState.onBeforePath = (pathname) => {
       if (pathname.endsWith('/inquire-psbl-order')) {
         revPsblCalls += 1;
-        if (revPsblCalls === 2) {
+      }
+      if (pathname.endsWith('/inquire-asking-price-exp-ccn')) {
+        revAskBookCalls += 1;
+        if (revAskBookCalls === 2) {
           autopilot.updatePolicy({
             expectedRevision: autopilot.snapshot().revision,
             policy: { maxOrderAmount: 800_000 },
@@ -2428,7 +2438,8 @@ test('R2-2 & R2-3 (B2 & Opus M-2 / Astra M5 & Astra M3): 구매력 조회 중 sh
     ws.frame(buildWsPriceFrame('005930', 72_100, 11, '101003', '20261203'));
     await new Promise((r) => setTimeout(r, 50));
     await autopilot.flushQueue();
-    assert.equal(revPsblCalls, 2);
+    assert.equal(revPsblCalls, 1);
+    assert.equal(revAskBookCalls, 2);
     assert.equal(h.submittedOrders.length, 0, '정책 리비전 변경 시에도 실제 주문 POST는 0건이어야 한다');
     assert.equal(h.store.hasAutopilotClaim(samsungEntryKey), false);
     h.mockState.onBeforePath = undefined;
@@ -3262,6 +3273,7 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
     const ordersBeforeSlipBlock = h.submittedOrders.length;
     const firstSym = nineteenSymbols[0].code;
     h.mockState.quotes.set(firstSym, { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
+    h.mockState.settlementCash = h.mockState.cash;
     h.setNow(Date.parse('2026-12-03T10:05:00+09:00'));
     await autopilot.arm({});
     const wsBuy = h.sockets.at(-1)!;
@@ -3293,15 +3305,19 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
     assert.equal(askBookFetchCount, 2);
     assert.equal(h.submittedOrders.length, ordersBeforeSlipBlock, '전송 직전 신선 호가가 슬리피지 밖으로 이동하면 매수가 차단되어야 한다');
 
-    // Astra M2: 호가는 정상이더라도 구매력 조회 도중 새 WS 틱이 돌파선(entryTriggerPrice) 아래(68,000원)로 급락하면 전송 직전 checkSignal에서 KisNotSent로 차단!
+    // Astra M2: 호가는 정상이더라도 PaperBroker.submit 프리플라이트(2번째 호가창 조회) 도중 새 WS 틱이 돌파선(entryTriggerPrice) 아래(68,000원)로 급락하면 전송 직전 checkSignal에서 KisNotSent로 차단!
     const secondSym = nineteenSymbols[1].code;
     h.mockState.quotes.set(secondSym, { price: 70_000, upper: 91_000, lower: 49_000, tickSize: 100 });
     h.mockState.orderbooks.delete(secondSym);
     let secondPsblCount = 0;
+    let secondAskBookCount = 0;
     h.mockState.onBeforePath = (pathname) => {
       if (pathname.endsWith('/inquire-psbl-order')) {
         secondPsblCount += 1;
-        if (secondPsblCount === 2) {
+      }
+      if (pathname.endsWith('/inquire-asking-price-exp-ccn')) {
+        secondAskBookCount += 1;
+        if (secondAskBookCount === 2) {
           wsBuy.frame(buildWsPriceFrame(secondSym, 68_000, 12, '100503', '20261203'));
         }
       }
@@ -3311,8 +3327,9 @@ test('R2 종합: 전송 직전 슬리피지/돌파이탈 차단 · 19종목 보�
     await new Promise((r) => setTimeout(r, 60));
     await autopilot.flushQueue();
     h.mockState.onBeforePath = undefined;
-    assert.equal(secondPsblCount, 2);
-    assert.equal(h.submittedOrders.length, ordersBeforeSlipBlock, '구매력 조회 중 돌파선 아래로 이탈하면 매수가 차단되어야 한다');
+    assert.equal(secondPsblCount, 1);
+    assert.equal(secondAskBookCount, 2);
+    assert.equal(h.submittedOrders.length, ordersBeforeSlipBlock, '프리플라이트 호가창 조회 중 돌파선 아래로 이탈하면 매수가 차단되어야 한다');
   } finally {
     autopilot.close();
     h.cleanup();

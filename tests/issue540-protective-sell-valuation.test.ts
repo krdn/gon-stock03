@@ -1863,10 +1863,11 @@ test('시나리오 6: 시장가 매수(quote.upper 평가), take_profit_exit/rul
 // 7. PR #545 R1 감사 보완 회귀 (Major 1 · Major 2 · Major 3)
 // ============================================================================
 
-test('R1 Major 1 회귀: 시장가 매수 및 지정가 청산 등 비보호 자율 주문은 호가창 유효기간(2초) 이내일 때 예약·전송 콜백 진입 시 현재가 TTL만 경과해도 새 보호매도 전용 만료 가드에 차단되지 않는다', async (t) => {
-  // 1) 시장가 매수(buyOrderMode: 'market', MAX_BUY_QUOTE_AGE_MS = 8,000ms):
-  //    선행 조회된 prefetchedQuote(7,000ms 경과)와 신선 호가창(0ms)이 L4076·L4245를 통과한 뒤
-  //    pre_reserve 단계에서 1,200ms 전진해 quote 경과(8,200ms > 8,000ms)하더라도 호가창(1,200ms <= 2,000ms)이 유효하면 정상 접수
+test('R1 Major 1 회귀: 시장가 매수(유효 시세 <= 8초 정상 접수 및 > 8초 전송 직전 Fail-Closed 차단)와 지정가 청산은 새 보호매도 전용 만료 가드에 오차단되지 않는다', async (t) => {
+  // 1-a) 시장가 매수(buyOrderMode: 'market', MAX_BUY_QUOTE_AGE_MS = 8,000ms):
+  //      선행 조회된 prefetchedQuote(6,500ms 경과)와 신선 호가창(0ms)이 검증을 통과한 뒤
+  //      pre_reserve 단계에서 1,200ms 전진해 quote 경과(7,700ms <= 8,000ms)·호가창(1,200ms <= 2,000ms)이 유효하면
+  //      보호매도 전용 가드 영향 없이 상한가(quote.upper) 평가 불변식을 유지하며 정상 접수
   const hBuy = createIssue540Harness(t);
   try {
     hBuy.store.update((s) => {
@@ -1881,7 +1882,7 @@ test('R1 Major 1 회귀: 시장가 매수 및 지정가 청산 등 비보호 자
     });
     hBuy.seedManagedHolding({ qty: 0 });
     await hBuy.kis.orderbook('003230', true);
-    const prefetchedQuote = makeSamyangQuote(hBuy.now() - (MAX_BUY_QUOTE_AGE_MS - 1_000));
+    const prefetchedQuote = makeSamyangQuote(hBuy.now() - (MAX_BUY_QUOTE_AGE_MS - 1_500));
 
     const buyOrder = await hBuy.paper.submit(
       {
@@ -1905,6 +1906,42 @@ test('R1 Major 1 회귀: 시장가 매수 및 지정가 청산 등 비보호 자
     );
     assert.equal(buyOrder.status, 'accepted');
     assert.equal(hBuy.submittedOrders.length, 1);
+
+    // 1-b) 이슈 #527 PR-A R2 Major-1 정합 계약:
+    //      pre_reserve 단계 대기(+1,200ms)로 전송 직전(beforeDispatch) 매수 quote 경과가 8,200ms(> MAX_BUY_QUOTE_AGE_MS = 8,000ms)를 넘기면
+    //      호가창(1,200ms <= 2,000ms)이 유효하더라도 추가 복구 없이 즉시 KisNotSent(notSent: true)로 미전송 종결(POST 추가 0건 · 청구 해제)
+    hBuy.mockState.brokerOrders[0]!.tot_ccld_qty = '1';
+    hBuy.mockState.brokerOrders[0]!.rmn_qty = '0';
+    await hBuy.paper.refresh(true);
+    hBuy.advanceMs(65_000);
+    await hBuy.kis.orderbook('003230', true);
+    const expiringPrefetchedQuote = makeSamyangQuote(hBuy.now() - (MAX_BUY_QUOTE_AGE_MS - 1_000));
+    const expiredBuyCtx = hBuy.makeSubmitContext('entry', 'r1-major1-market-buy-dispatch-over-8s', 0, {
+      prefetchedQuote: expiringPrefetchedQuote,
+    });
+    const expiredBuyOrder = await hBuy.paper.submit(
+      {
+        requestId: randomUUID(),
+        code: '003230',
+        side: 'buy',
+        qty: 1,
+        price: 0,
+        orderType: 'market',
+      },
+      (_waitMs?: number, signalCtx?: AutopilotSignalCheckContext) => {
+        if (signalCtx?.stage === 'pre_reserve') {
+          hBuy.advanceMs(1_200);
+        }
+      },
+      undefined,
+      undefined,
+      expiredBuyCtx,
+    );
+    assert.equal(expiredBuyOrder.status, 'rejected');
+    assert.equal(expiredBuyOrder.notSent, true);
+    assert.match(expiredBuyOrder.message, /전송 직전 현재가 유효기간\(8초\)이 만료/);
+    assert.equal(hBuy.submittedOrders.length, 1);
+    assert.equal(hBuy.store.hasAutopilotClaim(expiredBuyCtx.signalKey), false);
   } finally {
     hBuy.cleanup();
   }

@@ -67,12 +67,16 @@ import {
   computeAutopilotProtectiveSellQty,
   computeOpenExternalSellQty,
   computeOpenLocalSellQty,
+  computeTodayFilledBuyAmountSnapshot,
   mergeBrokerOrderSnapshots,
   normalizeBrokerExecutionLookupKey,
   resolveLocalLinkedBrokerOrderMap,
+  shouldRefreshEntryQuoteOrderbookPair,
+  type AutopilotPrefetchedBuyingPower,
   type AutopilotSignalCheckContext,
   type AutopilotSubmitContext,
   type PaperBroker,
+  type TodayFilledBuySnapshot,
 } from '../paper.ts';
 import type { AutopilotRealtimeTick, Realtime } from '../realtime.ts';
 import {
@@ -8313,6 +8317,22 @@ export class PaperAutopilot {
     try {
       quote = await this.kis.quote(code, 'identified');
       orderbook = await this.kis.orderbook(code, true);
+      if (
+        this.armed &&
+        expectedGen === this.armGeneration &&
+        shouldRefreshEntryQuoteOrderbookPair({
+          quote,
+          orderbook,
+          nowMs: this.now(),
+          minimumRequestWaitMs: this.kis.minimumRequestWaitMs(),
+        })
+      ) {
+        // 조건 5: orderbook 직렬 대기·지연으로 quote가 8초 유효기간에 근접·초과했거나 호가창이 2초를 초과한 경우,
+        // planAutopilotBuyOrder 진입 전 반드시 quote -> orderbook 쌍으로 단 1회 갱신하여
+        // MAX_BUY_QUOTE_AGE_MS(8s) 및 MAX_ORDERBOOK_AGE_MS(2s)를 동시 충족한다(재초과 시 기존 매수 보류 유지).
+        quote = await this.kis.quote(code, 'identified');
+        orderbook = await this.kis.orderbook(code, true);
+      }
     } catch (err) {
       this.recordThrottledOrderBlocked({
         level: 'warning',
@@ -8393,6 +8413,49 @@ export class PaperAutopilot {
         };
       });
 
+    const dayCompactForPower = day.replaceAll('-', '');
+    const computeLocalOpenBuyReserveIfClean = (): number | null => {
+      const currentOrders = this.store.paperOrders();
+      if (currentOrders.some((o) => o.status === 'unknown' || o.status === 'sending')) {
+        return null;
+      }
+      const currentClaims = this.store.autopilotClaimsByRequestId(account);
+      const currentReserves = new Map<string, number>();
+      const currentOpenOrders = currentOrders
+        .filter((o) => (o.status === 'accepted' || o.status === 'partial') && o.remaining > 0)
+        .map((o) => {
+          const syntheticKey = `req:${o.requestId}`;
+          const claim = currentClaims.get(o.requestId);
+          if (claim && claim.reservedAmount > 0) {
+            const proportionalReserve = Math.ceil(
+              claim.reservedAmount * (o.remaining / Math.max(1, o.qty)),
+            );
+            currentReserves.set(syntheticKey, proportionalReserve);
+          }
+          return {
+            brokerId: syntheticKey,
+            side: o.side,
+            price: o.price,
+            remaining: o.remaining,
+            cancelled: false,
+          };
+        });
+      return computeOpenBuyReserve(currentOpenOrders, currentReserves);
+    };
+    const computeCurrentTodayFilledBuySnapshot = (): TodayFilledBuySnapshot | null =>
+      computeTodayFilledBuyAmountSnapshot({
+        dayCompact: dayCompactForPower,
+        brokerOrders: this.paper.peekLatestDayBrokerOrders(dayCompactForPower),
+        localOrders: this.store.paperOrdersAll(),
+      });
+
+    const prePlanOpenBuyReserve = computeLocalOpenBuyReserveIfClean();
+    const prePlanFilledBuySnapshot = computeCurrentTodayFilledBuySnapshot();
+    const prePlanTradableCash = resolveAutopilotTradableCash(balance);
+    const prePlanTradableCashSource = resolveAutopilotTradableCashSource(balance);
+    const prePlanSettlementCash = balance.settlementCash;
+    let prefetchedBuyingPower: AutopilotPrefetchedBuyingPower | undefined;
+
     const plan = await planAutopilotBuyOrder({
       code,
       kind: cand.kind,
@@ -8411,7 +8474,53 @@ export class PaperAutopilot {
       candidateBudget: cand.allocatedBudget,
       exposureRoom: cand.exposureRoom,
       knownMarketBuyReserves,
-      fetchBuyingPower: (c, p) => this.kis.buyingPower(c, p),
+      fetchBuyingPower: async (c, p) => {
+        const power = await this.kis.buyingPower(c, p);
+        // R2 Major-4: 동기 원장 조회·JSON 파싱 이전에 buyingPower 응답 수신 시각을 즉시 캡처하여 8초 TTL 연장을 원천 차단한다.
+        const buyingPowerObservedAtMs = this.kis.currentTimeMs();
+        const postPowerBalance = this.kis.connection().balance;
+        const postPowerOpenBuyReserve = computeLocalOpenBuyReserveIfClean();
+        const postPowerFilledBuySnapshot = computeCurrentTodayFilledBuySnapshot();
+        if (
+          c === code &&
+          prePlanTradableCashSource === 'settlement' &&
+          typeof prePlanSettlementCash === 'number' &&
+          Number.isFinite(prePlanSettlementCash) &&
+          prePlanOpenBuyReserve !== null &&
+          postPowerOpenBuyReserve !== null &&
+          postPowerOpenBuyReserve === prePlanOpenBuyReserve &&
+          prePlanFilledBuySnapshot !== null &&
+          postPowerFilledBuySnapshot !== null &&
+          postPowerFilledBuySnapshot.totalAmount === prePlanFilledBuySnapshot.totalAmount &&
+          postPowerFilledBuySnapshot.fingerprint === prePlanFilledBuySnapshot.fingerprint &&
+          postPowerBalance &&
+          resolveAutopilotTradableCashSource(postPowerBalance) === 'settlement' &&
+          typeof postPowerBalance.settlementCash === 'number' &&
+          Number.isFinite(postPowerBalance.settlementCash) &&
+          postPowerBalance.settlementCash === prePlanSettlementCash &&
+          Number.isFinite(postPowerBalance.cash) &&
+          postPowerBalance.cash === balance.cash &&
+          resolveAutopilotTradableCash(postPowerBalance) === prePlanTradableCash
+        ) {
+          prefetchedBuyingPower = {
+            code: c,
+            queriedPrice: p,
+            qty: power.qty,
+            cash: power.cash,
+            observedAtMs: buyingPowerObservedAtMs,
+            snapshotTradableCash: prePlanTradableCash,
+            snapshotTradableCashSource: 'settlement',
+            snapshotBalanceCash: postPowerBalance.cash,
+            snapshotSettlementCash: postPowerBalance.settlementCash,
+            snapshotOpenBuyReserve: postPowerOpenBuyReserve,
+            snapshotFilledBuyAmount: postPowerFilledBuySnapshot.totalAmount,
+            snapshotFilledBuyFingerprint: postPowerFilledBuySnapshot.fingerprint,
+          };
+        } else {
+          prefetchedBuyingPower = undefined;
+        }
+        return power;
+      },
     });
 
     if (!plan.ok) {
@@ -8478,6 +8587,7 @@ export class PaperAutopilot {
       expectedPolicyRevision: plannedRevision,
       exchangeNotice: this.effectiveNoticeFor(day),
       prefetchedQuote: quote,
+      ...(prefetchedBuyingPower ? { prefetchedBuyingPower } : {}),
       isRealtimeHalted: () => this.isRealtimeSymbolHalted(code),
       bestAsk1: plan.bestAsk1,
       bestMidPrice: plan.bestMidPrice,
