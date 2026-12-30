@@ -3364,9 +3364,20 @@ export class PaperBroker {
         };
         const preMatches: PreMatch[] = [];
         const brokerKeyClaimCounts = new Map<string, number>();
+        // R3 Major 1 보완: 관측·감사 레코드 쓰기는 조회 시작 시점 대상(txUnknowns / queriedRequestIds)에만 한정하되,
+        // 브로커 행 경합 집계(brokerKeyClaimCounts)는 조회 도중 새로 전환된 미조회 unknown 및 전송 중(sending) 주문을 모두 포함해
+        // 동일 조건 신규 주문이 공존할 때 기존 주문에 잘못된 유일 체결 지문(firstUniqueExecution)이 부여되지 않도록 Fail-Closed 차단한다.
+        const txContendingOrders = txActiveOrders.filter(
+          (o) => o.status === 'unknown' || o.status === 'sending',
+        );
 
-        for (const order of txUnknowns) {
-          const dateRows = rowsByDate.get(order.tradeDate)!;
+        for (const order of txContendingOrders) {
+          const isQueriedTarget =
+            order.status === 'unknown' && queriedRequestIds.has(order.requestId);
+          const dateRows = rowsByDate.get(order.tradeDate);
+          if (!dateRows) {
+            continue;
+          }
           if (order.brokerId) {
             const claimedByOther = allLocalOrders.some(
               (other) =>
@@ -3380,28 +3391,36 @@ export class PaperBroker {
             );
             const lookup = findUniqueManualResolutionBrokerRow(order, dateRows);
             if (lookup.invalidMatch) {
-              preMatches.push({
-                order,
-                kind: 'inconsistent',
-              });
+              if (isQueriedTarget) {
+                preMatches.push({
+                  order,
+                  kind: 'inconsistent',
+                });
+              }
             } else if (claimedByOther || lookup.ambiguous) {
-              preMatches.push({
-                order,
-                kind: 'ambiguous',
-                ...(lookup.ambiguous ? { rawCount: 2 } : {}),
-              });
+              if (isQueriedTarget) {
+                preMatches.push({
+                  order,
+                  kind: 'ambiguous',
+                  ...(lookup.ambiguous ? { rawCount: 2 } : {}),
+                });
+              }
             } else if (!lookup.row) {
-              preMatches.push({ order, kind: 'zero', rawCount: 0 });
+              if (isQueriedTarget) {
+                preMatches.push({ order, kind: 'zero', rawCount: 0 });
+              }
             } else {
               const bKey = `${lookup.row.date}:${normalizeId(lookup.row.organization)}:${normalizeId(lookup.row.brokerId)}`;
               brokerKeyClaimCounts.set(bKey, (brokerKeyClaimCounts.get(bKey) ?? 0) + 1);
-              preMatches.push({
-                order,
-                kind: 'unique',
-                rawCount: 1,
-                uniqueRow: lookup.row,
-                brokerKey: bKey,
-              });
+              if (isQueriedTarget) {
+                preMatches.push({
+                  order,
+                  kind: 'unique',
+                  rawCount: 1,
+                  uniqueRow: lookup.row,
+                  brokerKey: bKey,
+                });
+              }
             }
           } else {
             const unlinkedRows = dateRows.filter(
@@ -3426,6 +3445,15 @@ export class PaperBroker {
             );
             const rawMatches = unlinkedRows.filter((row) => matches(order, row));
             const validMatches = recoveryCandidates(order, unlinkedRows);
+            if (!hasInconsistentSameSymbolSide) {
+              for (const vRow of validMatches) {
+                const vKey = `${vRow.date}:${normalizeId(vRow.organization)}:${normalizeId(vRow.brokerId)}`;
+                brokerKeyClaimCounts.set(vKey, (brokerKeyClaimCounts.get(vKey) ?? 0) + 1);
+              }
+            }
+            if (!isQueriedTarget) {
+              continue;
+            }
             if (hasInconsistentSameSymbolSide) {
               preMatches.push({
                 order,
@@ -3436,7 +3464,6 @@ export class PaperBroker {
             } else if (rawMatches.length === 1 && validMatches.length === 1) {
               const uRow = validMatches[0]!;
               const bKey = `${uRow.date}:${normalizeId(uRow.organization)}:${normalizeId(uRow.brokerId)}`;
-              brokerKeyClaimCounts.set(bKey, (brokerKeyClaimCounts.get(bKey) ?? 0) + 1);
               preMatches.push({
                 order,
                 kind: 'unique',

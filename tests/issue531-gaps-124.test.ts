@@ -2610,6 +2610,179 @@ test('Track A 심사 보완 회귀: (1) 선행 양수 체결(부분·전량) 후
     );
     rawDb.prepare('DELETE FROM paper_orders').run();
 
+    // [2-c] R3 Major 1 반례 회귀:
+    //       조회 시작 시점에 번호 없는 기존 unknown 주문 A(005930 / buy / 1주 / 70,000원)와
+    //       동일 조건(005930 / buy / 1주 / 70,000원, 번호 미상)의 sending 주문 B가 공존하고,
+    //       +5s 일별 조회 도중 B가 sending -> unknown으로 전환되며 브로커에 단일 전량 체결 행(#0000008801) 1건만 존재할 때:
+    //       - +5s(1차): A는 B와의 경합이 감지되어 ambiguous(observedBrokerId/firstUniqueExecution 미설정), B는 미조회로 undefined(감사 0건)
+    //       - +25s(2차): A와 B 모두 ambiguous(firstUniqueExecution 미설정), 자동 체결 기록 0건
+    //       - +50s 수동 복구 확정: A를 #0000008801로 수동 확정할 때 observed_at이 +5s가 아닌 +50s로 기록되어야 함!
+    t.mock.timers.setTime(new Date('2026-12-23T09:30:00.000+09:00').getTime());
+    const r3CreatedIso = new Date().toISOString();
+    const r3OrderAId = randomUUID();
+    const r3OrderBId = randomUUID();
+    store1.savePaper({
+      requestId: r3OrderAId,
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      price: 70_000,
+      createdAt: r3CreatedIso,
+      tradeDate: '20261223',
+      status: 'unknown',
+      filled: 0,
+      remaining: 1,
+      message: 'R3 기존 동일조건 unknown 주문 A',
+    });
+    store1.savePaper({
+      requestId: r3OrderBId,
+      code: '005930',
+      side: 'buy',
+      qty: 1,
+      price: 70_000,
+      createdAt: r3CreatedIso,
+      tradeDate: '20261223',
+      status: 'sending',
+      filled: 0,
+      remaining: 1,
+      message: 'R3 조회 중 unknown 전환될 동일조건 주문 B',
+    });
+
+    let shouldTransitionOrderBOnDaily = true;
+    const kisR3 = new KisClient(
+      TEST_CREDS,
+      async (url) => {
+        const u = String(url);
+        if (u.endsWith('/oauth2/tokenP')) {
+          return Response.json({ access_token: 'tok-r3', expires_in: 86_400 });
+        }
+        if (u.includes('/inquire-balance')) {
+          return Response.json(buildBalanceJson());
+        }
+        if (u.includes('/inquire-daily-ccld')) {
+          if (shouldTransitionOrderBOnDaily) {
+            shouldTransitionOrderBOnDaily = false;
+            const bBefore = store2.findPaperOrder(r3OrderBId)!;
+            store2.savePaper({
+              ...bBefore,
+              status: 'unknown',
+              message: 'R3 1차 일별 조회 중 타임아웃으로 unknown 전환',
+            });
+          }
+          return Response.json({
+            rt_cd: '0',
+            output1: [
+              {
+                odno: '0000008801',
+                ord_dt: '20261223',
+                ord_tmd: '093001',
+                pdno: '005930',
+                prdt_name: '삼성전자',
+                sll_buy_dvsn_cd: '02',
+                ord_qty: '1',
+                ord_unpr: '70000',
+                ord_dvsn_cd: '00',
+                tot_ccld_qty: '1',
+                tot_ccld_amt: '70000',
+                avg_prvs: '70000',
+                rmn_qty: '0',
+                cncl_yn: 'N',
+                ord_gno_brno: '91252',
+              },
+            ],
+          });
+        }
+        throw new Error(`unexpected ${u}`);
+      },
+      0,
+      undefined,
+      () => Date.now(),
+    );
+    const paperR3 = new PaperBroker(store1, kisR3);
+
+    // +5s (09:30:05 KST = 2026-12-23T00:30:05.000Z): 1차 자동 대조 실행
+    t.mock.timers.tick(5_000);
+    const r3Plus5Iso = new Date().toISOString();
+    const r3Attempt1 = await paperR3.observeUnknownOrdersReadOnly({
+      attempt: 1,
+      expectedAccountFingerprint: kisR3.accountFingerprint(),
+      isStillValid: () => true,
+    });
+    assert.equal(r3Attempt1.querySucceeded, true);
+    assert.equal(r3Attempt1.allUniqueTerminal, false);
+    assert.equal(
+      r3Attempt1.summary.includes('유일 후보 1건'),
+      false,
+      `동일 조건 신규 전환 주문 B와 경합 중일 때 A를 유일 후보로 요약하면 안 된다: ${r3Attempt1.summary}`,
+    );
+
+    const r3AAfter1 = store1.findPaperOrder(r3OrderAId)!;
+    assert.equal(r3AAfter1.unknownObservation?.observedStatusHint, 'ambiguous');
+    assert.equal(r3AAfter1.unknownObservation?.observedCandidateCount, 1);
+    assert.equal(r3AAfter1.unknownObservation?.observedBrokerId, undefined);
+    assert.equal(r3AAfter1.unknownObservation?.executionObservedAt, undefined);
+    assert.equal(
+      r3AAfter1.unknownObservation?.firstUniqueExecution,
+      undefined,
+      '신규 전환된 동일 조건 주문 B가 같은 체결 행을 두고 경합하면 A에 유일 체결 지문(firstUniqueExecution)을 부여하면 절대 안 된다',
+    );
+    assert.equal(
+      store1.findPaperOrder(r3OrderBId)?.unknownObservation,
+      undefined,
+      '조회 시작 시점 대상이 아닌 신규 전환 주문 B에는 1차 관측 메타를 기록하면 안 된다',
+    );
+    assert.equal(
+      store1
+        .paperAudit(r3OrderBId)
+        .filter((a) => a.actor === 'system' && a.action === 'recovery-inspect').length,
+      0,
+      '조회 시작 시점 대상이 아닌 주문 B에는 1차 감사를 기록하면 안 된다',
+    );
+
+    // +25s (09:30:25 KST = 2026-12-23T00:30:25.000Z): 2차 자동 대조 -> A, B 모두 ambiguous 및 지문 미설정
+    t.mock.timers.tick(20_000);
+    const r3Attempt2 = await paperR3.observeUnknownOrdersReadOnly({
+      attempt: 2,
+      expectedAccountFingerprint: kisR3.accountFingerprint(),
+      isStillValid: () => true,
+    });
+    assert.equal(r3Attempt2.querySucceeded, true);
+    assert.equal(r3Attempt2.allUniqueTerminal, false);
+    for (const contendId of [r3OrderAId, r3OrderBId]) {
+      const ordAfter2 = store1.findPaperOrder(contendId)!;
+      assert.equal(ordAfter2.unknownObservation?.observedStatusHint, 'ambiguous');
+      assert.equal(ordAfter2.unknownObservation?.observedBrokerId, undefined);
+      assert.equal(ordAfter2.unknownObservation?.firstUniqueExecution, undefined);
+    }
+    const autoExecCountRow = rawDb
+      .prepare('SELECT COUNT(*) AS cnt FROM broker_executions WHERE request_id IN (?, ?)')
+      .get(r3OrderAId, r3OrderBId) as { cnt: number };
+    assert.equal(autoExecCountRow.cnt, 0, '자동 관측은 broker_executions에 0건도 쓰면 안 된다');
+
+    // +50s (09:30:50 KST = 2026-12-23T00:30:50.000Z): 운영자가 A를 #0000008801로 수동 복구 확정 -> observed_at은 +5s가 아닌 +50s!
+    t.mock.timers.tick(25_000);
+    const r3Plus50Iso = new Date().toISOString();
+    assert.notEqual(r3Plus50Iso, r3Plus5Iso);
+    const r3Inspect = await paperR3.inspectRecovery(r3OrderAId);
+    await paperR3.confirmRecovery({
+      id: r3OrderAId,
+      evidenceId: r3Inspect.evidenceId,
+      brokerId: '0000008801',
+      organization: '91252',
+      confirmed: true,
+    });
+    const r3ExecRow = rawDb
+      .prepare('SELECT observed_at, cum_filled_qty FROM broker_executions WHERE request_id = ?')
+      .get(r3OrderAId) as { observed_at: string; cum_filled_qty: number };
+    assert.equal(r3ExecRow.cum_filled_qty, 1);
+    assert.equal(
+      r3ExecRow.observed_at,
+      r3Plus50Iso,
+      '경합으로 모호했던 주문을 수동 확정한 경우 +5s가 아니라 수동 조회·확정 시각(+50s)이 기록되어야 한다',
+    );
+    assert.equal(store1.findPaperOrder(r3OrderBId)?.status, 'unknown');
+    rawDb.prepare('DELETE FROM paper_orders').run();
+
     // -------------------------------------------------------------------------
     // [3] Panelist A / R2 Minor 1:
     //     2개 독립 SQLite 연결(store1, store2)에서 장전 자동 무장(requirePreOpenWindow:true)이
