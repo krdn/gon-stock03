@@ -19,6 +19,11 @@ import {
   WatchlistSparklineSvg,
 } from '../components/DashboardMiniVisuals';
 import { Badge, Change, Chart, DataStatusLine, PageLink, Stat, confirmedAt, phaseLabels } from '../components/ui';
+import {
+  AUTOPILOT_HALT_GUIDANCE,
+  formatAutopilotHaltElapsedLabel,
+  isAlertingChannelExplicitlyDisabled,
+} from '../components/paper-autopilot-helpers';
 import { useServerNow, useWorkbench } from '../context';
 import { copyToClipboard } from '../lib/clipboard';
 import { downloadLocalFile } from '../lib/download';
@@ -728,11 +733,22 @@ export function Dashboard() {
 
   const isKisPrimary = primaryEnv === 'kis';
   const kisHasUnresolved = Boolean(paperRisk && paperRisk.unresolvedCount > 0);
+  const autopilotHalted = Boolean(available && autopilot?.phase === 'halted');
+  const autopilotHaltGuide =
+    autopilotHalted && autopilot?.haltReason
+      ? AUTOPILOT_HALT_GUIDANCE[autopilot.haltReason]
+      : null;
+  const autopilotHaltElapsedLabel =
+    autopilotHalted && autopilot ? formatAutopilotHaltElapsedLabel(autopilot) : null;
+  const alertingExplicitlyDisabled = autopilotHalted
+    ? isAlertingChannelExplicitlyDisabled(state, available)
+    : false;
   const activeHoldings = isKisPrimary ? kisTopHoldings : demoTopHoldings;
-  // N1: 알림 0건이어도 긴급·주의 레이더(KIS 당일 손실 한도 도달·전략 불명 등) 발생 시 모바일 최상단 승격
+  // N1: 알림 0건이어도 긴급·주의 레이더(KIS 당일 손실 한도 도달·전략 불명·자율 강제정지 등) 발생 시 모바일 최상단 승격
   const hasMobileSafetyPriority = (
     !available
     || state.risk.halted
+    || autopilotHalted
     || dedupedAlerts.length > 0
     || kisHasUnresolved
     || todayTodo.urgentCount > 0
@@ -1217,6 +1233,26 @@ export function Dashboard() {
             </span>
           )}
         </section>
+        {autopilotHalted && autopilot && (
+          <div className="dash-inline-warn" data-testid="dashboard-autopilot-halt-strip">
+            <strong>
+              자율 운용 강제 정지 ({autopilotHaltGuide ? autopilotHaltGuide.title : '안전 정지'})
+              {autopilot.isProlongedHalt ? ' · 장기 정지 지속 중' : ''}
+            </strong>
+            {autopilotHaltElapsedLabel ? ` · ${autopilotHaltElapsedLabel}` : ''}
+            {autopilot.autoReconcileStatus?.summary
+              ? ` · ${autopilot.autoReconcileStatus.summary}`
+              : ''}
+            {alertingExplicitlyDisabled && (
+              <>
+                {' · '}
+                <span data-testid="dashboard-alerting-disabled-badge">외부 웹훅 알림 비활성</span>
+              </>
+            )}
+            {' · '}
+            <PageLink to="/paper#paper-ledger">불명·정지 복구(/paper)</PageLink>
+          </div>
+        )}
       </div>
 
       <section

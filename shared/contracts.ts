@@ -244,6 +244,40 @@ export const paperOrderStatusSchema = z.enum(['sending', 'accepted', 'unknown', 
 export const orderOriginSchema = z.enum(['manual', 'strategy', 'morning', 'autopilot']);
 export type OrderOrigin = z.infer<typeof orderOriginSchema>;
 
+export const unknownOrderObservedStatusHintSchema = z.enum([
+  'unreceived_suspected',
+  'accepted',
+  'partial',
+  'filled',
+  'cancelled',
+  'rejected',
+  'ambiguous',
+  'query_failed',
+]);
+
+export const unknownOrderObservationSchema = z
+  .strictObject({
+    observedAt: z.iso.datetime(),
+    attempt: z.union([z.literal(1), z.literal(2)]),
+    outcome: z.enum(['observed', 'error']),
+    observedCandidateCount: z.int().nonnegative().optional(),
+    observedBrokerId: z.string().regex(/^\d{1,10}$/).optional(),
+    observedOrganization: z.string().regex(/^\d{1,5}$/).optional(),
+    observedFilledQty: z.int().nonnegative().optional(),
+    observedRemainingQty: z.int().nonnegative().optional(),
+    observedFillAmount: z.int().positive().optional(),
+    observedStatusHint: unknownOrderObservedStatusHintSchema.optional(),
+    executionObservedAt: z.iso.datetime().optional(),
+    errorSummary: z.string().max(200).optional(),
+    lastErrorAt: z.iso.datetime().optional(),
+    lastErrorAttempt: z.union([z.literal(1), z.literal(2)]).optional(),
+    lastErrorSummary: z.string().max(200).optional(),
+  })
+  .refine(
+    (obs) => obs.outcome === 'observed' || obs.observedCandidateCount === undefined,
+    '조회 오류(error) 상태에서는 observedCandidateCount를 기록할 수 없습니다.',
+  );
+
 export const paperLedgerSchema = z.object({ minimumRun: paperRunViewSchema.optional(), orders: z.array(z.object({
   strategy: z.object({ id: z.string(), revision: z.number().int().positive(), event: z.string(), signalBarDate: marketDate.optional(), signal: z.enum(['buy', 'sell']) }).optional(),
   lastMatchedAt: z.iso.datetime().optional(), sourceLabel: z.string().optional(), sourceId: z.string().optional(),
@@ -251,6 +285,8 @@ export const paperLedgerSchema = z.object({ minimumRun: paperRunViewSchema.optio
   qty: z.number().int().positive(), price: z.number().nonnegative(), orderType: z.literal('market').optional(),
   createdAt: z.string().refine(value => Number.isFinite(Date.parse(value))), tradeDate: z.string().regex(/^\d{8}$/),
   status: paperOrderStatusSchema,
+  notSent: z.boolean().optional().catch(undefined),
+  unknownObservation: unknownOrderObservationSchema.optional().catch(undefined),
   brokerId: z.string().regex(/^\d{1,10}$/).optional(), filled: z.number().int().nonnegative(), remaining: z.number().int().nonnegative(),
   fillAmount: z.int().positive().optional().catch(undefined),
   confirmedCancelQty: z.int().nonnegative().optional().catch(undefined),

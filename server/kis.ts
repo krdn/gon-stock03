@@ -503,6 +503,18 @@ interface InFlightAuthState {
   readonly onTransportStartedListeners: Set<() => void>;
 }
 
+export type KisApiErrorReason =
+  | 'timeout'
+  | 'caller_abort'
+  | 'transport_error'
+  | 'body_stream_timeout'
+  | 'body_stream_error'
+  | 'http_status_error'
+  | 'kis_rejected'
+  | 'invalid_contract'
+  | 'auth_expired'
+  | 'retry_exhausted';
+
 type BeforeSend = (checkRequestWindow: () => void) => void;
 interface Credentials { key: string; secret: string; account: string; product: string }
 
@@ -1070,7 +1082,7 @@ export class KisClient {
     return this.baseOrigin;
   }
 
-  private isShuttingDown(): boolean {
+  isShuttingDown(): boolean {
     return this.closed || this.clientShutdownController.signal.aborted;
   }
 
@@ -1383,17 +1395,56 @@ export class KisClient {
     const finalRedacted = this.redactSensitive(shortened).trim();
     return finalRedacted ? `${finalRedacted}…` : undefined;
   }
+  /**
+   * 구조화 오류 로그(`kis_api_error`)에 기록할 로컬 `requestId`를 검증·정규화한다.
+   * 계좌번호·주문번호 등 순수 숫자열이나 클라이언트 비밀값이 섞인 문자열은 즉시 배제(`null`)한다.
+   */
+  private sanitizeLogRequestId(raw?: string): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > 80) return null;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(trimmed)) return null;
+    if (/^\d{6,}$/.test(trimmed)) return null;
+    for (const secret of this.collectClientSecrets()) {
+      if (typeof secret === 'string' && secret.length > 0 && trimmed.includes(secret)) {
+        return null;
+      }
+    }
+    return trimmed;
+  }
+
   /** 민감정보가 완전히 마스킹된 단일행 JSON 구조화 오류 로그를 출력한다. */
   private logKisError(entry: {
     trId?: string;
     endpoint: string;
-    httpStatus: number;
+    httpStatus: number | null;
     msgCode?: string;
     kind: ConnectionFailure['kind'];
+    reason?: KisApiErrorReason;
+    elapsedMs?: number;
     attempt: number;
+    requestId?: string;
     msgSummary?: string;
   }) {
     if (this.isShuttingDown()) return;
+    const isAuthEndpoint =
+      entry.endpoint === '/oauth2/tokenP' || entry.endpoint === '/oauth2/Approval';
+    const resolvedReason: KisApiErrorReason =
+      entry.reason ??
+      (entry.kind === 'expired'
+        ? 'auth_expired'
+        : entry.kind === 'contract'
+          ? 'invalid_contract'
+          : entry.httpStatus !== null && (entry.httpStatus < 200 || entry.httpStatus >= 300)
+            ? 'http_status_error'
+            : entry.kind === 'network'
+              ? 'transport_error'
+              : 'kis_rejected');
+    const safeElapsedMs =
+      typeof entry.elapsedMs === 'number' && Number.isFinite(entry.elapsedMs)
+        ? Math.max(0, Math.round(entry.elapsedMs))
+        : 0;
+    const safeRequestId = this.sanitizeLogRequestId(entry.requestId);
     const rawPayload = {
       event: 'kis_api_error',
       timestamp: new Date(this.safeNowMs()).toISOString(),
@@ -1402,8 +1453,11 @@ export class KisClient {
       httpStatus: entry.httpStatus,
       msgCode: entry.msgCode ?? null,
       kind: entry.kind,
+      reason: resolvedReason,
+      elapsedMs: safeElapsedMs,
       attempt: entry.attempt,
-      msgSummary: entry.msgSummary ?? null,
+      requestId: safeRequestId,
+      msgSummary: isAuthEndpoint ? null : (entry.msgSummary ?? null),
     };
     const sanitizedPayload = redactSensitiveValue(
       rawPayload,
@@ -1412,7 +1466,11 @@ export class KisClient {
       text => this.redactSensitive(text),
     );
     const line = JSON.stringify(sanitizedPayload);
-    if (entry.httpStatus >= 500 || entry.kind === 'upstream' || entry.kind === 'network') {
+    if (
+      (entry.httpStatus !== null && entry.httpStatus >= 500) ||
+      entry.kind === 'upstream' ||
+      entry.kind === 'network'
+    ) {
       console.error(line);
     } else {
       console.warn(line);
@@ -1965,6 +2023,7 @@ export class KisClient {
     ipcSlotAlreadyGranted = false,
     preSendOnlySignal?: AbortSignal,
     dispatchState?: KisDispatchState,
+    requestId?: string,
   ) {
     if (this.isShuttingDown()) {
       throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
@@ -2006,6 +2065,7 @@ export class KisClient {
       preSendMerged?.throwIfAborted();
     }
     let requestSignal: AbortSignal | undefined;
+    let timeoutSignal: AbortSignal | undefined;
     const checkRequestWindow = () => {
       if (this.isShuttingDown()) {
         throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
@@ -2014,6 +2074,7 @@ export class KisClient {
       const remaining = Math.min(this.requestDeadline - this.monotonicNow(), this.requestWallDeadline - Date.now());
       if (remaining <= 0) throw new KisNotSent('승인된 조회 시간이 종료되었습니다. 자동 재조회하지 마세요.');
       const timeout = AbortSignal.timeout(Math.max(1, Math.floor(Math.min(this.requestSeconds * 1000, remaining))));
+      timeoutSignal = timeout;
       requestSignal = signal
         ? AbortSignal.any([this.clientShutdownController.signal, signal, timeout])
         : AbortSignal.any([this.clientShutdownController.signal, timeout]);
@@ -2053,6 +2114,8 @@ export class KisClient {
       throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
     };
     const options: RequestInit = { ...init, redirect: 'error', signal: activeReqSignal };
+    const transportStartedMonoMs = this.monotonicNow();
+    const currentElapsedMs = () => Math.max(0, Math.round(this.monotonicNow() - transportStartedMonoMs));
     let response: Response;
     try {
       let pendingResponse: Promise<Response>;
@@ -2064,10 +2127,42 @@ export class KisClient {
       finally { this.lastCall = this.monotonicNow(); }
       response = await within(pendingResponse, activeReqSignal);
     }
-    catch {
+    catch (transportErr) {
       if (this.isShuttingDown()) {
         throwCloseAfterTransportDecision();
       }
+      const isTimeout =
+        Boolean(timeoutSignal?.aborted) ||
+        (!signal?.aborted &&
+          transportErr !== null &&
+          typeof transportErr === 'object' &&
+          (transportErr as { name?: unknown }).name === 'TimeoutError');
+      const reason: KisApiErrorReason =
+        signal?.aborted && !timeoutSignal?.aborted
+          ? 'caller_abort'
+          : isTimeout
+            ? 'timeout'
+            : signal?.aborted
+              ? 'caller_abort'
+              : 'transport_error';
+      const summary = isAuthEndpoint
+        ? undefined
+        : reason === 'timeout'
+          ? 'TimeoutError: KIS 모의 서버 통신 시간 초과'
+          : reason === 'caller_abort'
+            ? 'AbortError: 호출자 요청 취소'
+            : 'TransportError: KIS 모의 서버 네트워크 연결 실패';
+      this.logKisError({
+        trId: requestTrId,
+        endpoint,
+        httpStatus: null,
+        kind: 'network',
+        reason,
+        elapsedMs: currentElapsedMs(),
+        attempt,
+        requestId,
+        msgSummary: summary,
+      });
       if (preserveAmbiguousSendOnClose && signal?.aborted) {
         throw new KisFailure(
           '호출자 취소로 주문·취소 전송 결과를 확정할 수 없습니다. 주문내역 대조 전까지 재전송하지 마세요.',
@@ -2098,7 +2193,10 @@ export class KisClient {
         endpoint,
         httpStatus: response.status,
         kind: 'expired',
+        reason: 'auth_expired',
+        elapsedMs: currentElapsedMs(),
         attempt,
+        requestId,
       });
       throw new KisAuthExpired('KIS 모의 인증이 만료되거나 거부되었습니다.', {
         httpStatus: response.status,
@@ -2114,10 +2212,42 @@ export class KisClient {
       rawText = readRes.text;
       bodyTruncated = readRes.truncated;
     }
-    catch {
+    catch (streamErr) {
       if (this.isShuttingDown()) {
         throwCloseAfterTransportDecision();
       }
+      const isStreamTimeout =
+        Boolean(timeoutSignal?.aborted) ||
+        (!signal?.aborted &&
+          streamErr !== null &&
+          typeof streamErr === 'object' &&
+          (streamErr as { name?: unknown }).name === 'TimeoutError');
+      const reason: KisApiErrorReason =
+        signal?.aborted && !timeoutSignal?.aborted
+          ? 'caller_abort'
+          : isStreamTimeout
+            ? 'body_stream_timeout'
+            : signal?.aborted
+              ? 'caller_abort'
+              : 'body_stream_error';
+      const summary = isAuthEndpoint
+        ? undefined
+        : reason === 'body_stream_timeout'
+          ? 'TimeoutError: KIS 모의 응답 스트림 수신 시간 초과'
+          : reason === 'caller_abort'
+            ? 'AbortError: 호출자 응답 수신 취소'
+            : 'StreamError: KIS 모의 응답 스트림 수신 중단';
+      this.logKisError({
+        trId: requestTrId,
+        endpoint,
+        httpStatus: response.status,
+        kind: 'network',
+        reason,
+        elapsedMs: currentElapsedMs(),
+        attempt,
+        requestId,
+        msgSummary: summary,
+      });
       if (preserveAmbiguousSendOnClose && signal?.aborted) {
         throw new KisFailure(
           '호출자 취소로 주문·취소 응답 수신 결과를 확정할 수 없습니다. 주문내역 대조 전까지 재전송하지 마세요.',
@@ -2147,7 +2277,10 @@ export class KisClient {
         endpoint,
         httpStatus: response.status,
         kind: 'contract',
+        reason: 'invalid_contract',
+        elapsedMs: currentElapsedMs(),
         attempt,
+        requestId,
         msgSummary: summary,
       });
       throw new KisFailure('KIS 응답 본문이 허용 크기를 초과했습니다.', 'contract', {
@@ -2168,7 +2301,10 @@ export class KisClient {
             endpoint,
             httpStatus: response.status,
             kind: 'contract',
+            reason: 'invalid_contract',
+            elapsedMs: currentElapsedMs(),
             attempt,
+            requestId,
             msgSummary: summary,
           });
           throw new KisFailure('KIS 응답 형식이 JSON이 아닙니다.', 'contract', {
@@ -2185,7 +2321,10 @@ export class KisClient {
         endpoint,
         httpStatus: response.status,
         kind: 'contract',
+        reason: 'invalid_contract',
+        elapsedMs: currentElapsedMs(),
         attempt,
+        requestId,
       });
       throw new KisFailure('KIS 응답 형식이 JSON이 아닙니다.', 'contract', {
         httpStatus: response.status,
@@ -2200,7 +2339,10 @@ export class KisClient {
         endpoint,
         httpStatus: response.status,
         kind: 'contract',
+        reason: 'invalid_contract',
+        elapsedMs: currentElapsedMs(),
         attempt,
+        requestId,
         msgSummary: summary,
       });
       throw new KisFailure('KIS 응답 형식이 JSON 객체가 아닙니다.', 'contract', {
@@ -2258,12 +2400,13 @@ export class KisClient {
       ...(!isAuthEndpoint && msgSummary ? { detail: msgSummary } : {}),
     };
     if (!response.ok) {
+      const elapsedMs = currentElapsedMs();
       if (!rateLimited && canClassifyAuthExpired && normalizedCode === 'EGW00123') {
-        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
+        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', reason: 'auth_expired', elapsedMs, attempt, requestId, msgSummary });
         throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
       }
       if (!rateLimited && canClassifyAuthExpired && response.status === 401 && !authKeyDenied) {
-        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
+        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', reason: 'auth_expired', elapsedMs, attempt, requestId, msgSummary });
         throw new KisAuthExpired('KIS 모의 인증이 만료되거나 거부되었습니다.', meta);
       }
       const kind: ConnectionFailure['kind'] = rateLimited ? 'rate-limit' : denied ? 'permission' : 'upstream';
@@ -2273,7 +2416,7 @@ export class KisClient {
         : denied
           ? '모의 키·서비스 권한을 확인하세요.'
           : '서비스 상태를 확인하고 다시 조회하세요.';
-      this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
+      this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, reason: 'http_status_error', elapsedMs, attempt, requestId, msgSummary });
       const errMessage = `KIS 모의 API가 HTTP ${response.status}로 거부했습니다${codeTag}. ${guidance}`;
       this.recordCircuitFailure({ kind, endpoint, httpStatus: response.status, message: errMessage });
       throw new KisFailure(errMessage, kind, meta);
@@ -2282,6 +2425,7 @@ export class KisClient {
     const hasRtCdField = 'rt_cd' in body;
     const hasErrorCodeField = (effectiveMethod !== 'POST' || isAuthEndpoint) && 'error_code' in body;
     if (hasRtCdField && body.rt_cd !== '0') {
+      const elapsedMs = currentElapsedMs();
       const rawRtCd = body.rt_cd;
       const rawMsgCd = body.msg_cd;
       const rawMsg1 = body.msg1;
@@ -2303,19 +2447,22 @@ export class KisClient {
           httpStatus: response.status,
           msgCode: safeMsgCode,
           kind: 'contract',
+          reason: 'invalid_contract',
+          elapsedMs,
           attempt,
+          requestId,
           msgSummary,
         });
         throw new KisFailure('KIS 응답의 결과 코드(rt_cd/msg_cd) 계약을 확인할 수 없습니다.', 'contract', meta);
       }
       if (!rateLimited && canClassifyAuthExpired && normalizedCode === 'EGW00123') {
-        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
+        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', reason: 'auth_expired', elapsedMs, attempt, requestId, msgSummary });
         throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
       }
       const safeCode = safeMsgCode ?? 'UNKNOWN';
       const kind: ConnectionFailure['kind'] = rateLimited ? 'rate-limit' : denied ? 'permission' : 'rejected';
       const codeTag = safeMsgCode ? ` (${safeMsgCode})` : '';
-      this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
+      this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, reason: 'kis_rejected', elapsedMs, attempt, requestId, msgSummary });
       const rejectMessage = rateLimited
         ? `KIS 모의 호출 한도를 초과했습니다${codeTag}. 잠시 후 다시 확인하세요.`
         : denied
@@ -2329,6 +2476,7 @@ export class KisClient {
       );
     }
     if (hasErrorCodeField) {
+      const elapsedMs = currentElapsedMs();
       const rawErrorCode = body.error_code;
       const validErrorCode =
         typeof rawErrorCode === 'string' &&
@@ -2341,19 +2489,22 @@ export class KisClient {
           httpStatus: response.status,
           msgCode: safeMsgCode,
           kind: 'contract',
+          reason: 'invalid_contract',
+          elapsedMs,
           attempt,
+          requestId,
           msgSummary,
         });
         throw new KisFailure('KIS 응답의 오류 코드(error_code) 계약을 확인할 수 없습니다.', 'contract', meta);
       }
       if (!rateLimited && canClassifyAuthExpired && normalizedCode === 'EGW00123') {
-        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', attempt, msgSummary });
+        this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind: 'expired', reason: 'auth_expired', elapsedMs, attempt, requestId, msgSummary });
         throw new KisAuthExpired('KIS 모의 인증이 만료되었습니다 (EGW00123).', meta);
       }
       const safeCode = safeMsgCode ?? 'UNKNOWN';
       const kind: ConnectionFailure['kind'] = rateLimited ? 'rate-limit' : denied ? 'permission' : 'rejected';
       const codeTag = safeMsgCode ? ` (${safeMsgCode})` : '';
-      this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, attempt, msgSummary });
+      this.logKisError({ trId: requestTrId, endpoint, httpStatus: response.status, msgCode: safeMsgCode, kind, reason: 'kis_rejected', elapsedMs, attempt, requestId, msgSummary });
       const rejectMessage = rateLimited
         ? `KIS 모의 호출 한도를 초과했습니다${codeTag}. 잠시 후 다시 확인하세요.`
         : denied
@@ -2383,7 +2534,7 @@ export class KisClient {
     }
     this.consecutiveCircuitFailures = 0;
     this.circuitOpenUntilMs = -Infinity;
-    return { response, data };
+    return { response, data, elapsedMs: currentElapsedMs() };
   }
   private async sendAuthToken(
     path: string,
@@ -2468,6 +2619,7 @@ export class KisClient {
     existingLease?: KisSlotLease,
     existingIpcTicket?: KisIpcPacingTicket | null,
     dispatchState?: KisDispatchState,
+    requestId?: string,
   ) {
     if (this.isShuttingDown()) throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
     signal?.throwIfAborted();
@@ -2497,6 +2649,7 @@ export class KisClient {
             ipcSlotGranted,
             undefined,
             dispatchState,
+            requestId,
           ),
         { ipcTicket },
       );
@@ -2530,6 +2683,7 @@ export class KisClient {
     signal?: AbortSignal,
     priority: KisPriority = 'P2',
     externalDispatchState?: KisDispatchState,
+    requestId?: string,
   ) {
     const mutationDispatchState = post ? (externalDispatchState ?? { transportStarted: false }) : undefined;
     const safeTr = assertPaperKisTrId(tr);
@@ -2587,7 +2741,7 @@ export class KisClient {
           method,
           headers: { 'Content-Type': 'application/json', authorization: `Bearer ${value}`, appkey: this.credentials.key, appsecret: this.credentials.secret, tr_id: safeTr, tr_cont: continuation, custtype: 'P' },
           ...(post ? { body: JSON.stringify(params) } : {}),
-        }, beforeSend, signal, currentAttempt, priority, lease, ipcTicket, mutationDispatchState);
+        }, beforeSend, signal, currentAttempt, priority, lease, ipcTicket, mutationDispatchState, requestId);
 
         while (attempt < maxTotalAttempts && remainingHttpBudget >= 1) {
           attempt += 1;
@@ -3164,12 +3318,17 @@ export class KisClient {
    * - 정정·취소 원주문번호(`orgn_odno` → `originalBrokerId`, 빈 문자열·`0000000000` 제외) 및 평균체결가(`avg_prvs` → `avgFillPrice`)를 안전 파싱한다.
    * - 중간 페이지 오류, 커서 누락·반복, 비정상 `tr_cont`, 페이지 상한(`MAX_DAILY_ORDER_PAGES = 50`) 도달 시 즉시 예외를 던져 불완전 조회 결과가 원장에 반영되지 않게 차단한다.
    */
-  async dailyOrders(date = koreaDate(), endDate = date): Promise<BrokerOrder[]> {
+  async dailyOrders(
+    date = koreaDate(),
+    endDate = date,
+    options?: { priority?: KisPriority; signal?: AbortSignal },
+  ): Promise<BrokerOrder[]> {
     marketDate.parse(date);
     marketDate.parse(endDate);
     if (date > endDate) {
       throw new Error('KIS 주문 조회 시작일이 종료일보다 늦습니다.');
     }
+    options?.signal?.throwIfAborted();
     const parseOptionalNonNegSafeInt = (
       raw: unknown,
     ): { provided: boolean; valid: boolean; value?: number } => {
@@ -3265,8 +3424,11 @@ export class KisClient {
     };
 
     let fk = '', nk = ''; const seen = new Set<string>(); const rows: BrokerOrder[] = [];
+    const effectivePriority: KisPriority = options?.priority ?? 'P1';
     for (let page = 0; page < MAX_DAILY_ORDER_PAGES; page++) {
-      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-daily-ccld', 'VTTC0081R', { ...this.accountParams(), INQR_STRT_DT: date, INQR_END_DT: endDate, SLL_BUY_DVSN_CD: '00', PDNO: '', CCLD_DVSN: '00', INQR_DVSN: '00', INQR_DVSN_3: '00', ORD_GNO_BRNO: '', ODNO: '', INQR_DVSN_1: '', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk, EXCG_ID_DVSN_CD: 'KRX' }, false, page ? 'N' : '', undefined, undefined, 'P1');
+      options?.signal?.throwIfAborted();
+      const { response, data } = await this.request('/uapi/domestic-stock/v1/trading/inquire-daily-ccld', 'VTTC0081R', { ...this.accountParams(), INQR_STRT_DT: date, INQR_END_DT: endDate, SLL_BUY_DVSN_CD: '00', PDNO: '', CCLD_DVSN: '00', INQR_DVSN: '00', INQR_DVSN_3: '00', ORD_GNO_BRNO: '', ODNO: '', INQR_DVSN_1: '', CTX_AREA_FK100: fk, CTX_AREA_NK100: nk, EXCG_ID_DVSN_CD: 'KRX' }, false, page ? 'N' : '', undefined, options?.signal, effectivePriority);
+      options?.signal?.throwIfAborted();
       const parsed = z
         .object({
           rt_cd: z.literal('0'),
@@ -3410,23 +3572,40 @@ export class KisClient {
     }
     throw new KisFailure('KIS 주문 전체 조회를 마치지 못했습니다.', 'contract');
   }
-  async cancelAll(id: string, organization: string, beforeSend: () => void, options?: { signal?: AbortSignal; priority?: KisPriority }) {
+  async cancelAll(
+    id: string,
+    organization: string,
+    beforeSend: () => void,
+    options?: { signal?: AbortSignal; priority?: KisPriority; requestId?: string },
+  ) {
     brokerId.parse(id); organizationId.parse(organization);
     const endpoint = '/uapi/domestic-stock/v1/trading/order-rvsecncl';
     const trId = 'VTTC0013U';
     const dispatchState: KisDispatchState = { transportStarted: false };
     let response: Response;
     let data: unknown;
+    let elapsedMs = 0;
     try {
-      ({ response, data } = await this.request(endpoint, trId, {
+      ({ response, data, elapsedMs } = await this.request(endpoint, trId, {
         ...this.accountParams(), KRX_FWDG_ORD_ORGNO: organization, ORGN_ODNO: id,
         ORD_DVSN: '00', RVSE_CNCL_DVSN_CD: '02', ORD_QTY: '0', ORD_UNPR: '0', QTY_ALL_ORD_YN: 'Y', EXCG_ID_DVSN_CD: 'KRX',
-      }, true, '', beforeSend, options?.signal, options?.priority ?? 'P0', dispatchState));
+      }, true, '', beforeSend, options?.signal, options?.priority ?? 'P0', dispatchState, options?.requestId));
     } catch (error) {
       throw this.normalizeMutationDispatchError(error, dispatchState, endpoint, options?.signal, trId);
     }
     const receipt = z.object({ rt_cd: z.literal('0'), output: z.object({ ODNO: brokerId, KRX_FWDG_ORD_ORGNO: organizationId }) }).safeParse(data);
     if (!receipt.success) {
+      this.logKisError({
+        trId,
+        endpoint,
+        httpStatus: response.status,
+        kind: 'contract',
+        reason: 'invalid_contract',
+        elapsedMs,
+        attempt: 1,
+        requestId: options?.requestId,
+        msgSummary: 'ContractError: 취소 응답 필수 필드(ODNO/KRX_FWDG_ORD_ORGNO) 계약 불일치',
+      });
       throw new KisFailure('취소 응답을 확정할 수 없습니다. 재전송하지 마세요.', 'contract', {
         httpStatus: response.status,
         endpoint,
@@ -3444,13 +3623,25 @@ export class KisClient {
     const dispatchState: KisDispatchState = { transportStarted: false };
     let response: Response;
     let data: unknown;
+    let elapsedMs = 0;
     try {
-      ({ response, data } = await this.request(endpoint, trId, { ...this.accountParams(), PDNO: input.code, ORD_DVSN: 'orderType' in input && input.orderType === 'market' ? '01' : '00', ORD_QTY: String(input.qty), ORD_UNPR: String(input.price), EXCG_ID_DVSN_CD: 'KRX', SLL_TYPE: input.side === 'sell' ? '01' : '', CNDT_PRIC: '' }, true, '', beforeSend, options?.signal, options?.priority ?? 'P1', dispatchState));
+      ({ response, data, elapsedMs } = await this.request(endpoint, trId, { ...this.accountParams(), PDNO: input.code, ORD_DVSN: 'orderType' in input && input.orderType === 'market' ? '01' : '00', ORD_QTY: String(input.qty), ORD_UNPR: String(input.price), EXCG_ID_DVSN_CD: 'KRX', SLL_TYPE: input.side === 'sell' ? '01' : '', CNDT_PRIC: '' }, true, '', beforeSend, options?.signal, options?.priority ?? 'P1', dispatchState, input.requestId));
     } catch (error) {
       throw this.normalizeMutationDispatchError(error, dispatchState, endpoint, options?.signal, trId);
     }
     const parsed = z.object({ rt_cd: z.literal('0'), output: z.object({ ODNO: brokerId, KRX_FWDG_ORD_ORGNO: organizationId }) }).safeParse(data);
     if (!parsed.success) {
+      this.logKisError({
+        trId,
+        endpoint,
+        httpStatus: response.status,
+        kind: 'contract',
+        reason: 'invalid_contract',
+        elapsedMs,
+        attempt: 1,
+        requestId: input.requestId,
+        msgSummary: 'ContractError: 주문 응답 필수 필드(ODNO/KRX_FWDG_ORD_ORGNO) 계약 불일치',
+      });
       throw new KisFailure('주문 응답을 확정할 수 없습니다. 자동 재전송하지 않습니다.', 'contract', {
         httpStatus: response.status,
         endpoint,
@@ -3983,21 +4174,39 @@ export class KisClient {
     };
     return structuredClone({ ...this.accountState, balanceSeconds:this.balanceSeconds, configured: this.configured(), injection: this.injection(), authentication, status, connected: status.phase === 'ready' });
   }
-  async balance(fresh = false): Promise<ConnectionState> {
+  async balance(fresh = false, options?: { signal?: AbortSignal }): Promise<ConnectionState> {
     if (this.isShuttingDown()) throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
-    if (!fresh && this.balanceRequest) return this.balanceRequest;
+    options?.signal?.throwIfAborted();
+    if (!fresh && this.balanceRequest) {
+      return options?.signal ? await within(this.balanceRequest, options.signal) : this.balanceRequest;
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new KisFailure(`KIS 잔고 전체 조회 제한시간(${this.balanceSeconds}초)이 지났습니다. 상태를 확인한 뒤 수동 재조회하세요.`, 'network')), this.balanceSeconds * 1000);
+    const onCallerAbort = () => {
+      controller.abort(
+        options?.signal?.reason instanceof Error
+          ? options.signal.reason
+          : new KisNotSent('호출자 취소로 잔고 조회를 중단했습니다.'),
+      );
+    };
+    options?.signal?.addEventListener('abort', onCallerAbort, { once: true });
     try {
       if (fresh) while (this.balanceRequest) await within(this.balanceRequest.catch(() => {}), this.effectiveSignal(controller.signal));
       controller.signal.throwIfAborted();
       if (this.isShuttingDown()) throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+      const snapshotBeforeLoad = structuredClone(this.accountState);
       this.accountState.checkStartedAt = new Date().toISOString();
       this.accountState.status = { ...this.accountState.status, phase: 'loading', complete: false, error: null, pages: 0 };
       this.accountState.failure = null;
       const request = this.loadBalance(controller.signal).catch(error => {
         if (this.isShuttingDown()) {
           throw new KisNotSent('KIS 클라이언트가 종료되었습니다.');
+        }
+        if (options?.signal?.aborted) {
+          this.accountState = snapshotBeforeLoad;
+          throw options.signal.reason instanceof Error
+            ? options.signal.reason
+            : new KisNotSent('호출자 취소로 잔고 조회를 중단했습니다.');
         }
         const failure = safeFailure(error); const message = failure.message;
         const previous = this.accountState.status;
@@ -4008,7 +4217,10 @@ export class KisClient {
       });
       this.balanceRequest = request;
       return await request;
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onCallerAbort);
+    }
   }
   private async loadBalance(signal: AbortSignal): Promise<ConnectionState> {
     const positions: NonNullable<ConnectionState['balance']>['positions'] = [];
