@@ -70,6 +70,8 @@ import {
   mergeBrokerOrderSnapshots,
   normalizeBrokerExecutionLookupKey,
   resolveLocalLinkedBrokerOrderMap,
+  shouldRefreshEntryQuoteOrderbookPair,
+  type AutopilotPrefetchedBuyingPower,
   type AutopilotSignalCheckContext,
   type AutopilotSubmitContext,
   type PaperBroker,
@@ -8313,6 +8315,22 @@ export class PaperAutopilot {
     try {
       quote = await this.kis.quote(code, 'identified');
       orderbook = await this.kis.orderbook(code, true);
+      if (
+        this.armed &&
+        expectedGen === this.armGeneration &&
+        shouldRefreshEntryQuoteOrderbookPair({
+          quote,
+          orderbook,
+          nowMs: this.now(),
+          minimumRequestWaitMs: this.kis.minimumRequestWaitMs(),
+        })
+      ) {
+        // 조건 5: orderbook 직렬 대기·지연으로 quote가 8초 유효기간에 근접·초과했거나 호가창이 2초를 초과한 경우,
+        // planAutopilotBuyOrder 진입 전 반드시 quote -> orderbook 쌍으로 단 1회 갱신하여
+        // MAX_BUY_QUOTE_AGE_MS(8s) 및 MAX_ORDERBOOK_AGE_MS(2s)를 동시 충족한다(재초과 시 기존 매수 보류 유지).
+        quote = await this.kis.quote(code, 'identified');
+        orderbook = await this.kis.orderbook(code, true);
+      }
     } catch (err) {
       this.recordThrottledOrderBlocked({
         level: 'warning',
@@ -8393,6 +8411,40 @@ export class PaperAutopilot {
         };
       });
 
+    const computeLocalOpenBuyReserveIfClean = (): number | null => {
+      const currentOrders = this.store.paperOrders();
+      if (currentOrders.some((o) => o.status === 'unknown' || o.status === 'sending')) {
+        return null;
+      }
+      const currentClaims = this.store.autopilotClaimsByRequestId(account);
+      const currentReserves = new Map<string, number>();
+      const currentOpenOrders = currentOrders
+        .filter((o) => ['accepted', 'partial', 'sending'].includes(o.status) && o.remaining > 0)
+        .map((o) => {
+          const syntheticKey = `req:${o.requestId}`;
+          const claim = currentClaims.get(o.requestId);
+          if (claim && claim.reservedAmount > 0) {
+            const proportionalReserve = Math.ceil(
+              claim.reservedAmount * (o.remaining / Math.max(1, o.qty)),
+            );
+            currentReserves.set(syntheticKey, proportionalReserve);
+          }
+          return {
+            brokerId: syntheticKey,
+            side: o.side,
+            price: o.price,
+            remaining: o.remaining,
+            cancelled: false,
+          };
+        });
+      return computeOpenBuyReserve(currentOpenOrders, currentReserves);
+    };
+
+    const prePlanOpenBuyReserve = computeLocalOpenBuyReserveIfClean();
+    const prePlanTradableCash = resolveAutopilotTradableCash(balance);
+    const prePlanTradableCashSource = resolveAutopilotTradableCashSource(balance);
+    let prefetchedBuyingPower: AutopilotPrefetchedBuyingPower | undefined;
+
     const plan = await planAutopilotBuyOrder({
       code,
       kind: cand.kind,
@@ -8411,7 +8463,40 @@ export class PaperAutopilot {
       candidateBudget: cand.allocatedBudget,
       exposureRoom: cand.exposureRoom,
       knownMarketBuyReserves,
-      fetchBuyingPower: (c, p) => this.kis.buyingPower(c, p),
+      fetchBuyingPower: async (c, p) => {
+        const power = await this.kis.buyingPower(c, p);
+        const postPowerBalance = this.kis.connection().balance;
+        const postPowerOpenBuyReserve = computeLocalOpenBuyReserveIfClean();
+        if (
+          c === code &&
+          prePlanOpenBuyReserve !== null &&
+          postPowerOpenBuyReserve !== null &&
+          postPowerOpenBuyReserve === prePlanOpenBuyReserve &&
+          postPowerBalance &&
+          resolveAutopilotTradableCash(postPowerBalance) === prePlanTradableCash &&
+          resolveAutopilotTradableCashSource(postPowerBalance) === prePlanTradableCashSource &&
+          postPowerBalance.cash === balance.cash &&
+          postPowerBalance.settlementCash === balance.settlementCash
+        ) {
+          prefetchedBuyingPower = {
+            code: c,
+            queriedPrice: p,
+            qty: power.qty,
+            cash: power.cash,
+            observedAtMs: this.kis.currentTimeMs(),
+            snapshotTradableCash: prePlanTradableCash,
+            snapshotTradableCashSource: prePlanTradableCashSource,
+            snapshotBalanceCash: postPowerBalance.cash,
+            ...(postPowerBalance.settlementCash !== undefined
+              ? { snapshotSettlementCash: postPowerBalance.settlementCash }
+              : {}),
+            snapshotOpenBuyReserve: postPowerOpenBuyReserve,
+          };
+        } else {
+          prefetchedBuyingPower = undefined;
+        }
+        return power;
+      },
     });
 
     if (!plan.ok) {
@@ -8478,6 +8563,7 @@ export class PaperAutopilot {
       expectedPolicyRevision: plannedRevision,
       exchangeNotice: this.effectiveNoticeFor(day),
       prefetchedQuote: quote,
+      ...(prefetchedBuyingPower ? { prefetchedBuyingPower } : {}),
       isRealtimeHalted: () => this.isRealtimeSymbolHalted(code),
       bestAsk1: plan.bestAsk1,
       bestMidPrice: plan.bestMidPrice,
