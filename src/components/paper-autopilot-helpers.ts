@@ -18,6 +18,7 @@ import {
 import { won, type PaperRiskBaselineSource, type PaperRiskSnapshot, type State, type StateSnapshot } from '../../shared/model';
 import {
   buildSymbolNameMap,
+  formatIsoKst,
   formatSignedPct,
   formatSignedWon,
   summarizePaperRiskTodayOrders,
@@ -153,6 +154,48 @@ export function readAutopilotSnapshot(state: State): PaperAutopilotSnapshot | un
     }
   }
   return undefined;
+}
+
+/**
+ * `StateSnapshot.alerting`에서 외부 웹훅 알림이 명시적으로 비활성(`alerting.enabled === false`)인지 판정한다.
+ * `alerting` 필드 자체가 부재(`undefined`)하거나 로컬 상태 미확인(`available === false`)일 때는 `false`를 반환해 오표시를 방지한다.
+ */
+export function isAlertingChannelExplicitlyDisabled(
+  state: State | null | undefined,
+  available = true,
+): boolean {
+  if (!available || !state || typeof state !== 'object' || !('alerting' in state)) {
+    return false;
+  }
+  const candidate = (state as Partial<StateSnapshot>).alerting;
+  if (!candidate || typeof candidate !== 'object') {
+    return false;
+  }
+  return candidate.enabled === false;
+}
+
+/**
+ * 활성 강제 정지 스냅샷에서 KST 정지 시각 및 경과 분 요약을 생성한다(정보가 없으면 `null`).
+ */
+export function formatAutopilotHaltElapsedLabel(
+  autopilot: Pick<PaperAutopilotSnapshot, 'haltedSince' | 'staleHaltMinutes'> | null | undefined,
+): string | null {
+  if (!autopilot) return null;
+  const parts: string[] = [];
+  if (typeof autopilot.haltedSince === 'string' && autopilot.haltedSince.trim().length > 0) {
+    const formatted = formatIsoKst(autopilot.haltedSince, '');
+    if (formatted) {
+      parts.push(`정지 시각 ${formatted} KST`);
+    }
+  }
+  if (
+    typeof autopilot.staleHaltMinutes === 'number' &&
+    Number.isFinite(autopilot.staleHaltMinutes) &&
+    autopilot.staleHaltMinutes >= 0
+  ) {
+    parts.push(`${Math.floor(autopilot.staleHaltMinutes)}분 경과`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 /**

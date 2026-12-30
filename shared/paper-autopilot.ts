@@ -331,6 +331,28 @@ export const protectiveResumeEvaluationSchema = z.strictObject({
 });
 export type ProtectiveResumeEvaluation = z.infer<typeof protectiveResumeEvaluationSchema>;
 
+export const autoReconcileStateSchema = z.enum([
+  'idle',
+  'scheduled',
+  'running',
+  'retrying',
+  'completed',
+  'incomplete',
+  'cancelled',
+]);
+export type AutoReconcileState = z.infer<typeof autoReconcileStateSchema>;
+
+export const autoReconcileStatusSummarySchema = z.strictObject({
+  state: autoReconcileStateSchema,
+  attemptsCompleted: z.int().min(0).max(2),
+  maxAttempts: z.literal(2),
+  nextScheduledAt: z.iso.datetime().nullable(),
+  lastObservedAt: z.iso.datetime().nullable(),
+  allUniqueTerminal: z.boolean(),
+  summary: z.string().max(400),
+});
+export type AutoReconcileStatusSummary = z.infer<typeof autoReconcileStatusSummarySchema>;
+
 export const paperAutopilotSnapshotSchema = z.strictObject({
   revision: z.int().positive(),
   armed: z.boolean(),
@@ -338,6 +360,14 @@ export const paperAutopilotSnapshotSchema = z.strictObject({
   phase: paperAutopilotPhaseSchema,
   wsMode: paperAutopilotWsModeSchema,
   haltReason: paperAutopilotHaltReasonSchema,
+  /** 활성 강제 정지(`phase === 'halted'`) 최초 진입 시각(ISO-8601). 하위 호환 optional. */
+  haltedSince: z.iso.datetime().nullable().optional(),
+  /** 활성 강제 정지 경과 시간(분 단위 정수). 정지 상태가 아니거나 시각 미상 시 null. 하위 호환 optional. */
+  staleHaltMinutes: z.int().nonnegative().nullable().optional(),
+  /** KRX 영업일 정규장 시간대 내 장기 정지 임계(5분 이상) 도달 여부. 하위 호환 optional. */
+  isProlongedHalt: z.boolean().optional(),
+  /** `unknown_order` 정지 직후 제한된 자동 읽기 전용 대조 실행 상태 요약. 하위 호환 optional. */
+  autoReconcileStatus: autoReconcileStatusSummarySchema.nullable().optional(),
   /** 당일 개장·전일 마감 기준자산 미검증 여부(`true`면 신규 매수 보류 · 보호매도 전용). 하위 호환 optional. */
   baselineUnverified: z.boolean().optional(),
   protectiveResumeOnRestart: z.boolean().optional(),
@@ -403,6 +433,33 @@ export const AUTOPILOT_WS_YIELD_STOP_BUFFER_PCT = 1.0;
 export const AUTOPILOT_WS_RETRY_BASE_MS = 5_000;
 /** `live_ws` 상태에서도 관리 보유 종목의 실시간 틱이 이 시간(ms) 이상 갱신되지 않으면 REST 손절 방어 폴링을 병행한다. */
 export const AUTOPILOT_LIVE_WS_STALE_HOLDING_MS = 30_000;
+/** `unknown_order` 강제 정지 직후 자동 읽기 전용 대조 백오프 오프셋(`[+5초, +25초]` 최대 2회, `#531` Q1 확정). */
+export const UNKNOWN_ORDER_AUTO_RECONCILE_OFFSETS_MS = [5_000, 25_000] as const;
+/** 장기 정지 로컬 무-KIS 워치독 주기(60초). */
+export const PROLONGED_HALT_WATCHDOG_INTERVAL_MS = 60_000;
+/** KRX 정규장 내 장기 정지 경보 마일스톤(`[5, 15, 30, 60, 120]`분, 이후 60분 간격, `#531` Q3 확정). */
+export const PROLONGED_HALT_MILESTONES_MINUTES = [5, 15, 30, 60, 120] as const;
+export const PROLONGED_HALT_REPEAT_MINUTES = 60;
+
+/**
+ * 경과 분(`elapsedMinutes`)에 대해 현재 도달한 최고 장기 정지 마일스톤(분)을 반환한다.
+ * - `5분` 미만이면 `null`을 반환한다.
+ * - `120분` 이후에는 `60분` 간격(`120, 180, 240, ...`)을 반환하며, 프로세스 재시작 시에도 통과한 최고 단계 1개만 결정한다.
+ */
+export function computeHighestProlongedHaltMilestone(elapsedMinutes: number): number | null {
+  if (!Number.isFinite(elapsedMinutes) || elapsedMinutes < PROLONGED_HALT_MILESTONES_MINUTES[0]) {
+    return null;
+  }
+  const whole = Math.floor(elapsedMinutes);
+  if (whole >= 120) {
+    return 120 + Math.floor((whole - 120) / PROLONGED_HALT_REPEAT_MINUTES) * PROLONGED_HALT_REPEAT_MINUTES;
+  }
+  for (let i = PROLONGED_HALT_MILESTONES_MINUTES.length - 1; i >= 0; i--) {
+    const m = PROLONGED_HALT_MILESTONES_MINUTES[i]!;
+    if (whole >= m) return m;
+  }
+  return null;
+}
 
 /**
  * 2023년 이후 통합 KRX 호가단위(코스피·코스닥 공통 주식 / 국내 상장 ETF) 단일 진실 원천(`shared/quant/friction.ts`) 재노출.

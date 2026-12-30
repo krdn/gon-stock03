@@ -44,8 +44,10 @@ import {
   evaluatePolicyDraft,
   filterAutopilotEvents,
   formatAutopilotActionError,
+  formatAutopilotHaltElapsedLabel,
   formatVoteChip,
   getStopDistanceTone,
+  isAlertingChannelExplicitlyDisabled,
   isAutopilotPolicyHash,
   mergeUserChangesOntoLatestPolicy,
   policyToFormDraft,
@@ -374,6 +376,10 @@ export function PaperAutopilotCockpit({
 
   const haltGuide = autopilot.haltReason ? AUTOPILOT_HALT_GUIDANCE[autopilot.haltReason] : null;
   const showHaltBanner = autopilot.haltReason !== null || autopilot.phase === 'halted';
+  const haltElapsedLabel = showHaltBanner ? formatAutopilotHaltElapsedLabel(autopilot) : null;
+  const alertingExplicitlyDisabled = showHaltBanner
+    ? isAlertingChannelExplicitlyDisabled(state, available)
+    : false;
   const showProtectiveOnlyBanner =
     autopilot.protectiveOnlyLatch || autopilot.phase === 'protective_only';
   const showDefenseBanner =
@@ -916,12 +922,39 @@ export function PaperAutopilotCockpit({
                 <div className="ap-banner-text">
                   <strong role="status" aria-live="polite">
                     직전 강제 정지 이력 ({haltGuide ? haltGuide.title : '안전 정지 상태'})
+                    {autopilot.isProlongedHalt ? ' · 장기 정지 지속 중' : ''}
                   </strong>
                   <p>
                     {haltGuide
                       ? haltGuide.description
                       : '직전 실행에서 안전 정지가 발생했습니다. 원인이 해소되었으면 다시 가동할 수 있습니다.'}
                   </p>
+                  {(haltElapsedLabel ||
+                    Boolean(autopilot.autoReconcileStatus?.summary) ||
+                    alertingExplicitlyDisabled) && (
+                    <p data-testid="autopilot-halt-meta">
+                      {haltElapsedLabel && (
+                        <span data-testid="autopilot-halt-elapsed">{haltElapsedLabel}</span>
+                      )}
+                      {haltElapsedLabel && autopilot.autoReconcileStatus?.summary ? ' · ' : ''}
+                      {autopilot.autoReconcileStatus?.summary && (
+                        <span data-testid="autopilot-auto-reconcile-summary">
+                          {autopilot.autoReconcileStatus.summary}
+                        </span>
+                      )}
+                      {alertingExplicitlyDisabled && (
+                        <>
+                          {haltElapsedLabel || autopilot.autoReconcileStatus?.summary ? ' ' : ''}
+                          <span
+                            className="ap-pill tone-warn"
+                            data-testid="autopilot-alerting-disabled-badge"
+                          >
+                            외부 웹훅 알림 비활성
+                          </span>
+                        </>
+                      )}
+                    </p>
+                  )}
                 </div>
               </div>
               {renderRecoveryLink(

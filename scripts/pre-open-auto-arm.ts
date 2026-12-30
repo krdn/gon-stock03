@@ -223,6 +223,7 @@ interface StateApiPayload {
     day?: unknown;
     armed?: unknown;
     phase?: unknown;
+    haltReason?: unknown;
     wsMode?: unknown;
     protectiveOnlyLatch?: unknown;
     calendarFresh?: unknown;
@@ -289,6 +290,17 @@ function validatePrecheckState(state: StateApiPayload | null): PrecheckValidatio
       ok: false,
       reasonCode: 'RISK_HALTED',
       detail: '전역 긴급정지(risk.halted)가 활성화되어 있어 자동 무장을 차단했습니다.',
+    };
+  }
+  if (
+    state.autopilot?.phase === 'halted' ||
+    (state.autopilot?.haltReason !== null && state.autopilot?.haltReason !== undefined)
+  ) {
+    return {
+      ok: false,
+      reasonCode: 'AUTOPILOT_HALTED',
+      detail:
+        '자율 모의매매가 강제 정지(halted) 상태이므로 운영자 수동 점검·재가동 전에는 자동 무장을 차단합니다.',
     };
   }
   if (

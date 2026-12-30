@@ -755,6 +755,7 @@ export function makeServer(
   });
   if (!demoOfflineOnly && !approval && !contract) {
     autopilot.startIdlePreOpenBackfillTimer();
+    autopilot.startProlongedHaltWatchdogTimer();
   }
   const emitSafeRiskHookWarningLine = (line: string): void => {
     try {

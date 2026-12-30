@@ -27,6 +27,7 @@ export {
 
 export const P0_ALERT_EVENT_TYPES = [
   'halted',
+  'autopilot_halt_prolonged',
   'reconcile_contradiction',
   'foreign_order',
   'circuit_breaker',
@@ -360,7 +361,7 @@ export class P0AlertNotifier {
 
   private sanitizeEntityKey(raw: string | undefined): string {
     const base = (raw ?? 'global').trim() || 'global';
-    return this.sanitize(base).replace(/[\x00-\x1f\x7f\s]+/g, '_').slice(0, 120) || 'global';
+    return this.sanitize(base).replace(/[\x00-\x1f\x7f\s]+/g, '_').slice(0, 160) || 'global';
   }
 
   private pruneCooldownEntries(nowMs: number): void {

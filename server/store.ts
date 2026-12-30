@@ -396,6 +396,16 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+export class AutopilotHaltedConflictError extends Error {
+  readonly reasonCode = 'AUTOPILOT_HALTED' as const;
+  constructor(readonly haltReason: string | null) {
+    super(
+      '자율 모의매매가 강제 정지(halted) 상태이므로 운영자 수동 점검·재가동 전에는 장전 자동 무장을 실행할 수 없습니다.',
+    );
+    this.name = 'AutopilotHaltedConflictError';
+  }
+}
+
 export class Store {
   private db: DatabaseSync;
   readonly accountLease: AccountLeaseManager;
@@ -768,6 +778,8 @@ export class Store {
           sessionId?: unknown;
           halted?: unknown;
           haltReason?: unknown;
+          haltedAt?: unknown;
+          haltedAccount?: unknown;
         };
         const migratedPolicy = this.migrateStoredAutopilotPolicy(parsedCfg.policy);
         autopilotWasArmed = parsedCfg.armed === true;
@@ -780,8 +792,20 @@ export class Store {
         capturedPriorHalted = parsedCfg.halted === true;
         capturedPriorHaltReason =
           capturedPriorHalted && typeof parsedCfg.haltReason === 'string' ? parsedCfg.haltReason : null;
+        const capturedPriorHaltedAt =
+          capturedPriorHalted &&
+          typeof parsedCfg.haltedAt === 'string' &&
+          Number.isFinite(Date.parse(parsedCfg.haltedAt))
+            ? parsedCfg.haltedAt
+            : null;
+        const capturedPriorHaltedAccount =
+          capturedPriorHalted &&
+          typeof parsedCfg.haltedAccount === 'string' &&
+          parsedCfg.haltedAccount.trim().length > 0
+            ? parsedCfg.haltedAccount.trim()
+            : null;
         if (autopilotWasArmed) {
-          // Store 생성자는 DB armed만 안전 해제하고 직전 컨텍스트/halted는 영속 보존한다(재개 판단은 절대 수행하지 않음).
+          // Store 생성자는 DB armed만 안전 해제하고 직전 컨텍스트/halted/haltedAt은 영속 보존한다(재개 판단은 절대 수행하지 않음).
           this.db
             .prepare('UPDATE autopilot_config SET body=? WHERE id=1')
             .run(
@@ -793,6 +817,8 @@ export class Store {
                 sessionId: null,
                 halted: capturedPriorHalted,
                 haltReason: capturedPriorHaltReason,
+                haltedAt: capturedPriorHaltedAt,
+                haltedAccount: capturedPriorHaltedAccount,
               }),
             );
         }
@@ -808,6 +834,8 @@ export class Store {
               sessionId: null,
               halted: false,
               haltReason: null,
+              haltedAt: null,
+              haltedAccount: null,
             }),
           );
       }
@@ -2230,6 +2258,50 @@ export class Store {
     this.db.prepare('INSERT INTO paper_audit VALUES (?,?,?)').run(entry.id, entry.requestId, JSON.stringify(entry)); return entry;
   }
   /**
+   * 활성 `paper_orders` 행을 트랜잭션 내에서 다시 읽어 여전히 `status === 'unknown'`일 때만
+   * 다른 원장 필드·체결 원장·포지션 소유자를 일절 건드리지 않고 `unknownObservation` 메타와
+   * `actor: 'system', action: 'recovery-inspect'` 감사 요약(`evidence` 비포함)만 원자적으로 기록한다.
+   */
+  recordUnknownOrderObservationInTx(
+    requestId: string,
+    orderObservation: import('../shared/model.ts').UnknownOrderObservation,
+    auditObservation: import('../shared/model.ts').UnknownOrderObservation = orderObservation,
+  ): PaperOrder | null {
+    const apply = (): PaperOrder | null => {
+      if (this.db.prepare('SELECT 1 FROM paper_orders_archive WHERE request_id=?').get(requestId)) {
+        return null;
+      }
+      const row = this.db
+        .prepare('SELECT body FROM paper_orders WHERE request_id=?')
+        .get(requestId) as { body?: unknown } | undefined;
+      if (!row?.body) return null;
+      const latest = JSON.parse(String(row.body)) as PaperOrder;
+      if (latest.status !== 'unknown') {
+        return null;
+      }
+      const updated: PaperOrder = {
+        ...latest,
+        unknownObservation: orderObservation,
+      };
+      this.db
+        .prepare('UPDATE paper_orders SET body=? WHERE request_id=?')
+        .run(JSON.stringify(updated), requestId);
+      this.appendPaperAudit({
+        requestId,
+        actor: 'system',
+        action: 'recovery-inspect',
+        before: 'unknown',
+        after: 'unknown',
+        autoObservation: auditObservation,
+      });
+      return updated;
+    };
+    if (this.db.isTransaction) {
+      return apply();
+    }
+    return this.runInImmediateTx(apply);
+  }
+  /**
    * 종결 주문에 대한 사후 브로커 응답 모순(`reconcile_contradiction`) 서명을 영속 저장하고,
    * 서버 재시작 이후에도 동일 요청·동일 모순 서명에 대한 경보·감사 중복 폭주를 차단한다.
    */
@@ -2410,6 +2482,8 @@ export class Store {
     sessionId: string | null;
     halted: boolean;
     haltReason: string | null;
+    haltedAt: string | null;
+    haltedAccount: string | null;
   } {
     const row = this.db.prepare('SELECT revision, body FROM autopilot_config WHERE id=1').get();
     if (!row) {
@@ -2422,6 +2496,8 @@ export class Store {
         sessionId: null,
         halted: false,
         haltReason: null,
+        haltedAt: null,
+        haltedAccount: null,
       };
     }
     const parsed = JSON.parse(String(row.body)) as {
@@ -2432,6 +2508,8 @@ export class Store {
       sessionId?: unknown;
       halted?: unknown;
       haltReason?: unknown;
+      haltedAt?: unknown;
+      haltedAccount?: unknown;
     };
     const policy = this.migrateStoredAutopilotPolicy(parsed.policy);
     const armedAt = typeof parsed.armedAt === 'string' ? parsed.armedAt : null;
@@ -2440,6 +2518,18 @@ export class Store {
         ? parsed.armedDay
         : isoTimestampToKstDay(armedAt);
     const halted = parsed.halted === true;
+    const haltedAt =
+      halted &&
+      typeof parsed.haltedAt === 'string' &&
+      Number.isFinite(Date.parse(parsed.haltedAt))
+        ? parsed.haltedAt
+        : null;
+    const haltedAccount =
+      halted &&
+      typeof parsed.haltedAccount === 'string' &&
+      parsed.haltedAccount.trim().length > 0
+        ? parsed.haltedAccount.trim()
+        : null;
     return {
       revision: Number(row.revision),
       policy,
@@ -2449,6 +2539,8 @@ export class Store {
       sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : null,
       halted,
       haltReason: halted && typeof parsed.haltReason === 'string' ? parsed.haltReason : null,
+      haltedAt,
+      haltedAccount,
     };
   }
   updateAutopilotPolicy(
@@ -2490,6 +2582,8 @@ export class Store {
         sessionId: current.sessionId,
         halted: current.halted,
         haltReason: current.haltReason,
+        haltedAt: current.haltedAt,
+        haltedAccount: current.haltedAccount,
       });
       this.db
         .prepare(
@@ -2510,10 +2604,14 @@ export class Store {
       armedDay?: string | null;
       sessionId?: string | null;
       clearHalt?: boolean;
+      forbidClearHaltIfHalted?: boolean;
       clearPriorRestartContext?: boolean;
     },
   ) {
     const current = this.autopilotConfig();
+    if (armed && extra?.forbidClearHaltIfHalted && current.halted) {
+      throw new AutopilotHaltedConflictError(current.haltReason);
+    }
     const resolvedArmedAt = armed ? armedAt : null;
     const resolvedArmedDay = armed
       ? (extra?.armedDay !== undefined ? extra.armedDay : isoTimestampToKstDay(resolvedArmedAt))
@@ -2521,6 +2619,8 @@ export class Store {
     const resolvedSessionId = armed ? (extra?.sessionId ?? current.sessionId) : null;
     const nextHalted = extra?.clearHalt ? false : current.halted;
     const nextHaltReason = nextHalted ? current.haltReason : null;
+    const nextHaltedAt = nextHalted ? current.haltedAt : null;
+    const nextHaltedAccount = nextHalted ? current.haltedAccount : null;
     const body = JSON.stringify({
       policy: current.policy,
       armed,
@@ -2529,6 +2629,8 @@ export class Store {
       sessionId: resolvedSessionId,
       halted: nextHalted,
       haltReason: nextHaltReason,
+      haltedAt: nextHaltedAt,
+      haltedAccount: nextHaltedAccount,
     });
     this.db
       .prepare(
@@ -2548,6 +2650,7 @@ export class Store {
       armedDay?: string | null;
       sessionId?: string | null;
       clearHalt?: boolean;
+      forbidClearHaltIfHalted?: boolean;
       clearPriorRestartContext?: boolean;
     },
   ) {
@@ -2560,11 +2663,38 @@ export class Store {
     });
   }
   /**
-   * 자율 모의매매 자체 긴급 정지(`halted` / `haltReason`) 상태를 `autopilot_config`에 영속 저장한다.
+   * 자율 모의매매 자체 긴급 정지(`halted` / `haltReason` / `haltedAt` / `haltedAccount`) 상태를 `autopilot_config`에 영속 저장한다.
+   * 동일 계좌의 연속 정지 회차(`current.halted === true`)에서는 기존 최초 `haltedAt`을 덮어쓰지 않고 보존한다.
    */
-  setAutopilotHaltedState(halted: boolean, haltReason: string | null): void {
+  setAutopilotHaltedState(
+    halted: boolean,
+    haltReason: string | null,
+    options?: { haltedAt?: string | null; haltedAccount?: string | null },
+  ): string | null {
+    let persistedHaltedAt: string | null = null;
     const apply = () => {
       const current = this.autopilotConfig();
+      const requestedAccount =
+        typeof options?.haltedAccount === 'string' && options.haltedAccount.trim().length > 0
+          ? options.haltedAccount.trim()
+          : null;
+      let resolvedHaltedAt: string | null = null;
+      let resolvedHaltedAccount: string | null = null;
+      if (halted) {
+        const sameAccount =
+          requestedAccount === null ||
+          current.haltedAccount === null ||
+          current.haltedAccount === requestedAccount;
+        const preserveExisting = current.halted && sameAccount && current.haltedAt !== null;
+        const candidateAt =
+          typeof options?.haltedAt === 'string' && Number.isFinite(Date.parse(options.haltedAt))
+            ? options.haltedAt
+            : new Date().toISOString();
+        resolvedHaltedAt = preserveExisting ? current.haltedAt : candidateAt;
+        resolvedHaltedAccount =
+          requestedAccount ?? (sameAccount ? current.haltedAccount : null);
+      }
+      persistedHaltedAt = resolvedHaltedAt;
       const body = JSON.stringify({
         policy: current.policy,
         armed: halted ? false : current.armed,
@@ -2573,6 +2703,8 @@ export class Store {
         sessionId: halted ? null : current.sessionId,
         halted,
         haltReason: halted ? haltReason : null,
+        haltedAt: resolvedHaltedAt,
+        haltedAccount: resolvedHaltedAccount,
       });
       this.db
         .prepare(
@@ -2585,6 +2717,7 @@ export class Store {
     } else {
       this.runInImmediateTx(apply);
     }
+    return persistedHaltedAt;
   }
   /**
    * `Store` 생성자 시점에 캡처된 직전 세션 자율 운용 컨텍스트를 조회한다.

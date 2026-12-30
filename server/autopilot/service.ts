@@ -18,7 +18,11 @@ import {
   AUTOPILOT_WS_YIELD_QUOTE_FRESH_MS,
   AUTOPILOT_WS_YIELD_STOP_BUFFER_PCT,
   DEFAULT_PAPER_AUTOPILOT_POLICY,
+  MAX_AUTOPILOT_EVENTS,
   MAX_AUTOPILOT_WS_SUBSCRIPTIONS,
+  PROLONGED_HALT_WATCHDOG_INTERVAL_MS,
+  UNKNOWN_ORDER_AUTO_RECONCILE_OFFSETS_MS,
+  computeHighestProlongedHaltMilestone,
   paperAutopilotArmInputSchema,
   paperAutopilotDailyCloseSchema,
   paperAutopilotDisarmInputSchema,
@@ -26,6 +30,7 @@ import {
   paperAutopilotPolicyUpdateInputSchema,
   paperAutopilotSnapshotSchema,
   protectiveResumeEvaluationSchema,
+  type AutoReconcileStatusSummary,
   type PaperAutopilotDailyClose,
   type PaperAutopilotEvent,
   type PaperAutopilotEventKind,
@@ -49,6 +54,7 @@ import {
 } from '../kis.ts';
 import type { MarketDataSync } from '../market-sync.ts';
 import { seoulDay } from '../morning.ts';
+import { redactSensitiveValue } from '../redact.ts';
 import {
   AUTOPILOT_SUBMIT_CAPABILITY,
   AutopilotSignalInvalidatedNotSent,
@@ -610,6 +616,23 @@ export class PaperAutopilot {
   private phase: PaperAutopilotPhase;
   private wsMode: PaperAutopilotWsMode = 'idle';
   private haltReason: PaperAutopilotHaltReason = null;
+  private haltedSince: string | null = null;
+  private haltedAccount: string | null = null;
+  private haltSequenceId = 0;
+  private activeHaltEpisode: {
+    sequenceId: number;
+    account: string;
+    reason: Exclude<PaperAutopilotHaltReason, null>;
+    haltedSince: string;
+    unknownAutoReconcileConsumed: boolean;
+  } | null = null;
+  private unknownAutoReconcileTimer?: ReturnType<typeof setTimeout>;
+  private unknownAutoReconcileAbortController: AbortController | null = null;
+  private unknownAutoReconcileInFlight = false;
+  private autoReconcileStatus: AutoReconcileStatusSummary | null = null;
+  private prolongedHaltWatchdogTimer?: ReturnType<typeof setInterval>;
+  private readonly journaledProlongedMilestones = new Map<string, number>();
+  private readonly webhookQueuedProlongedMilestones = new Map<string, number>();
   private protectiveOnlyLatch = false;
   private lastProtectiveResumeEvaluation: ProtectiveResumeEvaluation | null = null;
   private lastDefensePollAt: string | null = null;
@@ -662,6 +685,8 @@ export class PaperAutopilot {
     armedAt: string | null;
     halted?: boolean;
     haltReason?: string | null;
+    haltedAt?: string | null;
+    haltedAccount?: string | null;
     clearHalt?: boolean;
     clearPriorRestartContext?: boolean;
   } | null = null;
@@ -731,9 +756,30 @@ export class PaperAutopilot {
         this.lastKnownConfig = { revision: persistedCfg.revision, policy: persistedCfg.policy };
         if (persistedCfg.halted) {
           const parsedReason = paperAutopilotHaltReasonSchema.safeParse(persistedCfg.haltReason);
-          this.phase = 'halted';
-          this.haltReason =
+          const resolvedReason: Exclude<PaperAutopilotHaltReason, null> =
             parsedReason.success && parsedReason.data !== null ? parsedReason.data : 'risk_halted';
+          const currentAccount = this.accountKey();
+          this.phase = 'halted';
+          this.haltReason = resolvedReason;
+          const samePersistedAccount =
+            persistedCfg.haltedAccount === null || persistedCfg.haltedAccount === currentAccount;
+          // Minor 1: 저장된 정지 계좌가 명시적으로 현재 계좌와 다르면 현재 계좌의 과거 정지 이벤트를 끌어와 오복원하지 않는다.
+          const restoredHaltedAt = samePersistedAccount
+            ? (persistedCfg.haltedAt ??
+              this.findFallbackHaltedSinceFromEvents(currentAccount, resolvedReason))
+            : null;
+          this.haltedSince = restoredHaltedAt;
+          this.haltedAccount = samePersistedAccount ? currentAccount : persistedCfg.haltedAccount;
+          if (samePersistedAccount) {
+            const seq = ++this.haltSequenceId;
+            this.activeHaltEpisode = {
+              sequenceId: seq,
+              account: currentAccount,
+              reason: resolvedReason,
+              haltedSince: restoredHaltedAt ?? new Date(this.now()).toISOString(),
+              unknownAutoReconcileConsumed: resolvedReason === 'unknown_order',
+            };
+          }
         }
         const initialRisk = this.store.read().risk;
         const initSig = this.riskSignature(initialRisk);
@@ -932,6 +978,330 @@ export class PaperAutopilot {
     return this.kis.configured() ? this.kis.accountFingerprint() : 'unconfigured';
   }
 
+  /**
+   * 기존 DB 행(`halted === true`이나 `haltedAt` 필드 미존재)에서 동일 계좌·동일 사유·동일 정지 회차의
+   * 최신 `halted` 이벤트 시각을 안전하게 역탐색한다(`armed`/`disarmed` 경계를 넘지 않음).
+   */
+  private findFallbackHaltedSinceFromEvents(
+    account: string,
+    reason: Exclude<PaperAutopilotHaltReason, null>,
+  ): string | null {
+    if (account === 'unconfigured') return null;
+    try {
+      const events = this.store.autopilotEvents(account, MAX_AUTOPILOT_EVENTS);
+      for (const ev of events) {
+        if (ev.kind === 'armed' || ev.kind === 'disarmed') {
+          break;
+        }
+        if (ev.kind !== 'halted') continue;
+        const matchesReason =
+          ev.title.includes(`(${reason})`) ||
+          (reason === 'reconcile_failed' && ev.title.includes('초기 계좌·주문 대조 실패'));
+        if (matchesReason && Number.isFinite(Date.parse(ev.at))) {
+          return ev.at;
+        }
+      }
+    } catch {
+      // 잠금 또는 읽기 실패 시 null 반환
+    }
+    return null;
+  }
+
+  private readAlertingEnabledSafe(): boolean {
+    try {
+      return typeof this.notifier?.snapshot === 'function'
+        ? this.notifier.snapshot().enabled === true
+        : false;
+    } catch {
+      return false;
+    }
+  }
+
+  private emitAutopilotHaltJournal(payload: Record<string, unknown>): void {
+    try {
+      const htsId = this.realtime.configuredHtsId();
+      const approvalKey = this.realtime.configuredApprovalKey();
+      const sanitized = redactSensitiveValue(
+        payload,
+        [htsId, approvalKey],
+        process.env,
+        (text) => this.sanitizeText(text),
+      );
+      console.error(JSON.stringify(sanitized));
+    } catch {
+      // 저널 출력 오류는 정지·감시 경로로 전파하지 않음
+    }
+  }
+
+  private countUnresolvedUnknownOrdersSafe(includeSendingForUnknownHalt = false): number {
+    try {
+      const count = this.store
+        .paperOrders()
+        .filter(
+          (o) =>
+            o.status === 'unknown' ||
+            (includeSendingForUnknownHalt && o.status === 'sending'),
+        ).length;
+      return includeSendingForUnknownHalt ? Math.max(1, count) : count;
+    } catch {
+      return includeSendingForUnknownHalt ? 1 : 0;
+    }
+  }
+
+  /**
+   * `autoReconcileStatus.summary`(`z.string().max(400)`) 스키마 상한을 절대 초과하지 않도록
+   * 본문과 접미사를 마스킹·조합한 최종 문자열을 400자 이내로 클램프한다(`#531` M5).
+   */
+  private formatAutoReconcileSummary(base: string, suffix = ''): string {
+    const MAX_SUMMARY_LEN = 400;
+    const cleanBase = this.sanitizeText(base).trim();
+    const cleanSuffix = suffix ? this.sanitizeText(suffix) : '';
+    if (cleanBase.length + cleanSuffix.length <= MAX_SUMMARY_LEN) {
+      return `${cleanBase}${cleanSuffix}`;
+    }
+    if (cleanSuffix.length >= MAX_SUMMARY_LEN) {
+      return cleanSuffix.slice(0, MAX_SUMMARY_LEN);
+    }
+    const baseBudget = MAX_SUMMARY_LEN - cleanSuffix.length;
+    const truncatedBase =
+      baseBudget > 1
+        ? `${cleanBase.slice(0, baseBudget - 1).trimEnd()}…`
+        : cleanBase.slice(0, baseBudget);
+    return `${truncatedBase}${cleanSuffix}`.slice(0, MAX_SUMMARY_LEN);
+  }
+
+  private cancelUnknownAutoReconcile(
+    reason: 'closed' | 'arm_requested' | 'disarmed' | 'account_changed' | 'reason_changed',
+  ): void {
+    if (this.unknownAutoReconcileTimer !== undefined) {
+      clearTimeout(this.unknownAutoReconcileTimer);
+      this.unknownAutoReconcileTimer = undefined;
+    }
+    if (this.unknownAutoReconcileAbortController !== null) {
+      try {
+        this.unknownAutoReconcileAbortController.abort(
+          new Error(`unknown_auto_reconcile_cancelled:${reason}`),
+        );
+      } catch {
+        // ignore abort error
+      }
+      this.unknownAutoReconcileAbortController = null;
+    }
+    this.unknownAutoReconcileInFlight = false;
+    if (
+      this.autoReconcileStatus &&
+      (this.autoReconcileStatus.state === 'scheduled' ||
+        this.autoReconcileStatus.state === 'running' ||
+        this.autoReconcileStatus.state === 'retrying')
+    ) {
+      const prevSummary = this.autoReconcileStatus.summary;
+      const nextSummary = prevSummary.endsWith(' (취소됨)')
+        ? this.formatAutoReconcileSummary(prevSummary)
+        : this.formatAutoReconcileSummary(prevSummary, ' (취소됨)');
+      this.autoReconcileStatus = {
+        ...this.autoReconcileStatus,
+        state: 'cancelled',
+        nextScheduledAt: null,
+        summary: nextSummary,
+      };
+    }
+  }
+
+  private clearActiveHaltState(
+    cancelReason: 'arm_requested' | 'disarmed' | 'account_changed' = 'disarmed',
+  ): void {
+    this.cancelUnknownAutoReconcile(cancelReason);
+    this.haltedSince = null;
+    this.haltedAccount = null;
+    this.activeHaltEpisode = null;
+    this.autoReconcileStatus = null;
+  }
+
+  private isAutoReconcileEpisodeValid(expectedSeq: number, expectedAccount: string): boolean {
+    if (this.closed || this.dedicatedRun) return false;
+    if (this.armed || this.armInFlight !== null || this.phase !== 'halted') return false;
+    if (this.haltReason !== 'unknown_order') return false;
+    if (!this.activeHaltEpisode || this.activeHaltEpisode.sequenceId !== expectedSeq) return false;
+    if (this.accountKey() !== expectedAccount) return false;
+    return true;
+  }
+
+  private scheduleUnknownAutoReconcile(params: {
+    episodeSeq: number;
+    episodeAccount: string;
+    haltStartedMs: number;
+    attempt: 1 | 2;
+    delayMs: number;
+  }): void {
+    if (this.closed || this.dedicatedRun || !this.kis.configured()) return;
+    if (!this.isAutoReconcileEpisodeValid(params.episodeSeq, params.episodeAccount)) return;
+    if (this.unknownAutoReconcileTimer !== undefined) {
+      clearTimeout(this.unknownAutoReconcileTimer);
+      this.unknownAutoReconcileTimer = undefined;
+    }
+    const safeDelayMs = Math.max(0, Math.trunc(params.delayMs));
+    const scheduledIso = new Date(this.now() + safeDelayMs).toISOString();
+    if (params.attempt === 1) {
+      this.autoReconcileStatus = {
+        state: 'scheduled',
+        attemptsCompleted: 0,
+        maxAttempts: 2,
+        nextScheduledAt: scheduledIso,
+        lastObservedAt: null,
+        allUniqueTerminal: false,
+        summary: '1차 자동 읽기 전용 대조 예약됨 (+5초)',
+      };
+    } else if (this.autoReconcileStatus) {
+      this.autoReconcileStatus = {
+        ...this.autoReconcileStatus,
+        state: 'retrying',
+        nextScheduledAt: scheduledIso,
+      };
+    }
+
+    const timer = setTimeout(() => {
+      if (this.unknownAutoReconcileTimer === timer) {
+        this.unknownAutoReconcileTimer = undefined;
+      }
+      void this.executeUnknownAutoReconcileAttempt(params);
+    }, safeDelayMs);
+    timer.unref?.();
+    this.unknownAutoReconcileTimer = timer;
+  }
+
+  private async executeUnknownAutoReconcileAttempt(params: {
+    episodeSeq: number;
+    episodeAccount: string;
+    haltStartedMs: number;
+    attempt: 1 | 2;
+  }): Promise<void> {
+    if (
+      this.closed ||
+      this.unknownAutoReconcileInFlight ||
+      !this.isAutoReconcileEpisodeValid(params.episodeSeq, params.episodeAccount)
+    ) {
+      return;
+    }
+    this.unknownAutoReconcileInFlight = true;
+    const controller = new AbortController();
+    this.unknownAutoReconcileAbortController = controller;
+    this.autoReconcileStatus = {
+      state: 'running',
+      attemptsCompleted: params.attempt === 1 ? 0 : 1,
+      maxAttempts: 2,
+      nextScheduledAt: null,
+      lastObservedAt: this.autoReconcileStatus?.lastObservedAt ?? null,
+      allUniqueTerminal: false,
+      summary: `${params.attempt}차 자동 읽기 전용 대조 실행 중`,
+    };
+
+    try {
+      const res = await this.paper.observeUnknownOrdersReadOnly({
+        attempt: params.attempt,
+        signal: controller.signal,
+        expectedAccountFingerprint: params.episodeAccount,
+        now: this.now,
+        isStillValid: () =>
+          this.isAutoReconcileEpisodeValid(params.episodeSeq, params.episodeAccount),
+      });
+
+      if (
+        res.aborted ||
+        !this.isAutoReconcileEpisodeValid(params.episodeSeq, params.episodeAccount)
+      ) {
+        return;
+      }
+
+      const doneIso = new Date(this.now()).toISOString();
+      if (res.querySucceeded && res.allUniqueTerminal) {
+        this.autoReconcileStatus = {
+          state: 'completed',
+          attemptsCompleted: params.attempt,
+          maxAttempts: 2,
+          nextScheduledAt: null,
+          lastObservedAt: doneIso,
+          allUniqueTerminal: true,
+          summary: this.formatAutoReconcileSummary(res.summary),
+        };
+        return;
+      }
+
+      if (params.attempt === 1) {
+        const targetSecondMs =
+          params.haltStartedMs + UNKNOWN_ORDER_AUTO_RECONCILE_OFFSETS_MS[1];
+        const delay2Ms = Math.max(0, targetSecondMs - this.now());
+        const nextIso = new Date(this.now() + delay2Ms).toISOString();
+        this.autoReconcileStatus = {
+          state: 'retrying',
+          attemptsCompleted: 1,
+          maxAttempts: 2,
+          nextScheduledAt: nextIso,
+          lastObservedAt: doneIso,
+          allUniqueTerminal: false,
+          summary: this.formatAutoReconcileSummary(res.summary, ' · 2차 자동 대조 예약됨 (+25초)'),
+        };
+        this.scheduleUnknownAutoReconcile({
+          episodeSeq: params.episodeSeq,
+          episodeAccount: params.episodeAccount,
+          haltStartedMs: params.haltStartedMs,
+          attempt: 2,
+          delayMs: delay2Ms,
+        });
+      } else {
+        this.autoReconcileStatus = {
+          state: 'incomplete',
+          attemptsCompleted: 2,
+          maxAttempts: 2,
+          nextScheduledAt: null,
+          lastObservedAt: doneIso,
+          allUniqueTerminal: false,
+          summary: this.formatAutoReconcileSummary(res.summary),
+        };
+      }
+    } catch {
+      if (!this.isAutoReconcileEpisodeValid(params.episodeSeq, params.episodeAccount)) {
+        return;
+      }
+      const errIso = new Date(this.now()).toISOString();
+      if (params.attempt === 1) {
+        const targetSecondMs =
+          params.haltStartedMs + UNKNOWN_ORDER_AUTO_RECONCILE_OFFSETS_MS[1];
+        const delay2Ms = Math.max(0, targetSecondMs - this.now());
+        this.autoReconcileStatus = {
+          state: 'retrying',
+          attemptsCompleted: 1,
+          maxAttempts: 2,
+          nextScheduledAt: new Date(this.now() + delay2Ms).toISOString(),
+          lastObservedAt: errIso,
+          allUniqueTerminal: false,
+          summary: '1차 자동 읽기 전용 대조 미완료 · 2차 자동 대조 예약됨 (+25초)',
+        };
+        this.scheduleUnknownAutoReconcile({
+          episodeSeq: params.episodeSeq,
+          episodeAccount: params.episodeAccount,
+          haltStartedMs: params.haltStartedMs,
+          attempt: 2,
+          delayMs: delay2Ms,
+        });
+      } else {
+        this.autoReconcileStatus = {
+          state: 'incomplete',
+          attemptsCompleted: 2,
+          maxAttempts: 2,
+          nextScheduledAt: null,
+          lastObservedAt: errIso,
+          allUniqueTerminal: false,
+          summary: '2차 자동 읽기 전용 대조 미완료 · 수동 조회 필요',
+        };
+      }
+    } finally {
+      this.unknownAutoReconcileInFlight = false;
+      if (this.unknownAutoReconcileAbortController === controller) {
+        this.unknownAutoReconcileAbortController = null;
+      }
+    }
+  }
+
   private sanitizeText(raw: string, extraSecrets: readonly (string | undefined | null)[] = []): string {
     const htsId = this.realtime.configuredHtsId();
     const approvalKey = this.realtime.configuredApprovalKey();
@@ -1077,7 +1447,21 @@ export class PaperAutopilot {
           try {
             const target = this.pendingArmedStatePersist;
             if (target.halted) {
-              this.store.setAutopilotHaltedState(true, target.haltReason ?? null);
+              const persistedAt = this.store.setAutopilotHaltedState(
+                true,
+                target.haltReason ?? null,
+                {
+                  haltedAt: target.haltedAt ?? null,
+                  haltedAccount: target.haltedAccount ?? null,
+                },
+              );
+              if (
+                persistedAt !== null &&
+                this.phase === 'halted' &&
+                (!target.haltedAccount || this.accountKey() === target.haltedAccount)
+              ) {
+                this.haltedSince = persistedAt;
+              }
             } else {
               this.store.setAutopilotArmedState(target.armed, target.armedAt, {
                 ...(target.clearHalt ? { clearHalt: true } : {}),
@@ -1447,6 +1831,55 @@ export class PaperAutopilot {
       }
     }
 
+    const account = this.accountKey();
+    const haltNowIso = new Date(haltNowMs).toISOString();
+    let shouldScheduleUnknownAutoReconcile = false;
+    let episodeSeqForSchedule = 0;
+
+    if (this.activeHaltEpisode !== null && this.activeHaltEpisode.account !== account) {
+      this.cancelUnknownAutoReconcile('account_changed');
+      this.activeHaltEpisode = null;
+      this.haltedSince = null;
+      this.haltedAccount = null;
+      this.autoReconcileStatus = null;
+    }
+
+    if (this.activeHaltEpisode !== null && this.activeHaltEpisode.account === account) {
+      const preservedHaltedSince = this.haltedSince ?? this.activeHaltEpisode.haltedSince;
+      this.haltedSince = preservedHaltedSince;
+      this.haltedAccount = account;
+      if (this.activeHaltEpisode.reason !== reason) {
+        if (this.activeHaltEpisode.reason === 'unknown_order') {
+          this.cancelUnknownAutoReconcile('reason_changed');
+        }
+        this.activeHaltEpisode.reason = reason;
+        if (reason === 'unknown_order' && !this.activeHaltEpisode.unknownAutoReconcileConsumed) {
+          this.activeHaltEpisode.sequenceId = ++this.haltSequenceId;
+          this.activeHaltEpisode.unknownAutoReconcileConsumed = true;
+          shouldScheduleUnknownAutoReconcile = true;
+          episodeSeqForSchedule = this.activeHaltEpisode.sequenceId;
+        }
+      }
+    } else {
+      const seq = ++this.haltSequenceId;
+      const consumeUnknown = reason === 'unknown_order';
+      this.haltedSince = haltNowIso;
+      this.haltedAccount = account;
+      this.activeHaltEpisode = {
+        sequenceId: seq,
+        account,
+        reason,
+        haltedSince: haltNowIso,
+        unknownAutoReconcileConsumed: consumeUnknown,
+      };
+      if (consumeUnknown) {
+        shouldScheduleUnknownAutoReconcile = true;
+        episodeSeqForSchedule = seq;
+      } else {
+        this.autoReconcileStatus = null;
+      }
+    }
+
     let persistedArmed = false;
     if (!wasArmedInMemory) {
       try {
@@ -1462,21 +1895,31 @@ export class PaperAutopilot {
       armedAt: null,
       halted: true,
       haltReason: reason,
+      haltedAt: this.haltedSince,
+      haltedAccount: account,
     };
     try {
       this.store.withBusyTimeoutCap(50, () => {
-        this.store.setAutopilotHaltedState(true, reason);
+        const persistedAt = this.store.setAutopilotHaltedState(true, reason, {
+          haltedAt: this.haltedSince,
+          haltedAccount: account,
+        });
+        if (persistedAt !== null) {
+          this.haltedSince = persistedAt;
+          if (this.activeHaltEpisode && this.activeHaltEpisode.account === account) {
+            this.activeHaltEpisode.haltedSince = persistedAt;
+          }
+        }
       });
       this.pendingArmedStatePersist = null;
     } catch {
-      // ignore storage error during emergency halt; pendingArmedStatePersist retains halted state
+      // ignore storage error during emergency halt; pendingArmedStatePersist retains halted state & haltedAt
       this.schedulePendingPersistenceFlush();
     }
 
     const title = `자율 운용 강제 정지 (${reason})`;
     let hasRecentSameHaltEvent = false;
     try {
-      const account = this.accountKey();
       if (account !== 'unconfigured') {
         hasRecentSameHaltEvent = this.store
           .autopilotEvents(account, 5)
@@ -1493,12 +1936,32 @@ export class PaperAutopilot {
       } catch {
         // ignore event persistence error during emergency halt
       }
+      const unresolvedUnknownCount = this.countUnresolvedUnknownOrdersSafe(
+        reason === 'unknown_order',
+      );
+      this.emitAutopilotHaltJournal({
+        event: 'autopilot_halted',
+        timestamp: haltNowIso,
+        haltReason: reason,
+        haltedSince: this.haltedSince ?? haltNowIso,
+        unresolvedUnknownCount,
+        alertingEnabled: this.readAlertingEnabledSafe(),
+      });
       this.notifier?.notifyP0({
         eventType: 'halted',
-        entityKey: `${this.accountKey()}:${reason}`,
+        entityKey: `${account}:${reason}`,
         title,
         detail,
         severity: 'critical',
+      });
+    }
+    if (shouldScheduleUnknownAutoReconcile && !this.dedicatedRun && !this.closed && this.kis.configured()) {
+      this.scheduleUnknownAutoReconcile({
+        episodeSeq: episodeSeqForSchedule,
+        episodeAccount: account,
+        haltStartedMs: haltNowMs,
+        attempt: 1,
+        delayMs: UNKNOWN_ORDER_AUTO_RECONCILE_OFFSETS_MS[0],
       });
     }
     if (this.hasPendingPersistence()) {
@@ -1779,6 +2242,140 @@ export class PaperAutopilot {
     if (this.idlePreOpenBackfillTimer) {
       clearInterval(this.idlePreOpenBackfillTimer);
       this.idlePreOpenBackfillTimer = undefined;
+    }
+  }
+
+  /**
+   * KRX 영업일 정규장 시간대(`isWithinRegularSession`) 중 활성 `halted` 상태의 경과 시간을 감시하여
+   * `[5, 15, 30, 60, 120]`분(이후 60분 간격) 마일스톤마다 단일행 구조화 저널(`autopilot_halt_prolonged`)과
+   * 단방향 P0 알림을 발행하는 60초 로컬 무-KIS 워치독 타이머를 시작한다(`unref` 처리, `close()`에서 정리).
+   */
+  startProlongedHaltWatchdogTimer(intervalMs = PROLONGED_HALT_WATCHDOG_INTERVAL_MS): void {
+    if (this.dedicatedRun || this.closed) return;
+    this.stopProlongedHaltWatchdogTimer();
+    try {
+      this.runProlongedHaltWatchdogTick();
+    } catch {
+      // 워치독 예외는 메인 루프로 전파하지 않음
+    }
+    this.prolongedHaltWatchdogTimer = setInterval(() => {
+      try {
+        this.runProlongedHaltWatchdogTick();
+      } catch {
+        // 워치독 예외는 메인 루프로 전파하지 않음
+      }
+    }, Math.max(50, Math.trunc(intervalMs)));
+    this.prolongedHaltWatchdogTimer.unref();
+  }
+
+  stopProlongedHaltWatchdogTimer(): void {
+    if (this.prolongedHaltWatchdogTimer) {
+      clearInterval(this.prolongedHaltWatchdogTimer);
+      this.prolongedHaltWatchdogTimer = undefined;
+    }
+  }
+
+  /**
+   * 외부 KIS 호출을 단 1건도 수행하지 않고 로컬 정지 경과 시간과 KRX 정규장 여부를 판정해
+   * 통과한 최고 마일스톤 1회만 저널 및 웹훅으로 분리 발화한다(`#531` Gap 2).
+   */
+  runProlongedHaltWatchdogTick(): void {
+    if (this.closed || this.dedicatedRun) return;
+    const account = this.accountKey();
+    if (this.activeHaltEpisode && this.activeHaltEpisode.account !== account) {
+      this.cancelUnknownAutoReconcile('account_changed');
+    }
+    if (this.phase !== 'halted' || this.haltReason === null) return;
+
+    const reason = this.haltReason;
+    let haltedSince =
+      this.haltedSince && (!this.haltedAccount || this.haltedAccount === account)
+        ? this.haltedSince
+        : null;
+    if (!haltedSince) {
+      try {
+        const cfg = this.store.autopilotConfig();
+        if (cfg.halted && (cfg.haltedAccount === null || cfg.haltedAccount === account)) {
+          haltedSince = cfg.haltedAt ?? this.findFallbackHaltedSinceFromEvents(account, reason);
+          if (haltedSince) {
+            this.haltedSince = haltedSince;
+            this.haltedAccount = account;
+          }
+        }
+      } catch {
+        // SQLITE_BUSY 시 다음 주기에 재평가
+      }
+    }
+    if (!haltedSince) return;
+
+    const nowMs = this.now();
+    const haltedMs = Date.parse(haltedSince);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(haltedMs) || nowMs < haltedMs) return;
+
+    const day = seoulDay(nowMs);
+    const cal = checkCalendarFreshness(day);
+    if (!cal.fresh || !isKrxTradingDay(day) || !this.isWithinRegularSession(day, nowMs)) {
+      return;
+    }
+
+    const staleHaltMinutes = Math.floor((nowMs - haltedMs) / 60_000);
+    const milestoneMin = computeHighestProlongedHaltMilestone(staleHaltMinutes);
+    if (milestoneMin === null) return;
+
+    const sessionKey = `${account}:${reason}:${haltedSince}`;
+    if (this.journaledProlongedMilestones.size > 64) {
+      for (const k of [...this.journaledProlongedMilestones.keys()]) {
+        if (k !== sessionKey) this.journaledProlongedMilestones.delete(k);
+      }
+    }
+    if (this.webhookQueuedProlongedMilestones.size > 64) {
+      for (const k of [...this.webhookQueuedProlongedMilestones.keys()]) {
+        if (k !== sessionKey) this.webhookQueuedProlongedMilestones.delete(k);
+      }
+    }
+
+    const unresolvedUnknownCount = this.countUnresolvedUnknownOrdersSafe(false);
+    const observedSummary = this.autoReconcileStatus?.summary ?? null;
+    const alertingEnabled = this.readAlertingEnabledSafe();
+
+    const prevJournaled = this.journaledProlongedMilestones.get(sessionKey) ?? 0;
+    if (milestoneMin > prevJournaled) {
+      this.journaledProlongedMilestones.set(sessionKey, milestoneMin);
+      this.emitAutopilotHaltJournal({
+        event: 'autopilot_halt_prolonged',
+        timestamp: new Date(nowMs).toISOString(),
+        haltReason: reason,
+        haltedSince,
+        staleHaltMinutes,
+        milestoneMinutes: milestoneMin,
+        unresolvedUnknownCount,
+        observedSummary,
+        alertingEnabled,
+      });
+    }
+
+    const prevWebhook = this.webhookQueuedProlongedMilestones.get(sessionKey) ?? 0;
+    if (this.notifier && milestoneMin > prevWebhook) {
+      const entityKey = `${account}:${reason}:${haltedSince}:${milestoneMin}m`;
+      const summaryNote = observedSummary ? ` · ${observedSummary}` : '';
+      const notifyRes = this.notifier.notifyP0({
+        eventType: 'autopilot_halt_prolonged',
+        entityKey,
+        title: `자율 운용 장기 정지 지속 (${reason} · ${staleHaltMinutes}분 경과)`,
+        detail: `정지 시작(${haltedSince}) 이후 ${staleHaltMinutes}분(${milestoneMin}분 단계) 경과 · 미해결 불명 주문 ${unresolvedUnknownCount}건${summaryNote}`,
+        severity: 'critical',
+        metadata: {
+          haltReason: reason,
+          haltedSince,
+          staleHaltMinutes,
+          milestoneMinutes: milestoneMin,
+          unresolvedUnknownCount,
+        },
+      });
+      // disabled / cooldown / queue_full / closed 반환 시에는 웹훅 발송 완료로 오집계하지 않는다.
+      if (notifyRes.queued) {
+        this.webhookQueuedProlongedMilestones.set(sessionKey, milestoneMin);
+      }
     }
   }
 
@@ -2381,6 +2978,8 @@ export class PaperAutopilot {
     this.armInFlight = null;
     this.stopSupervisorTimer();
     this.stopIdlePreOpenBackfillTimer();
+    this.stopProlongedHaltWatchdogTimer();
+    this.cancelUnknownAutoReconcile('closed');
     this.stopPendingPersistenceTimer();
     this.armed = false;
     this.armedAt = null;
@@ -3315,7 +3914,16 @@ export class PaperAutopilot {
     const account = this.accountKey();
     const memKey = `${account}:${day}`;
 
-    let cfg: { revision: number; policy: PaperAutopilotPolicy; armed: boolean; armedAt: string | null };
+    let cfg: {
+      revision: number;
+      policy: PaperAutopilotPolicy;
+      armed: boolean;
+      armedAt: string | null;
+      halted?: boolean;
+      haltReason?: string | null;
+      haltedAt?: string | null;
+      haltedAccount?: string | null;
+    };
     try {
       cfg = this.store.autopilotConfig();
       this.lastKnownConfig = { revision: cfg.revision, policy: cfg.policy };
@@ -3326,6 +3934,10 @@ export class PaperAutopilot {
         policy: this.lastKnownConfig.policy,
         armed: this.armed,
         armedAt: this.armedAt,
+        halted: this.phase === 'halted',
+        haltReason: this.haltReason,
+        haltedAt: this.haltedSince,
+        haltedAccount: this.haltedAccount,
       };
     }
 
@@ -3488,6 +4100,47 @@ export class PaperAutopilot {
       projectedHaltReason,
     );
 
+    if (this.activeHaltEpisode && this.activeHaltEpisode.account !== account) {
+      this.cancelUnknownAutoReconcile('account_changed');
+    }
+
+    let projectedHaltedSince: string | null = null;
+    let projectedStaleHaltMinutes: number | null = null;
+    let projectedIsProlongedHalt = false;
+    let projectedAutoReconcileStatus: AutoReconcileStatusSummary | null = null;
+
+    if (phase === 'halted') {
+      if (this.haltedSince && (!this.haltedAccount || this.haltedAccount === account)) {
+        projectedHaltedSince = this.haltedSince;
+      } else if (
+        cfg.halted === true &&
+        (cfg.haltedAccount === null || cfg.haltedAccount === undefined || cfg.haltedAccount === account)
+      ) {
+        projectedHaltedSince =
+          cfg.haltedAt ??
+          (projectedHaltReason
+            ? this.findFallbackHaltedSinceFromEvents(account, projectedHaltReason)
+            : null);
+      }
+      if (projectedHaltedSince !== null) {
+        const haltedMs = Date.parse(projectedHaltedSince);
+        if (Number.isFinite(haltedMs) && Number.isFinite(nowMs)) {
+          projectedStaleHaltMinutes = Math.max(0, Math.floor((nowMs - haltedMs) / 60_000));
+          projectedIsProlongedHalt =
+            projectedStaleHaltMinutes >= 5 &&
+            cal.fresh &&
+            isKrxTradingDay(day) &&
+            this.isWithinRegularSession(day, nowMs);
+        }
+      }
+      if (
+        this.autoReconcileStatus &&
+        (!this.activeHaltEpisode || this.activeHaltEpisode.account === account)
+      ) {
+        projectedAutoReconcileStatus = this.autoReconcileStatus;
+      }
+    }
+
     return paperAutopilotSnapshotSchema.parse({
       revision: cfg.revision,
       armed: projectedArmed,
@@ -3495,6 +4148,10 @@ export class PaperAutopilot {
       phase,
       wsMode: projectedWsMode,
       haltReason: projectedHaltReason,
+      haltedSince: projectedHaltedSince,
+      staleHaltMinutes: projectedStaleHaltMinutes,
+      isProlongedHalt: projectedIsProlongedHalt,
+      autoReconcileStatus: projectedAutoReconcileStatus,
       baselineUnverified,
       protectiveResumeOnRestart: cfg.policy.protectiveResumeOnRestart,
       protectiveOnlyLatch: projectedProtectiveLatch,
@@ -5001,6 +5658,13 @@ export class PaperAutopilot {
       }
 
       if (parsed.requirePreOpenWindow === true) {
+        if (cfg.halted || this.phase === 'halted' || this.haltReason !== null) {
+          throw new AutopilotHttpError(
+            409,
+            'AUTOPILOT_HALTED',
+            '자율 모의매매가 강제 정지(halted) 상태이므로 운영자 수동 점검·재가동 전에는 장전 자동 무장을 실행할 수 없습니다.',
+          );
+        }
         const guardNowMs = this.now();
         if (!Number.isFinite(guardNowMs)) {
           throw new AutopilotHttpError(
@@ -5097,6 +5761,17 @@ export class PaperAutopilot {
       }
 
       try {
+        if (parsed.requirePreOpenWindow === true) {
+          const postLeaseCfg = this.store.autopilotConfig();
+          if (postLeaseCfg.halted || this.phase === 'halted' || this.haltReason !== null) {
+            this.syncLocalHaltedMemoryFromConfig(account, postLeaseCfg);
+            throw new AutopilotHttpError(
+              409,
+              'AUTOPILOT_HALTED',
+              '자율 모의매매가 강제 정지(halted) 상태이므로 운영자 수동 점검·재가동 전에는 장전 자동 무장을 실행할 수 없습니다.',
+            );
+          }
+        }
         const activeKisStrategy = this.store.read().strategies.some((s) => s.environment === 'kis-paper' && s.active);
         const morningReport = this.store.morning(account, day);
         const morningActiveToday =
@@ -5172,6 +5847,9 @@ export class PaperAutopilot {
         );
       }
 
+      // Track A Panelist A 보완: 모든 사전 가드(AUTOPILOT_HALTED, UNKNOWN_ORDER 등)를 통과해 실제로 arming 전환에 성공한 시점에만
+      // 예약된 자동 대조를 취소하여, 정지 중 거부된 arm() 요청이 기존 정지 회차의 잔여 2차 대조를 조기 폐기하지 못하도록 보호한다.
+      this.cancelUnknownAutoReconcile('arm_requested');
       ++this.controlGeneration;
       const myGen = ++this.armGeneration;
       if (!rearmingFromProtectiveOnly) {
@@ -5186,6 +5864,7 @@ export class PaperAutopilot {
         dayCompact,
         adoptSet,
         priorProtectiveState,
+        parsed.requirePreOpenWindow === true,
       ).finally(() => {
         if (this.armInFlight === runPromise) {
           this.armInFlight = null;
@@ -5215,6 +5894,35 @@ export class PaperAutopilot {
     return this.snapshot();
   }
 
+  private syncLocalHaltedMemoryFromConfig(
+    account: string,
+    cfg: {
+      halted: boolean;
+      haltReason: string | null;
+      haltedAt: string | null;
+      haltedAccount: string | null;
+    },
+  ): void {
+    if (!cfg.halted) return;
+    const parsedReason = paperAutopilotHaltReasonSchema.safeParse(cfg.haltReason);
+    const resolvedReason: Exclude<PaperAutopilotHaltReason, null> =
+      parsedReason.success && parsedReason.data !== null ? parsedReason.data : 'risk_halted';
+    this.stopSupervisorTimer();
+    this.armed = false;
+    this.armedAt = null;
+    this.activeDay = null;
+    this.dayPreOpenVerifiedFor = null;
+    this.protectiveOnlyLatch = false;
+    this.wsMode = 'idle';
+    this.phase = 'halted';
+    this.haltReason = resolvedReason;
+    const sameAcct = cfg.haltedAccount === null || cfg.haltedAccount === account;
+    this.haltedSince = sameAcct
+      ? (cfg.haltedAt ?? this.findFallbackHaltedSinceFromEvents(account, resolvedReason))
+      : null;
+    this.haltedAccount = sameAcct ? account : cfg.haltedAccount;
+  }
+
   private async performArmSequence(
     myGen: number,
     armLeaseHandleId: symbol,
@@ -5228,6 +5936,7 @@ export class PaperAutopilot {
       wsMode: PaperAutopilotWsMode;
       leaseHandleId: symbol | null;
     } | null = null,
+    requirePreOpenWindow = false,
   ): Promise<PaperAutopilotSnapshot> {
     let leaseHandlePromoted = false;
     try {
@@ -5258,14 +5967,80 @@ export class PaperAutopilot {
           );
         }
         this.realtime.stopAutopilot(myGen);
+        const failNowIso = new Date(this.now()).toISOString();
+        const failDetail =
+          err instanceof Error ? err.message : 'KIS 잔고·주문 대조에 실패했습니다.';
         this.phase = 'halted';
         this.haltReason = 'reconcile_failed';
+        if (this.activeHaltEpisode !== null && this.activeHaltEpisode.account === account) {
+          this.haltedSince = this.haltedSince ?? this.activeHaltEpisode.haltedSince;
+          this.haltedAccount = account;
+          if (this.activeHaltEpisode.reason === 'unknown_order') {
+            this.cancelUnknownAutoReconcile('reason_changed');
+          }
+          this.activeHaltEpisode.reason = 'reconcile_failed';
+        } else {
+          if (this.activeHaltEpisode !== null && this.activeHaltEpisode.account !== account) {
+            this.cancelUnknownAutoReconcile('account_changed');
+          }
+          const seq = ++this.haltSequenceId;
+          this.haltedSince = failNowIso;
+          this.haltedAccount = account;
+          this.activeHaltEpisode = {
+            sequenceId: seq,
+            account,
+            reason: 'reconcile_failed',
+            haltedSince: failNowIso,
+            unknownAutoReconcileConsumed: false,
+          };
+          this.autoReconcileStatus = null;
+        }
+        this.pendingArmedStatePersist = {
+          armed: false,
+          armedAt: null,
+          halted: true,
+          haltReason: 'reconcile_failed',
+          haltedAt: this.haltedSince,
+          haltedAccount: account,
+        };
+        try {
+          this.store.withBusyTimeoutCap(50, () => {
+            const persistedAt = this.store.setAutopilotHaltedState(true, 'reconcile_failed', {
+              haltedAt: this.haltedSince,
+              haltedAccount: account,
+            });
+            if (persistedAt !== null) {
+              this.haltedSince = persistedAt;
+              if (this.activeHaltEpisode && this.activeHaltEpisode.account === account) {
+                this.activeHaltEpisode.haltedSince = persistedAt;
+              }
+            }
+          });
+          this.pendingArmedStatePersist = null;
+        } catch {
+          this.schedulePendingPersistenceFlush();
+        }
         this.recordEvent(
           'error',
           'halted',
           '초기 계좌·주문 대조 실패',
-          err instanceof Error ? err.message : 'KIS 잔고·주문 대조에 실패했습니다.',
+          failDetail,
         );
+        this.emitAutopilotHaltJournal({
+          event: 'autopilot_halted',
+          timestamp: failNowIso,
+          haltReason: 'reconcile_failed',
+          haltedSince: this.haltedSince ?? failNowIso,
+          unresolvedUnknownCount: this.countUnresolvedUnknownOrdersSafe(false),
+          alertingEnabled: this.readAlertingEnabledSafe(),
+        });
+        this.notifier?.notifyP0({
+          eventType: 'halted',
+          entityKey: `${account}:reconcile_failed`,
+          title: '자율 운용 강제 정지 (reconcile_failed)',
+          detail: failDetail,
+          severity: 'critical',
+        });
         throw new AutopilotHttpError(
           503,
           'RECONCILE_FAILED',
@@ -5300,6 +6075,14 @@ export class PaperAutopilot {
       const isPreOpen = !this.isPostOpenCutoff(day, armNowMs);
 
       const latestCfg = this.store.autopilotConfig();
+      if (requirePreOpenWindow && (latestCfg.halted || this.phase === 'halted' || this.haltReason !== null)) {
+        this.syncLocalHaltedMemoryFromConfig(account, latestCfg);
+        throw new AutopilotHttpError(
+          409,
+          'AUTOPILOT_HALTED',
+          '자율 모의매매가 강제 정지(halted) 상태이므로 운영자 수동 점검·재가동 전에는 장전 자동 무장을 실행할 수 없습니다.',
+        );
+      }
       const effectiveDailyLoss = Math.min(latestCfg.policy.dailyLossLimit, this.store.read().risk.dailyLoss);
       const totalEquity = refreshed.connection.balance?.totalEquity ?? 0;
       const armIso = new Date(armNowMs).toISOString();
@@ -5492,11 +6275,29 @@ export class PaperAutopilot {
 
       // R4-1: 정식 arm의 DB 무장 영속화가 성공한 직후에만 이전 보호 핸들을 새 핸들로 교체(transferExclusiveHandle)한다.
       // DB 쓰기에서 SQLITE_BUSY 등이 발생하면 이전 보호 핸들은 한 번도 제거되지 않은 무손실 상태를 그대로 유지한다!
-      this.store.setAutopilotArmedState(true, armIso, {
-        armedDay: day,
-        sessionId: this.sessionId,
-        clearHalt: true,
-      });
+      // M1: requirePreOpenWindow 자동 무장 경로는 쓰기 트랜잭션 내부에서 최신 halted 여부를 원자 재검증해 타 인스턴스가 기록한 정지를 절대 덮어쓰지 않는다.
+      try {
+        this.store.setAutopilotArmedState(true, armIso, {
+          armedDay: day,
+          sessionId: this.sessionId,
+          clearHalt: !requirePreOpenWindow,
+          forbidClearHaltIfHalted: requirePreOpenWindow,
+        });
+      } catch (armPersistErr) {
+        if (
+          armPersistErr instanceof Error &&
+          (armPersistErr as { reasonCode?: unknown }).reasonCode === 'AUTOPILOT_HALTED'
+        ) {
+          try {
+            this.syncLocalHaltedMemoryFromConfig(account, this.store.autopilotConfig());
+          } catch {
+            this.phase = 'halted';
+            if (this.haltReason === null) this.haltReason = 'reconcile_failed';
+          }
+          throw new AutopilotHttpError(409, 'AUTOPILOT_HALTED', armPersistErr.message);
+        }
+        throw armPersistErr;
+      }
 
       if (!this.accountLease.transferExclusiveHandle(account, armLeaseHandleId)) {
         try {
@@ -5527,6 +6328,7 @@ export class PaperAutopilot {
         this.dayPreOpenVerifiedFor = null;
       }
       this.haltReason = null;
+      this.clearActiveHaltState('arm_requested');
       this.wsReconnectAttempts = 0;
       this.nextWsReconnectAtMs = -Infinity;
       this.wsConnectStartedAtMs = -Infinity;
@@ -5742,6 +6544,7 @@ export class PaperAutopilot {
     this.dayPreOpenVerifiedFor = null;
     this.protectiveOnlyLatch = false;
     this.haltReason = null;
+    this.clearActiveHaltState('disarmed');
     this.wsMode = 'idle';
     this.wsReconnectAttempts = 0;
     this.nextWsReconnectAtMs = -Infinity;

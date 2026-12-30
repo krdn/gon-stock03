@@ -7,6 +7,7 @@ import {
   auditTimelineEntrySchema,
   auditTimelineResponseSchema,
   paperLedgerSchema,
+  unknownOrderObservationSchema,
   type AuditTimelineEntry,
   type AuditTimelineResponse,
   type OrderOrigin,
@@ -230,13 +231,21 @@ export function displayOrders(db: DatabaseSync): EnrichedPaperOrder[] {
       lastMatchedAt: _lm,
       brokerId: rawBrokerId,
       organization: rawOrganization,
+      notSent: rawNotSent,
+      unknownObservation: rawUnknownObservation,
       ...orderBase
     } = rawParsed as PaperOrder & Record<string, unknown>;
 
     const hasValidBrokerId = isValidKisBrokerId(rawBrokerId);
     const hasValidOrg = rawOrganization === undefined || isValidKisOrganization(rawOrganization);
+    const parsedUnknownObs =
+      rawUnknownObservation !== undefined
+        ? unknownOrderObservationSchema.safeParse(rawUnknownObservation)
+        : undefined;
     const sanitizedOrder: PaperOrder = {
-      ...(orderBase as Omit<PaperOrder, 'brokerId' | 'organization'>),
+      ...(orderBase as Omit<PaperOrder, 'brokerId' | 'organization' | 'notSent' | 'unknownObservation'>),
+      ...(typeof rawNotSent === 'boolean' ? { notSent: rawNotSent } : {}),
+      ...(parsedUnknownObs?.success ? { unknownObservation: parsedUnknownObs.data } : {}),
       ...(hasValidBrokerId ? { brokerId: rawBrokerId } : {}),
       ...(isValidKisOrganization(rawOrganization) ? { organization: rawOrganization } : {}),
     };
