@@ -297,6 +297,10 @@ export const paperAutopilotDailyCloseSchema = z.strictObject({
   closingNextDayCash: z.number().nullable().optional(),
   /** 당일 계좌 전체 체결 주문의 정규화 원장(`broker_executions`) 주문별 최신 누적 추정비용(`수수료 + 거래세`) 합계(원). 체결 0건이면 0, 불완전·모순 1건 이상 시 null(`#480`). */
   estimatedCostWon: z.number().int().nonnegative().nullable().optional(),
+  /** 당일 계좌 전체 기준 장전 기보유 포트폴리오(개장 정산현금 + 기보유 종목×당일 확정 종가)를 무거래 보유했을 때의 벤치마크 평가액(원). 정산 차감 음수 가능성을 고려해 nonnegative 미적용, 미검증·종가 결측 시 null, 구 행 호환 optional(`#572`). */
+  holdEquity: z.number().nullable().optional(),
+  /** 당일 계좌 전체 기준 거래 순기여(`closingEquity - holdEquity`, 원). `closingEquity`(`tot_evlu_amt`)의 D+2 가수도정산금(`prvs_rcdl_excc_amt`)에 이미 KIS 실정산 수수료·거래세가 차감되어 있으므로 `estimatedCostWon`을 절대 이중 차감하지 않는다. `closingEquity` 또는 `holdEquity`가 null이면 null, 구 행 호환 optional(`#572`). */
+  tradingContribution: z.number().nullable().optional(),
   pnlAmount: z.number().nullable(),
   pnlPct: z.number().nullable(),
   ordersCount: z.int().nonnegative(),
